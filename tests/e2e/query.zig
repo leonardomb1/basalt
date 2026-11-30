@@ -2554,3 +2554,17 @@ test "a filter on a later join's key keeps the earlier join's qualifier when res
         try expectFile(&tmp, "o.csv", "id\n1\n2\n");
     }
 }
+
+test "a CROSS JOIN whose WHERE equates its two sides answers as the JOIN ON it becomes: NULL keys match nothing, other conjuncts still filter" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = "id,g,x\n1,a,10\n2,b,20\n3,,30\n4,a,40\n";
+    const d = "WITH d AS (SELECT 'a' AS g, 'Alfa' AS nome UNION ALL SELECT 'b', 'Beta' UNION ALL SELECT CAST(NULL AS STRING), 'Nulo') ";
+    const via_on = try runToString(alloc, &tmp, input, d ++ "SELECT t.id, d.nome FROM '$IN' t JOIN d ON d.g = t.g WHERE t.x > 10 ORDER BY t.id");
+    defer alloc.free(via_on);
+    const via_where = try runToString(alloc, &tmp, input, d ++ "SELECT t.id, d.nome FROM '$IN' t CROSS JOIN d WHERE d.g = t.g AND t.x > 10 ORDER BY t.id");
+    defer alloc.free(via_where);
+    try std.testing.expectEqualStrings("id,nome\n2,Beta\n4,Alfa\n", via_on);
+    try std.testing.expectEqualStrings(via_on, via_where);
+}

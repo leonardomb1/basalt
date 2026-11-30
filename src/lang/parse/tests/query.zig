@@ -469,6 +469,43 @@ test "sql: a computed key in ON — each side computes its own column, dropped a
     try testing.expectEqual(@as(usize, 2), st[3].node.select[0].star_except.len);
 }
 
+test "sql: a WHERE equality between a CROSS JOIN's side and an earlier table, both written with their tables, becomes the join's key; a bare name, a RIGHT join after or one side alone keep it in the WHERE" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        const st = try lastStages(a, "SELECT count(*) AS n FROM 'a.csv' AS a CROSS JOIN 'b.csv' AS b WHERE a.k = b.k AND b.v > 3;");
+        const j = st[1].node.join;
+        try testing.expectEqual(ast.JoinKind.inner, j.kind);
+        try testing.expectEqualStrings("k", j.left_keys[0].parts[0]);
+        try testing.expectEqualStrings("k", j.right_keys[0].parts[0]);
+        try testing.expect(st[2].node == .filter);
+    }
+    {
+        const st = try lastStages(a, "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b CROSS JOIN 'c.csv' c WHERE c.x = b.y AND b.k = a.k;");
+        try testing.expectEqual(ast.JoinKind.inner, st[1].node.join.kind);
+        try testing.expectEqualStrings("k", st[1].node.join.left_keys[0].parts[0]);
+        try testing.expectEqual(ast.JoinKind.inner, st[2].node.join.kind);
+        try testing.expectEqualStrings("b", st[2].node.join.left_keys[0].parts[0]);
+        try testing.expectEqualStrings("x", st[2].node.join.right_keys[0].parts[0]);
+        for (st) |s| try testing.expect(s.node != .filter);
+    }
+    for ([_][]const u8{
+        "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b WHERE k = b.k;",
+        "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b RIGHT JOIN 'c.csv' c ON c.k = b.k WHERE a.k = b.k;",
+        "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b WHERE b.k = b.j;",
+    }) |q| {
+        const st = try lastStages(a, q);
+        try testing.expectEqual(ast.JoinKind.cross, st[1].node.join.kind);
+    }
+}
+
+/// The stages of a script's last statement, its query.
+fn lastStages(a: std.mem.Allocator, q: []const u8) ![]const ast.Stage {
+    const prog = try parseTest(a, q);
+    return prog.stmts[prog.stmts.len - 1].output.stages;
+}
+
 test "sql: an `=` of bare columns in ON is left for the plan to place, its key columns dropped after the join" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
