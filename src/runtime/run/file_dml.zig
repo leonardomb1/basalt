@@ -27,6 +27,7 @@ const msgfmt = @import("../../base/msgfmt.zig");
 const column = @import("../../exec/column.zig");
 const driver = @import("../../exec/driver.zig");
 const op = @import("../../exec/op.zig");
+const obs = @import("../../exec/obs.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
 const csvfmt = @import("../../format/csv.zig");
 const jsonread = @import("../../format/json/read.zig");
@@ -155,8 +156,9 @@ pub fn run(env: *Env, w: ast.Write, read: ast.Stage, between_in: []const ast.Sta
         .whole => try rewriteWhole(env, w, format, want, first.array, which, read, data, &hits, guard, what, opts),
     };
     stats.rows_out += n;
-    const ms = std.time.milliTimestamp() - t0;
-    env.log.script(try msgfmt.allocPrint(a, "{s} {d} row{s} {s} {s} in {d} ms", .{ if (which == .delete) "Deleted" else "Updated", n, if (n == 1) "" else "s", if (which == .delete) "from" else "of", path, ms }));
+    var took_buf: [32]u8 = undefined;
+    const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
+    env.log.script(try msgfmt.allocPrint(a, "{s} {d} row{s} {s} {s} in {s}", .{ if (which == .delete) "Deleted" else "Updated", n, if (n == 1) "" else "s", if (which == .delete) "from" else "of", path, took }));
 }
 
 /// Why a rewrite of `path` cannot be put in place of it: a local symlink or a file

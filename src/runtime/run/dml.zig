@@ -32,6 +32,7 @@ const folder = @import("../../store/folder.zig");
 const update_rules = @import("../analyze/update.zig");
 const plan = @import("../plan.zig");
 const op = @import("../../exec/op.zig");
+const obs = @import("../../exec/obs.zig");
 const Folder = @import("../../format/parquet/folder.zig").Folder;
 const lake_dml = @import("../../format/lake/delta_dml.zig");
 const eval = @import("../../exec/eval.zig");
@@ -94,11 +95,12 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const t0 = std.time.milliTimestamp();
     const deleted = try execStmt(env, info, conn, try msgfmt.allocPrint(env.arena, "DELETE FROM {s}", .{w.target}), stmt);
     stats.rows_out += deleted orelse 0;
-    const ms = std.time.milliTimestamp() - t0;
+    var took_buf: [32]u8 = undefined;
+    const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     if (deleted) |n|
-        env.log.script(try msgfmt.allocPrint(env.arena, "Deleted {d} row{s} from {s} in {d} ms", .{ n, if (n == 1) "" else "s", w.target, ms }))
+        env.log.script(try msgfmt.allocPrint(env.arena, "Deleted {d} row{s} from {s} in {s}", .{ n, if (n == 1) "" else "s", w.target, took }))
     else
-        env.log.script(try msgfmt.allocPrint(env.arena, "Deleted from {s} in {d} ms", .{ w.target, ms }));
+        env.log.script(try msgfmt.allocPrint(env.arena, "Deleted from {s} in {s}", .{ w.target, took }));
 }
 
 /// Runs `out`, an UPDATE's pipeline (`ast.Write.update` set), on its table. On a
@@ -177,11 +179,12 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const t0 = std.time.milliTimestamp();
     const changed = try execStmt(env, info, conn, what, stmt);
     stats.rows_out += changed orelse 0;
-    const ms = std.time.milliTimestamp() - t0;
+    var took_buf: [32]u8 = undefined;
+    const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     if (changed) |n|
-        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {d} ms", .{ n, if (n == 1) "" else "s", w.target, ms }))
+        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s}", .{ n, if (n == 1) "" else "s", w.target, took }))
     else
-        env.log.script(try msgfmt.allocPrint(a, "Updated {s} in {d} ms", .{ w.target, ms }));
+        env.log.script(try msgfmt.allocPrint(a, "Updated {s} in {s}", .{ w.target, took }));
 }
 
 /// Refuses an UPDATE whose FROM source, staged as `staging`, holds a key on more than
@@ -248,8 +251,9 @@ fn runDeleteDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     }
     const got = lake_dml.delete(env.gpa, a, &t, hits, try std.mem.join(a, " AND ", texts.items), .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e| return lakeFailed(env, e);
     stats.rows_out += got.rows;
-    const ms = std.time.milliTimestamp() - t0;
-    env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {d} ms ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, ms, got.removed, if (got.removed == 1) "" else "s", got.added }));
+    var took_buf: [32]u8 = undefined;
+    const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
+    env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.removed, if (got.removed == 1) "" else "s", got.added }));
 }
 
 /// `UPDATE` of Delta table `w.target`: the rows of its files that the stages
@@ -319,8 +323,9 @@ fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     if (writer) |wr| {
         const got = wr.finish(hits) catch |e| return lakeFailed(env, e);
         stats.rows_out += got.rows;
-        const ms = std.time.milliTimestamp() - t0;
-        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {d} ms ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, ms, got.removed, if (got.removed == 1) "" else "s", got.added }));
+        var took_buf: [32]u8 = undefined;
+        const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
+        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.removed, if (got.removed == 1) "" else "s", got.added }));
         return;
     }
     const n = try lake_dml.rowsOf(a, &t, hits);

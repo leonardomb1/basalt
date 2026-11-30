@@ -20,9 +20,10 @@
 //!
 //! `RowCounter` and `LoadTally` are shared by pointer across the workers of a
 //! parallel `FOR EACH`: one `fetchAdd` credits every link of a counter chain, so
-//! the run total and each worker's own count both see every row. The summary's
-//! rate is over rows processed, not written: an aggregate folding six million
-//! rows into four once reported `11 rows/s`.
+//! the run total and each worker's own count both see every row. The JSON
+//! summary's rate is over rows processed, not written: an aggregate folding six
+//! million rows into four once reported `11 rows/s`. The sentence's rate is over
+//! the rows it names first, read or loaded, so it never contradicts its words.
 
 const std = @import("std");
 const scope = @import("../lang/scope.zig");
@@ -439,10 +440,24 @@ fn writeThousands(w: anytype, n: u64) !void {
     }
 }
 
+/// `n` and its noun, singular for one: `1 row`, `1,204,112 rows`.
+fn writeCount(w: anytype, n: u64, comptime noun: []const u8) !void {
+    try writeThousands(w, n);
+    try w.writeAll(if (n == 1) " " ++ noun else " " ++ noun ++ "s");
+}
+
 fn writeDuration(w: anytype, ms: u64) !void {
     if (ms < 1000) return w.print("{d}ms", .{ms});
     if (ms < 60_000) return w.print("{d}.{d}s", .{ ms / 1000, ms % 1000 / 100 });
     return w.print("{d}m {d}s", .{ ms / 60_000, ms % 60_000 / 1000 });
+}
+
+/// A duration as the run summary writes it (`0ms`, `8.2s`, `3m 12s`), for the other
+/// lines that report one; a negative clock difference reads as zero.
+pub fn durationText(buf: *[32]u8, ms: i64) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    writeDuration(&w, @intCast(@max(ms, 0))) catch {};
+    return w.buffered();
 }
 
 fn writeRate(w: anytype, r: u64) !void {
@@ -489,7 +504,7 @@ pub const Item = struct {
         var nbuf: [32]u8 = undefined;
         var nw = std.Io.Writer.fixed(&nbuf);
         try writeThousands(&nw, self.rows);
-        try w.print("  {s: >13} rows  ", .{nw.buffered()});
+        try w.print("  {s: >13} {s}", .{ nw.buffered(), if (self.rows == 1) "row   " else "rows  " });
         var dbuf: [16]u8 = undefined;
         var dw = std.Io.Writer.fixed(&dbuf);
         try writeDuration(&dw, self.elapsed_ms);
@@ -537,43 +552,50 @@ pub const Summary = struct {
         }
     };
 
-    /// Rows read per second, falling back to rows written for a sourceless run.
+    /// Rows read per second, falling back to rows written for a sourceless run: the
+    /// JSON summary's `rows_per_sec`.
     pub fn rate(self: Summary) u64 {
-        const rows = if (self.rows_read > 0) self.rows_read else self.rows_written;
+        return self.per(if (self.rows_read > 0) self.rows_read else self.rows_written);
+    }
+
+    fn per(self: Summary, rows: u64) u64 {
         if (self.elapsed_ms == 0) return rows;
         return rows * 1000 / self.elapsed_ms;
     }
 
     /// `Loaded 20,000,000 rows into sr.bronze.orders in 8.2s (2.4M rows/s, 12 lanes)`.
-    /// The run id is left out; both JSON renderings carry it. A sentence whose only
-    /// count is zero rows shows a zero rate, not one over the rows a loop discovered.
+    /// The run id is left out; both JSON renderings carry it. The rate is over the
+    /// first count of rows the sentence names, rows read after `Read`, else rows
+    /// loaded, so `Loaded 0 rows` never shows the rate of the rows the run read.
     pub fn renderText(self: Summary, w: anytype) !void {
         const total = self.loads + self.loads_failed;
         const loaded = self.rows_loaded orelse self.rows_written;
-        var shown_rate = self.rate();
+        var counted = loaded;
         if (total > 1 or self.loads_failed > 0) {
-            if (loaded == 0) shown_rate = 0;
             try w.writeAll("Loaded ");
-            if (self.loads_failed > 0) try w.print("{d} of {d} targets, ", .{ self.loads, total }) else try w.print("{d} targets, ", .{self.loads});
-            try writeThousands(w, loaded);
-            try w.writeAll(" rows");
+            if (self.loads_failed > 0) {
+                try w.print("{d} of ", .{self.loads});
+                try writeCount(w, total, "target");
+            } else try writeCount(w, self.loads, "target");
+            try w.writeAll(", ");
+            try writeCount(w, loaded, "row");
         } else {
             if (self.lone_load and self.rows_read != loaded and self.rows_read > 0) {
+                counted = self.rows_read;
                 try w.writeAll("Read ");
-                try writeThousands(w, self.rows_read);
-                try w.writeAll(" rows, loaded ");
+                try writeCount(w, self.rows_read, "row");
+                try w.writeAll(", loaded ");
                 try writeThousands(w, loaded);
             } else {
                 try w.writeAll("Loaded ");
-                try writeThousands(w, loaded);
-                try w.writeAll(" rows");
+                try writeCount(w, loaded, "row");
             }
             try w.print(" into {s}", .{if (self.target.len > 0) self.target else self.sink});
         }
         try w.writeAll(" in ");
         try writeDuration(w, self.elapsed_ms);
         try w.writeAll(" (");
-        try writeRate(w, shown_rate);
+        try writeRate(w, self.per(counted));
         try w.writeAll(" rows/s");
         if (self.threads > 1) try w.print(", {d} lanes", .{self.threads});
         try w.writeAll(")\n");
@@ -749,11 +771,49 @@ test "summary sentence: one load, a load that reduces, and a run of several with
 
     w = std.Io.Writer.fixed(&buf);
     try (Summary{ .run_id = 7, .sink = "parquet", .target = "/tmp/h.parquet", .rows_read = 291, .rows_written = 117, .rows_loaded = 112, .lone_load = false, .elapsed_ms = 771 }).renderText(&w);
-    try std.testing.expectEqualStrings("Loaded 112 rows into /tmp/h.parquet in 771ms (377 rows/s)\n", w.buffered());
+    try std.testing.expectEqualStrings("Loaded 112 rows into /tmp/h.parquet in 771ms (145 rows/s)\n", w.buffered());
 
     w = std.Io.Writer.fixed(&buf);
     try (Summary{ .run_id = 7, .rows_read = 9_482_004, .rows_written = 9_482_004, .elapsed_ms = 192_000, .threads = 12, .loads = 11, .loads_failed = 1 }).renderText(&w);
     try std.testing.expectEqualStrings("Loaded 11 of 12 targets, 9,482,004 rows in 3m 12s (49.3k rows/s, 12 lanes)\n1 failed\n", w.buffered());
+}
+
+test "summary sentence: one row is singular, and the rate is over the rows the sentence names first" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .sink = "csv", .target = "one.csv", .rows_read = 1, .rows_written = 1, .elapsed_ms = 4 }).renderText(&w);
+    try std.testing.expectEqualStrings("Loaded 1 row into one.csv in 4ms (250 rows/s)\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .sink = "csv", .target = "one.csv", .rows_read = 1, .rows_written = 0, .elapsed_ms = 4 }).renderText(&w);
+    try std.testing.expectEqualStrings("Read 1 row, loaded 0 into one.csv in 4ms (250 rows/s)\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .sink = "mysql", .target = "dw.t", .rows_read = 980_000, .rows_written = 0, .rows_loaded = 0, .lone_load = false, .elapsed_ms = 234 }).renderText(&w);
+    try std.testing.expectEqualStrings("Loaded 0 rows into dw.t in 234ms (0 rows/s)\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .sink = "csv", .target = "top.csv", .rows_read = 200_000, .rows_written = 4, .elapsed_ms = 50 }).renderText(&w);
+    try std.testing.expectEqualStrings("Read 200,000 rows, loaded 4 into top.csv in 50ms (4.0M rows/s)\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .sink = "csv", .target = "top.csv", .rows_read = 200_000, .rows_written = 4, .lone_load = false, .elapsed_ms = 50 }).renderText(&w);
+    try std.testing.expectEqualStrings("Loaded 4 rows into top.csv in 50ms (80 rows/s)\n", w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try (Summary{ .run_id = 7, .rows_read = 9, .rows_written = 1, .elapsed_ms = 10, .loads = 0, .loads_failed = 1 }).renderText(&w);
+    try std.testing.expectEqualStrings("Loaded 0 of 1 target, 1 row in 10ms (100 rows/s)\n1 failed\n", w.buffered());
+
+    const s = Summary{ .run_id = 7, .rows_read = 200_000, .rows_written = 4, .elapsed_ms = 50 };
+    try std.testing.expectEqual(@as(u64, 4_000_000), s.rate());
+}
+
+test "durationText: the summary's duration, a negative clock difference as zero" {
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0ms", durationText(&b, 0));
+    try std.testing.expectEqualStrings("0ms", durationText(&b, -3));
+    try std.testing.expectEqualStrings("8.2s", durationText(&b, 8_250));
+    try std.testing.expectEqualStrings("3m 12s", durationText(&b, 192_000));
 }
 
 test "item lines: a finished load is aligned, a failed one says why" {
@@ -761,6 +821,9 @@ test "item lines: a finished load is aligned, a failed one says why" {
     var w = std.Io.Writer.fixed(&buf);
     try (Item{ .target = "sr.bronze.sc5010", .rows = 1_204_112, .elapsed_ms = 24_100 }).renderText(&w);
     try std.testing.expectEqualStrings(" + sr.bronze.sc5010                      1,204,112 rows    24.1s\n", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try (Item{ .target = "sr.bronze.sc5010", .rows = 1, .elapsed_ms = 3 }).renderText(&w);
+    try std.testing.expectEqualStrings(" + sr.bronze.sc5010                              1 row       3ms\n", w.buffered());
     w = std.Io.Writer.fixed(&buf);
     try (Item{ .target = "sr.bronze.sb1010", .reason = "connection reset by peer" }).renderText(&w);
     try std.testing.expectEqualStrings(" x sr.bronze.sb1010  connection reset by peer\n", w.buffered());

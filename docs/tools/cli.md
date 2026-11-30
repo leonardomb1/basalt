@@ -193,7 +193,9 @@ Loaded 11 of 12 targets, 9,482,004 rows in 3m 12s (49.4k rows/s, 12 lanes)
 
 A single `LOAD` prints only the sentence — `Loaded 20,000,000 rows into
 sr.bronze.orders in 8.2s (2.4M rows/s, 12 lanes)`, or `Read 4,000,000 rows,
-loaded 7 into agg.csv in 1.9s` when the query reduces. The text carries no run
+loaded 7 into agg.csv in 1.9s (2.1M rows/s)` when the query reduces; the rate
+is over the rows the sentence names first, read or loaded (the JSON
+`rows_per_sec` is over rows read, or written when none were). The text carries no run
 id; under `--log-format json` the same facts are `load_complete` /
 `load_failed` events (level `info`, one per `LOAD`, a lone one too; like the
 text lines, written whatever `--log-level` says and hidden only by `-q`) and a
