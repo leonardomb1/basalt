@@ -56,6 +56,23 @@ step of a REPLACE. Past five tries or 30 s of waiting the run fails, a write tha
 kept losing to contention as `LockConflict`, exit 75 like a network failure
 ([exit codes](../tools/cli.md)).
 
+## Joins in the database
+
+A join between tables of one PostgreSQL or MySQL connection runs in that
+database, as one query, wherever its answer is the engine's own ([Join
+pushdown](../language/pushdown.md)): a database usually joins its tables on
+their indexes far faster than their rows cross the wire, and an aggregate or a
+top-N over the join then runs there too. `join_pushdown = false` in the
+connection's `OPTIONS` keeps every join between its tables in the engine, as
+`WITH (join_pushdown = false)` after a join keeps that one:
+
+```sql
+CREATE CONNECTION legado TYPE mysql OPTIONS (host = 'mysql.internal', database = 'erp', join_pushdown = false);
+```
+
+SQL Server, StarRocks and Doris keep their joins in the engine for now, and
+take no `join_pushdown`.
+
 ## PostgreSQL and MySQL
 
 Every session runs in UTC, the zone basalt's timestamps are in: PostgreSQL's

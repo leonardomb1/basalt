@@ -54,9 +54,13 @@ JOIN <cte>` takes no `ON`; an `ON` with no condition across the sides (only
 join holds its right side in memory like a [join without a
 key](#joins-without-a-key), up to its `max_build` or 4 GiB, and emits the pairs
 65,536 at a time, so a `WHERE` after it filters them as they come. The join's
-own options (`max_build`, `join_order`, `key_pushdown`) may sit in a joined
-path's `WITH (...)` after the alias — `CROSS JOIN 'big.parquet' p WITH
-(max_build = '1GB')` — and apply to the join.
+own options (`max_build`, `join_order`, `key_pushdown`, `join_pushdown`,
+`runtime_filter`) may sit in a joined path's `WITH (...)` after the alias —
+`CROSS JOIN 'big.parquet' p WITH (max_build = '1GB')` — and apply to the join.
+A join between two tables of one PostgreSQL or MySQL connection runs in that
+database as one query, where the answer cannot change
+([Join pushdown](pushdown.md)); `WITH (join_pushdown = false)` on the join keeps
+it here.
 Right-side columns that collide with a left name come back suffixed `_r`, and
 `_r2`, `_r3`, … if that name is taken too — that is the name `SELECT *` shows.
 In the joining query, a bare `amt` that both sides have is refused as

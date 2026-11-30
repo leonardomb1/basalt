@@ -674,6 +674,92 @@ runs sqlserver && pushrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS 
 runs postgres  && boolrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_bool
 runs sqlserver && boolrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_bool
 
+# Join pushdown: a join between tables of one connection runs there as one query and
+# must answer what the engine's join does. Each case runs as is and under the
+# connection's join_pushdown = false, the rows compared; `fewer` asks the first run to
+# read fewer rows (run_complete's rows_read), `=N` exactly N, `>N` more than N (an
+# aggregate the source cannot group as the engine, kept here), `same` as many (the
+# join stays), and the last field words the first run's log must hold. The tables
+# hold NULL keys, clashing names, 'a'/'A' text keys under MySQL's default
+# case-insensitive collation and PostgreSQL char(n) keys.
+joinrt() { # $1 mysql|postgres, $2 OPTIONS(...) body
+  local d=$1 bad=0 name only expect q words on off ron roff
+  local decl="CREATE CONNECTION db TYPE $1 OPTIONS ($2);" offdecl="CREATE CONNECTION db TYPE $1 OPTIONS ($2, join_pushdown = false);"
+  local ch="CHAR(3)" ch5="CHAR(5)"
+  [ "$d" = mysql ] && { ch="VARCHAR(3)"; ch5="VARCHAR(5)"; }
+  if ! brun run -c "$decl
+CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_a; DROP TABLE IF EXISTS it_jp_b; DROP TABLE IF EXISTS it_jp_c; DROP TABLE IF EXISTS it_jp_ch3; DROP TABLE IF EXISTS it_jp_ch5\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_a (id INT, k VARCHAR(10), v INT, nome VARCHAR(20))\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_b (id INT, a_id INT, k VARCHAR(10), w INT, nome VARCHAR(20))\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_c (id INT, b_id INT, label VARCHAR(20))\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_ch3 (id INT, k $ch)\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_ch5 (id INT, k $ch5)\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_a VALUES (1, 'a', 10, 'um'), (2, 'A', 20, 'dois'), (3, 'b', 30, 'tres'), (4, NULL, 40, 'quatro'), (5, 'c ', 50, 'cinco'), (6, 'd', 60, NULL), (NULL, 'e', 70, 'nulo')\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_b VALUES (1, 1, 'a', 5, 'b-um'), (2, 1, 'A', 15, 'b-dois'), (3, 2, 'B', 25, NULL), (4, NULL, 'b', 35, 'b-quatro'), (5, 3, NULL, 45, 'b-cinco'), (6, 9, 'c', 55, 'b-seis'), (7, 5, 'd', 65, 'b-sete'), (8, 5, 'c ', 75, 'b-oito')\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_c VALUES (1, 1, 'c-um'), (2, 2, 'c-dois'), (3, 2, 'c-tres'), (4, 7, 'c-quatro'), (5, NULL, 'c-cinco'), (6, 99, 'c-seis')\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_ch3 VALUES (1, 'ab'), (2, 'ab '), (3, 'x'), (4, NULL)\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_ch5 VALUES (1, 'ab'), (2, 'ab  '), (3, 'y'), (4, 'x')\$\$);
+LOAD INTO db.it_jp_cli REPLACE AS SELECT range AS id, CASE range % 5 WHEN 0 THEN 'Recife' WHEN 1 THEN 'Natal' WHEN 2 THEN 'Belém' WHEN 3 THEN 'Manaus' ELSE 'Macapá' END AS cidade FROM range(50);
+LOAD INTO db.it_jp_ped REPLACE AS SELECT range AS id, range % 50 AS cli, range % 3 AS st FROM range(2000);
+LOAD INTO db.it_jp_item REPLACE AS SELECT range AS id, range % 2000 AS ped, range % 7 AS qtd FROM range(6000);"; then
+    report "$d-join-pushdown (setup error)" bad
+    return
+  fi
+  while IFS='|' read -r name only expect words q; do
+    [ "$only" = both ] || [ "$only" = "$d" ] || continue
+    $B run --log-format json --log-level info --format csv -c "$decl $q" >"$out/jp_on.csv" 2>"$out/jp_on.log" || { bad=1; echo "  $d $name: failed"; tail -2 "$out/jp_on.log"; continue; }
+    $B run --log-format json --log-level info --format csv -c "$offdecl $q" >"$out/jp_off.csv" 2>"$out/jp_off.log" || { bad=1; echo "  $d $name: failed off"; tail -2 "$out/jp_off.log"; continue; }
+    if ! cmp -s <(head -1 "$out/jp_on.csv"; tail -n +2 "$out/jp_on.csv" | LC_ALL=C sort) <(head -1 "$out/jp_off.csv"; tail -n +2 "$out/jp_off.csv" | LC_ALL=C sort); then
+      bad=1; echo "  $d $name: answer differs"; diff "$out/jp_off.csv" "$out/jp_on.csv" | head -6 || true
+    fi
+    ron=$(grep -o '"rows_read":[0-9]*' "$out/jp_on.log" | tail -1 | cut -d: -f2)
+    roff=$(grep -o '"rows_read":[0-9]*' "$out/jp_off.log" | tail -1 | cut -d: -f2)
+    case $expect in
+      fewer) [ "${ron:-0}" -lt "${roff:-0}" ] || { bad=1; echo "  $d $name: read $ron rows, not fewer than $roff"; } ;;
+      same) [ "${ron:-0}" = "${roff:-0}" ] || { bad=1; echo "  $d $name: read $ron rows, not $roff"; } ;;
+      =*) [ "${ron:-0}" = "${expect#=}" ] || { bad=1; echo "  $d $name: read $ron rows, not ${expect#=}"; } ;;
+      \>*) [ "${ron:-0}" -gt "${expect#>}" ] || { bad=1; echo "  $d $name: read $ron rows, not over ${expect#>}"; } ;;
+    esac
+    if [ -n "$words" ] && ! grep -qF "$words" "$out/jp_on.log"; then
+      bad=1; echo "  $d $name: the log does not say \"$words\""; grep -o '"msg":"[^"]*' "$out/jp_on.log" | head -3
+    fi
+    grep -qF "turned off by the connection's join_pushdown = false" "$out/jp_off.log" || { bad=1; echo "  $d $name: join_pushdown = false did not keep the join in the engine"; }
+  done <<'CASES'
+inner_numeric|both|fewer||SELECT a.id, a.v, b.id AS bid, b.w FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 5 WHERE a.v >= 20;
+left_unmatched|both|fewer||SELECT a.id, a.nome, b.id AS bid, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 15;
+left_where_right|both|fewer||SELECT a.id, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.w IS NULL OR b.w > 30;
+null_keys|both|fewer||SELECT b.id, b.a_id, a.v FROM db.it_jp_b b LEFT JOIN db.it_jp_a a ON a.id = b.a_id;
+clash_star|both|fewer||SELECT * FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
+clash_named|both|fewer||SELECT a.id, b.id, a.nome, b.nome, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
+chain|both|fewer||SELECT a.id, b.id AS bid, c.label FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id LEFT JOIN db.it_jp_c c ON c.b_id = b.id WHERE a.v + b.w > 30;
+chain_cte|both|fewer||WITH bb AS (SELECT id, a_id, w AS ww FROM db.it_jp_b WHERE w < 70) SELECT a.id, bb.ww, c.label FROM db.it_jp_a a JOIN bb ON bb.a_id = a.id JOIN db.it_jp_c c ON c.b_id = bb.id;
+residual|both|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > a.v;
+group_by|both|=5||SELECT c.cidade, count(*) AS n, sum(i.qtd) AS q FROM db.it_jp_item i JOIN db.it_jp_ped p ON p.id = i.ped JOIN db.it_jp_cli c ON c.id = p.cli GROUP BY c.cidade;
+group_by_left|both|=7||SELECT a.id, count(b.id) AS n, max(b.w) AS m FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id GROUP BY a.id;
+top_n|both|=10||SELECT p.id, i.qtd FROM db.it_jp_ped p JOIN db.it_jp_item i ON i.ped = p.id WHERE p.st = 1 ORDER BY i.qtd DESC, p.id LIMIT 10;
+text_inner|both|fewer||SELECT a.id, b.id AS bid, a.k, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
+text_inner_count|mysql|>1||SELECT count(*) AS n FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
+text_inner_count|postgres|=1||SELECT count(*) AS n FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
+text_left|mysql|same|which would match a left row the engine extends with NULLs|SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.k = a.k;
+text_left|postgres|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.k = a.k;
+text_right_filter|both|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.nome < 'b-p' AND b.k = 'A';
+char_inner|postgres|fewer||SELECT x.id, y.id AS yid, x.k, y.k FROM db.it_jp_ch3 x JOIN db.it_jp_ch5 y ON y.k = x.k;
+char_left|postgres|same|which would match a left row the engine extends with NULLs|SELECT x.id, y.id AS yid FROM db.it_jp_ch3 x LEFT JOIN db.it_jp_ch5 y ON y.k = x.k;
+hint_off|both|same|turned off by WITH (join_pushdown = false)|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WITH (join_pushdown = false);
+computed_key|both|same|a key computed from an expression|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = CAST(a.id AS VARCHAR);
+right_join|both|same|a RIGHT or FULL join stays in the engine|SELECT a.id, b.id AS bid FROM db.it_jp_a a RIGHT JOIN db.it_jp_b b ON b.a_id = a.id;
+CASES
+  if $B run -q --format csv -c "$decl SELECT a.id FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.id;" >/dev/null 2>"$out/jp_mixed.log" ||
+     ! grep -q "are not comparable" "$out/jp_mixed.log"; then
+    bad=1; echo "  $d: a text key against an int one was not refused"
+  fi
+  $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_a; DROP TABLE IF EXISTS it_jp_b; DROP TABLE IF EXISTS it_jp_c; DROP TABLE IF EXISTS it_jp_ch3; DROP TABLE IF EXISTS it_jp_ch5; DROP TABLE IF EXISTS it_jp_cli; DROP TABLE IF EXISTS it_jp_ped; DROP TABLE IF EXISTS it_jp_item\$\$);" >/dev/null 2>&1 || true
+  if [ $bad = 0 ]; then report "$d-join-pushdown" ok; else report "$d-join-pushdown" bad; fi
+}
+
+runs mysql    && joinrt mysql    "$MYSQL_OPTS"
+runs postgres && joinrt postgres "$PG_OPTS"
+
 # A watermark over a source that is not there fails in the source's own words, with
 # no warning first that its aggregate runs engine-side: the schema probe that failed
 # was swallowed, and the warning gave a stock reason that was not why.

@@ -1,8 +1,8 @@
 # Pushdown
 
 A read from a SQL source asks the source to do as much of the query as it can
-answer exactly — the filter, the columns, a whole aggregate, a top-N — so less
-crosses the wire. The answer never changes, only where the work happens;
+answer exactly — the filter, the columns, a join between its tables, a whole
+aggregate, a top-N — so less crosses the wire. The answer never changes, only where the work happens;
 `EXPLAIN` shows what descended on the scan's `pushdown:` line.
 
 - **Projection pushdown** — a table read asks the source only for the columns
@@ -119,10 +119,68 @@ crosses the wire. The answer never changes, only where the work happens;
   answer), a file's from its header or footer. A column a branch lacks is NULL as
   ever. A `SELECT *` after the union, a union by position and a `UNION DISTINCT`
   read every column.
+- **Join pushdown** — joins between tables of one PostgreSQL or MySQL
+  connection run in that database, as one query whose rows are the ones the
+  engine's joins would make. Each side is a derived table carrying its own
+  `WHERE` and the columns it reads (`FROM (SELECT … FROM a WHERE …) _j0 [LEFT]
+  JOIN (SELECT … FROM b WHERE …) _j1 ON _j0.k = _j1.k`), joined in the order
+  written; each column comes back under the name the engine gives it, a clashing
+  right-side name's `_r` included, typed as the engine types it, so `i.preco`
+  and `p.id` after the join read the same columns, and only the columns the rest
+  of the query reads are asked for. The joined rows being one SQL read, the
+  whole-aggregate and top-N pushdowns below then apply over it:
+
+  ```sql
+  SELECT c.cidade, count(*) AS n, sum(i.qtd) AS q
+  FROM pg.erp.pedido_itens i
+  JOIN pg.erp.pedidos p ON p.id = i.pedido_id
+  JOIN pg.erp.clientes c ON c.id = p.cliente_id
+  GROUP BY c.cidade;
+  -- one grouped query over the three-way join: 5 rows cross the wire, not 8 million
+  ```
+
+  A join descends only where its answer cannot change:
+  - it is an `INNER` or `LEFT` join on `=` between plain columns of each side; a
+    `RIGHT` or `FULL` join, `IN`/`EXISTS` and their negations, a key computed
+    from an expression, a `USING`, `LATERAL` or lookup join stay in the engine
+    for now, and the rest of an `ON` descends only where it translates exactly;
+  - each side is a table of the same connection read with its own `WHERE`, or a
+    CTE or derived table that is just that and a select of its columns. A
+    left-joined side's `WHERE` must translate exactly, as it decides which rows
+    come back extended with NULLs; an inner-joined side's that does not stays in
+    the engine over the joined rows. The FROM table's filters, and those between
+    the joins, stay in the engine as ever (and descend as an advisory superset);
+  - each key pair is of one kind the database compares as the engine does:
+    numbers (but a float beside a decimal, or two floats of different widths,
+    which the database compares as stored and the engine as read back), dates,
+    timestamps (every session runs in UTC), times of one declared type,
+    PostgreSQL bools and uuids, and text with text of one collation — never text
+    with a number, which MySQL matches (`'1x' = 1`). Under a collation that
+    folds case, accents or trailing spaces (MySQL's default ones, a PostgreSQL
+    `char(n)`), the database matches more pairs than the engine: an inner join
+    then descends and the engine checks each pair again byte for byte, which
+    keeps an aggregate over it in the engine, while a left join stays, as a pair
+    matched only by the collation would stand where the engine puts the left row
+    extended with NULLs.
+
+  A chain descends join by join while each passes, the first refused and the
+  rest running in the engine over the joined read. The joined query runs as one
+  statement, so `SPLIT BY` does not cut it into key ranges. SQL Server,
+  StarRocks and Doris keep their joins in the engine for now. `WITH
+  (join_pushdown = false)` after a join keeps that join in the engine, and
+  `join_pushdown = false` in a connection's `OPTIONS` every join between its
+  tables. `EXPLAIN`, which does not connect, shows the joins on the scan's
+  `pushdown:` line — `join pedido_itens i on i.pedido_id = id (key types and text
+  collations decided at run time)` — and names the path `serial; the join runs
+  in the source, unless …`; `EXPLAIN ANALYZE` shows the query sent. A join
+  between one connection's tables that stays in the engine says why in an
+  `info` line of the run log (``join with `i` runs in the engine, not in mysql:
+  …``).
 - **Whole-aggregate pushdown** — `read <sql> | filters | GROUP BY` descends as
   one grouped query when every filter translates, the group keys are bare
   columns, and the aggregates are `COUNT SUM AVG MIN MAX` of bare columns,
-  `DISTINCT` or not. The source computes the arithmetic: `AVG` averages the
+  `DISTINCT` or not; over a join that descended, a column may be named by its
+  side (`GROUP BY c.cidade`, `SUM(i.qtd)`). The source computes the arithmetic: `AVG` averages the
   column cast to a float, sums and extremes of decimals, floats, dates and
   timestamps are the source's, and each result is cast to the type the engine
   planned. `HAVING`/sort/limit still run in the engine on the tiny grouped
@@ -168,7 +226,9 @@ crosses the wire. The answer never changes, only where the work happens;
   Rows tied on every key at the cut are interchangeable either way: which of
   them the engine keeps already depends on the order rows arrive in, which a
   SQL source never promises. A `DISTINCT`, a join or an aggregate before the
-  limit is not this shape (the aggregate has its own descent above). The
+  limit is not this shape (the aggregate has its own descent above), but a join
+  that descended is part of the read, so `ORDER BY i.preco DESC LIMIT 10` over it
+  goes as well. The
   capped read runs as one statement, so it is not split into key ranges under
   `-j`. A top-N that does not descend streams every matching row here to be
   sorted, and the run log says so in a `warn` line naming the rule. `EXPLAIN`
