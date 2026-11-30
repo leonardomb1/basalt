@@ -30,6 +30,7 @@ const max_digits = @import("../../base/decimal.zig").max_digits;
 const floatord = @import("../floatord.zig");
 const parseDateText = @import("time.zig").parseDateText;
 const parseTimestampText = @import("time.zig").parseTimestampText;
+const parseIsoTime = @import("time.zig").parseIsoTime;
 const std = @import("std");
 const types = @import("../../lang/types.zig");
 const TypeCtx = @import("../eval.zig").TypeCtx;
@@ -1301,6 +1302,7 @@ fn temporalNum(arena: std.mem.Allocator, v: Vec, want: types.TypeKind, n: usize)
                 const parsed = switch (want) {
                     .date => parseDateText(str),
                     .timestamp => parseTimestampText(str),
+                    .time => parseIsoTime(str),
                     else => null,
                 } orelse return null;
                 return Num{ .iscalar = parsed };

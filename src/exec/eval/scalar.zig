@@ -10,8 +10,10 @@
 //! precision and scale); the typing rule should return the same, as both forms type
 //! their result by it, and a decimal is brought to its scale in either form.
 //!
-//! Arguments may also be a DECIMAL (`dec`), a DATE as days (`day`) or a TIME or
-//! TIMESTAMP as microseconds (`micros`). `F.null_first` hands a NULL first argument
+//! Arguments may also be a DECIMAL (`dec`), a DATE as days (`day`), a TIME or
+//! TIMESTAMP as microseconds (`micros`), a DATE or TIMESTAMP as microseconds since
+//! the epoch (`temporal`, a date at its midnight), or either of those or a TIME, a
+//! TIME's microseconds since midnight (`clock`). `F.null_first` hands a NULL first argument
 //! to `apply` as null instead of ending the row, for an encoder that spells NULL. A
 //! variadic `F.bytes_if_any` returns BYTES when any argument is BYTES. `typeRule(F)`
 //! is the typing rule the arguments imply, `F.check` adding what literals must be.
@@ -81,12 +83,13 @@ pub const Arg = enum {
     day,
     micros,
     temporal,
+    clock,
     unit,
 
     fn Base(comptime a: Arg) type {
         return switch (a) {
             .str, .opt_str => []const u8,
-            .int, .exact_int, .opt_int, .micros, .temporal => i64,
+            .int, .exact_int, .opt_int, .micros, .temporal, .clock => i64,
             .num => f64,
             .dec => Decimal,
             .day => i32,
@@ -241,6 +244,7 @@ noinline fn rowArg(comptime a: Arg, arena: std.mem.Allocator, v: Value) EvalErro
             else => error.TypeMismatch,
         },
         .temporal => try temporalMicros(v),
+        .clock => if (v == .time) v.time else try temporalMicros(v),
         .unit => if (v == .string) timeUnit(v.string) orelse error.TypeMismatch else error.TypeMismatch,
     };
 }
@@ -273,7 +277,7 @@ fn allStamps(days: []const i32) bool {
 /// An argument across a batch as the kernel reads it, or null when absent.
 fn Operand(comptime a: Arg) type {
     if (a == .unit) return ?TimeUnit;
-    if (a == .temporal) return ?Temporal;
+    if (a == .temporal or a == .clock) return ?Temporal;
     return if (a.text()) ?Str else if (a.typed()) ?Typed(a.Base()) else ?Num;
 }
 
@@ -281,15 +285,17 @@ noinline fn vecArg(comptime a: Arg, arena: std.mem.Allocator, v: Vec, n: usize) 
     if (comptime a.text()) return asStr(v) orelse error.Unsupported;
     if (comptime a.typed()) return try typedArg(a, arena, v, n);
     if (comptime a == .unit) return if (v == .scalar and v.scalar == .string) timeUnit(v.scalar.string) orelse error.Unsupported else error.Unsupported;
-    if (comptime a == .temporal) return switch (v) {
+    if (comptime a == .temporal or a == .clock) return switch (v) {
         .col => |c| switch (c.ty.kind) {
             .date => if (allStamps(c.data.i32)) .{ .days = .{ .col = .{ .d = c.data.i32, .v = c.validity } } } else error.Unsupported,
             .timestamp => .{ .micros = .{ .col = .{ .d = c.data.i64, .v = c.validity } } },
+            .time => if (a == .clock) .{ .micros = .{ .col = .{ .d = c.data.i64, .v = c.validity } } } else error.Unsupported,
             else => error.Unsupported,
         },
         .scalar => |s| switch (s) {
             .date => |d| if (allStamps(&.{d})) .{ .days = .{ .scalar = d } } else error.Unsupported,
             .timestamp => |t| .{ .micros = .{ .scalar = t } },
+            .time => |t| if (a == .clock) .{ .micros = .{ .scalar = t } } else error.Unsupported,
             else => error.Unsupported,
         },
     };
@@ -391,6 +397,7 @@ noinline fn checkArgs(comptime args: anytype, comptime null_first: bool, self: *
             .day => t.kind == .date,
             .micros => t.kind == .time or t.kind == .timestamp,
             .temporal => temporalish(t),
+            .clock => temporalish(t) or t.kind == .time,
             .unit => c.args[i].* == .str_lit and timeUnit(c.args[i].str_lit) != null,
         };
         if (!ok and !t.unknown) return self.err("`{s}` argument {d} must be {s}, got {s}", .{ c.name, i + 1, argWord(a), @tagName(t.kind) });
@@ -408,6 +415,7 @@ fn argWord(comptime a: Arg) []const u8 {
         .day => "a DATE",
         .micros => "a TIME or TIMESTAMP",
         .temporal => "a DATE or TIMESTAMP",
+        .clock => "a DATE, TIME or TIMESTAMP",
         .unit => "a literal time unit",
     };
 }
@@ -539,7 +547,7 @@ pub fn Scalar(comptime F: type) type {
                 .col => |col| if (col.v.get(i)) col.d[i] else null,
             };
             if (comptime a == .unit) return op;
-            if (comptime a == .temporal) return switch (op) {
+            if (comptime a == .temporal or a == .clock) return switch (op) {
                 .days => |d| civil.dayMicrosChecked(typedAt(i32, d, i) orelse return null) orelse unreachable,
                 .micros => |us| typedAt(i64, us, i),
             };

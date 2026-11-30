@@ -443,15 +443,18 @@ pub const DateTrunc = struct {
     }
 };
 
+/// `extract`: a unit's number; a TIME, read as its instant of 1970-01-01, gives
+/// its hour, minute or second, the units its typing lets through.
 pub const Extract = struct {
-    pub const args = .{ .unit, .temporal };
+    pub const args = .{ .unit, .clock };
     pub fn apply(_: Cx, u: TimeUnit, us: i64) EvalError!i64 {
         return time.extractField(us, u);
     }
 };
 
+/// `date_diff`: units from one to the other; two TIMEs as two instants of one day.
 pub const DateDiff = struct {
-    pub const args = .{ .unit, .temporal, .temporal };
+    pub const args = .{ .unit, .clock, .clock };
     pub const eval_all = true;
     pub fn apply(_: Cx, u: TimeUnit, a: i64, b: i64) EvalError!i64 {
         return time.dateDiff(a, b, u);
@@ -499,25 +502,28 @@ pub const MakeDate = struct {
     }
 };
 
-/// Whole seconds since the epoch, rounded down.
+/// Whole seconds since the epoch, rounded down; a TIME's since midnight, as
+/// PostgreSQL's `extract(epoch FROM t)` counts them.
 pub const Epoch = struct {
-    pub const args = .{.temporal};
+    pub const args = .{.clock};
     pub fn apply(_: Cx, us: i64) EvalError!i64 {
         return @divFloor(us, civil.us_per_sec);
     }
 };
 
-/// Milliseconds since the epoch, floored as `epoch`'s seconds are.
+/// Milliseconds since the epoch (a TIME's since midnight), floored as `epoch`'s
+/// seconds are.
 pub const EpochMs = struct {
-    pub const args = .{.temporal};
+    pub const args = .{.clock};
     pub fn apply(_: Cx, us: i64) EvalError!i64 {
         return @divFloor(us, civil.us_per_sec / 1000);
     }
 };
 
-/// Microseconds since the epoch: a TIMESTAMP's own resolution.
+/// Microseconds since the epoch (a TIME's since midnight): a TIMESTAMP's own
+/// resolution.
 pub const EpochUs = struct {
-    pub const args = .{.temporal};
+    pub const args = .{.clock};
     pub fn apply(_: Cx, us: i64) EvalError!i64 {
         return us;
     }

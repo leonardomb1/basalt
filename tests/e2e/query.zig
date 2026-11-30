@@ -1749,6 +1749,37 @@ test "typed literals: DATE, TIMESTAMP, DATETIME and TIME '…' are casts of thei
     try expectRefusedAlike(alloc, &tmp, "SELECT id, DATE '2025-13-45' AS d FROM '$B/ev.csv';", "`2025-13-45` is not a valid date literal");
 }
 
+test "a TIME gives its hour, minute and second, its seconds since midnight, a difference in clock units, and compares with a quoted time" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "shift.csv", .data = "id,tm\n1,08:15:00\n2,10:30:00\n3,11:45:30.25\n4,\n" });
+    const s = "WITH s AS (SELECT id, CAST(tm AS TIME) AS tm FROM '$B/shift.csv') ";
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/parts.csv' AS " ++ s ++
+        \\SELECT id, hour(tm) AS h, minute(tm) AS mi, second(tm) AS sec, extract(hour FROM tm) AS eh, date_part('minute', tm) AS dp,
+        \\  epoch(tm) AS e, epoch_ms(tm) AS ems, epoch_us(tm) AS eus, date_diff('minute', TIME '10:00', tm) AS dd, date_diff('second', tm, TIME '12:00') AS left_s
+        \\FROM s ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "parts.csv", "id,h,mi,sec,eh,dp,e,ems,eus,dd,left_s\n1,8,15,0,8,15,29700,29700000,29700000000,-105,13500\n2,10,30,0,10,30,37800,37800000,37800000000,30,5400\n3,11,45,30,11,45,42330,42330250,42330250000,105,869\n4,,,,,,,,,,\n");
+    for ([_][2][]const u8{
+        .{ "tm < '10:30:00'", "id\n1\n" },
+        .{ "'10:30' <= tm", "id\n2\n3\n" },
+        .{ "tm BETWEEN '09:00' AND '11:45:30.25'", "id\n2\n3\n" },
+        .{ "tm IN ('08:15', '11:45:30')", "id\n1\n" },
+        .{ "tm <> TIME '08:15:00'", "id\n2\n3\n" },
+    }) |c| {
+        errdefer std.debug.print("WHERE {s}\n", .{c[0]});
+        const q = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/cmp.csv' AS {s}SELECT id FROM s WHERE {s} ORDER BY id;", .{ s, c[0] });
+        defer alloc.free(q);
+        try checkAndRun(alloc, &tmp, q, 1, &.{});
+        try expectFile(&tmp, "cmp.csv", c[1]);
+    }
+    try expectRefusedAlike(alloc, &tmp, s ++ "SELECT id FROM s WHERE tm < '25:00';", "`25:00` is not a valid time literal");
+    try expectRefusedAlike(alloc, &tmp, s ++ "SELECT extract(day FROM tm) AS d FROM s;", "`extract` of a TIME takes hour, minute or second: a time of day has no day");
+    try expectRefusedAlike(alloc, &tmp, s ++ "SELECT date_trunc('hour', tm) AS d FROM s;", "`date_trunc` needs a date or timestamp");
+    try expectRefusedAlike(alloc, &tmp, s ++ "SELECT date_diff('hour', tm, now()) AS d FROM s;", "`date_diff` takes two times or two dates or timestamps, not a time and timestamp");
+}
+
 test "a CTE over an aggregating CTE, through a window, is run first at any thread count, and the next statement's CTE of the same name is its own" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

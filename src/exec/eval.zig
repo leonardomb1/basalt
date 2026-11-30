@@ -254,15 +254,17 @@ pub const TypeCtx = struct {
         }
     }
 
-    /// A date/timestamp compared against a string literal: the literal must parse as
-    /// the column's type, validated here so a bad one fails `check` rather than the run.
+    /// A date, timestamp or time compared against a string literal: the literal must
+    /// parse as the column's type, validated here so a bad one fails `check` rather
+    /// than the run (a time's read as `CAST(… AS TIME)` reads it, `litAs`).
     fn temporalLit(self: *TypeCtx, e: *const ast.Expr, other: Type) TypeError!bool {
-        if (e.* != .str_lit) return false;
-        if (other.kind != .date and other.kind != .timestamp) return false;
-        const ok = if (other.kind == .date)
-            parseDateText(e.str_lit) != null
-        else
-            parseTimestampText(e.str_lit) != null;
+        if (e.* != .str_lit or other.unknown) return false;
+        const ok = switch (other.kind) {
+            .date => parseDateText(e.str_lit) != null,
+            .timestamp => parseTimestampText(e.str_lit) != null,
+            .time => parseIsoTime(e.str_lit) != null,
+            else => return false,
+        };
         if (!ok) return self.err("`{s}` is not a valid {s} literal", .{ e.str_lit, @tagName(other.kind) });
         return true;
     }
@@ -409,10 +411,11 @@ pub const TypeCtx = struct {
     }
 };
 
-/// A quoted literal read as a number or bool of `ty`'s kind, as SQL types an untyped
-/// literal by the operand it meets: an INT strictly, a FLOAT or DECIMAL as written
-/// (a decimal at its own scale, so `'1.005'` stays exact), a bool as CAST reads one
-/// (`t`, `yes`, `1`, any case). Null when it does not read so.
+/// A quoted literal read as a number, bool or time of `ty`'s kind, as SQL types an
+/// untyped literal by the operand it meets: an INT strictly, a FLOAT or DECIMAL as
+/// written (a decimal at its own scale, so `'1.005'` stays exact), a bool as CAST
+/// reads one (`t`, `yes`, `1`, any case), a time as `CAST(… AS TIME)` of the text.
+/// Null when it does not read so.
 pub const reduceType = @import("eval/row.zig").reduceType;
 
 pub fn litAs(arena: std.mem.Allocator, text: []const u8, ty: Type) error{OutOfMemory}!?ast.Expr {
@@ -426,6 +429,10 @@ pub fn litAs(arena: std.mem.Allocator, text: []const u8, ty: Type) error{OutOfMe
             return .{ .cast = .{ .e = inner, .ty = Type.decimal(38, d.scale) } };
         },
         .bool => return .{ .bool_lit = textconv.boolText(.sql, s) orelse return null },
+        .time => {
+            if (parseIsoTime(text) == null) return null;
+            return .{ .cast = .{ .e = try ast.mk(arena, .{ .str_lit = text }), .ty = Type.init(.time) } };
+        },
         else => return null,
     }
 }

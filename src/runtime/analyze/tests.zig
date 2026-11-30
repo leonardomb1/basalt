@@ -767,3 +767,18 @@ test "analyze: a DATE compared with a TIMESTAMP is cast to the TIMESTAMP of its 
     try std.testing.expect(same.binary.l.* == .field);
     try std.testing.expectEqual(types.TypeKind.date, same.binary.r.cast.ty.kind);
 }
+
+test "analyze: a quoted literal compared with a TIME is that TIME's CAST, and one that does not read as a time fails check" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const in = types.Schema{ .fields = &.{.{ .name = "tm", .ty = types.Type.init(.time) }} };
+    var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const out = try @import("../analyze.zig").coerceLits(a, in, try parser.parseExprStr(a, "'10:30' > tm", &pd));
+    try std.testing.expectEqual(types.TypeKind.time, out.binary.l.cast.ty.kind);
+    try std.testing.expectEqualStrings("10:30", out.binary.l.cast.e.str_lit);
+    var ctx = @import("../../exec/eval.zig").TypeCtx{ .schema = in, .arena = a };
+    try std.testing.expectError(error.TypeError, ctx.typeOf(try parser.parseExprStr(a, "tm < '25:00'", &pd)));
+    try std.testing.expectEqualStrings("`25:00` is not a valid time literal", ctx.msg);
+    _ = try ctx.typeOf(try parser.parseExprStr(a, "tm BETWEEN '08:00' AND '18:00:00.5'", &pd));
+}

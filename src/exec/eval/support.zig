@@ -12,6 +12,7 @@ const fmt_bound = @import("format.zig").fmt_bound;
 const msgfmt = @import("../../base/msgfmt.zig");
 const parseDateText = @import("time.zig").parseDateText;
 const parseTimestampText = @import("time.zig").parseTimestampText;
+const parseIsoTime = @import("time.zig").parseIsoTime;
 const regex = @import("../regex.zig");
 const std = @import("std");
 const types = @import("../../lang/types.zig");
@@ -241,6 +242,8 @@ pub fn compareValues(a: Value, b: Value) ?std.math.Order {
     if (a == .timestamp and b == .string) return std.math.order(a.timestamp, parseTimestampText(b.string) orelse return null);
     if (a == .string and b == .timestamp) return std.math.order(parseTimestampText(a.string) orelse return null, b.timestamp);
     if (a == .time and b == .time) return std.math.order(a.time, b.time);
+    if (a == .time and b == .string) return std.math.order(a.time, parseIsoTime(b.string) orelse return null);
+    if (a == .string and b == .time) return std.math.order(parseIsoTime(a.string) orelse return null, b.time);
     if (a == .nested and b == .nested) return @import("../nested.zig").order(a.nested, b.nested);
     return null;
 }

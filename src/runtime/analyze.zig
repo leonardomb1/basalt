@@ -252,9 +252,10 @@ pub fn exprType(arena: std.mem.Allocator, in: types.Schema, e: *const ast.Expr, 
 
 const CoerceCtx = struct { arena: std.mem.Allocator, schema: types.Schema, in_lambda: bool = false };
 
-/// `e` with each quoted literal compared against a number or a bool made that
-/// type's literal (`eval.litAs`), as SQL types an untyped literal by the other
-/// operand: run after type checking, which refuses one that does not read so. A
+/// `e` with each quoted literal compared against a number, a bool or a time made
+/// that type's literal (`eval.litAs`), as SQL types an untyped literal by the other
+/// operand: run after type checking, which refuses one that does not read so; and
+/// a DATE compared with a TIMESTAMP cast to the TIMESTAMP of its midnight. A
 /// `json_reduce` outside any lambda has its accumulator type settled (`Call.acc`);
 /// inside one, its operands are bound per row and the run types it.
 pub fn coerceLits(arena: std.mem.Allocator, in: types.Schema, e: *const ast.Expr) Error!*const ast.Expr {
@@ -303,7 +304,7 @@ fn typeIn(cx: CoerceCtx, e: *const ast.Expr) Error!?types.Type {
 
 fn litFor(cx: CoerceCtx, text: []const u8, other: *const ast.Expr) Error!?*ast.Expr {
     const t = (try typeIn(cx, other)) orelse return null;
-    if (t.unknown or !(t.kind.isNumeric() or t.kind == .bool)) return null;
+    if (t.unknown or !(t.kind.isNumeric() or t.kind == .bool or t.kind == .time)) return null;
     const lit = (try eval.litAs(cx.arena, text, t)) orelse return null;
     const p = try ast.mk(cx.arena, lit);
     return p;

@@ -213,7 +213,8 @@ columns it has not seen.
   a float's included — fails the run with `division by zero`, as in
   PostgreSQL.
 - A `DATE`/`TIMESTAMP` column compares directly against an ISO string literal
-  (`WHERE d >= '2013-07-01'`). The literal is coerced to the column's type,
+  (`WHERE d >= '2013-07-01'`), and a `TIME` against a time of day (`WHERE t <
+  '10:30:00'`, read as `CAST(… AS TIME)` reads it). The literal is coerced to the column's type,
   never the reverse, and it is validated at plan time — so `'2013-13-01'` and
   `'01/07/2013'` are errors from `check`, not silent text comparisons. A quoted
   literal compared with a number or a bool is read the same way, as SQL reads

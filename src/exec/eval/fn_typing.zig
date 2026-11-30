@@ -110,10 +110,21 @@ pub const typing = struct {
         if (timeUnit(c.args[0].str_lit) == null)
             return self.err("unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
         const a = try self.argType(c, 1);
+        const extract = eq(name, "extract");
+        if (extract and a.kind == .time and !a.unknown) {
+            try clockUnit(self, c);
+            return Type.init(.int).withNull(a.nullable);
+        }
         if (a.kind != .date and a.kind != .timestamp and !a.unknown)
-            return self.err("`{s}` needs a date or timestamp", .{name});
-        const out: types.TypeKind = if (eq(name, "extract")) .int else .timestamp;
-        return Type.init(out).withNull(a.nullable);
+            return self.err("`{s}` needs a date or timestamp{s}", .{ name, if (extract) " (or a time, for its hour, minute or second)" else "" });
+        return Type.init(if (extract) .int else .timestamp).withNull(a.nullable);
+    }
+
+    /// A call over a TIME takes a unit of a day's clock: hour, minute or second.
+    fn clockUnit(self: *TypeCtx, c: ast.Expr.Call) TypeError!void {
+        const u = timeUnit(c.args[0].str_lit).?;
+        if (u == .hour or u == .minute or u == .second) return;
+        return self.err("`{s}` of a TIME takes hour, minute or second: a time of day has no {s}", .{ c.name, @tagName(u) });
     }
 
     pub fn unaryString(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
@@ -466,8 +477,14 @@ pub const typing = struct {
             return self.err("unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
         const a = try self.argType(c, 1);
         const b = try self.argType(c, 2);
-        if (!temporalish(a) or !temporalish(b))
-            return self.err("`date_diff` needs date or timestamp arguments", .{});
+        const at = a.kind == .time and !a.unknown;
+        const bt = b.kind == .time and !b.unknown;
+        if (at or bt) {
+            if (!(at or a.unknown) or !(bt or b.unknown))
+                return self.err("`date_diff` takes two times or two dates or timestamps, not a time and {s}", .{if (at) b.name(self.arena) catch "?" else a.name(self.arena) catch "?"});
+            try clockUnit(self, c);
+        } else if (!temporalish(a) or !temporalish(b))
+            return self.err("`date_diff` needs date or timestamp arguments (or two times)", .{});
         return Type.init(.int).withNull(a.nullable or b.nullable or a.unknown or b.unknown);
     }
 
@@ -485,7 +502,7 @@ pub const typing = struct {
     pub fn epoch(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
         if (c.args.len != 1) return self.err("`{s}` takes one argument", .{c.name});
         const a = try self.argType(c, 0);
-        if (!temporalish(a)) return self.err("`{s}` needs a date or timestamp", .{c.name});
+        if (!temporalish(a) and a.kind != .time) return self.err("`{s}` needs a date, timestamp or time", .{c.name});
         return Type.init(.int).withNull(a.nullable);
     }
 
@@ -544,6 +561,8 @@ const test_schema = types.Schema{ .fields = &.{
     .{ .name = "ns", .ty = Type.init(.string).asNullable() },
     .{ .name = "d", .ty = Type.init(.date) },
     .{ .name = "ts", .ty = Type.init(.timestamp) },
+    .{ .name = "tm", .ty = Type.init(.time) },
+    .{ .name = "ntm", .ty = Type.init(.time).asNullable() },
     .{ .name = "b", .ty = Type.init(.bool) },
     .{ .name = "m", .ty = Type.decimal(10, 2) },
     .{ .name = "arr", .ty = Type.init(.array) },
@@ -650,12 +669,20 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "date_diff('day', d)", .msg = "`date_diff` takes (unit, start, end)" },
         .{ .src = "date_diff(s, d, d)", .msg = "`date_diff` needs a literal unit" },
         .{ .src = "date_diff('lustrum', d, d)", .msg = "unknown time unit `lustrum` (units: year, month, week, day, hour, minute, second)" },
-        .{ .src = "date_diff('day', d, s)", .msg = "`date_diff` needs date or timestamp arguments" },
+        .{ .src = "date_diff('day', d, s)", .msg = "`date_diff` needs date or timestamp arguments (or two times)" },
+        .{ .src = "date_diff('hour', tm, ts)", .msg = "`date_diff` takes two times or two dates or timestamps, not a time and timestamp" },
+        .{ .src = "date_diff('minute', d, tm)", .msg = "`date_diff` takes two times or two dates or timestamps, not a time and date" },
+        .{ .src = "date_diff('day', tm, tm)", .msg = "`date_diff` of a TIME takes hour, minute or second: a time of day has no day" },
+        .{ .src = "extract('week', tm)", .msg = "`extract` of a TIME takes hour, minute or second: a time of day has no week" },
+        .{ .src = "extract('hour', s)", .msg = "`extract` needs a date or timestamp (or a time, for its hour, minute or second)" },
+        .{ .src = "date_trunc('hour', tm)", .msg = "`date_trunc` needs a date or timestamp" },
+        .{ .src = "date_add('hour', 1, tm)", .msg = "`date_add` needs a date or timestamp" },
+        .{ .src = "strftime(tm, '%H')", .msg = "`strftime` needs a date or timestamp" },
         .{ .src = "make_date(2024, 1)", .msg = "`make_date` takes (year, month, day)" },
         .{ .src = "make_date(2024, s, 1)", .msg = "`make_date` needs integer arguments" },
         .{ .src = "epoch()", .msg = "`epoch` takes one argument" },
-        .{ .src = "epoch(i)", .msg = "`epoch` needs a date or timestamp" },
-        .{ .src = "epoch_ms(i)", .msg = "`epoch_ms` needs a date or timestamp" },
+        .{ .src = "epoch(i)", .msg = "`epoch` needs a date, timestamp or time" },
+        .{ .src = "epoch_ms(i)", .msg = "`epoch_ms` needs a date, timestamp or time" },
         .{ .src = "to_timestamp()", .msg = "`to_timestamp` takes one argument" },
         .{ .src = "to_timestamp(d)", .msg = "`to_timestamp` needs a numeric argument" },
         .{ .src = "strftime(ts)", .msg = "`strftime` takes (timestamp, format)" },
@@ -751,6 +778,11 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
         .{ .src = "make_date(2024, ni, 1)", .kind = .date, .nullable = true },
         .{ .src = "epoch(ts)", .kind = .int, .nullable = false },
         .{ .src = "epoch_us(ts)", .kind = .int, .nullable = false },
+        .{ .src = "epoch(tm)", .kind = .int, .nullable = false },
+        .{ .src = "epoch_ms(ntm)", .kind = .int, .nullable = true },
+        .{ .src = "extract('hour', tm)", .kind = .int, .nullable = false },
+        .{ .src = "extract('seconds', ntm)", .kind = .int, .nullable = true },
+        .{ .src = "date_diff('minute', tm, ntm)", .kind = .int, .nullable = true },
         .{ .src = "to_timestamp(f)", .kind = .timestamp, .nullable = false },
         .{ .src = "strftime(d, ns)", .kind = .string, .nullable = true },
         .{ .src = "strptime(s, '%Y')", .kind = .timestamp, .nullable = false },

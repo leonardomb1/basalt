@@ -160,6 +160,15 @@ raise past that range, as `extract`, `epoch` and `strftime` do — as a cast to 
 timestamp fails in PostgreSQL and DuckDB — never clamped to the last instant;
 `date_add` on a `DATE` stays a date and reaches the whole range.
 
+A `TIME` is a time of day. `extract` takes its `hour`, `minute` or `second`
+(and so `hour(t)`, `minute(t)`, `second(t)` and `date_part`); `epoch`,
+`epoch_ms` and `epoch_us` count from midnight, as PostgreSQL's
+`extract(epoch FROM t)` does; and `date_diff` of two times in hours, minutes or
+seconds is that of the same instants of one day: `date_diff('minute', TIME
+'10:00', TIME '11:45:30')` is `105`. A unit of a day or longer, a time beside a
+date or timestamp in `date_diff`, and `date_trunc`, `date_add` and `strftime`
+on a time are errors from `check`.
+
 | function | returns |
 |---|---|
 | `now()` | the current timestamp |

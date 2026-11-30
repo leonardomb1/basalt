@@ -240,13 +240,16 @@ fn testBatch(a: std.mem.Allocator) !Batch {
     const dts = [_]?i32{ 18000, -1, null, 0, 19357, civil.epoch.ce1, 11016, 18321, 2932896 };
     const ts = [_]?i64{ 1_600_000_123_456_789, -1, null, 0, 1_672_531_199_999_999, -62_135_596_800_000_000, 951_782_400_000_000, 1_000_000_000_000_000, 253_402_300_799_999_999 };
     const us = [_]?[]const u8{ "2024-02-29", "2023-02-29", null, "1999-12-31", "abc", "", "2000-01-01", "20-1-1", "2024-13-01" };
+    const tms = [_]?i64{ 37_800_000_000, 0, null, 86_399_999_999, 45_296_789_012, 1, 3_600_000_000, 59_999_999, 43_200_000_000 };
     var fb = column.Builder.init(a, Type.init(.float).asNullable());
     var db = column.Builder.init(a, Type.decimal(10, 2).asNullable());
     var sb = column.Builder.init(a, Type.init(.string).asNullable());
     var dtb = column.Builder.init(a, Type.init(.date).asNullable());
     var tb = column.Builder.init(a, Type.init(.timestamp).asNullable());
     var ub = column.Builder.init(a, Type.init(.string).asNullable());
-    for (fs, ds, ss, dts, ts, us) |x, d, s, dt, t, u| {
+    var tmb = column.Builder.init(a, Type.init(.time).asNullable());
+    for (fs, ds, ss, dts, ts, us, tms) |x, d, s, dt, t, u, tm| {
+        try tmb.append(if (tm) |v| .{ .time = v } else .null);
         try dtb.append(if (dt) |v| .{ .date = v } else .null);
         try tb.append(if (t) |v| .{ .timestamp = v } else .null);
         try ub.append(if (u) |v| .{ .string = v } else .null);
@@ -266,8 +269,9 @@ fn testBatch(a: std.mem.Allocator) !Batch {
         .{ .name = "dt", .ty = Type.init(.date).asNullable() },
         .{ .name = "t", .ty = Type.init(.timestamp).asNullable() },
         .{ .name = "u", .ty = Type.init(.string).asNullable() },
+        .{ .name = "tm", .ty = Type.init(.time).asNullable() },
     }) };
-    const cols = try a.alloc(column.Column, 10);
+    const cols = try a.alloc(column.Column, 11);
     cols[0] = try column.intColumn(a, &.{ 5, -7, null, 0, 3, -2, 1000, 3, -45 });
     cols[1] = try column.intColumn(a, &.{ 0, 3, 1, null, 3, -2, 2, 0, 7 });
     cols[2] = try column.intColumn(a, &.{ 1, null, 0, -1, 2, 3, 1, 0, -2 });
@@ -278,6 +282,7 @@ fn testBatch(a: std.mem.Allocator) !Batch {
     cols[7] = try dtb.finish();
     cols[8] = try tb.finish();
     cols[9] = try ub.finish();
+    cols[10] = try tmb.finish();
     return .{ .schema = schema, .columns = cols, .len = fs.len };
 }
 
@@ -334,6 +339,33 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "date_diff('day', nullif(t, t), date_add('day', 1 / z, dt))", "date_add('year', m, dt)",                                   "date_add('second', m, t)",
         "strftime(t, concat('%', s))",                                "date_add('month', i * 100000000, dt)",
     }, false);
+}
+
+test "TIME builtins and comparisons: the kernels give the row forms' values and nulls, a time read as its instant of one day" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const batch = try testBatch(a);
+    try testing_util.expectVecMatchesRows(a, batch, &.{
+        "extract('hour', tm)",                            "extract('minute', tm)",       "extract('second', tm)",
+        "epoch(tm)",                                      "epoch_ms(tm)",                "epoch_us(tm)",
+        "date_diff('minute', tm, CAST('12:00' AS TIME))", "date_diff('second', tm, tm)", "date_diff('hour', CAST('23:59:59' AS TIME), tm)",
+        "tm < '10:30:00'",                                "tm >= CAST('06:00' AS TIME)", "'12:00' = tm",
+    }, true);
+    const at = struct {
+        fn f(al: std.mem.Allocator, b: Batch, src: []const u8, row: usize) !Value {
+            var diag: @import("../../lang/sql_parser.zig").Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+            return @import("row.zig").evalRow(al, try @import("../../lang/sql_parser.zig").parseExprStr(al, src, &diag), b, row);
+        }
+    }.f;
+    try std.testing.expectEqual(@as(i64, 12), (try at(a, batch, "extract('hour', tm)", 4)).int);
+    try std.testing.expectEqual(@as(i64, 34), (try at(a, batch, "extract('minute', tm)", 4)).int);
+    try std.testing.expectEqual(@as(i64, 56), (try at(a, batch, "extract('second', tm)", 4)).int);
+    try std.testing.expectEqual(@as(i64, 37_800), (try at(a, batch, "epoch(tm)", 0)).int);
+    try std.testing.expectEqual(@as(i64, 86_399_999), (try at(a, batch, "epoch_ms(tm)", 3)).int);
+    try std.testing.expectEqual(@as(i64, -90), (try at(a, batch, "date_diff('minute', CAST('12:00' AS TIME), tm)", 0)).int);
+    try std.testing.expect((try at(a, batch, "tm < '10:30:00.000001'", 0)).bool);
+    try std.testing.expect(!(try at(a, batch, "tm < '10:30'", 0)).bool);
 }
 
 test "hashing and text builtins: the kernels give the row forms' values, nulls and errors" {
