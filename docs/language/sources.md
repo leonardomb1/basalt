@@ -379,7 +379,7 @@ matched in any case; a value holding a loop's `${...}` is checked once filled in
 | `max_pages` | `10000` | a cap on pages fetched (`max`) |
 | `stop_short` | off | a flag (bare, or `= true` / `= false`): stop after a page shorter than `page_size` |
 | `prefetch` | `1` | pages kept in flight at once, in `page` and `offset` modes |
-| `retries` | `2` | retries of a transient failure (`RETRY n`), each logged as `http 503 from <url>: retry 1/2 in 612 ms` — a request's first at `warn`, later ones at `info` |
+| `retries` | `2` | retries of a transient failure (`RETRY n`), each logged as `http 503 from https://api.example.com: retry 1/2 in 612 ms`, naming the scheme, host and port alone, never the path, query or fragment that may hold a token — a request's first at `warn`, later ones at `info` |
 | `batch`, `concurrency` | none, `4` | of a table function called per row only: rows per request, and requests in flight ([HTTP APIs](../connectors/http.md#calling-a-function-per-row)) |
 | `retry_statuses` | none | extra HTTP codes treated as transient, as `'404,501'`, on top of 408, 429 and every 5xx but 501, 505 and 511 (`RETRY n ON (...)`) |
 | `retry_base_ms` | `500` | the first retry's back-off, doubled each time (six times at most), plus up to 50% jitter |

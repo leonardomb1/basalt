@@ -1,6 +1,7 @@
 //! A URL as logs and messages show it, its credentials hidden: the user and password
-//! dropped and each query value replaced by `...`. std only, so the tracer below
-//! every store and the stores themselves share it.
+//! dropped and each query value replaced by `...`, or only its scheme, host and port
+//! where a request may yet succeed. std only, so the tracer below every store and
+//! the stores themselves share it.
 
 const std = @import("std");
 
@@ -32,6 +33,26 @@ pub fn writeShown(w: *std.Io.Writer, url: []const u8) std.Io.Writer.Error!void {
         try w.writeAll(kv[0..eq]);
         if (eq < kv.len) try w.writeAll("=...");
     }
+}
+
+/// `url`'s scheme, host and port alone, `https://discord.com`, for a line logged
+/// while its request may yet succeed: a path or fragment can hold a credential as
+/// a query can (a webhook's `/api/webhooks/<id>/<token>`, `#access_token=`), and
+/// the login is dropped as `shown` drops it. `(url)` without a `://` or when it
+/// does not fit `buf`.
+pub fn origin(buf: []u8, url: []const u8) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    writeOrigin(&w, url) catch return "(url)";
+    return w.buffered();
+}
+
+fn writeOrigin(w: *std.Io.Writer, url: []const u8) std.Io.Writer.Error!void {
+    const at = std.mem.indexOf(u8, url, "://") orelse return w.writeAll("(url)");
+    const tail = url[at + 3 ..];
+    var host = tail[0 .. std.mem.indexOfAny(u8, tail, "/?#") orelse tail.len];
+    if (std.mem.lastIndexOfScalar(u8, host, '@')) |amp| host = host[amp + 1 ..];
+    try w.writeAll(url[0 .. at + 3]);
+    try w.writeAll(host);
 }
 
 /// `url` through `shown` for a `{f}` placeholder, with no buffer to size.
@@ -71,6 +92,25 @@ test "shown drops userinfo and every query value" {
     var empty: [0]u8 = undefined;
     try testing.expectEqualStrings("", shown(&empty, ""));
     try testing.expectEqualStrings("(url)", shown(&empty, "x"));
+}
+
+test "origin keeps only the scheme, host and port: no login, path, query or fragment" {
+    var buf: [256]u8 = undefined;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "https://discord.com/api/webhooks/123/s3cr3t", "https://discord.com" },
+        .{ "https://hooks.example.com/hooks/s3cr3t?x=1", "https://hooks.example.com" },
+        .{ "https://app.example.com/cb#access_token=s3cr3t", "https://app.example.com" },
+        .{ "http://user:s3cr3t@127.0.0.1:8080/items?token=abc", "http://127.0.0.1:8080" },
+        .{ "http://u@h#f@g", "http://h" },
+        .{ "http://h?k=@v", "http://h" },
+        .{ "https://[::1]:8443/p", "https://[::1]:8443" },
+        .{ "http://h", "http://h" },
+        .{ "/local/a?b=c", "(url)" },
+        .{ "", "(url)" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], origin(&buf, c[0]));
+    var small: [8]u8 = undefined;
+    try testing.expectEqualStrings("(url)", origin(&small, "https://a-long-host.example.com/x"));
 }
 
 test "shown equals http_client's old redactUrl byte for byte, and fmtShown equals shown" {

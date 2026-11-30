@@ -114,6 +114,7 @@ const init = @import("tls_client.zig").init;
 const obs = @import("../exec/obs.zig");
 const trace = @import("../base/iotrace.zig");
 const percent = @import("../base/percent.zig");
+const url_text = @import("../base/url.zig");
 const scheme = @import("../store/scheme.zig");
 const inflate = @import("../format/compress/inflate.zig");
 const http_fake = @import("../testing/http_fake.zig");
@@ -342,7 +343,7 @@ pub const AuthState = struct {
 
 /// `url` as logs and messages show it: without a `user:pass@` and with each query
 /// value replaced by `...`, as either may hold a credential.
-pub const redactUrl = @import("../base/url.zig").shown;
+pub const redactUrl = url_text.shown;
 
 /// Whether a server-sent value can go into a header or request line as is: a CR,
 /// LF or NUL in it would end the line and start one the server chose.
@@ -1327,10 +1328,12 @@ pub const HttpSource = struct {
         return .{ .failed = .{ .code = res.code, .err = error.HttpServerBusy, .retry_after_ms = after, .retriable = true } };
     }
 
-    /// Logs a retry the slot is about to make, `http 503 from <url>: retry 1/3 in
-    /// 612 ms`, the URL without its login or query values: a request's first at
-    /// warn, later ones at info. Nothing once the waiter has let the slot go, nor
-    /// for a request outside a read, which has no run's logger and so no level.
+    /// Logs a retry the slot is about to make, `http 503 from https://discord.com:
+    /// retry 1/3 in 612 ms`, naming the URL's scheme, host and port alone, as a run
+    /// that then succeeds shows the line and a path, query or fragment can hold a
+    /// token: a request's first at warn, later ones at info. Nothing once the
+    /// waiter has let the slot go, nor for a request outside a read, which has no
+    /// run's logger and so no level.
     fn noteRetry(ctx: *anyopaque, r: objstore.Retrying) void {
         const slot: *Slot = @ptrCast(@alignCast(ctx));
         slot.log_mu.lock();
@@ -1338,7 +1341,7 @@ pub const HttpSource = struct {
         if (slot.let_go) return;
         const lg = slot.logger orelse return;
         var ub: [512]u8 = undefined;
-        const shown = redactUrl(&ub, slot.url);
+        const shown = url_text.origin(&ub, slot.url);
         const level: obs.Level = if (r.attempt == 1) .warn else .info;
         const of = r.max_attempts -| 1;
         if (r.code != 0)
@@ -2391,7 +2394,7 @@ test "http source: transient 503 retries in place and succeeds" {
     defer lf.close();
     var lg = obs.Logger{ .file = lf, .json = false, .min = .info, .run_id = 1 };
 
-    const url = try msgfmt.allocPrint(a, "http://user:secret@127.0.0.1:{d}/items?token=abc", .{srv.port()});
+    const url = try msgfmt.allocPrint(a, "http://user:secret@127.0.0.1:{d}/api/webhooks/wh1d/hookT0ken?token=abc#access_token=fragT0ken", .{srv.port()});
     const s = try HttpSource.open(a, std.testing.allocator, url, .{ .retries = 2, .retry_base_ms = 10, .logger = &lg });
     defer s.close();
     try std.testing.expectEqual(@as(usize, 2), try drain(s, a));
@@ -2399,11 +2402,12 @@ test "http source: transient 503 retries in place and succeeds" {
     try lf.seekTo(0);
     var lb: [1024]u8 = undefined;
     const logged = lb[0..try lf.readAll(&lb)];
-    try std.testing.expect(std.mem.indexOf(u8, logged, "secret") == null);
+    for ([_][]const u8{ "user", "secret", "/api", "webhooks", "wh1d", "hookT0ken", "token", "abc", "#", "access_token", "fragT0ken" }) |leak|
+        try std.testing.expect(std.mem.indexOf(u8, logged, leak) == null);
     var lines = std.mem.splitScalar(u8, logged, '\n');
     for ([_]struct { level: []const u8, n: usize, lo: u64 }{ .{ .level = "warn", .n = 1, .lo = 10 }, .{ .level = "info", .n = 2, .lo = 20 } }) |w| {
         const line = lines.next().?;
-        const want = try msgfmt.allocPrint(a, "{s}: http 503 from http://127.0.0.1:{d}/items?token=...: retry {d}/2 in ", .{ w.level, srv.port(), w.n });
+        const want = try msgfmt.allocPrint(a, "{s}: http 503 from http://127.0.0.1:{d}: retry {d}/2 in ", .{ w.level, srv.port(), w.n });
         try std.testing.expect(std.mem.startsWith(u8, line, want));
         try std.testing.expect(std.mem.endsWith(u8, line, " ms"));
         const ms = try std.fmt.parseInt(u64, line[want.len .. line.len - 3], 10);
