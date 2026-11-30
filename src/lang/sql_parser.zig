@@ -554,6 +554,9 @@ pub const Parser = struct {
     key_aliases: ?*const AliasSet = null,
     corr: ?*CorrScope = null,
     query_where_end: ?usize = null,
+    /// The columns the last query parsed outputs, in order; null when its SELECT
+    /// list has a `*` or names a column twice, which only the plan settles.
+    query_out_names: ?[]const ast.QualName = null,
     expr_nest: usize = 0,
     unary_nest: usize = 0,
 

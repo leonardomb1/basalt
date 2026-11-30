@@ -2630,3 +2630,20 @@ test "VALUES is a table of written rows, columns column1.. typed as a UNION's: a
     defer alloc.free(out);
     try expectFile(&tmp, "t.csv", "id,name\n1,a\n2,b\n3,c\n");
 }
+
+test "a derived table's AS v(a, b) and a CTE's v(a, b) rename the query's first columns in order, swaps included; a query under * is refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT id, name FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name) ORDER BY id DESC", .want = "id,name\n2,b\n1,a\n" },
+        .{ .q = "WITH v(b, a) AS (SELECT 1 AS a, 2 AS b) SELECT a, b FROM v", .want = "a,b\n2,1\n" },
+        .{ .q = "WITH v(id) AS (SELECT 1 AS a, 2 AS b) SELECT * FROM v", .want = "id,b\n1,2\n" },
+        .{ .q = "SELECT v.k FROM (SELECT x, count(*) AS c FROM '$IN' GROUP BY x) v(k, n) WHERE v.n = 1 ORDER BY 1", .want = "k\n1\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, "x\n1\n2\n2\n", c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}

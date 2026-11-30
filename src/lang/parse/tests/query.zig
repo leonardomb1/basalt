@@ -1054,6 +1054,8 @@ test "sql: GROUP BY, HAVING and ORDER BY refusals name the problem" {
         .{ .q = "SELECT g, v, COUNT(*) FROM 'x.csv' GROUP BY g 'x';", .msg = "expected ';', found string" },
         .{ .q = "SELECT 1 AS one FROM 'x.csv' CROSS JOIN UNNEST(SPLIT(g, ',')) AS t(a, b);", .msg = "UNNEST yields one column: name it alone, `AS t(a)`" },
         .{ .q = "VALUES (1, 2), (3);", .msg = "each VALUES row holds 2 values, and this one holds 1" },
+        .{ .q = "SELECT * FROM (SELECT * FROM 'x.csv') v(a);", .msg = "`v(a, ...)` renames its query's columns in order, and they are only known once it runs (its SELECT list has a `*` or a name twice) — alias them in the SELECT list instead" },
+        .{ .q = "WITH v(a, b, c) AS (SELECT 1 AS x, 2 AS y) SELECT * FROM v;", .msg = "`v` lists 3 columns, and its query gives 2" },
         .{ .q = "VALUES (count(*));", .msg = "VALUES holds values, not aggregates" },
         .{ .q = "INSERT INTO 'x.csv' VALUES (1, 2);", .msg = "INSERT ... VALUES names the columns it fills, `INSERT INTO x.csv (a, b) VALUES (...)`: an INSERT matches the rows' columns to the table's by name" },
     };

@@ -13,6 +13,7 @@ const TableCall = Parser.TableCall;
 const TableFrame = @import("../sql_parser.zig").TableFrame;
 const Token = @import("../sql_parser.zig").Token;
 const ast = @import("../ast.zig");
+const query = @import("query.zig");
 const eqlNoCase = @import("../sql_parser.zig").eqlNoCase;
 const expand = @import("../expand.zig");
 const max_tvf_depth = @import("../sql_parser.zig").max_tvf_depth;
@@ -350,6 +351,7 @@ pub fn parseDerivedTable(self: *Parser) Error!Derived {
     if (self.atAlias()) {
         alias = self.advance().text;
         alias_pos = self.prevPos();
+        if (self.at(.lparen)) try query.renameColumns(self, &sub_stages, alias.?, try query.columnList(self), alias_pos);
     }
     const name = try derivedName(self, alias);
     try self.pending_bindings.appendSlice(inner_bindings.items);

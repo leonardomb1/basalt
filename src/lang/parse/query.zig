@@ -738,11 +738,13 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
         while (true) {
             const lpos = self.curPos();
             const name = try self.cteName(try self.expectIdent());
+            const cols = if (self.at(.lparen)) try columnList(self) else null;
             try self.expectKw("as");
             _ = try self.expect(.lparen);
             var cte_stages = std.array_list.Managed(ast.Stage).init(self.arena);
             try self.parseQuery(out, &cte_stages);
             _ = try self.expect(.rparen);
+            if (cols) |cl| try renameColumns(self, &cte_stages, name, cl, lpos);
             try self.let_names.append(name);
             try out.append(.{ .binding = .{
                 .name = name,
@@ -937,10 +939,38 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
     if (first.final_names) |fin|
         try stages.append(.{ .node = .{ .select = fin }, .hints = &.{}, .pos = self.curPos() });
     self.query_where_end = if (set_op) null else first.where_end;
+    self.query_out_names = if (first.final_names != null) null else first.out_keys;
     if (stages.items.len > 0 and stages.items[0].node == .read) {
         const rd = &stages.items[0].node.read;
         if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) rd.text_cols = try uses.textCols(self.arena);
     }
+}
+
+/// A `(a, b)` column list after a CTE's name or a derived table's alias.
+pub fn columnList(self: *Parser) Error![]const []const u8 {
+    _ = try self.expect(.lparen);
+    var cols = std.array_list.Managed([]const u8).init(self.arena);
+    try cols.append(try self.expectColName());
+    while (self.eat(.comma)) try cols.append(try self.expectColName());
+    _ = try self.expect(.rparen);
+    return cols.toOwnedSlice();
+}
+
+/// `name(a, b)` over a query: its first columns renamed in order, as SQL's column
+/// list does, through a `* RENAME` after it. The query's columns must be known as
+/// it is parsed (no `*`), and the list no longer than they are.
+pub fn renameColumns(self: *Parser, stages: *std.array_list.Managed(ast.Stage), name: []const u8, cols: []const []const u8, pos: Pos) Error!void {
+    const outs = self.query_out_names orelse
+        return self.fail(pos, "`{s}({s}, ...)` renames its query's columns in order, and they are only known once it runs (its SELECT list has a `*` or a name twice) — alias them in the SELECT list instead", .{ name, cols[0] });
+    if (cols.len > outs.len)
+        return self.fail(pos, "`{s}` lists {d} columns, and its query gives {d}", .{ name, cols.len, outs.len });
+    var renames = std.array_list.Managed(ast.SelectItem.Rename).init(self.arena);
+    for (cols, outs[0..cols.len]) |to, from| {
+        if (!std.mem.eql(u8, from.last(), to)) try renames.append(.{ .from = from.last(), .to = to });
+    }
+    if (renames.items.len == 0) return;
+    const items = try self.arena.dupe(ast.SelectItem, &.{.{ .star_rename = try renames.toOwnedSlice() }});
+    try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = pos });
 }
 
 /// Whether a bare ORDER BY `name` is an output column, which SQL reads first: every
