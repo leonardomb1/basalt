@@ -880,6 +880,11 @@ pub fn BulkSink(comptime Proto: type) type {
 pub const TableOpts = struct {
     buckets: u32 = 4,
     replication_num: u32 = 1,
+    /// A REPLACE's or APPEND's `primary_key`: the primary key of a table it creates,
+    /// its columns NOT NULL, as an UPSERT's table gets its keys.
+    primary_key: []const []const u8 = &.{},
+    /// The primary key constraint's name, the database's own choice when null.
+    key_name: ?[]const u8 = null,
 };
 
 pub fn createTableSql(arena: std.mem.Allocator, dialect: Dialect, qtable: []const u8, schema: types.Schema, mode: ast.WriteMode) ![]const u8 {
@@ -891,7 +896,7 @@ pub fn createTableSqlWith(arena: std.mem.Allocator, dialect: Dialect, qtable: []
     if (dialect == .doris) return dorisTableSql(arena, qtable, schema, mode, opts);
     const keys: []const []const u8 = switch (mode) {
         .upsert => |u| u.keys,
-        else => &.{},
+        else => opts.primary_key,
     };
     var buf = std.array_list.Managed(u8).init(arena);
     const w = buf.writer();
@@ -915,7 +920,11 @@ pub fn createTableSqlWith(arena: std.mem.Allocator, dialect: Dialect, qtable: []
             try w.writeAll(" NULL");
         }
     }
-    if (keys.len > 0) try w.print(", PRIMARY KEY ({s})", .{try quoteNames(arena, dialect, keys)});
+    if (keys.len > 0) {
+        try w.writeAll(", ");
+        if (opts.key_name) |n| try w.print("CONSTRAINT {s} ", .{try quoteName(arena, dialect, n)});
+        try w.print("PRIMARY KEY ({s})", .{try quoteNames(arena, dialect, keys)});
+    }
     try w.writeByte(')');
     return buf.toOwnedSlice();
 }
@@ -1395,6 +1404,36 @@ test "create table + upsert SQL (postgres)" {
     const stmt = try testStatement(a, .postgres, qt, schema, .{ .upsert = .{ .keys = &.{"id"} } }, "(1,'a'),(2,'b')");
     try std.testing.expect(std.mem.indexOf(u8, stmt, "INSERT INTO \"people\" (\"id\",\"name\") VALUES (1,'a'),(2,'b')") != null);
     try std.testing.expect(std.mem.indexOf(u8, stmt, "ON CONFLICT (\"id\") DO UPDATE SET \"name\"=EXCLUDED.\"name\"") != null);
+}
+
+test "create table with a REPLACE's or APPEND's primary_key, per dialect: its columns NOT NULL and keyed, the others as without it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "id", .ty = types.Type.init(.int) },
+        .{ .name = "k", .ty = types.Type.init(.string) },
+        .{ .name = "v", .ty = types.Type.init(.string) },
+    } };
+    const pk = TableOpts{ .primary_key = &.{ "id", "k" } };
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE IF NOT EXISTS \"t\" (\"id\" BIGINT NOT NULL,\"k\" VARCHAR(255) NOT NULL,\"v\" TEXT, PRIMARY KEY (\"id\",\"k\"))",
+        try createTableSqlWith(a, .postgres, "\"t\"", schema, .append, pk),
+    );
+    const my = try createTableSqlWith(a, .mysql, "`t`", schema, .overwrite, pk);
+    try std.testing.expect(std.mem.startsWith(u8, my, "CREATE TABLE IF NOT EXISTS `t` (`id` BIGINT NOT NULL,`k` "));
+    try std.testing.expect(std.mem.endsWith(u8, my, ", PRIMARY KEY (`id`,`k`))"));
+    try std.testing.expectEqualStrings(
+        try createTableSql(a, .mysql, "`t`", schema, .{ .upsert = .{ .keys = &.{ "id", "k" } } }),
+        my,
+    );
+    const ms = try createTableSqlWith(a, .sqlserver, "[t]", schema, .append, pk);
+    try std.testing.expect(std.mem.indexOf(u8, ms, "[id] BIGINT NOT NULL,[k] NVARCHAR(") != null);
+    try std.testing.expect(std.mem.endsWith(u8, ms, ", PRIMARY KEY ([id],[k]))"));
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE IF NOT EXISTS \"t\" (\"id\" BIGINT,\"k\" TEXT,\"v\" TEXT)",
+        try createTableSqlWith(a, .postgres, "\"t\"", schema, .append, .{}),
+    );
 }
 
 test "create table (sqlserver): non-key columns are explicit NULL, keys NOT NULL" {

@@ -45,7 +45,8 @@ AS
   a line), `root` and `row` (an XML file's element names), `newline` and
   `encoding` (a `format = 'records'` file, [Records](formats.md#records)) and
   `label_prefix` (StarRocks, Doris), `cutover` (a REPLACE into PostgreSQL, MySQL
-  or SQL Server), `table_lock` (an APPEND into SQL Server); a key the target does not read, or any
+  or SQL Server), `table_lock` (an APPEND into SQL Server), `primary_key` (a
+  REPLACE or APPEND into PostgreSQL or MySQL, below); a key the target does not read, or any
   other key, is a plan-time error rather than ignored. Each value is a constant
   expression, as a read's is ([Sources](sources.md#option-values)):
   `WITH (compression = $codec)`.
@@ -62,6 +63,14 @@ AS
   otherwise the load is refused before a row is written. SQL Server needs no such
   key: its rows are staged and merged in by one `MERGE`, and a key they hold more
   than once is refused ([SQL Server](../connectors/databases.md#sql-server)).
+- `WITH (primary_key = 'id, k')` gives a PostgreSQL or MySQL table that a
+  `REPLACE` or `APPEND` creates that primary key, its columns `NOT NULL`, as an
+  UPSERT's table gets its keys — so a later `UPSERT ON (id, k)` can merge into
+  it. A table already there must have a primary key or unique index on exactly
+  those columns, else the load is refused before a row is written (the option
+  never alters a table); so is a column the load does not write. An `UPSERT`
+  takes its keys from `ON` and refuses the option, as do a file and the other
+  databases.
 - `REPLACE` into PostgreSQL, MySQL or SQL Server loads a staging table
   (`_basalt_stage_<table>_<run tag>`, in the target's schema) from every lane, then in one
   transaction clears the target and copies the staged rows in, and drops the

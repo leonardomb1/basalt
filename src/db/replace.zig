@@ -245,12 +245,31 @@ pub fn existsSql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8) ![]co
 }
 
 /// The staging table of a REPLACE whose target is not there yet: made by the DDL the
-/// load would give the target, as it is renamed into the target's place.
+/// load would give the target, as it is renamed into the target's place. On
+/// PostgreSQL its primary key is named for this run (`stagingKeyName`), as the name
+/// is the schema's to share with every table and index, and given the target's own
+/// after the rename (`keyRenameSql`).
 pub fn freshSetupSql(a: std.mem.Allocator, d: sql.Dialect, staging: []const u8, schema: types.Schema, opts: sql.TableOpts) ![]const []const u8 {
+    var o = opts;
+    if (d == .postgres and o.primary_key.len > 0) o.key_name = try stagingKeyName(a, staging);
     const out = try a.alloc([]const u8, 2);
     out[0] = try dropSql(a, d, staging);
-    out[1] = try sql.createTableSqlWith(a, d, try sql.quoteIdent(a, d, staging), schema, .append, opts);
+    out[1] = try sql.createTableSqlWith(a, d, try sql.quoteIdent(a, d, staging), schema, .append, o);
     return out;
+}
+
+/// `_basalt_pk_` and the run's tag, the last 8 hex digits of its staging name.
+pub fn stagingKeyName(a: std.mem.Allocator, staging: []const u8) ![]const u8 {
+    return msgfmt.allocPrint(a, "_basalt_pk_{s}", .{staging[staging.len -| 8..]});
+}
+
+/// A renamed PostgreSQL staging table's primary key given the name PostgreSQL gives
+/// a table's own, `<table>_pkey`; best effort, as an index of another table may hold it.
+pub fn keyRenameSql(a: std.mem.Allocator, target: []const u8, staging: []const u8) ![]const u8 {
+    const d: sql.Dialect = .postgres;
+    const parts = try sql.nameParts(a, target);
+    const own = try msgfmt.allocPrint(a, "{s}_pkey", .{parts[parts.len - 1]});
+    return msgfmt.allocPrint(a, "ALTER TABLE {s} RENAME CONSTRAINT {s} TO {s}", .{ try sql.quoteIdent(a, d, target), try sql.quoteName(a, d, try stagingKeyName(a, staging)), try sql.quoteName(a, d, own) });
 }
 
 /// The staging table renamed to the target's name, in the target's schema, where
@@ -333,6 +352,20 @@ test "a new target's staging table takes its DDL and is renamed into place, per 
     try std.testing.expectEqualStrings(try sql.createTableSql(a, .mysql, "`it`.`_basalt_stage_t_00000001`", schema, .append), my[1]);
     const pg = try freshSetupSql(a, .postgres, "_basalt_stage_t_00000001", schema, .{});
     try std.testing.expect(std.mem.startsWith(u8, pg[1], "CREATE TABLE IF NOT EXISTS \"_basalt_stage_t_00000001\" ("));
+    try std.testing.expect(std.mem.endsWith(u8, pg[1], "\"v\" TEXT)"));
+}
+
+test "a new target's primary key: named for the run on PostgreSQL's staging table, then the table's own" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = "v", .ty = types.Type.init(.string) } } };
+    const pk = sql.TableOpts{ .primary_key = &.{"id"} };
+    const pg = try freshSetupSql(a, .postgres, "public._basalt_stage_t_0badf00d", schema, pk);
+    try std.testing.expectEqualStrings("CREATE TABLE IF NOT EXISTS \"public\".\"_basalt_stage_t_0badf00d\" (\"id\" BIGINT NOT NULL,\"v\" TEXT, CONSTRAINT \"_basalt_pk_0badf00d\" PRIMARY KEY (\"id\"))", pg[1]);
+    try std.testing.expectEqualStrings("ALTER TABLE \"public\".\"t\" RENAME CONSTRAINT \"_basalt_pk_0badf00d\" TO \"t_pkey\"", try keyRenameSql(a, "public.t", "public._basalt_stage_t_0badf00d"));
+    const my = try freshSetupSql(a, .mysql, "_basalt_stage_t_0badf00d", schema, pk);
+    try std.testing.expect(std.mem.endsWith(u8, my[1], ", PRIMARY KEY (`id`))"));
 }
 
 test "an INSERT stages only its columns, typed by the target, and copies them in by name in one transaction" {

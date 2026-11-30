@@ -1272,6 +1272,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     analyze.checkSinkForm(last.write, stages[stages.len - 1].hints, sink_connector, &ddiag) catch |e| return aErr(env, &ddiag, e);
     env.table_lock = analyze.tableLockProblem(last.write, stages[stages.len - 1].hints, sink_connector, &ddiag) catch |e| return aErr(env, &ddiag, e);
     if (env.table_lock and readsConnection(env, stages, last.write.connector, 0)) env.table_lock = false;
+    env.primary_key = analyze.primaryKeyProblem(arena, last.write, stages[stages.len - 1].hints, sink_connector, &ddiag) catch |e| return aErr(env, &ddiag, e);
     if (!is_file_sink) if (env.connections.get(last.write.connector)) |c|
         analyze.checkSinkConnection(arena, c, &ddiag) catch |e| return aErr(env, &ddiag, e);
     analyze.checkBareUpsert(stages, env.connections, &ddiag) catch |e| return aErr(env, &ddiag, e);

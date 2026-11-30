@@ -705,12 +705,29 @@ freshrt() { # $1 label, $2 declaration, $3 query runner, $4 the staging tables l
   if [ $bad = 0 ]; then report "$1-replace-existing-table-keeps-trigger" ok; else report "$1-replace-existing-table-keeps-trigger" bad; head -5 "$out/fresh2_$1.log"; fi
   $q "DROP TABLE IF EXISTS it_fresh" >/dev/null 2>&1
 }
+# `primary_key` gives a table a REPLACE or APPEND creates its primary key, so a later
+# UPSERT ON that key merges into it: without one MySQL and PostgreSQL refused it.
+pkrt() { # $1 label, $2 declaration, $3 query runner
+  local q=$3 mode
+  for mode in REPLACE APPEND; do
+    $q "DROP TABLE IF EXISTS it_pk" >/dev/null 2>&1
+    if brun run -c "$2 LOAD INTO db.it_pk $mode WITH (primary_key = 'id') AS SELECT range AS id, 'a' AS v FROM RANGE(5);" &&
+       brun run -c "$2 LOAD INTO db.it_pk UPSERT ON (id) AS SELECT range + 3 AS id, 'b' AS v FROM RANGE(5);" &&
+       [ "$($q "SELECT count(*) FROM it_pk")" = 8 ] && [ "$($q "SELECT count(*) FROM it_pk WHERE v = 'b'")" = 5 ]; then
+      report "$1-$mode-primary-key-then-upsert" ok
+    else
+      report "$1-$mode-primary-key-then-upsert" bad
+    fi
+  done
+  $q "DROP TABLE IF EXISTS it_pk" >/dev/null 2>&1
+}
 if runs mysql; then
   myitq() { docker compose -f tests/integration/compose.yaml exec -T mysql mysql -uroot -pit -N it -e "$1" 2>/dev/null; }
   freshrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);" myitq \
     "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE '\\_basalt\\_stage\\_it\\_fresh%'" \
     "SELECT count(*) FROM information_schema.triggers WHERE event_object_table = 'it_fresh'" \
     "CREATE TRIGGER it_fresh_t BEFORE INSERT ON it_fresh FOR EACH ROW SET NEW.s = NEW.s"
+  pkrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);" myitq
 fi
 if runs postgres; then
   pgitq() { docker compose -f tests/integration/compose.yaml exec -T postgres psql -U postgres -d it -t -A -c "$1"; }
@@ -718,6 +735,7 @@ if runs postgres; then
     "SELECT count(*) FROM pg_tables WHERE tablename LIKE '\\_basalt\\_stage\\_it\\_fresh%'" \
     "SELECT count(*) FROM pg_trigger WHERE tgname = 'it_fresh_t'" \
     "CREATE OR REPLACE FUNCTION it_fresh_f() RETURNS trigger AS \$\$BEGIN RETURN NEW; END\$\$ LANGUAGE plpgsql; CREATE TRIGGER it_fresh_t BEFORE INSERT ON it_fresh FOR EACH ROW EXECUTE FUNCTION it_fresh_f();"
+  pkrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);" pgitq
 fi
 
 # A QUERY batch runs to its end: statements before the SELECT and after it both

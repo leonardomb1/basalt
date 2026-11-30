@@ -260,6 +260,29 @@ pub fn tableLockProblem(w: ast.Write, hints: []const ast.Hint, connector: []cons
     return textconv.boolText(.hint, s) orelse fail(diag, "`table_lock` is true or false, not `{s}`", .{s});
 }
 
+/// `primary_key = 'id, k'`: the primary key a REPLACE or APPEND gives a PostgreSQL
+/// or MySQL table it creates, so a later `UPSERT ON (id, k)` merges into it; a table
+/// already there must have one on exactly those columns (`connect/sink.zig`). An
+/// UPSERT's table takes its keys from `ON`, and an INSERT creates no table.
+pub fn primaryKeyProblem(arena: std.mem.Allocator, w: ast.Write, hints: []const ast.Hint, connector: []const u8, diag: *Diag) Error!?[]const []const u8 {
+    const s = hintText(hints, "primary_key") orelse return null;
+    if (!std.mem.eql(u8, connector, "postgres") and !std.mem.eql(u8, connector, "mysql"))
+        return fail(diag, "`primary_key` applies to a postgres or mysql table: it gives a table the LOAD creates its primary key", .{});
+    if (w.mode == .upsert)
+        return fail(diag, "`primary_key` applies to a REPLACE or APPEND: an UPSERT's table takes its keys from `ON (...)`", .{});
+    if (w.insert != null)
+        return fail(diag, "`primary_key` applies to a LOAD, which may create its table; an INSERT writes into one that is there", .{});
+    var out = std.array_list.Managed([]const u8).init(arena);
+    var it = std.mem.splitScalar(u8, s, ',');
+    while (it.next()) |part| {
+        const n = std.mem.trim(u8, part, " \t");
+        if (n.len == 0) return fail(diag, "`primary_key = '{s}'` names an empty column; list them as `primary_key = 'c1, c2'`", .{s});
+        if (ast.nameIn(out.items, n)) return fail(diag, "`primary_key = '{s}'` names `{s}` twice", .{ s, n });
+        out.append(n) catch return error.OutOfMemory;
+    }
+    return out.items;
+}
+
 /// Validated here so `check` turns away a malformed range before a run.
 pub fn xlsxOptions(hints: []const ast.Hint, diag: *Diag) Error!xlsx.Options {
     var o = xlsx.Options{};

@@ -432,6 +432,8 @@ pub const Env = struct {
     cutover: @import("../db/replace.zig").Cutover = .truncate,
     /// Whether a SQL Server bulk APPEND may take the table lock (`table_lock`).
     table_lock: bool = true,
+    /// The primary key a REPLACE or APPEND gives a table it creates (`primary_key`).
+    primary_key: ?[]const []const u8 = null,
     src_name: []const u8 = "",
     /// The running output pipeline's plan state; `runOutputBody` installs a fresh one
     /// and puts the outer back when it returns.

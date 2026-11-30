@@ -296,6 +296,30 @@ fn checkUpsertTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: type
     if (try upsertKeyProblem(env.arena, info.dialect, w.target, ks, w.mode.upsert.keys, schema)) |msg| return planErr(env.diag, msg);
 }
 
+/// Refuses `primary_key` naming a column the load does not write, or a table already
+/// there without a primary key or unique index on exactly those columns, before a
+/// row is written: the option gives a key only to a table the load creates, so it
+/// would leave one without it, and a later UPSERT ON them would be refused.
+pub fn checkPrimaryKeyTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !void {
+    const pk = env.primary_key orelse return;
+    const info = sqlConnInfo(conn) orelse return;
+    const ci = info.dialect != .postgres;
+    const list = try std.mem.join(env.arena, ", ", pk);
+    for (pk) |k| if (!nameOf(schema, k, ci))
+        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`primary_key = '{s}'` names `{s}`, which the LOAD into `{s}` does not write", .{ list, k, w.target }));
+    var pctx = SplitCtx{ .gpa = env.gpa, .kind = info.kind, .cfg = try resolveDbConfig(env, conn, info.port), .base_sql = "", .report = try readReport(env, conn.connector), .prof = env.profile, .pool = env.conn_pool };
+    const keys = split.uniqueKeys(env.arena, .{ .ctx = &pctx, .openFn = proberOpen }, info.dialect, try sql.nameParts(env.arena, w.target)) catch |e|
+        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read the unique keys of `{s}`: {s}", .{ w.target, @errorName(e) }));
+    const ks = keys orelse return;
+    for (ks) |k| if (k.whole and sameNames(k.cols, pk, ci)) return;
+    return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`primary_key = '{s}'` gives a key to a table the LOAD creates, but `{s}` is there without a primary key or unique index on exactly ({s}); add one (ALTER TABLE {s} ADD PRIMARY KEY ({s})) or leave the option out", .{ list, w.target, list, w.target, list }));
+}
+
+/// The table options of a table a REPLACE or APPEND creates: its `primary_key`.
+pub fn tableOpts(env: *const Env) sql.TableOpts {
+    return .{ .primary_key = env.primary_key orelse &.{} };
+}
+
 fn sameNames(a: []const []const u8, b: []const []const u8, ci: bool) bool {
     if (a.len != b.len) return false;
     for (a) |x| {
@@ -325,6 +349,7 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
     const conn = env.connections.get(w.connector) orelse
         return planErr(env.diag, try options.unknownConnectionMsg(env.arena, w.connector, "write"));
     try checkUpsertTarget(env, conn, w, schema);
+    try checkPrimaryKeyTarget(env, conn, w, schema);
     if (streamload.Flavor.of(conn.connector)) |flavor| {
         var cfg = try resolveStreamLoadConfig(env, conn, flavor);
         if (streamload.unquotableName(flavor, cfg.database, w.target, schema)) |name|
@@ -355,13 +380,13 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
                     const fresh = @import("lane_sink.zig").replacesFresh(env, conn, info, w);
                     if (!fresh) {
                         const qt = try sql.quoteIdent(env.arena, info.dialect, w.target);
-                        c.sqlConn().exec(try sql.createTableSql(env.arena, info.dialect, qt, schema, .append)) catch |e| {
+                        c.sqlConn().exec(try sql.createTableSqlWith(env.arena, info.dialect, qt, schema, .append, tableOpts(env))) catch |e| {
                             defer c.close();
                             return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} sink failed ({s}): {s}", .{ conn.connector, @errorName(e), c.wire.last_error }));
                         };
                     }
                     const p = try env.arena.create(ReplacePlan);
-                    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .fresh = fresh, .logger = env.log };
+                    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .fresh = fresh, .logger = env.log, .table_opts = tableOpts(env) };
                     p.prepare(env.arena) catch |e| {
                         c.close();
                         return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} REPLACE staging failed ({s})", .{ conn.connector, @errorName(e) }));
@@ -393,6 +418,12 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
                     target = p.stagingTarget();
                     mode = .append;
                     plan = p;
+                } else if (env.primary_key != null) {
+                    const qt = try sql.quoteIdent(env.arena, info.dialect, w.target);
+                    c.sqlConn().exec(try sql.createTableSqlWith(env.arena, info.dialect, qt, schema, .append, tableOpts(env))) catch |e| {
+                        defer c.close();
+                        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} sink failed ({s}): {s}", .{ conn.connector, @errorName(e), c.wire.last_error }));
+                    };
                 }
                 const inner = openBulkOrInsert(env.gpa, c, SqlDriver(k).Bulk, info.dialect, target, schema, mode, try redialFor(env.arena, info.kind, cfg), env.errctx, plan != null or env.table_lock) catch |e| {
                     defer c.close();
