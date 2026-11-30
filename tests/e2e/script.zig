@@ -1162,6 +1162,54 @@ test "a lone LOAD logs load_complete under --log-format json at info" {
     try std.testing.expect(std.mem.indexOf(u8, logged, "\"rows_written\":2") != null);
 }
 
+test "under --log-format json at the default level a failed PARALLEL item is a load_failed event, shown once; -q shows none" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "names.csv", .data = "name\nalpha\nghost\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "alpha.csv", .data = "id\n7\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const script = try std.fmt.allocPrint(alloc, "FOR EACH ROW OF ('{0s}/names.csv') AS (name) PARALLEL ON ERROR CONTINUE\n" ++
+        "  LOAD INTO '{0s}/out_${{name}}.csv' AS SELECT * FROM '{0s}/${{name}}.csv';\nEND FOR;", .{base});
+    defer alloc.free(script);
+
+    for ([_]bool{ false, true }) |quiet| {
+        var oc_arena = std.heap.ArenaAllocator.init(alloc);
+        defer oc_arena.deinit();
+        var outcomes = OutcomeSink.init(oc_arena.allocator());
+        defer outcomes.deinit();
+        var rdiag: Diag = .{};
+        var cap = try StderrCapture.begin(tmp.dir);
+        const res = exec(alloc, script, .{ .threads = 2, .items = true, .outcomes = &outcomes, .log = .{ .format = .json, .quiet = quiet } }, &rdiag);
+        const logged = try cap.end(alloc);
+        defer alloc.free(logged);
+        _ = try res;
+        try std.testing.expectEqual(@as(usize, 1), outcomes.failures());
+        if (quiet) {
+            try std.testing.expectEqualStrings("", logged);
+            continue;
+        }
+        var failed: usize = 0;
+        var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, logged, "\n"), '\n');
+        while (lines.next()) |line| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+            defer parsed.deinit();
+            const o = parsed.value.object;
+            const ev = o.get("event") orelse continue;
+            if (!std.mem.eql(u8, ev.string, "load_failed")) continue;
+            failed += 1;
+            try std.testing.expect(std.mem.endsWith(u8, o.get("target").?.string, "out_ghost.csv"));
+            try std.testing.expect(o.get("reason").?.string.len > 0);
+        }
+        try std.testing.expectEqual(@as(usize, 1), failed);
+        try std.testing.expect(std.mem.indexOf(u8, logged, "\"event\":\"load_complete\"") != null);
+        for (outcomes.list.items) |o| {
+            if (!o.ok) try std.testing.expect(o.shown);
+        }
+    }
+}
+
 test "summary: --max-rows counts the printed rows, and a parallel FOR EACH names its source and sink" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

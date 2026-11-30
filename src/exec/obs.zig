@@ -145,11 +145,11 @@ pub const Logger = struct {
     }
 
     /// One finished `LOAD` of several, printed above the live progress line when
-    /// `items` asked for it; a `load_complete` / `load_failed` event under JSON.
+    /// `items` asked for it; a `load_complete` / `load_failed` event under JSON,
+    /// gated as the text line is: only `-q` hides either, not the log level.
     /// False when nothing was written, so a failure is reported another way.
     pub fn item(self: *Logger, it: Item) bool {
         if (self.quiet) return false;
-        if (self.json and !self.enabled(.info)) return false;
         self.mutex.lock();
         defer self.mutex.unlock();
         var lbuf: [1024]u8 = undefined;
@@ -886,7 +886,9 @@ test "Logger.script, summary and item: a text line or one NDJSON object, nothing
     jl.summary(.{ .run_id = 4, .source = "csv", .sink = "parquet", .rows_read = 6, .rows_written = 2, .elapsed_ms = 3 });
     try std.testing.expect(jl.item(.{ .target = "t", .rows = 2, .elapsed_ms = 3, .reason = "bad \"row\"" }));
     var wl = Logger{ .file = jf, .json = true, .min = .warn, .run_id = 4 };
-    try std.testing.expect(!wl.item(.{ .target = "t" }));
+    try std.testing.expect(wl.item(.{ .target = "u", .reason = "gone" }));
+    var qjl = Logger{ .file = jf, .json = true, .min = .warn, .run_id = 4, .quiet = true };
+    try std.testing.expect(!qjl.item(.{ .target = "v" }));
 
     const out = try readLog(jf, &buf);
     var it = std.mem.splitScalar(u8, std.mem.trimRight(u8, out, "\n"), '\n');
@@ -894,6 +896,7 @@ test "Logger.script, summary and item: a text line or one NDJSON object, nothing
         .{ .level = "print", .key = "msg", .val = "say \"hi\"\n" },
         .{ .level = "info", .key = "event", .val = "run_complete" },
         .{ .level = "info", .key = "reason", .val = "bad \"row\"" },
+        .{ .level = "info", .key = "target", .val = "u" },
     };
     for (want) |wl_| {
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, it.next().?, .{});

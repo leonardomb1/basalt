@@ -545,6 +545,7 @@ fn forWorker(ctx: *ForCtx, _: usize) void {
         w_env.sources = &w_sources;
         w_env.diag = &w_diag;
         w_env.errctx = &w_errctx;
+        w_env.item_reported = false;
         w_env.loop_row = i + 1;
         w_env.loop_rows = ctx.rows.len;
         if (ctx.owns_report) w_env.report_row = i + 1;
