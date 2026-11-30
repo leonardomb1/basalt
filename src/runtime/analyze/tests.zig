@@ -654,6 +654,41 @@ test "a $param or LET in a filter reaches the pushdown as its value, never as a 
     try std.testing.expect((try substFilterParams(a, stages, &none)).ptr == stages.ptr);
 }
 
+test "limitFalseFilters: a filter FALSE or NULL whatever the row is followed by LIMIT 0, once; one reading a column, random() or a file is not" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const limitFalseFilters = @import("../analyze.zig").limitFalseFilters;
+    var params = ParamMap.init(a);
+    try params.put("p", try ast.mk(a, .{ .bool_lit = false }));
+    try params.put("q", try ast.mk(a, .{ .bool_lit = true }));
+    const S = struct {
+        fn stagesOf(al: std.mem.Allocator, where: []const u8) ![]const ast.Stage {
+            var pdiag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+            const src = try msgfmt.allocPrint(al, "SELECT id, COUNT(*) AS n FROM 't.csv' WHERE {s} GROUP BY id;", .{where});
+            const prog = try parser.parseSource(al, src, &pdiag);
+            return prog.stmts[prog.stmts.len - 1].output.stages;
+        }
+    };
+    for ([_][]const u8{ "false", "1 = 0", "NULL", "1 = 0 AND id > 3", "id > 3 AND $p", "$q AND NOT $q" }) |where| {
+        errdefer std.debug.print("folds: {s}\n", .{where});
+        const stages = try S.stagesOf(a, where);
+        const out = try limitFalseFilters(a, stages, &params);
+        try std.testing.expectEqual(stages.len + 1, out.len);
+        const at = for (out, 0..) |st, i| {
+            if (st.node == .filter) break i;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expect(out[at + 1].node == .limit and out[at + 1].node.limit.count == 0);
+        try std.testing.expect(out[at + 2].node == .aggregate);
+        try std.testing.expectEqual(out.len, (try limitFalseFilters(a, out, &params)).len);
+    }
+    for ([_][]const u8{ "true", "id > 3", "$q", "random() < 0", "now() < CAST('2000-01-01' AS TIMESTAMP)", "file_size('/nonexistent') > 0", "CAST('x' AS INT) = 1", "$r" }) |where| {
+        errdefer std.debug.print("stays: {s}\n", .{where});
+        const stages = try S.stagesOf(a, where);
+        try std.testing.expect((try limitFalseFilters(a, stages, &params)).ptr == stages.ptr);
+    }
+}
+
 test "patternTypeProblem: a CASE pattern is read as its subject's own type, a decimal's scale included" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

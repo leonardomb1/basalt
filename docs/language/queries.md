@@ -22,7 +22,7 @@ LIMIT 100 OFFSET 20;
 
 | clause | plan stage |
 |--------|-----------|
-| `WHERE <expr>` | filter |
+| `WHERE <expr>` | filter; one that is FALSE or NULL whatever the row holds — reading no column, as `WHERE false`, `WHERE 1 = 0 AND id > 3` or `WHERE $full` with `full` false — is followed by a `LIMIT 0`, so the source is opened for its columns and never read, and a global aggregate past it still gives its one row |
 | `SELECT a, expr AS x` | projection |
 | `SELECT * EXCLUDE (a, b)` / `EXCEPT` | all-but projection |
 | `SELECT * RENAME (a AS b)` | rename projection |

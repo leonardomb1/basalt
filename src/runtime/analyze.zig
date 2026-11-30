@@ -78,6 +78,7 @@ const splitMayCut = @import("connect/sql_read.zig").splitMayCut;
 const connect = @import("connect.zig");
 const csv = @import("../format/csv.zig");
 const translate = @import("pushdown/translate.zig");
+const const_fold = @import("pushdown/fold.zig");
 const update_rules = @import("analyze/update.zig");
 
 pub const Diag = struct {
@@ -238,6 +239,41 @@ pub fn bindLimits(arena: std.mem.Allocator, stages: []const ast.Stage, params: *
         o[i].node = .{ .limit = bound };
     }
     return out orelse stages;
+}
+
+/// Each filter that passes no row whatever the row holds, followed by a `LIMIT 0`,
+/// which pulls nothing, so the source is opened for its schema and never read: one
+/// whose condition, or a term its top-level ANDs join, reads no column, calls nothing
+/// that changes from call to call or reads a file, and folds, its `$name`s bound, to
+/// FALSE or NULL (`WHERE false`, `WHERE 1 = 0 AND id > 3`, `WHERE $p` with `p`
+/// false). A global aggregate past it still gives its one row. Returns `stages`
+/// itself when no filter is such.
+pub fn limitFalseFilters(arena: std.mem.Allocator, stages: []const ast.Stage, params: *const ParamMap) Error![]const ast.Stage {
+    var out: ?std.array_list.Managed(ast.Stage) = null;
+    for (stages, 0..) |st, i| {
+        if (out) |*o| try o.append(st);
+        if (st.node != .filter) continue;
+        const next_empty = i + 1 < stages.len and stages[i + 1].node == .limit and stages[i + 1].node.limit.count == 0 and stages[i + 1].node.limit.count_expr == null;
+        if (next_empty or !try passesNone(arena, try substExpr(arena, st.node.filter, params))) continue;
+        const o = if (out) |*o| o else blk: {
+            out = std.array_list.Managed(ast.Stage).init(arena);
+            try out.?.appendSlice(stages[0 .. i + 1]);
+            break :blk &out.?;
+        };
+        try o.append(.{ .node = .{ .limit = .{ .count = 0 } }, .hints = &.{}, .pos = st.pos });
+    }
+    return if (out) |*o| o.toOwnedSlice() else stages;
+}
+
+fn passesNone(arena: std.mem.Allocator, e: *const ast.Expr) Error!bool {
+    var terms = std.array_list.Managed(*const ast.Expr).init(arena);
+    try ast.splitAnd(*const ast.Expr, e, &terms);
+    for (terms.items) |t| {
+        if (readsFiles(t)) continue;
+        const v = (try const_fold.value(arena, t)) orelse continue;
+        if (v == .null or (v == .bool and !v.bool)) return true;
+    }
+    return false;
 }
 
 pub const mk = ast.mk;
@@ -1102,7 +1138,9 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     try writtenFiles(arena, program.stmts[1..], &written, &changed);
     var json_params = std.array_list.Managed([]const u8).init(arena);
     for (program.stmts) |s| if (s == .param and s.param.is_json) try json_params.append(s.param.name);
-    var ctx = Ctx{ .arena = arena, .bindings = &bindings, .connections = &connections, .params = &params_map, .lets = &params_map, .diag = diag, .known = opts.known_tables, .issues = opts.issues, .written = written.items, .changed = changed.items, .json_params = json_params.items, .tables = opts.tables, .lanes = opts.lanes };
+    var known_params = ParamMap.init(arena);
+    for (known_names.items) |n| if (params_map.get(n)) |e| try known_params.put(n, e);
+    var ctx = Ctx{ .arena = arena, .bindings = &bindings, .connections = &connections, .params = &params_map, .lets = &params_map, .known_params = &known_params, .diag = diag, .known = opts.known_tables, .issues = opts.issues, .written = written.items, .changed = changed.items, .json_params = json_params.items, .tables = opts.tables, .lanes = opts.lanes };
 
     var out_plans = std.array_list.Managed(Output).init(arena);
     try ctx.checkStmts(program.stmts[1..], &out_plans, true);
@@ -1290,6 +1328,10 @@ const Ctx = struct {
     connections: *std.StringHashMap(ast.Connection),
     params: *const ParamMap,
     lets: ?*ParamMap = null,
+    /// The PARAMs and LETs whose values the check knows as the run will (a bound or
+    /// defaulted PARAM, a constant LET); a query LET's or loop variable's stand-in
+    /// is not among them.
+    known_params: ?*const ParamMap = null,
     diag: *Diag,
     known: []const KnownTable = &.{},
     issues: ?*std.array_list.Managed(Issue) = null,
@@ -1590,7 +1632,8 @@ const Ctx = struct {
     }
 
     fn analyzeOutputIn(self: *Ctx, pipe: ast.Pipeline) !Output {
-        const raw = try bindLimits(self.arena, pipe.stages, self.params, self.diag);
+        const none = ParamMap.init(self.arena);
+        const raw = try limitFalseFilters(self.arena, try bindLimits(self.arena, pipe.stages, self.params, self.diag), self.known_params orelse &none);
         const head = try self.inlineHead(raw);
         const via = head.via;
         const stages_seen = (pushdown.hoistFilters(self.arena, self.arena, head.stages, self.bindings, self.tables) catch null) orelse head.stages;

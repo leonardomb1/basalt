@@ -868,6 +868,46 @@ test "limit: plain (unfused) limit takes the first N; offset past the end emptie
     try std.testing.expectEqualStrings("id\n", none);
 }
 
+test "a WHERE FALSE or NULL whatever the row reads no row of a CSV, Parquet or JSON file and keeps its columns; a global aggregate still gives its row" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    var input = std.array_list.Managed(u8).init(a);
+    try input.appendSlice("id,v\n");
+    for (0..3000) |i| try input.writer().print("{d},{d}\n", .{ i, i % 7 });
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = input.items });
+    var diag: Diag = .{};
+    _ = try exec(alloc, try std.mem.replaceOwned(u8, a,
+        \\LOAD INTO '$B/in.parquet' AS SELECT CAST(id AS INT) AS id, CAST(v AS INT) AS v FROM '$B/in.csv';
+        \\LOAD INTO '$B/in.jsonl' AS SELECT CAST(id AS INT) AS id, CAST(v AS INT) AS v FROM '$B/in.csv';
+    , "$B", base), .{ .log = .{ .quiet = true } }, &diag);
+
+    for ([_][]const u8{ "in.csv", "in.parquet", "in.jsonl" }) |file| {
+        for ([_][]const u8{ "false", "1 = 0", "NULL", "$p", "1 = 0 AND v > 3", "v > 3 AND $p" }) |where| {
+            errdefer std.debug.print("{s} WHERE {s}\n", .{ file, where });
+            const script = try std.fmt.allocPrint(a,
+                \\PARAM p BOOL DEFAULT true;
+                \\LOAD INTO '{0s}/out.csv' AS SELECT id, v FROM '{0s}/{1s}' WHERE {2s};
+                \\LOAD INTO '{0s}/agg.csv' AS SELECT COUNT(*) AS n, SUM(v) AS s FROM '{0s}/{1s}' WHERE {2s};
+            , .{ base, file, where });
+            for ([_]usize{ 1, 4 }) |threads| {
+                var summary: basalt.obs.Summary = .{ .run_id = 0 };
+                _ = try exec(alloc, script, .{ .threads = threads, .params = &.{.{ .key = "p", .val = "false" }}, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+                try std.testing.expectEqual(@as(u64, 0), summary.rows_read);
+                try std.testing.expectEqualStrings("id,v\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16));
+                try std.testing.expectEqualStrings("n,s\n0,\n", try tmp.dir.readFileAlloc(a, "agg.csv", 1 << 16));
+            }
+        }
+    }
+    var summary: basalt.obs.Summary = .{ .run_id = 0 };
+    _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{0s}/agg.csv' AS SELECT v, COUNT(*) AS n FROM '{0s}/in.parquet' GROUP BY v HAVING false;", .{base}), .{ .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+    try std.testing.expectEqualStrings("v,n\n", try tmp.dir.readFileAlloc(a, "agg.csv", 1 << 16));
+}
+
 test "limit: a fraction rounds as PostgreSQL casts it; a negative one is refused" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -1197,7 +1197,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     if (api) opts.threads = 1;
     const arena = env.arena;
     const gpa = env.gpa;
-    var stages = stages_in;
+    var stages = try analyze.limitFalseFilters(arena, stages_in, env.params_expr);
     const outer_pipe = env.pipe;
     env.pipe = .{ .threads = opts.lanes() };
     defer {

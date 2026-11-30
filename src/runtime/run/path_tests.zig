@@ -69,6 +69,8 @@ const cases = [_]Case{
     .{ .q = "SELECT COUNT(*) AS n FROM '$B/p.parquet' WHERE v > 0", .want = "parquet parallel aggregate" },
     .{ .q = "SELECT MIN(id) AS lo, MAX(v) AS hi, COUNT(*) AS n FROM '$B/p.parquet'", .want = "serial", .static = "parquet parallel aggregate" },
     .{ .q = "SELECT MIN(id) AS lo, MAX(g) AS hi FROM '$B/p.parquet'", .want = "parquet parallel aggregate" },
+    .{ .q = "SELECT id, v FROM '$B/p.parquet' WHERE false", .want = "serial" },
+    .{ .q = "SELECT g, SUM(v) AS s FROM '$B/in.csv' WHERE 1 = 0 AND v > 3 GROUP BY g", .want = "serial" },
     .{ .q = "SELECT id, v FROM '$B/p1.parquet'", .want = "serial", .static = "parquet parallel map" },
     .{ .q = "SELECT s.g, COUNT(*) AS n FROM '$B/p1.parquet' s JOIN '$B/p.parquet' l ON l.id = s.id GROUP BY s.g", .want = "parquet parallel aggregate over joins" },
     .{ .q = "SELECT v, id AS key FROM '$B/p.parquet'", .into = "never.parquet", .want = "parquet chunk copy" },
@@ -295,6 +297,7 @@ const report_cases = [_]ReportCase{
     .{ .script = "EXPLAIN ANALYZE SELECT g, SUM(v) AS s FROM '$B/pf/' GROUP BY g;", .threads = 4, .says = &.{ "list (#", "footer (#", "reads: " } },
     .{ .script = "EXPLAIN ANALYZE SELECT id FROM '$B/p.parquet' WHERE v > 2;", .threads = 4, .says = &.{"footer (#"} },
     .{ .script = "EXPLAIN ANALYZE SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{ "Rows read: 0 ", "Path: serial\n", "footer (#1)" } },
+    .{ .script = "EXPLAIN ANALYZE SELECT COUNT(*) AS n, SUM(v) AS s FROM '$B/p.parquet' WHERE 1 = 0 AND v > 3;", .threads = 4, .says = &.{ "Rows read: 0 ", "Rows out: 1 ", "limit (#" } },
     .{ .script = "EXPLAIN SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{"Path: parquet parallel aggregate, unless its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group"} },
 };
 
