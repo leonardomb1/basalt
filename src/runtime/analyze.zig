@@ -1745,7 +1745,10 @@ const Ctx = struct {
                     ph.path = .serial;
                     return ph;
                 }
-                ph.veto = sourceVeto(l.source == .parquet, rd);
+                ph.veto = if (pathmod.footerAggregate(head) == .min_max)
+                    "its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group"
+                else
+                    sourceVeto(l.source == .parquet, rd);
                 if (rd.form == .path and !csv.CsvReader.isUrl(rd.form.path)) for (head[1..]) |st| {
                     if (st.node != .join or keypush.disabled(st.hints) or !keypush.rightMayNarrow(st.node.join)) continue;
                     const b = self.bindings.get(st.node.join.binding) orelse continue;

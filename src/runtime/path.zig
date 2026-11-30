@@ -67,7 +67,7 @@ pub fn choose(arena: std.mem.Allocator, stages: []const ast.Stage, head: []const
     if (stages[0].node == .union_ and f.lanes > 1 and !std.mem.eql(u8, f.sink.connector, "csv") and
         branchesAreReads(stages[0].node.union_) and streamsOnly(middle))
         return .union_split;
-    if (footerCount(head) or foldsInInputOrder(head) or foldsInInputOrder(stages)) return .serial;
+    if (footerAggregate(head) == .count or foldsInInputOrder(head) or foldsInInputOrder(stages)) return .serial;
     if ((f.head_source == .parquet or f.head_source == .csv) and laneEligible(head, f.lanes)) {
         if (lanes.classifyLaneShape(head)) |shape| if (lanes.shapeLaneSafe(shape))
             return .{ .lanes = .{ .source = f.head_source, .shape = shape } };
@@ -127,16 +127,34 @@ fn foldsInInputOrder(stages: []const ast.Stage) bool {
     return false;
 }
 
-/// An ungrouped `COUNT(*)` alone straight off a local Parquet file, which the plan
-/// answers from its footer (`plan.metaShortcut`); on lanes it decoded a column.
-fn footerCount(head: []const ast.Stage) bool {
-    if (head.len != 3 or head[0].node != .read or head[1].node != .aggregate) return false;
+/// An ungrouped aggregate of `COUNT(*)`, `MIN(col)` and `MAX(col)` alone straight off
+/// a local Parquet file, which the plan answers from its footer (`plan.metaShortcut`):
+/// `count` when it counts alone, which the footer always answers, so it runs serially
+/// (on lanes it decoded a column); `min_max` when it takes a MIN or MAX, answered only
+/// where every row group holds the column's statistics, which only the run learns
+/// from the footer: it then leaves the lanes it chose for the serial path.
+pub const Footer = enum { none, count, min_max };
+
+pub fn footerAggregate(head: []const ast.Stage) Footer {
+    if (head.len != 3 or head[0].node != .read or head[1].node != .aggregate) return .none;
     const rd = head[0].node.read;
-    if (!connect.isParquetFileRead(rd) or std.mem.indexOf(u8, rd.form.path, "://") != null) return false;
+    if (!connect.isParquetFileRead(rd) or std.mem.indexOf(u8, rd.form.path, "://") != null) return .none;
     const ag = head[1].node.aggregate;
-    if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return false;
-    for (ag.aggs) |a| if (a.func != .count or a.arg != null or a.distinct) return false;
-    return true;
+    if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return .none;
+    var out: Footer = .count;
+    for (ag.aggs) |a| {
+        if (a.distinct) return .none;
+        switch (a.func) {
+            .count => if (a.arg != null) return .none,
+            .min, .max => {
+                const arg = a.arg orelse return .none;
+                if (arg.* != .field) return .none;
+                out = .min_max;
+            },
+            else => return .none,
+        }
+    }
+    return out;
 }
 
 /// At one lane, a file aggregate over joins whose head is filtered: its first join

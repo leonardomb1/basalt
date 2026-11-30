@@ -34,6 +34,7 @@ const hasSort = @import("../run.zig").hasSort;
 const inlineHeadBindings = @import("../plan.zig").inlineHeadBindings;
 const stampedBinding = @import("../plan.zig").stampedBinding;
 const keysPreferSerial = @import("../plan.zig").keysPreferSerial;
+const footerAnswers = @import("../plan.zig").footerAnswers;
 const localRead = @import("../connect/source.zig").localRead;
 const mem_connector = @import("../connect.zig").mem_connector;
 const moveLabel = @import("../run.zig").moveLabel;
@@ -1343,7 +1344,8 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         if (ln.shape == .sink) if (try holdBeforeSemis(env, head_stages, ln.shape.sink, last.write, opts, stats, lanes_used, batch_arena)) return;
         if (ln.shape == .map_join) if (heldTurn(env, head_stages)) |t| if (try flipLaterJoin(env, head_stages, t, last.write, opts, stats, lanes_used, batch_arena)) return;
         if (ln.source == .parquet) {
-            if (try runParquetLane(env, head_stages, ln.shape, last.write, opts, stats, lanes_used)) return;
+            if (!try footerAnswers(env, stages[0 .. stages.len - 1]) and
+                try runParquetLane(env, head_stages, ln.shape, last.write, opts, stats, lanes_used)) return;
         } else if (try runCsvLane(env, head_stages, ln.shape, last.write, opts, stats, lanes_used)) return;
     }
     if (chosen == .serial) if (path.oneLaneTurn(head_stages, path_facts)) |sh| if (try flipLaterJoin(env, head_stages, .ofAgg(sh), last.write, opts, stats, lanes_used, batch_arena)) return;

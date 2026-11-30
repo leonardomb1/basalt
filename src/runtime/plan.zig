@@ -602,7 +602,9 @@ fn boundValue(arena: std.mem.Allocator, e: *const ast.Expr) !?Value {
     };
 }
 
-fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
+/// The local Parquet file an ungrouped aggregate reads straight off, which its
+/// footer may answer (`metaShortcut`); null for any other pipeline.
+fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     if (stages.len != 2) return null;
     if (stages[0].node != .read or stages[1].node != .aggregate) return null;
     const rd = stages[0].node.read;
@@ -614,10 +616,17 @@ fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
     if (!pqdecode.Reader.isPath(path) or csv.CsvReader.isUrl(path)) return null;
     const ag = stages[1].node.aggregate;
     if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return null;
+    return path;
+}
 
-    const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
+const FooterAnswer = struct { r: analyze.Resolved, vals: []const Value };
+
+/// `agg`'s values from `rdr`'s footer: `COUNT(*)` its row count, `MIN(col)` and
+/// `MAX(col)` the column's over every row group's statistics (`fileMinMax`); null as
+/// soon as one aggregate is another, or a row group lacks the column's statistics.
+fn footerValues(env: *Env, rdr: *const pqdecode.Reader, agg: ast.Stage) !?FooterAnswer {
     var ad = analyze.Diag{};
-    const r = analyze.resolve(env.arena, rdr.schema, stages[1], env.params_expr, &ad) catch return null;
+    const r = analyze.resolve(env.arena, rdr.schema, agg, env.params_expr, &ad) catch return null;
     const aggs = r.plan.aggregate.aggs;
 
     const vals = try env.arena.alloc(Value, aggs.len);
@@ -637,6 +646,26 @@ fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
             else => return null,
         }
     }
+    return .{ .r = r, .vals = vals };
+}
+
+/// Whether the plan answers `stages` (their write left off) from a Parquet footer
+/// (`metaShortcut`), each MIN and MAX by statistics every row group holds: the lanes
+/// leave such a read to the serial path, which reads no row.
+pub fn footerAnswers(env: *Env, stages: []const ast.Stage) !bool {
+    const path = footerPath(stages) orelse return false;
+    const rdr = pqdecode.Reader.open(env.arena, path) catch return false;
+    defer rdr.close();
+    return (try footerValues(env, rdr, stages[1])) != null;
+}
+
+fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
+    const path = footerPath(stages) orelse return null;
+    const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
+    const fa = (try footerValues(env, rdr, stages[1])) orelse return null;
+    const r = fa.r;
+    const aggs = r.plan.aggregate.aggs;
+    const vals = fa.vals;
 
     const out = r.out;
     const cols = try env.arena.alloc(column.Column, aggs.len);

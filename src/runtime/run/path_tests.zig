@@ -67,6 +67,8 @@ const cases = [_]Case{
     .{ .q = "SELECT id FROM '$B/p.parquet' ORDER BY v, id", .want = "parquet parallel sort" },
     .{ .q = "SELECT COUNT(*) AS n FROM '$B/p.parquet'", .want = "serial" },
     .{ .q = "SELECT COUNT(*) AS n FROM '$B/p.parquet' WHERE v > 0", .want = "parquet parallel aggregate" },
+    .{ .q = "SELECT MIN(id) AS lo, MAX(v) AS hi, COUNT(*) AS n FROM '$B/p.parquet'", .want = "serial", .static = "parquet parallel aggregate" },
+    .{ .q = "SELECT MIN(id) AS lo, MAX(g) AS hi FROM '$B/p.parquet'", .want = "parquet parallel aggregate" },
     .{ .q = "SELECT id, v FROM '$B/p1.parquet'", .want = "serial", .static = "parquet parallel map" },
     .{ .q = "SELECT s.g, COUNT(*) AS n FROM '$B/p1.parquet' s JOIN '$B/p.parquet' l ON l.id = s.id GROUP BY s.g", .want = "parquet parallel aggregate over joins" },
     .{ .q = "SELECT v, id AS key FROM '$B/p.parquet'", .into = "never.parquet", .want = "parquet chunk copy" },
@@ -292,6 +294,8 @@ const report_cases = [_]ReportCase{
     .{ .script = "EXPLAIN ANALYZE LOAD INTO '$B/d/' WITH (merge_schema = true) UPSERT ON (id) USING changes (sequence_by = id, position = id) AS SELECT id, v FROM '$B/in.csv';", .says = &.{ "log replay (#", "Sink: delta " } },
     .{ .script = "EXPLAIN ANALYZE SELECT g, SUM(v) AS s FROM '$B/pf/' GROUP BY g;", .threads = 4, .says = &.{ "list (#", "footer (#", "reads: " } },
     .{ .script = "EXPLAIN ANALYZE SELECT id FROM '$B/p.parquet' WHERE v > 2;", .threads = 4, .says = &.{"footer (#"} },
+    .{ .script = "EXPLAIN ANALYZE SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{ "Rows read: 0 ", "Path: serial\n", "footer (#1)" } },
+    .{ .script = "EXPLAIN SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{"Path: parquet parallel aggregate, unless its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group"} },
 };
 
 fn count(hay: []const u8, needle: []const u8) usize {
