@@ -700,6 +700,12 @@ test "a deletion vector over three row groups: one deleted whole, pruning, LIMIT
     try testing.expect(pruned.err == null);
     try testing.expectEqualStrings("n,s\n902,4102343\n", pruned.out);
     try testing.expectEqual(@as(u64, 2), pruned.summary.pushdown.row_groups_skipped);
+    for ([_][]const u8{ "id > CAST('4096' AS INT)", "4000 + 96 < id", "id > $lo" }) |where| {
+        const folded = try runIn(a, &tmp, try std.fmt.allocPrint(a, "LET lo = CAST('4096' AS DECIMAL(10,0)); LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n, SUM(id) AS s FROM '$B/d/' WHERE {s};", .{where}), 1);
+        try testing.expect(folded.err == null);
+        try testing.expectEqualStrings("n,s\n902,4102343\n", folded.out);
+        try testing.expectEqual(@as(u64, 2), folded.summary.pushdown.row_groups_skipped);
+    }
     try testing.expectEqualStrings("n\n3\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/d/' WHERE id <= 2052"));
     try testing.expectEqualStrings("id\n2050\n2051\n2052\n", try rows(a, &tmp, "SELECT id FROM '$B/d/' LIMIT 3", 1));
     try testing.expectEqualStrings("id\n2050\n2051\n2052\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/d/' ORDER BY id LIMIT 3"));
@@ -811,6 +817,8 @@ test "Delta column mapping: files are skipped by statistics keyed by physical na
     try tmp.dir.deleteFile("dat-column_mapping/part-00000-fc640cb1-6ec2-4d05-9f23-0959e2dfd6b3-c000.snappy.parquet");
     try testing.expectEqualStrings("n\n0\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/dat-column_mapping/' WHERE new_int > 692"));
     try testing.expectEqualStrings("n\n0\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/dat-column_mapping/' WHERE letter = 'z' AND date >= '1970-01-01'"));
+    try testing.expectEqualStrings("n\n0\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/dat-column_mapping/' WHERE 690 + 2 < new_int"));
+    try testing.expectEqualStrings("n\n0\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/dat-column_mapping/' WHERE date > CAST('2017-09-01' AS DATE)"));
     const r = try runIn(a, &tmp, "LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n FROM '$B/dat-column_mapping/' WHERE new_int = 25;", 1);
     try testing.expect(r.err != null and std.mem.indexOf(u8, r.msg, "could not read its file") != null);
 }

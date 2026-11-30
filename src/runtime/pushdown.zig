@@ -42,8 +42,9 @@
 //!
 //! This file plans what an aggregate or a map pipeline sends to a SQL source and
 //! builds the WHERE it sends; `pushdown/translate.zig` renders expressions in each
-//! dialect, `pushdown/topn.zig` sends `ORDER BY … LIMIT`, and `pushdown/hoist.zig`
-//! moves filters through joins and selects toward the sources.
+//! dialect, `pushdown/topn.zig` sends `ORDER BY … LIMIT`, `pushdown/hoist.zig`
+//! moves filters through joins and selects toward the sources, and
+//! `pushdown/fold.zig` folds what reads no column, as statistics pruning does too.
 
 const std = @import("std");
 const msgfmt = @import("../base/msgfmt.zig");
@@ -999,6 +1000,7 @@ test "top-N: which pipelines carry a limit to the source, and with which keys" {
 }
 
 test {
+    _ = @import("pushdown/fold.zig");
     _ = @import("pushdown/hoist.zig");
     _ = @import("pushdown/topn.zig");
     _ = @import("pushdown/translate.zig");

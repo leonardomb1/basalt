@@ -68,6 +68,12 @@ a record source's `rec` as the text it holds.
 
 Parquet reads use column projection, row-group skipping from statistics, and
 ranged reads — only the footer and the chunks a query needs are fetched. A
+comparison skips row groups (and a Delta table's files, below) whichever side
+its column stands on and whatever constant it meets: a literal, a `$param` or
+`LET` of any type, a scalar subquery, or an expression of them
+(`dia >= CAST('2025-12-11' AS DATE)`, `date_add('day', -7, $since) <= dia`),
+folded once as a `WHERE` sent to a database is; one whose value changes from
+call to call (`random()`) skips nothing. A
 remote `.parquet` (`https://...`, `az://...`, `s3://...`) is read the same way, by HTTP
 range request, so a projected query transfers only the chunks it decodes. The
 chunks a row group needs are fetched together, nearby ones in one request, and

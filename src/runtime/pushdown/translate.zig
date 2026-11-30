@@ -82,16 +82,11 @@ pub fn translatePred(arena: std.mem.Allocator, e: *const ast.Expr, dialect: Dial
 /// over a folded TRUE or FALSE reduced, so a predicate over bound `$params`
 /// (`$since IS NULL OR at >= date_add('minute', -10, $since)`) descends as the
 /// comparison it comes to. A part that does not evaluate, or whose value changes
-/// each time (`random()`), is left as it is.
+/// each time (`random()`), is left as it is (`fold`).
 fn folded(arena: std.mem.Allocator, e: *const ast.Expr) error{OutOfMemory}!*const ast.Expr {
-    if (!readsColumn(e) and !literal(e)) {
-        if (eval.constEval(arena, e, &.{}, &.{})) |v| {
-            return mkLit(arena, v) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else e;
-        } else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            _ = eval.takeFailure(err);
-            return e;
-        }
+    if (!fold.readsColumn(e) and !fold.literal(e)) {
+        const v = (try fold.value(arena, e)) orelse return e;
+        return mkLit(arena, v) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else e;
     }
     switch (e.*) {
         .binary => |b| {
@@ -137,33 +132,7 @@ fn folded(arena: std.mem.Allocator, e: *const ast.Expr) error{OutOfMemory}!*cons
     }
 }
 
-/// Whether `e` reads a column (or a lambda's parameter), calls what gives a new
-/// value each time, or reads a clock the statement has not stamped (`now()` is
-/// folded only at the statement's instant), so it cannot be folded.
-fn readsColumn(e: *const ast.Expr) bool {
-    const S = struct {
-        fn hit(_: void, n: *const ast.Expr) ?bool {
-            return switch (n.*) {
-                .field, .lambda_var => true,
-                .call => |c| if (volatile_fns.has(c.name) or (clock_fns.has(c.name) and c.now_us == null)) true else null,
-                else => null,
-            };
-        }
-    };
-    return ast.anyExpr(e, {}, S.hit);
-}
-
-fn literal(e: *const ast.Expr) bool {
-    return switch (e.*) {
-        .null_lit, .bool_lit, .int_lit, .float_lit, .dec_lit, .str_lit => true,
-        .cast => |c| literal(c.e),
-        else => false,
-    };
-}
-
-const clock_fns = std.StaticStringMap(void).initComptime(.{ .{"now"}, .{"today"} });
-
-const volatile_fns = std.StaticStringMap(void).initComptime(.{ .{"random"}, .{"rand"}, .{"uuid"}, .{"gen_random_uuid"} });
+const fold = @import("fold.zig");
 
 const mkLit = @import("../env.zig").mkLit;
 

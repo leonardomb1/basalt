@@ -39,6 +39,7 @@ const csv = @import("../format/csv.zig");
 const pqdecode = @import("../format/parquet/read.zig");
 const analyze = @import("analyze.zig");
 const pushdown = @import("pushdown.zig");
+const fold = @import("pushdown/fold.zig");
 const keypush = @import("plan/keypush.zig");
 const changes = @import("connect/changes.zig");
 const runtime_filters = @import("plan/runtime_filters.zig");
@@ -526,7 +527,7 @@ fn clashBase(n: []const u8) ?[]const u8 {
     return n[0..at];
 }
 
-/// `column <op> literal` conjuncts of a filter, AND-joined only, usable to skip
+/// `column <op> value` conjuncts of a filter, AND-joined only, usable to skip
 /// row groups from their statistics: only the filters a read's rows meet before any
 /// stage that changes which rows reach them (a LIMIT, a window's numbering) or names.
 pub fn filterBounds(env: *Env, stages: []const ast.Stage) ![]pqdecode.Bound {
@@ -541,9 +542,10 @@ pub fn filterBounds(env: *Env, stages: []const ast.Stage) ![]pqdecode.Bound {
     return out.toOwnedSlice();
 }
 
-/// A struct path (`doc.id`) bounds the leaf of that dotted name, whose chunk
-/// statistics are its rows' values when no list lies above it; a read's own table
-/// qualifier is stripped before this.
+/// A comparison bounds the column on either side of it, the operator turned when
+/// the column is on the right (`5 < x` bounds as `x > 5`). A struct path (`doc.id`)
+/// bounds the leaf of that dotted name, whose chunk statistics are its rows' values
+/// when no list lies above it; a read's own table qualifier is stripped before this.
 fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound)) !void {
     const b = switch (e.*) {
         .binary => |x| x,
@@ -554,17 +556,6 @@ fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound
         try collectBounds(b.r, out);
         return;
     }
-    const name = switch (b.l.*) {
-        .field => |q| if (q.parts.len == 1) q.parts[0] else try std.mem.join(out.allocator, ".", q.parts),
-        else => return,
-    };
-    const v: Value = switch (b.r.*) {
-        .int_lit => |x| .{ .int = x },
-        .float_lit => |x| .{ .float = x },
-        .dec_lit => |x| .{ .decimal = .{ .unscaled = x.unscaled, .scale = x.scale } },
-        .str_lit => |x| .{ .string = x },
-        else => return,
-    };
     const bop: pqdecode.Bound.Op = switch (b.op) {
         .lt => .lt,
         .le => .le,
@@ -573,7 +564,42 @@ fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound
         .eq => .eq,
         else => return,
     };
-    try out.append(.{ .column = name, .op = bop, .value = v });
+    const col: ast.QualName, const other: *const ast.Expr, const at: pqdecode.Bound.Op = if (isColumn(b.l))
+        .{ b.l.field, b.r, bop }
+    else if (isColumn(b.r))
+        .{ b.r.field, b.l, switch (bop) {
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+            .eq => .eq,
+        } }
+    else
+        return;
+    const v = (try boundValue(out.allocator, other)) orelse return;
+    const name = if (col.parts.len == 1) col.parts[0] else try std.mem.join(out.allocator, ".", col.parts);
+    try out.append(.{ .column = name, .op = at, .value = v });
+}
+
+fn isColumn(e: *const ast.Expr) bool {
+    return e.* == .field and !e.field.dollar;
+}
+
+/// What a column is compared with: a literal's own value, a quoted one as its
+/// text; else, when it reads no column, the value it folds to as SQL pushdown folds
+/// it (`CAST('2025-12-11' AS DATE)`, a DATE LET, `date_add(...)`, `1 + 2`). Null,
+/// bounding nothing, for NULL and for what does not fold.
+fn boundValue(arena: std.mem.Allocator, e: *const ast.Expr) !?Value {
+    return switch (e.*) {
+        .int_lit => |x| .{ .int = x },
+        .float_lit => |x| .{ .float = x },
+        .dec_lit => |x| .{ .decimal = .{ .unscaled = x.unscaled, .scale = x.scale } },
+        .str_lit => |x| .{ .string = x },
+        else => {
+            const v = (try fold.value(arena, e)) orelse return null;
+            return if (v == .null) null else v;
+        },
+    };
 }
 
 fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
@@ -1575,6 +1601,49 @@ test "filterBounds: a filter past a LIMIT prunes no row group, one past a sort s
     try std.testing.expectEqual(@as(usize, 2), (try filterBounds(&env, &.{ gt, srt, lt })).len);
     try std.testing.expectEqual(@as(usize, 1), (try filterBounds(&env, &.{ gt, lim, lt })).len);
     try std.testing.expectEqual(@as(usize, 0), (try filterBounds(&env, &.{ lim, gt })).len);
+}
+
+test "filterBounds: a column on either side of a value that folds bounds it; random(), an unstamped clock, a failed cast and NULL bound nothing" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const eval = @import("../exec/eval.zig");
+    const S = struct {
+        fn of(env: *Env, src: []const u8) ![]pqdecode.Bound {
+            const parser = @import("../lang/sql_parser.zig");
+            var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+            const st = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(env.arena, src, &pd) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+            return filterBounds(env, &.{st});
+        }
+    };
+    var env: Env = undefined;
+    env.arena = a;
+    const day: i64 = eval.parseDateText("2025-12-11").?;
+
+    const cast = try S.of(&env, "dia >= CAST('2025-12-11' AS DATE)");
+    try std.testing.expectEqual(@as(usize, 1), cast.len);
+    try std.testing.expectEqual(pqdecode.Bound.Op.ge, cast[0].op);
+    try std.testing.expectEqual(day, @as(i64, cast[0].value.date));
+
+    const added = try S.of(&env, "dia < date_add('day', 1, CAST('2025-12-10' AS DATE))");
+    try std.testing.expectEqual(pqdecode.Bound.Op.lt, added[0].op);
+    try std.testing.expectEqual(day, @as(i64, added[0].value.date));
+
+    const flipped = try S.of(&env, "5 < x AND '2025-12-11' >= dia");
+    try std.testing.expectEqual(@as(usize, 2), flipped.len);
+    try std.testing.expectEqualStrings("x", flipped[0].column);
+    try std.testing.expectEqual(pqdecode.Bound.Op.gt, flipped[0].op);
+    try std.testing.expectEqual(@as(i64, 5), flipped[0].value.int);
+    try std.testing.expectEqual(pqdecode.Bound.Op.le, flipped[1].op);
+    try std.testing.expectEqualStrings("2025-12-11", flipped[1].value.string);
+
+    const sum = try S.of(&env, "x > 1 + 2");
+    try std.testing.expectEqual(@as(i64, 3), sum[0].value.int);
+    try std.testing.expectEqualStrings("2025-12-11", (try S.of(&env, "dia >= '2025-12-11'"))[0].value.string);
+
+    for ([_][]const u8{ "x > random()", "x > now()", "x > CAST('bad' AS DATE)", "x = NULL", "x > CAST(NULL AS DATE)", "x > y + 1", "$p > 3" }) |src|
+        try std.testing.expectEqual(@as(usize, 0), (try S.of(&env, src)).len);
+    try std.testing.expect(eval.takeFailure(error.CastFailed) == null);
 }
 
 test "a change-feed read has no descriptor from its stage alone, so no top-N, whole aggregate or key range goes over the table instead of its changes" {

@@ -220,6 +220,63 @@ test "parallel parquet aggregate: an ungrouped agg under a filter (threads>1)" {
     try std.testing.expectEqualStrings("n,sid\n100,5050\n", par);
 }
 
+test "a DATE bound skips row groups however its value is written: a literal, a CAST, a DATE LET, a LET or a scalar query, date_add, the column on the right" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const T = basalt.types.Type;
+    const schema = basalt.types.Schema{ .fields = &.{
+        .{ .name = "id", .ty = T.init(.int).asNullable() },
+        .{ .name = "dia", .ty = T.init(.date).asNullable() },
+    } };
+    var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "f.parquet" }), schema, .snappy, .truncate);
+    w.group_rows = 100;
+    var ids = basalt.column.Builder.init(a, schema.fields[0].ty);
+    var days = basalt.column.Builder.init(a, schema.fields[1].ty);
+    const first: i32 = @intCast(basalt.eval.parseDateText("2025-12-01").?);
+    for (0..1000) |i| {
+        try ids.append(.{ .int = @intCast(i) });
+        try days.append(.{ .date = first + @as(i32, @intCast(i / 100)) });
+    }
+    var cols = [_]basalt.column.Column{ try ids.finish(), try days.finish() };
+    try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 1000 });
+    try w.close();
+    try tmp.dir.writeFile(.{ .sub_path = "d.csv", .data = "d\n2025-12-09\n" });
+
+    for ([_][]const u8{
+        "WHERE dia >= '2025-12-09'",
+        "WHERE dia >= CAST('2025-12-09' AS DATE)",
+        "WHERE '2025-12-09' <= dia",
+        "WHERE CAST('2025-12-09' AS DATE) <= dia AND id >= 0",
+        "WHERE dia >= date_add('day', 8, CAST('2025-12-01' AS DATE))",
+        "WHERE dia >= $d",
+        "WHERE dia >= $q",
+        "WHERE dia >= (SELECT CAST(d AS DATE) FROM '$B/d.csv')",
+    }) |where| {
+        const tmpl = try std.fmt.allocPrint(a,
+            \\LET d = CAST('2025-12-09' AS DATE);
+            \\LET q = (SELECT CAST(d AS DATE) FROM '$B/d.csv');
+            \\LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n, MIN(id) AS lo FROM '$B/f.parquet' {s};
+        , .{where});
+        const script = try std.mem.replaceOwned(u8, a, tmpl, "$B", base);
+        for ([_]usize{ 1, 4 }) |threads| {
+            var diag: Diag = .{};
+            var summary: basalt.obs.Summary = .{ .run_id = 0 };
+            _ = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+            const out = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+            try std.testing.expectEqualStrings("n,lo\n200,800\n", out);
+            std.testing.expectEqual(@as(u64, 8), summary.pushdown.row_groups_skipped) catch |e| {
+                std.debug.print("{s} at -j {d}\n", .{ where, threads });
+                return e;
+            };
+        }
+    }
+}
+
 test "parallel parquet aggregate: a join then an ungrouped agg (threads>1)" {
     const alloc = std.testing.allocator;
     const q = "WITH d AS (SELECT id AS did FROM '$IN' WHERE id <= 50) " ++
