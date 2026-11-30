@@ -745,3 +745,25 @@ test "analyze: a json_reduce's accumulator type is settled at plan time, but not
     try std.testing.expectEqual(@as(u8, 38), outer.acc.?.precision);
     try std.testing.expect(out.binary.l.call.args[1].lambda.body.binary.l.call.acc == null);
 }
+
+test "analyze: a DATE compared with a TIMESTAMP is cast to the TIMESTAMP of its midnight, either side, and nothing else is" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const in = types.Schema{ .fields = &.{
+        .{ .name = "d", .ty = types.Type.init(.date) },
+        .{ .name = "ts", .ty = types.Type.init(.timestamp) },
+    } };
+    var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const coerceLits = @import("../analyze.zig").coerceLits;
+    const l = try coerceLits(a, in, try parser.parseExprStr(a, "d < ts", &pd));
+    try std.testing.expectEqual(types.TypeKind.timestamp, l.binary.l.cast.ty.kind);
+    try std.testing.expectEqualStrings("d", l.binary.l.cast.e.field.parts[0]);
+    try std.testing.expect(l.binary.r.* == .field);
+    const r = try coerceLits(a, in, try parser.parseExprStr(a, "ts = DATE '2025-01-01'", &pd));
+    try std.testing.expectEqual(types.TypeKind.timestamp, r.binary.r.cast.ty.kind);
+    try std.testing.expectEqual(types.TypeKind.date, r.binary.r.cast.e.cast.ty.kind);
+    const same = try coerceLits(a, in, try parser.parseExprStr(a, "d = DATE '2025-01-01'", &pd));
+    try std.testing.expect(same.binary.l.* == .field);
+    try std.testing.expectEqual(types.TypeKind.date, same.binary.r.cast.ty.kind);
+}

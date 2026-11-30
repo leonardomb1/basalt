@@ -230,6 +230,20 @@ columns it has not seen.
   StarRocks and Doris, which would compare a decimal with it as doubles, leave
   a number to the engine. A text *column* against a number still needs a `CAST`, as it
   does in PostgreSQL.
+- **Typed literals**: `DATE '2025-12-17'`, `TIMESTAMP '2025-12-17 10:00:00'`
+  (`DATETIME '…'` is the same) and `TIME '10:30:00'` are the standard spelling
+  of `CAST('…' AS DATE)` and its kin, read and validated as that cast is, so a
+  bad one is an error from `check`. A bare `date` not followed by a quoted text
+  is still a column of that name.
+- **A `DATE` compares with a `TIMESTAMP` as the timestamp of its midnight**, as
+  PostgreSQL and DuckDB promote it: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT]
+  DISTINCT FROM`, and so `BETWEEN` and `IN` lists. A source the comparison is
+  pushed down to is sent the date as `CAST(d AS TIMESTAMP)`, so it answers the
+  same. A join key still takes one type on both sides.
+
+  ```sql
+  SELECT id FROM 'events.csv' WHERE CAST(at AS TIMESTAMP) >= DATE '2025-12-01'
+  ```
 - `"Valor Total"` — a quoted column name ([Scripts](../language/scripts.md)), valid anywhere a bare name is:
   `SELECT`, `WHERE`, `GROUP BY`, `ORDER BY`, an alias (`AS "Total Geral"`), and
   after a qualifier (`t."Valor Total"`).

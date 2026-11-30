@@ -184,6 +184,29 @@ test "sql: UNNEST(SPLIT(col, '')) is refused" {
     try testing.expectEqual(@as(u32, 53), diag.col);
 }
 
+test "sql: DATE, TIMESTAMP, DATETIME and TIME before a string are typed literals, a CAST of the text; the word alone is still a column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_]struct { []const u8, @import("../../types.zig").TypeKind, []const u8 }{
+        .{ "DATE '2025-12-17'", .date, "2025-12-17" },
+        .{ "timestamp '2025-12-17 10:00:00'", .timestamp, "2025-12-17 10:00:00" },
+        .{ "DateTime '2025-12-17 10:00'", .timestamp, "2025-12-17 10:00" },
+        .{ "TIME '10:30'", .time, "10:30" },
+    }) |c| {
+        const e = try parseExprStr(a, c[0], &diag);
+        try testing.expect(!e.cast.safe);
+        try testing.expectEqual(c[1], e.cast.ty.kind);
+        try testing.expectEqualStrings(c[2], e.cast.e.str_lit);
+    }
+    const cmp = try parseExprStr(a, "ts >= DATE '2025-01-01'", &diag);
+    try testing.expectEqual(ast.BinOp.ge, cmp.binary.op);
+    try testing.expectEqual(@import("../../types.zig").TypeKind.date, cmp.binary.r.cast.ty.kind);
+    try testing.expectEqualStrings("date", (try parseExprStr(a, "date", &diag)).field.parts[0]);
+    try testing.expectEqualStrings("time", (try parseExprStr(a, "time = '10:30'", &diag)).binary.l.field.parts[0]);
+}
+
 test "sql: BETWEEN lowers to >= AND <=" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

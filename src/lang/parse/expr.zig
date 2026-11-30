@@ -407,6 +407,16 @@ fn parseInterval(self: *Parser) Error!*ast.Expr {
     return self.mk(.{ .call = .{ .name = "__interval", .args = args } });
 }
 
+/// The type a typed literal's word names, `DATE '2025-12-17'` read as
+/// `CAST('2025-12-17' AS DATE)` (DATETIME is a TIMESTAMP), as standard SQL types
+/// one; null for any other word.
+fn typedLiteralKind(word: []const u8) ?@import("../types.zig").TypeKind {
+    if (eqlNoCase(word, "date")) return .date;
+    if (eqlNoCase(word, "time")) return .time;
+    if (eqlNoCase(word, "timestamp") or eqlNoCase(word, "datetime")) return .timestamp;
+    return null;
+}
+
 fn intervalUnit(u: []const u8) ?[]const u8 {
     for ([_][]const u8{ "year", "month", "week", "day", "hour", "minute", "second" }) |name| {
         if (std.ascii.eqlIgnoreCase(u, name)) return name;
@@ -487,6 +497,12 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                     return self.mk(.{ .call = .{ .name = "unhex", .args = args } });
                 }
             }
+            if (self.peekTag() == .string) if (typedLiteralKind(t.text)) |kind| {
+                _ = self.advance();
+                const lit = self.advance();
+                const text = try self.mk(.{ .str_lit = lit.text });
+                return self.mk(.{ .cast = .{ .e = text, .ty = .init(kind) } });
+            };
             if (eqlNoCase(t.text, "null")) {
                 _ = self.advance();
                 return self.mk(.null_lit);

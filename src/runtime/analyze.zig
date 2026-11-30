@@ -277,16 +277,32 @@ fn coerceRecur(cx: CoerceCtx, e: *const ast.Expr) Error!*ast.Expr {
         if (try litFor(cx, b.l.str_lit, b.r)) |lit| out.binary.l = lit;
     } else if (b.r.* == .str_lit and b.l.* != .str_lit) {
         if (try litFor(cx, b.r.str_lit, b.l)) |lit| out.binary.r = lit;
-    }
+    } else try promoteDate(cx, &out.binary);
     return out;
 }
 
-fn litFor(cx: CoerceCtx, text: []const u8, other: *const ast.Expr) Error!?*ast.Expr {
+/// A DATE compared with a TIMESTAMP made the TIMESTAMP of its midnight, as
+/// PostgreSQL promotes it, so both evaluators compare two timestamps.
+fn promoteDate(cx: CoerceCtx, b: *ast.Expr.Binary) Error!void {
+    const lt = (try typeIn(cx, b.l)) orelse return;
+    const rt = (try typeIn(cx, b.r)) orelse return;
+    if (!eval.dateBesideTimestamp(lt, rt)) return;
+    const side = if (lt.kind == .date) &b.l else &b.r;
+    side.* = try ast.mk(cx.arena, .{ .cast = .{ .e = side.*, .ty = types.Type.init(.timestamp) } });
+}
+
+/// `e`'s type over the context's schema, null when it does not type there (a
+/// lambda's parameter, a `$name` left unbound).
+fn typeIn(cx: CoerceCtx, e: *const ast.Expr) Error!?types.Type {
     var tc = eval.TypeCtx{ .schema = cx.schema, .arena = cx.arena };
-    const t = tc.typeOf(other) catch |err| switch (err) {
+    return tc.typeOf(e) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TypeError => return null,
     };
+}
+
+fn litFor(cx: CoerceCtx, text: []const u8, other: *const ast.Expr) Error!?*ast.Expr {
+    const t = (try typeIn(cx, other)) orelse return null;
     if (t.unknown or !(t.kind.isNumeric() or t.kind == .bool)) return null;
     const lit = (try eval.litAs(cx.arena, text, t)) orelse return null;
     const p = try ast.mk(cx.arena, lit);

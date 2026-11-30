@@ -18,6 +18,7 @@ const types = @import("../../lang/types.zig");
 const valueToString = @import("format.zig").valueToString;
 const evalLit = @import("testing_util.zig").evalLit;
 const formatTimestamp = @import("format.zig").formatTimestamp;
+const us_per_day = @import("../../base/civil.zig").us_per_day;
 
 threadlocal var field_memo: [8]usize = @splat(0);
 
@@ -221,6 +222,7 @@ pub const orderF64 = @import("../floatord.zig").orderF64;
 /// Bytes compare by content: a null answer here once made MIN/MAX over a bytes
 /// column keep the first value forever. Decimals compare exactly with each other
 /// and with ints; through f64 they merged distinct 18-digit values in GROUP BY.
+/// A date meets a timestamp as its midnight, wherever that falls.
 pub fn compareValues(a: Value, b: Value) ?std.math.Order {
     if (isNum(a) and isNum(b)) {
         if (a == .int and b == .int) return std.math.order(a.int, b.int);
@@ -232,6 +234,8 @@ pub fn compareValues(a: Value, b: Value) ?std.math.Order {
     if (a == .bool and b == .bool) return std.math.order(@intFromBool(a.bool), @intFromBool(b.bool));
     if (a == .timestamp and b == .timestamp) return std.math.order(a.timestamp, b.timestamp);
     if (a == .date and b == .date) return std.math.order(a.date, b.date);
+    if (a == .date and b == .timestamp) return std.math.order(@as(i128, a.date) * us_per_day, b.timestamp);
+    if (a == .timestamp and b == .date) return std.math.order(a.timestamp, @as(i128, b.date) * us_per_day);
     if (a == .date and b == .string) return std.math.order(@as(i64, a.date), parseDateText(b.string) orelse return null);
     if (a == .string and b == .date) return std.math.order(parseDateText(a.string) orelse return null, @as(i64, b.date));
     if (a == .timestamp and b == .string) return std.math.order(a.timestamp, parseTimestampText(b.string) orelse return null);
@@ -282,7 +286,7 @@ test "toI64 truncates a decimal as it does a float" {
     try std.testing.expectEqual(@as(i64, 7), toI64(.{ .decimal = .{ .unscaled = 7, .scale = 0 } }));
 }
 
-test "compareValues orders across numeric kinds and rejects mixed kinds" {
+test "compareValues orders across numeric kinds, a date against a timestamp as its midnight, and rejects mixed kinds" {
     try std.testing.expectEqual(std.math.Order.lt, compareValues(.{ .int = 1 }, .{ .float = 1.5 }).?);
     try std.testing.expectEqual(std.math.Order.eq, compareValues(.{ .float = 2.0 }, .{ .int = 2 }).?);
     try std.testing.expectEqual(std.math.Order.gt, compareValues(.{ .decimal = .{ .unscaled = 250, .scale = 2 } }, .{ .int = 2 }).?);
@@ -290,7 +294,13 @@ test "compareValues orders across numeric kinds and rejects mixed kinds" {
     try std.testing.expectEqual(std.math.Order.lt, compareValues(.{ .bool = false }, .{ .bool = true }).?);
     try std.testing.expect(compareValues(.{ .string = "1" }, .{ .int = 1 }) == null);
     try std.testing.expect(compareValues(.{ .bool = true }, .{ .int = 1 }) == null);
-    try std.testing.expect(compareValues(.{ .date = 1 }, .{ .timestamp = 1 }) == null);
+    try std.testing.expectEqual(std.math.Order.gt, compareValues(.{ .date = 1 }, .{ .timestamp = 1 }).?);
+    try std.testing.expectEqual(std.math.Order.eq, compareValues(.{ .timestamp = us_per_day }, .{ .date = 1 }).?);
+    try std.testing.expectEqual(std.math.Order.gt, compareValues(.{ .date = std.math.maxInt(i32) }, .{ .timestamp = std.math.maxInt(i64) }).?);
+    try std.testing.expect(compareValues(.{ .date = 1 }, .{ .time = 1 }) == null);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expect((try evalLit(ar.allocator(), "DATE '1970-01-02' = TIMESTAMP '1970-01-02 00:00:00'")).bool);
 }
 
 test "strptime: widths, %y pivot, impossible days, try_ form" {

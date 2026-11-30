@@ -601,6 +601,32 @@ const Tx = struct {
         };
     }
 
+    /// A DATE side of a comparison with a TIMESTAMP sent as `CAST(d AS TIMESTAMP)`,
+    /// the midnight the engine compares it as, so no source is left to settle the
+    /// pair its own way. A side's kind is known from a CAST, a typed literal
+    /// folded to one, or a column of the schema at hand; otherwise both stay.
+    fn promoteDate(self: Tx, l: **const ast.Expr, r: **const ast.Expr) Err!void {
+        const lk = self.temporalKind(l.*) orelse return;
+        const rk = self.temporalKind(r.*) orelse return;
+        if (lk == rk) return;
+        const side = if (lk == .date) l else r;
+        side.* = try ast.mk(self.arena, .{ .cast = .{ .e = @constCast(side.*), .ty = types.Type.init(.timestamp) } });
+    }
+
+    fn temporalKind(self: Tx, e: *const ast.Expr) ?types.TypeKind {
+        const k = switch (e.*) {
+            .cast => |c| if (c.safe) return null else c.ty.kind,
+            .field => |q| blk: {
+                if (q.parts.len != 1) return null;
+                const i = self.o.schema.indexOf(q.parts[0]) orelse return null;
+                if (self.o.schema.fields[i].ty.unknown) return null;
+                break :blk self.o.schema.fields[i].ty.kind;
+            },
+            else => return null,
+        };
+        return if (k == .date or k == .timestamp) k else null;
+    }
+
     /// Numbers, dates and times compare alike everywhere. On text, equality only widens
     /// under a folding collation, and order is shared only by byte-ordered unpadded columns.
     fn compare(self: Tx, op_in: ast.BinOp, l_in: *const ast.Expr, r_in: *const ast.Expr, need: Need) Err!?[]const u8 {
@@ -612,6 +638,7 @@ const Tx = struct {
             r = l_in;
             op = mirror(op_in);
         }
+        try self.promoteDate(&l, &r);
         const lk = self.kind(l);
         const rk = self.kind(r);
         if (r.* == .str_lit and !isLit(l)) return self.textCompare(op, l, r.str_lit, need);
@@ -679,7 +706,10 @@ const Tx = struct {
     /// `IS [NOT] DISTINCT FROM` where the source has it (`Dialect.distinctPred`),
     /// else it stays in the engine. Over text, or a type not known and met by no number, only the
     /// side a folding collation errs toward is sent; against NULL it is exact.
-    fn distinctPred(self: Tx, op: ast.BinOp, l: *const ast.Expr, r: *const ast.Expr, need: Need) Err!?[]const u8 {
+    fn distinctPred(self: Tx, op: ast.BinOp, l_in: *const ast.Expr, r_in: *const ast.Expr, need: Need) Err!?[]const u8 {
+        var l = l_in;
+        var r = r_in;
+        try self.promoteDate(&l, &r);
         const lk = self.kind(l);
         const rk = self.kind(r);
         const numeric = (isLit(l) or isLit(r)) and lk != .text and rk != .text;
@@ -982,6 +1012,32 @@ test "translateExpr: a date or timestamp outside years 1..9999 stays in the engi
     }
     const ok = try ast.mk(a, .{ .str_lit = "0001-01-01" });
     try testing.expectEqualStrings("(\"d\" = '0001-01-01')", (try translateExpr(a, try bin(a, .eq, try fld(a, "d"), ok), .postgres, schema, false)).?);
+}
+
+test "translateExpr: a DATE against a TIMESTAMP is sent as the TIMESTAMP of its midnight, the pair the engine compares" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "d", .ty = types.Type.init(.date) },
+        .{ .name = "ts", .ty = types.Type.init(.timestamp) },
+    } };
+    const parser = @import("../../lang/sql_parser.zig");
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_]struct { Dialect, []const u8, []const u8 }{
+        .{ .postgres, "ts >= DATE '2025-01-01'", "(\"ts\" >= CAST(CAST('2025-01-01' AS DATE) AS TIMESTAMP))" },
+        .{ .postgres, "d = TIMESTAMP '2025-12-17 10:00:00'", "(CAST(\"d\" AS TIMESTAMP) = CAST('2025-12-17 10:00:00' AS TIMESTAMP))" },
+        .{ .postgres, "DATE '2025-01-01' < ts", "(CAST(CAST('2025-01-01' AS DATE) AS TIMESTAMP) < \"ts\")" },
+        .{ .postgres, "d < ts", "(CAST(\"d\" AS TIMESTAMP) < \"ts\")" },
+        .{ .postgres, "ts IS NOT DISTINCT FROM d", "(\"ts\" IS NOT DISTINCT FROM CAST(\"d\" AS TIMESTAMP))" },
+        .{ .mysql, "ts >= DATE '2025-01-01'", "(`ts` >= CAST(CAST('2025-01-01' AS DATE) AS DATETIME(6)))" },
+        .{ .sqlserver, "ts >= DATE '2025-01-01'", "([ts] >= CAST(CAST('2025-01-01' AS DATE) AS DATETIME2))" },
+        .{ .postgres, "d >= DATE '2025-01-01'", "(\"d\" >= CAST('2025-01-01' AS DATE))" },
+    }) |c| {
+        errdefer std.debug.print("{s} on {s}\n", .{ c[1], @tagName(c[0]) });
+        const e = try parser.parseExprStr(a, c[1], &diag);
+        try testing.expectEqualStrings(c[2], (try translateExpr(a, e, c[0], schema, false)).?);
+    }
 }
 
 test "translateExpr: a fraction past the microsecond stays in the engine on every path (D4)" {

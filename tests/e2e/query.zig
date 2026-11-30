@@ -1720,6 +1720,35 @@ test "a temporal CAST of a literal that does not read, and a TIME made a TIMESTA
     try expectFile(&tmp, "out.csv", "d,x\n,\n");
 }
 
+test "typed literals: DATE, TIMESTAMP, DATETIME and TIME '…' are casts of their text, and a DATE compares with a TIMESTAMP as its midnight" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "ev.csv", .data = "id,ts,d\n1,2025-01-01 09:00:00,2025-01-01\n2,2025-01-02 00:00:00,2025-01-02\n3,2025-01-02 10:00:00,2025-01-03\n" });
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/lit.csv' AS SELECT DATE '2025-12-17' AS d, timestamp '2025-12-17 10:00:00' AS ts, DATETIME '2025-12-17 10:00' AS dt, TIME '10:30:00' AS t;", 1, &.{});
+    try expectFile(&tmp, "lit.csv", "d,ts,dt,t\n2025-12-17,2025-12-17 10:00:00,2025-12-17 10:00:00,10:30:00\n");
+    const ev = "WITH ev AS (SELECT id, CAST(ts AS TIMESTAMP) AS ts, d FROM '$B/ev.csv') ";
+    for ([_][2][]const u8{
+        .{ "ts >= DATE '2025-01-02'", "id\n2\n3\n" },
+        .{ "DATE '2025-01-02' > ts", "id\n1\n" },
+        .{ "d = TIMESTAMP '2025-01-02 00:00:00'", "id\n2\n" },
+        .{ "d <> TIMESTAMP '2025-01-02 00:00:00'", "id\n1\n3\n" },
+        .{ "ts BETWEEN DATE '2025-01-01' AND DATE '2025-01-02'", "id\n1\n2\n" },
+        .{ "d IN (TIMESTAMP '2025-01-03 00:00:00', TIMESTAMP '2025-01-01 10:00:00')", "id\n3\n" },
+        .{ "d < ts", "id\n1\n" },
+        .{ "ts IS NOT DISTINCT FROM d", "id\n2\n" },
+    }) |c| {
+        errdefer std.debug.print("WHERE {s}\n", .{c[0]});
+        const q = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/cmp.csv' AS {s}SELECT id FROM ev WHERE {s} ORDER BY id;", .{ ev, c[0] });
+        defer alloc.free(q);
+        try checkAndRun(alloc, &tmp, q, 1, &.{});
+        try expectFile(&tmp, "cmp.csv", c[1]);
+    }
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/sel.csv' AS " ++ ev ++ "SELECT id, d < ts AS before FROM ev ORDER BY id;", 1, &.{});
+    try expectFile(&tmp, "sel.csv", "id,before\n1,true\n2,false\n3,false\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT id, DATE '2025-13-45' AS d FROM '$B/ev.csv';", "`2025-13-45` is not a valid date literal");
+}
+
 test "a CTE over an aggregating CTE, through a window, is run first at any thread count, and the next statement's CTE of the same name is its own" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

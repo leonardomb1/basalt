@@ -240,6 +240,7 @@ pub const TypeCtx = struct {
             },
             .eq, .ne, .lt, .le, .gt, .ge, .distinct, .not_distinct => {
                 if (!comparable(lt, rt) and
+                    !dateBesideTimestamp(lt, rt) and
                     !try self.temporalLit(b.r, lt) and
                     !try self.temporalLit(b.l, rt) and
                     !try self.typedLit(b.r, lt) and
@@ -476,6 +477,13 @@ pub fn comparable(a: Type, b: Type) bool {
     if (a.unknown or b.unknown) return true;
     if (a.kind.isNumeric() and b.kind.isNumeric()) return true;
     return a.kind == b.kind;
+}
+
+/// A DATE against a TIMESTAMP, which a comparison takes as the TIMESTAMP of the
+/// date's midnight, as PostgreSQL promotes it (`analyze.coerceLits` casts it so).
+pub fn dateBesideTimestamp(a: Type, b: Type) bool {
+    if (a.unknown or b.unknown) return false;
+    return (a.kind == .date and b.kind == .timestamp) or (a.kind == .timestamp and b.kind == .date);
 }
 
 pub const evalColumn = @import("eval/vec.zig").evalColumn;
