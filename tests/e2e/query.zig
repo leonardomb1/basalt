@@ -2583,6 +2583,24 @@ test "text_chunks cuts a text at whitespace past half its size, overlapping into
     try expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/out.csv' AS SELECT text_chunks(body, 10, 10) AS c FROM '$B/t.csv';", 1, "text_chunks: overlap must be from 0 to below size (10), got 10");
 }
 
+test "string_split gives the pieces UNNEST(SPLIT(…)) gives, as a list that unnests, counts and indexes; str_split and string_to_array are its other names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "tags.csv", .data = "id,tags\n1,\"A,b,,C\"\n2,\n3,\"\"\n4,x\n" });
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/split.csv' AS SELECT id, t FROM '$B/tags.csv' CROSS JOIN UNNEST(SPLIT(tags, ',')) AS t ORDER BY id;", 1, &.{});
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/list.csv' AS SELECT d.id, t FROM '$B/tags.csv' d CROSS JOIN UNNEST(string_split(d.tags, ',')) AS t ORDER BY d.id;", 1, &.{});
+    const want = "id,t\n1,A\n1,b\n1,\"\"\n1,C\n3,\"\"\n4,x\n";
+    try expectFile(&tmp, "split.csv", want);
+    try expectFile(&tmp, "list.csv", want);
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/lower.csv' AS SELECT d.id, t FROM '$B/tags.csv' d CROSS JOIN UNNEST(str_split(lower(d.tags), ',')) AS t WHERE d.id = 1;", 1, &.{});
+    try expectFile(&tmp, "lower.csv", "id,t\n1,a\n1,b\n1,\"\"\n1,c\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/n.csv' AS SELECT id, cardinality(string_split(tags, ',')) AS n, string_to_array(tags, ',')[2] AS second, string_split(tags, ',') AS l FROM '$B/tags.csv' ORDER BY id;", 1, &.{});
+    try expectFile(&tmp, "n.csv", "id,n,second,l\n1,4,b,\"[\"\"A\"\",\"\"b\"\",\"\"\"\",\"\"C\"\"]\"\n2,,,\n3,1,,\"[\"\"\"\"]\"\n4,1,,\"[\"\"x\"\"]\"\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT string_split(tags, '') AS l FROM '$B/tags.csv';", "the delimiter cannot be empty");
+    try expectRunRefuses(alloc, &tmp, "SELECT string_split(tags, substr(tags, 9)) AS l FROM '$B/tags.csv';", 1, "string_split: the delimiter cannot be empty");
+}
+
 test "a filter on a later join's key keeps the earlier join's qualifier when restated for the probe side" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -126,6 +126,7 @@ const listed = [_]Builtin{
     .{ .name = "left", .sig = "left(s, n)" },
     .{ .name = "right", .sig = "right(s, n)" },
     .{ .name = "split_part", .sig = "split_part(s, delimiter, n)" },
+    .{ .name = "string_split", .sig = "string_split(s, delimiter)" },
     .{ .name = "strpos", .sig = "strpos(s, sub)" },
     .{ .name = "repeat", .sig = "repeat(s, n)" },
     .{ .name = "reverse", .sig = "reverse(s)" },

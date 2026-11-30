@@ -17,6 +17,7 @@ const per_row = @import("fn_row.zig").per_row;
 const fn_list = @import("fn_list.zig");
 const fn_similarity = @import("fn_similarity.zig");
 const fn_chunks = @import("fn_chunks.zig");
+const fn_split = @import("fn_split.zig");
 const std = @import("std");
 const typing = @import("fn_typing.zig").typing;
 const vectorized = @import("fn_vec.zig").vectorized;
@@ -189,6 +190,7 @@ const base = [_]Builtin{
     .{ .name = "list_all", .type_fn = fn_list.typing, .eval_fn = fn_list.rowFn, .vec_fn = fn_list.vecFn },
     .{ .name = "list_reduce", .type_fn = fn_list.typing, .eval_fn = fn_list.rowFn, .vec_fn = fn_list.vecFn },
     .{ .name = "text_chunks", .type_fn = fn_chunks.typing, .eval_fn = fn_chunks.rowFn, .vec_fn = fn_chunks.vecFn },
+    .{ .name = "string_split", .type_fn = fn_split.typing, .eval_fn = fn_split.rowFn, .vec_fn = fn_split.vecFn },
     .{ .name = "list_cosine_similarity", .type_fn = fn_similarity.typing, .eval_fn = fn_similarity.rowFn, .vec_fn = fn_similarity.vecFn },
     .{ .name = "list_cosine_distance", .type_fn = fn_similarity.typing, .eval_fn = fn_similarity.rowFn, .vec_fn = fn_similarity.vecFn },
     .{ .name = "list_distance", .type_fn = fn_similarity.typing, .eval_fn = fn_similarity.rowFn, .vec_fn = fn_similarity.vecFn },

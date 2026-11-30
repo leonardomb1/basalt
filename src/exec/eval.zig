@@ -1098,6 +1098,7 @@ test {
     _ = @import("eval/fn_vec.zig");
     _ = @import("eval/fn_similarity.zig");
     _ = @import("eval/fn_chunks.zig");
+    _ = @import("eval/fn_split.zig");
     _ = @import("eval/format.zig");
     _ = @import("eval/functions.zig");
     _ = @import("eval/row.zig");

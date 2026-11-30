@@ -28,6 +28,7 @@ never fails a load.
 | `concat(a, …)` | the values joined; null when any value is (`a \|\| b` is the same) |
 | `concat_ws(sep, a, …)` | the values joined with `sep`, skipping nulls |
 | `split_part(s, delimiter, n)` | the `n`-th piece (from 1), or with a negative `n` counting from the end (`-1` is the last); `''` past either end or for `n = 0`; with an empty delimiter the whole text is the one piece, as in Postgres 14 |
+| `string_split(s, delimiter)` | the pieces between the delimiters, as a `LIST(STRING)`: the pieces `UNNEST(SPLIT(s, ','))` gives as rows, so `string_split('a,,b', ',')` is `['a', '', 'b']` and `string_split('', ',')` is `['']`, where PostgreSQL's `string_to_array('', ',')` is an empty array. An empty delimiter fails. `str_split` and `string_to_array` are other names for it. A list unnests, counts and indexes as any list does: `CROSS JOIN UNNEST(string_split(lower(tags), ',')) AS t`, `cardinality(string_split(s, ','))`, `string_split(s, ',')[2]` |
 | `strpos(s, sub)` | where `sub` first starts (from 1), `0` when it does not occur |
 | `starts_with(s, prefix)`, `ends_with(s, suffix)`, `contains(s, sub)` | whether the text starts with, ends with or holds the other |
 | `like(s, pattern)` | `s LIKE pattern` as a call |
