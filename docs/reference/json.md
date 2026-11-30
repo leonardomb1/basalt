@@ -36,7 +36,11 @@ unquoted, objects and arrays as JSON text; a missing key, an index past the
 end or a JSON `null` is null. A cell that is not JSON is an error, not a
 null. A key written twice in one object (JSON allows it) reads as its last
 value, as most parsers take it; an object returned as text keeps both.
-`CAST(json_get(doc, 'n') AS INT)` for a typed value.
+`CAST(json_get(doc, 'n') AS INT)` for a typed value. A document held as text
+has no fields to name: where an API sends `cliente` as a string of JSON,
+`cliente.id` is an error from `check` that shows the `json_get(cliente, 'id')`
+reading it (the rest of a longer path joined with `.`), or cast it to a
+`STRUCT` once and name its fields.
 
 ## Lambdas over an array
 

@@ -360,7 +360,9 @@ pub const TypeCtx = struct {
     }
 
     /// A dotted name that is neither a table's column nor a struct's field: which
-    /// part is missing, in the terms the name was meant in.
+    /// part is missing, in the terms the name was meant in. A part that is text may
+    /// hold JSON, as an API's nested object often comes as a string, so the message
+    /// shows the `json_get` that reads the rest of the path from it.
     fn pathErr(self: *TypeCtx, q: ast.QualName) TypeError {
         const i = self.schema.indexOf(q.parts[0]) orelse {
             if (q.parts.len == 2 and !self.schema.hasRel(q.parts[0]))
@@ -370,6 +372,10 @@ pub const TypeCtx = struct {
         var t = self.schema.fields[i].ty;
         for (q.parts[1..], 1..) |name, k| {
             const at = std.mem.join(self.arena, ".", q.parts[0..k]) catch "?";
+            if (t.kind == .string and !t.unknown) {
+                const rest = std.mem.join(self.arena, ".", q.parts[k..]) catch "?";
+                return self.err("`{s}` is string, not a struct, so it has no field `{s}`; if it holds JSON, `json_get({s}, '{s}')` reads it, or CAST it to a STRUCT", .{ at, name, at, rest });
+            }
             if (t.kind != .@"struct") return self.err("`{s}` is {s}, not a struct, so it has no field `{s}`", .{ at, t.name(self.arena) catch "?", name });
             t = for (t.fields orelse &.{}) |f| {
                 if (std.mem.eql(u8, f.name, name)) break f.ty;

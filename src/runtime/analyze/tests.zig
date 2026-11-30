@@ -782,3 +782,22 @@ test "analyze: a quoted literal compared with a TIME is that TIME's CAST, and on
     try std.testing.expectEqualStrings("`25:00` is not a valid time literal", ctx.msg);
     _ = try ctx.typeOf(try parser.parseExprStr(a, "tm BETWEEN '08:00' AND '18:00:00.5'", &pd));
 }
+
+test "analyze: a dotted name into a text column, as an API's JSON object often arrives, shows the json_get that reads the rest of the path" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const csv = "id,cliente\n1,\"{\"\"id\"\": 7}\"\n";
+    try expectAnalyzeErr(a, csv, "SELECT cliente.id AS x FROM '$IN'", "`cliente` is string, not a struct, so it has no field `id`; if it holds JSON, `json_get(cliente, 'id')` reads it, or CAST it to a STRUCT");
+    try expectAnalyzeErr(a, csv, "SELECT cliente.endereco.cidade AS x FROM '$IN'", "`json_get(cliente, 'endereco.cidade')` reads it");
+    try expectAnalyzeErr(a, csv, "SELECT s.payload.id AS x FROM (SELECT CAST('{\"payload\": \"{}\"}' AS STRUCT(payload STRING)) AS s FROM '$IN') t", "`s.payload` is string, not a struct, so it has no field `id`; if it holds JSON, `json_get(s.payload, 'id')` reads it");
+    try expectAnalyzeErr(a, csv, "SELECT id.x AS x FROM '$IN'", "`id` is int, not a struct, so it has no field `x`");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "api.ndjson", .data = "{\"id\": 1, \"cliente\": \"{\\\"id\\\": 7}\"}\n" });
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "api.ndjson" });
+    var diag = Diag{};
+    try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, try std.fmt.allocPrint(a, "SELECT cliente.id FROM '{s}';", .{path})), &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg, "`json_get(cliente, 'id')` reads it") != null);
+}
