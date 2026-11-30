@@ -235,7 +235,8 @@ pub fn tableColumnsAmong(env: *Env, rd: ast.Read, hints: []const ast.Hint, names
 
 /// The schema zero-row read `probe` gets back, asked of a table once per statement: a
 /// table joined twice asks the same question, each a round trip. Its empty reply is
-/// read to the end, so its connection goes back to the run's pool.
+/// read to the end, so its connection goes back to the run's pool. A pushed-down
+/// join's read (`ast.Read.shape`) keeps each column's join side.
 pub fn probedSchema(env: *Env, probe: ast.Read, hints: []const ast.Hint) !types.Schema {
     const key = if (probe.form == .table) try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ probe.connector, try readSql(env, probe) }) else "";
     if (key.len > 0) for (env.probes.items) |p| if (std.mem.eql(u8, p.key, key)) return p.schema;
@@ -246,7 +247,7 @@ pub fn probedSchema(env: *Env, probe: ast.Read, hints: []const ast.Hint) !types.
         break :blk try openSourceProjected(env, probe, hints, null, &.{});
     };
     defer src.close();
-    const schema = try dupeSchema(env.arena, src.schema());
+    const schema = if (probe.shape) |sh| sh.schema else try dupeSchema(env.arena, src.schema());
     if (key.len > 0) try env.probes.append(env.arena, .{ .key = key, .schema = schema });
     var scratch = std.heap.ArenaAllocator.init(env.gpa);
     defer scratch.deinit();

@@ -17,13 +17,19 @@ const types = @import("../../lang/types.zig");
 /// Per-column text and collation facts that decide which text comparisons may
 /// descend. A catalog that cannot be asked answers nothing, keeping them in the engine.
 pub fn columnFacts(env: *Env, rd: ast.Read) !?*const pushdown.Facts {
+    if (rd.shape) |sh| return shapeFacts(env, rd.connector, sh);
     if (rd.form != .table) return null;
-    const conn = env.connections.get(rd.connector) orelse return null;
+    return tableFacts(env, rd.connector, rd.form.table);
+}
+
+/// `columnFacts` of table `table` of connection `connector`.
+fn tableFacts(env: *Env, connector: []const u8, table: ast.QualName) !?*const pushdown.Facts {
+    const conn = env.connections.get(connector) orelse return null;
     const info = sqlConnInfo(conn) orelse return null;
     const cache = env.facts_cache orelse return null;
-    const key = try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ rd.connector, try qualStr(env.arena, rd.form.table) });
+    const key = try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ connector, try qualStr(env.arena, table) });
     const Ask = struct { env: *Env, conn: ast.Connection, info: SqlConnInfo, parts: []const []const u8, name: []const u8 };
-    const ask = Ask{ .env = env, .conn = conn, .info = info, .parts = rd.form.table.parts, .name = key[rd.connector.len + 1 ..] };
+    const ask = Ask{ .env = env, .conn = conn, .info = info, .parts = table.parts, .name = key[connector.len + 1 ..] };
     return try cache.facts.get(cache, key, ask, struct {
         fn compute(x: Ask, scratch: std.mem.Allocator) !*const pushdown.Facts {
             const facts = try scratch.create(pushdown.Facts);
@@ -38,8 +44,21 @@ pub fn columnFacts(env: *Env, rd: ast.Read) !?*const pushdown.Facts {
     }.compute);
 }
 
+/// The facts of a pushed-down read's columns, each its table column's under the name
+/// the read hands it on as; a column of no table (an aggregate's) has none.
+fn shapeFacts(env: *Env, connector: []const u8, shape: *const ast.ReadShape) !?*const pushdown.Facts {
+    if (shape.origins.len == 0) return null;
+    const out = try env.arena.create(pushdown.Facts);
+    out.* = pushdown.Facts.init(env.arena);
+    for (shape.origins) |o| {
+        const fs = (try tableFacts(env, connector, o.table)) orelse continue;
+        if (fs.get(o.column)) |f| try out.put(o.name, f);
+    }
+    return out;
+}
+
 pub fn factsIfWanted(env: *Env, rd: ast.Read, dialect: sql.Dialect, stages: []const ast.Stage, schema: types.Schema, check_fields: bool, need: pushdown.Need) !?*const pushdown.Facts {
-    if (rd.form != .table) return null;
+    if (rd.form != .table and rd.shape == null) return null;
     if (!try pushdown.wantsFacts(env.arena, dialect, stages, schema, check_fields, need)) return null;
     return columnFacts(env, rd);
 }
@@ -62,6 +81,10 @@ fn probeFacts(env: *Env, ca: std.mem.Allocator, conn: ast.Connection, info: SqlC
                         .string => |t| try cx.ca.dupe(u8, t),
                         else => "",
                     },
+                    .collation = if (b.columns.len < 8) "" else switch (b.columns[7].getValue(r)) {
+                        .string => |t| try cx.ca.dupe(u8, t),
+                        else => "",
+                    },
                 });
             }
         }
@@ -78,7 +101,8 @@ fn flag(v: Value) bool {
 }
 
 /// One row per column: name, is text, compares by byte, ignores trailing spaces,
-/// multi-byte, equal only by bytes, and its declared type as the catalog spells it.
+/// multi-byte, equal only by bytes, its declared type as the catalog spells it, and
+/// its collation's name.
 /// Byte order is judged from the server's own collation data (C/POSIX,
 /// builtin, `_bin`/`_BIN2`), never a locale's name; musl libc locales compare bytes.
 fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []const u8) ![]const u8 {
@@ -93,7 +117,8 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\ 1,
                 \\ CASE WHEN TYPE_NAME(c.system_type_id) IN ('nchar', 'nvarchar', 'ntext') THEN 1 ELSE 0 END,
                 \\ 0,
-                \\ CONCAT(TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ')')
+                \\ CONCAT(TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ')'),
+                \\ c.collation_name
                 \\FROM sys.columns c WHERE c.object_id = OBJECT_ID({s})
             , .{try split.catalogObjectLit(arena, dialect, parts)});
         },
@@ -113,7 +138,8 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\ CASE WHEN t.typcategory <> 'S' OR t.typname IN ('citext', 'bpchar') THEN 0
                 \\      WHEN coalesce((to_jsonb(co) ->> 'collisdeterministic')::boolean, true) THEN 1
                 \\      ELSE 0 END,
-                \\ format_type(a.atttypid, a.atttypmod)
+                \\ format_type(a.atttypid, a.atttypmod),
+                \\ CAST(co.collname AS text)
                 \\FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
                 \\LEFT JOIN pg_collation co ON co.oid = a.attcollation
                 \\CROSS JOIN pg_database d
@@ -133,7 +159,8 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\ CASE WHEN co.PAD_ATTRIBUTE = 'NO PAD' THEN 0 ELSE 1 END,
                 \\ CASE WHEN c.CHARACTER_SET_NAME IN ('ucs2', 'utf16', 'utf16le', 'utf32') THEN 1 ELSE 0 END,
                 \\ CASE WHEN (c.COLLATION_NAME = 'binary' OR RIGHT(c.COLLATION_NAME, 4) = '_bin') AND co.PAD_ATTRIBUTE = 'NO PAD' THEN 1 ELSE 0 END,
-                \\ c.COLUMN_TYPE
+                \\ c.COLUMN_TYPE,
+                \\ c.COLLATION_NAME
                 \\FROM information_schema.COLUMNS c LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME
                 \\WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {s}
             , .{ schema, try split.catalogNameLit(arena, dialect, table) });
@@ -147,7 +174,8 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\ CASE WHEN LOWER(DATA_TYPE) = 'char' THEN 1 ELSE 0 END,
                 \\ 0,
                 \\ CASE WHEN LOWER(DATA_TYPE) IN ('varchar', 'string') THEN 1 ELSE 0 END,
-                \\ COLUMN_TYPE
+                \\ COLUMN_TYPE,
+                \\ ''
                 \\FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {s}
             , .{ schema, try split.catalogNameLit(arena, dialect, table) });
         },

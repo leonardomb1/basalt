@@ -61,6 +61,7 @@ const scheme = @import("../store/scheme.zig");
 const registry = @import("connect/registry.zig");
 const table_builtins = @import("connect/table_builtins.zig");
 const keypush = @import("plan/keypush.zig");
+const joinpush = @import("plan/joinpush.zig");
 const joinorder = @import("plan/joinorder.zig");
 const op = @import("../exec/op.zig");
 const profile = @import("../exec/profile.zig");
@@ -478,6 +479,9 @@ pub const Physical = struct {
     /// A Parquet file into a Parquet file whose chunks the run may copy as they
     /// stand (`path.chunkCopy`), ahead of `path`.
     chunk_copy: bool = false,
+    /// The head's joins between tables of its SQL connection run there as one query
+    /// (`plan/joinpush.zig`), ahead of `path`, unless the catalog keeps them here.
+    join_push: bool = false,
 };
 
 pub const Output = struct {
@@ -1679,6 +1683,11 @@ const Ctx = struct {
                     t.text;
             }
         }
+        const join_push = try self.joinPushNote(stages);
+        if (join_push) |jn| source.pushdown = if (source.pushdown.len > 0)
+            try msgfmt.allocPrint(self.arena, "{s}; {s}", .{ source.pushdown, jn })
+        else
+            jn;
 
         var stage_infos = std.array_list.Managed(Stage).init(self.arena);
         var has_breaker = false;
@@ -1749,6 +1758,7 @@ const Ctx = struct {
         if (try self.offlineDelta(w, stages[stages.len - 1].hints, cur)) |label| sink_out.mode = try msgfmt.allocPrint(self.arena, "{s}; {s}", .{ sink.mode, label });
 
         var ph = try self.physicalOf(raw, stages);
+        ph.join_push = join_push != null;
         ph.has_breaker = has_breaker;
         ph.sink_parallel = isSqlConnector(sink.connector) or
             (if (registry.Connector.parse(sink.connector)) |c| c.streamLoad() else false);
@@ -2224,6 +2234,44 @@ const Ctx = struct {
         else
             "text comparisons decided by the collation at run time";
         return .{ .where = where, .dialect = d, .bound = bound };
+    }
+
+    /// The head's joins between tables of its SQL connection that run there as one
+    /// query, as far as the gates `plan/joinpush.zig` applies without the database
+    /// allow (`join pedido_itens i on i.pedido_id = id`); the keys' types and
+    /// collations are the run's to judge. Null when none does.
+    fn joinPushNote(self: *Ctx, stages: []const ast.Stage) !?[]const u8 {
+        if (stages.len < 3 or stages[0].node != .read) return null;
+        const rd = stages[0].node.read;
+        if (rd.form != .table) return null;
+        const conn = self.connections.get(rd.connector) orelse return null;
+        const d = dialectOf(conn.connector) orelse return null;
+        if (joinpush.dialectWhy(d) != null or joinpush.connectionOff(conn)) return null;
+        for (stages[0].hints) |h| if (!joinpush.headHint(h)) return null;
+        var k: usize = 1;
+        while (k < stages.len and (stages[k].node == .filter or stages[k].node == .select)) : (k += 1)
+            if (stages[k].node == .select and !joinpush.passesColumns(stages[k].node.select)) return null;
+        var out = std.array_list.Managed(u8).init(self.arena);
+        while (k < stages.len and stages[k].node == .join) {
+            const j = stages[k].node.join;
+            if (joinpush.joinWhy(j, stages[k].hints) != null) break;
+            const b = self.bindings.get(j.binding) orelse break;
+            if (b.stages.len == 0) break;
+            const side = (try self.inlineHead(try j.rightStages(self.arena, b.stages))).stages;
+            if (!joinpush.plainSide(side, rd.connector)) break;
+            const alias = if (j.alias.len > 0) j.alias else j.binding;
+            if (out.items.len > 0) try out.appendSlice("; ");
+            try out.writer().print("join {s} {s} on ", .{ side[0].node.read.form.table.last(), alias });
+            for (j.left_keys, j.right_keys, 0..) |lk, rk, i| {
+                if (i > 0) try out.appendSlice(" and ");
+                try out.writer().print("{s}.{s} = {s}", .{ alias, rk.last(), try std.mem.join(self.arena, ".", lk.parts) });
+            }
+            k += 1;
+            while (k < stages.len and stages[k].node == .filter) k += 1;
+        }
+        if (out.items.len == 0) return null;
+        try out.appendSlice(" (key types and text collations decided at run time)");
+        return try out.toOwnedSlice();
     }
 
     fn selectDetail(self: *Ctx, items: []const ast.SelectItem) ![]const u8 {

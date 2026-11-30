@@ -150,10 +150,11 @@ pub fn planWholeAggWhy(
     var sel = std.array_list.Managed(u8).init(arena);
     var keys = std.array_list.Managed(u8).init(arena);
     for (ag.by, 0..) |q, i| {
-        if (q.parts.len != 1) return refuse(why, "a group key is not a bare source column");
-        const col = q.parts[0];
-        const idx = src_schema.indexOf(col) orelse
-            return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` is not a source column", .{col}));
+        const idx = keyColumn(src_schema, q.parts) orelse {
+            if (q.parts.len != 1) return refuse(why, "a group key is not a bare source column");
+            return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` is not a source column", .{q.parts[0]}));
+        };
+        const col = src_schema.fields[idx].name;
         const out = plan_schema.fields[i];
         if (!std.mem.eql(u8, out.name, col)) return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` is renamed by the aggregate", .{col}));
         const kind = src_schema.fields[idx].ty.kind;
@@ -196,12 +197,19 @@ pub fn planWholeAggWhy(
     return WholeAgg{ .sql = try q.toOwnedSlice(), .where_sql = where_sql };
 }
 
+/// The source column a group key or aggregate argument names: a bare name, or one
+/// qualified by the join side a pushed-down join's column came from (`c.cidade`).
+fn keyColumn(src_schema: types.Schema, parts: []const []const u8) ?usize {
+    if (parts.len > 2) return null;
+    return src_schema.resolve(parts);
+}
+
 /// Whether every key and aggregate of `ag` is one `planWholeAggWhy` renders,
-/// asked without a schema: bare keys, and COUNT, SUM, AVG, MIN or MAX of a bare
-/// column (COUNT(*) without DISTINCT).
+/// asked without a schema: bare keys or keys qualified by a join side, and COUNT,
+/// SUM, AVG, MIN or MAX of such a column (COUNT(*) without DISTINCT).
 pub fn wholeAggShape(ag: ast.Aggregate) bool {
     if (ag.by_rest != null or (ag.by.len == 0 and ag.aggs.len == 0)) return false;
-    for (ag.by) |q| if (q.parts.len != 1) return false;
+    for (ag.by) |q| if (q.parts.len > 2 or q.dollar) return false;
     for (ag.aggs) |item| {
         switch (item.func) {
             .count, .sum, .avg, .min, .max => {},
@@ -211,7 +219,7 @@ pub fn wholeAggShape(ag: ast.Aggregate) bool {
             if (item.func != .count or item.distinct) return false;
             continue;
         };
-        if (arg.* != .field or arg.field.parts.len != 1) return false;
+        if (arg.* != .field or arg.field.parts.len > 2 or arg.field.dollar) return false;
     }
     return true;
 }
@@ -233,9 +241,9 @@ fn aggExpr(arena: std.mem.Allocator, dialect: Dialect, src_schema: types.Schema,
     }
 
     const arg = item.arg orelse return null;
-    if (arg.* != .field or arg.field.parts.len != 1) return null;
-    const name = arg.field.parts[0];
-    const idx = src_schema.indexOf(name) orelse return null;
+    if (arg.* != .field) return null;
+    const idx = keyColumn(src_schema, arg.field.parts) orelse return null;
+    const name = src_schema.fields[idx].name;
     const src_kind = src_schema.fields[idx].ty.kind;
     const col = try sql.quoteName(arena, dialect, name);
 
@@ -398,6 +406,7 @@ pub const ExplainedTopN = @import("pushdown/topn.zig").ExplainedTopN;
 pub const explainTopN = @import("pushdown/topn.zig").explainTopN;
 pub const planTopN = @import("pushdown/topn.zig").planTopN;
 pub const renderTopN = @import("pushdown/topn.zig").renderTopN;
+pub const join = @import("pushdown/join.zig");
 pub const hoistThroughJoins = @import("pushdown/hoist.zig").hoistThroughJoins;
 pub const hoistFilters = @import("pushdown/hoist.zig").hoistFilters;
 pub const pushIntoJoinSides = @import("pushdown/hoist.zig").pushIntoJoinSides;

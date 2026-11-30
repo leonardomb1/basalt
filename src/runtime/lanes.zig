@@ -199,19 +199,25 @@ pub fn wholeAggStages(env: *Env, stages: []const ast.Stage, shape: SinkShape, de
 
     var ad = analyze.Diag{};
     const apl = analyze.resolve(arena, src_schema, shape.agg, env.params_expr, &ad) catch {
-        why.* = ad.msg;
+        why.* = try arena.dupe(u8, ad.msg);
         return null;
     };
 
-    const facts = if (rd.form == .table and textKey(shape.agg.node.aggregate, src_schema))
+    const facts = if ((rd.form == .table or rd.shape != null) and textKey(shape.agg.node.aggregate, src_schema))
         try connect_mod.columnFacts(env, rd)
     else
         try connect_mod.factsIfWanted(env, rd, desc.dialect, shape.prefix, src_schema, true, .exact);
     const wa = (try pushdown.planWholeAggWhy(arena, desc.dialect, desc.base_sql, src_schema, shape.prefix, shape.agg.node.aggregate, apl.out.*, facts, why)) orelse return null;
 
+    var grouped: ?*const ast.ReadShape = null;
+    if (rd.shape != null) {
+        const sh = try arena.create(ast.ReadShape);
+        sh.* = .{ .schema = apl.out.* };
+        grouped = sh;
+    }
     const out = try arena.alloc(ast.Stage, shape.tail.len + 2);
     out[0] = .{
-        .node = .{ .read = .{ .connector = rd.connector, .form = .{ .query = wa.sql } } },
+        .node = .{ .read = .{ .connector = rd.connector, .form = .{ .query = wa.sql }, .shape = grouped } },
         .hints = &.{},
         .pos = stages[0].pos,
     };
@@ -225,17 +231,17 @@ pub fn wholeAggStages(env: *Env, stages: []const ast.Stage, shape: SinkShape, de
 /// Whether a group key, or a `COUNT(DISTINCT ...)` argument, is a text or bytes
 /// source column, whose grouping the source's collation decides.
 fn textKey(ag: ast.Aggregate, schema: types.Schema) bool {
-    for (ag.by) |q| if (textCol(schema, q.parts[q.parts.len - 1])) return true;
+    for (ag.by) |q| if (textCol(schema, q.parts)) return true;
     for (ag.aggs) |it| {
         if (it.func != .count or !it.distinct) continue;
         const arg = it.arg orelse continue;
-        if (arg.* == .field and textCol(schema, arg.field.parts[arg.field.parts.len - 1])) return true;
+        if (arg.* == .field and textCol(schema, arg.field.parts)) return true;
     }
     return false;
 }
 
-fn textCol(schema: types.Schema, name: []const u8) bool {
-    const i = schema.indexOf(name) orelse return false;
+fn textCol(schema: types.Schema, parts: []const []const u8) bool {
+    const i = schema.resolve(parts) orelse return false;
     return switch (schema.fields[i].ty.kind) {
         .string, .bytes => true,
         else => false,
@@ -257,7 +263,7 @@ pub fn topNStages(env: *Env, stages: []const ast.Stage, desc: SqlDesc, src_schem
 
     const out = try arena.dupe(ast.Stage, stages);
     out[0] = .{
-        .node = .{ .read = .{ .connector = rd.connector, .form = .{ .query = q } } },
+        .node = .{ .read = .{ .connector = rd.connector, .form = .{ .query = q }, .shape = rd.shape } },
         .hints = &.{},
         .pos = stages[0].pos,
     };

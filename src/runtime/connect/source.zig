@@ -300,10 +300,47 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
         };
         s.report = try readReport(env, conn.connector);
         env.pipe.sql_desc = try sqlDescFor(env, info.kind, info.dialect, cfg, query, rd_eff);
-        return observe.source(env.arena, s.source(), req, clock.ns());
+        const inner = if (rd_eff.shape) |sh| shapedSource(env, s.source(), sh) catch |e| {
+            s.close();
+            return e;
+        } else s.source();
+        return observe.source(env.arena, inner, req, clock.ns());
     }
     return planErr(env.diag, try options.unsupportedSourceMsg(env.arena, conn.connector));
 }
+
+/// A pushed-down read's rows under the schema it stands for (`ast.Read.shape`): the
+/// source's columns by position, named, typed nullable and tagged with their join
+/// side as the engine stages it replaces would have made them. A column of another
+/// kind than planned fails the read, as its rows would not be the ones planned.
+fn shapedSource(env: *Env, inner: driver.Source, shape: *const ast.ReadShape) !driver.Source {
+    const got = inner.schema();
+    const want = shape.schema.fields;
+    if (got.fields.len != want.len)
+        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "a pushed-down query returned {d} columns, not the {d} planned", .{ got.fields.len, want.len }));
+    for (got.fields, want) |g, w| if (g.ty.kind != w.ty.kind)
+        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "a pushed-down query returned `{s}` as {s}, not the {s} planned", .{ w.name, @tagName(g.ty.kind), @tagName(w.ty.kind) }));
+    const s = try env.arena.create(ShapedSource);
+    s.* = .{ .inner = inner, .schema = &shape.schema };
+    return .{ .ptr = s, .vtable = &ShapedSource.vtable, .stop = inner.stop };
+}
+
+const ShapedSource = struct {
+    inner: driver.Source,
+    schema: *const types.Schema,
+
+    pub fn next(self: *ShapedSource, arena: std.mem.Allocator) anyerror!?Batch {
+        var b = (try self.inner.next(arena)) orelse return null;
+        b.schema = self.schema;
+        return b;
+    }
+
+    pub fn close(self: *ShapedSource) void {
+        self.inner.close();
+    }
+
+    const vtable = driver.sourceVTable(ShapedSource);
+};
 
 /// An http connection's settings, and a read's options (`hints`) after its own,
 /// checked: what a read of one of its paths, or a lookup's request, is opened with.

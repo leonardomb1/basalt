@@ -108,6 +108,7 @@ const unionSpecs = @import("../plan.zig").unionSpecs;
 const branchWhere = @import("../plan.zig").branchWhere;
 const canonOf = @import("../plan.zig").canonOf;
 const wholeAggStages = @import("../lanes.zig").wholeAggStages;
+const joinpush = @import("../plan/joinpush.zig");
 
 /// Run one output pipeline: split it into key-range lanes or stream it serially. A
 /// fanned-out union reports per branch, so this outer call then counts nothing.
@@ -1307,6 +1308,12 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
 
     stages = try descendLeadingWhere(env, stages);
 
+    var pushed_join = false;
+    if (try joinpush.pushJoins(env, stages)) |pj| {
+        stages = try descendLeadingWhere(env, pj);
+        pushed_join = true;
+    }
+
     var head_stages = stages;
     var inlined: usize = 0;
     while (head_stages[0].node == .ref and inlined < 16) : (inlined += 1) {
@@ -1360,6 +1367,9 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
 
     var whole_agg = false;
     var top_n = false;
+    if (pushed_join) if (env.profile) |p| {
+        p.path = "serial; the join runs in the source";
+    };
     const lead_desc = try sql_read.sqlDescForStage(env, stages[0]);
     if (lead_desc) |desc| {
         const agg_shape: ?SinkShape = if (sql) |s| s.whole_agg else null;
@@ -1378,7 +1388,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         if (agg_shape) |shape| if (schema) |sch| if (try wholeAggStages(env, stages, shape, desc, sch, &why)) |ns| {
             stages = ns;
             whole_agg = true;
-            if (env.profile) |p| p.path = "serial; the aggregate runs in the source";
+            if (env.profile) |p| p.path = if (pushed_join) "serial; the join and the aggregate run in the source" else "serial; the aggregate runs in the source";
         };
         if (!whole_agg and hasAggregate(stages)) {
             if (probe_err) |e|
@@ -1391,20 +1401,20 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
             if (try topNStages(env, stages, desc, sch, &twhy)) |ns| {
                 stages = ns;
                 top_n = true;
-                if (env.profile) |p| p.path = "serial; ORDER BY ... LIMIT runs in the source";
+                if (env.profile) |p| p.path = if (pushed_join) "serial; the join and ORDER BY ... LIMIT run in the source" else "serial; ORDER BY ... LIMIT runs in the source";
             } else if (twhy.len > 0 and hasSort(stages))
                 env.log.log(.warn, "ORDER BY ... LIMIT over {s} sorts engine-side, not in the source ({s}); every matching row is streamed here to be sorted", .{ @tagName(desc.dialect), twhy });
         };
     }
 
-    const may_split = !whole_agg and !top_n and opts.lanes() > 1 and lead_desc != null and sql_read.splitMayCutInto(env, stages[0], last.write);
+    const may_split = !whole_agg and !top_n and !pushed_join and opts.lanes() > 1 and lead_desc != null and sql_read.splitMayCutInto(env, stages[0], last.write);
     var res = if (may_split) try buildPipelineLateLead(env, stages[0 .. stages.len - 1]) else try buildPipeline(env, stages[0 .. stages.len - 1]);
     defer res.op.release();
     if (env.profile) |p| if (t_open) |t| try p.phase("plan and open the sources", (std.time.Instant.now() catch t).since(t));
 
     const wr = try resolveUpsertKeys(env, last.write);
 
-    if (!whole_agg and !top_n and opts.lanes() > 1 and pipe.sql_desc != null) {
+    if (!whole_agg and !top_n and !pushed_join and opts.lanes() > 1 and pipe.sql_desc != null) {
         if (sql) |s| {
             const ran = switch (s.split) {
                 .agg => |shape| try runParallelSqlAgg(env, pipe, stages, shape, wr, opts, stats, lanes_used, src_base),

@@ -16,7 +16,9 @@ pub const TopN = struct {
     rows: u64,
     keys: []const Key = &.{},
 
-    pub const Key = struct { col: []const u8, desc: bool, nulls_first: bool };
+    /// `src` is the column as the read's stages name it, qualified by its join side
+    /// where a pushed-down join's read hands it on (`i.preco`); `col` its last part.
+    pub const Key = struct { col: []const u8, desc: bool, nulls_first: bool, src: []const []const u8 = &.{} };
 
     pub fn describe(self: TopN, arena: std.mem.Allocator) ![]const u8 {
         var out = std.array_list.Managed(u8).init(arena);
@@ -69,25 +71,26 @@ pub fn classifyTopN(arena: std.mem.Allocator, stages: []const ast.Stage, why: *[
     const s = sort orelse return .{ .rows = rows };
     const keys = try arena.alloc(TopN.Key, s.keys.len);
     for (s.keys, keys) |k, *out| {
-        const col = (try sourceName(arena, mid[sel_start..selects_end], k.field.last())) orelse {
+        const src = (try sourceName(arena, mid[sel_start..selects_end], k.field)) orelse {
             why.* = try msgfmt.allocPrint(arena, "ORDER BY `{s}` is not a plain source column", .{k.field.last()});
             return null;
         };
-        out.* = .{ .col = col, .desc = k.desc, .nulls_first = k.nulls_first };
+        out.* = .{ .col = src.last(), .desc = k.desc, .nulls_first = k.nulls_first, .src = src.parts };
     }
     return .{ .rows = rows, .keys = keys };
 }
 
-/// The source column an output `name` carries through `selects` unchanged or
-/// renamed (`hoist.projectedFrom`), or null when some select computes or drops it.
-fn sourceName(arena: std.mem.Allocator, selects: []const ast.Stage, name_in: []const u8) !?[]const u8 {
-    var name = name_in;
+/// The source column an output `key` carries through `selects` unchanged or
+/// renamed (`hoist.projectedFrom`), as the read's stages name it; null when some
+/// select computes or drops it.
+fn sourceName(arena: std.mem.Allocator, selects: []const ast.Stage, key: ast.QualName) !?ast.QualName {
+    var q = key;
     var i = selects.len;
     while (i > 0) {
         i -= 1;
-        name = ((try projectedFrom(arena, selects[i].node.select, name)) orelse return null).last();
+        q = (try projectedFrom(arena, selects[i].node.select, q.last())) orelse return null;
     }
-    return name;
+    return q;
 }
 
 /// The filters before the limit as one exact source predicate ("" with none), or
@@ -134,11 +137,13 @@ pub fn planTopN(arena: std.mem.Allocator, dialect: Dialect, base_sql: []const u8
         why.* = try msgfmt.allocPrint(arena, "a WHERE predicate does not translate exactly to {s} SQL (a text comparison the column's collation decides differently, or an untranslatable piece)", .{@tagName(dialect)});
         return null;
     };
-    for (t.keys) |k| {
-        const idx = src_schema.indexOf(k.col) orelse {
+    const keys = try arena.dupe(TopN.Key, t.keys);
+    for (keys) |*k| {
+        const idx = (if (k.src.len > 0 and k.src.len <= 2) src_schema.resolve(k.src) else src_schema.indexOf(k.col)) orelse {
             why.* = try msgfmt.allocPrint(arena, "ORDER BY `{s}` is not a source column", .{k.col});
             return null;
         };
+        k.col = src_schema.fields[idx].name;
         const kind = src_schema.fields[idx].ty.kind;
         if (!orderedAlike(kind)) {
             why.* = try msgfmt.allocPrint(arena, "ORDER BY `{s}` is a {s}, which {s} orders by its collation rather than byte by byte", .{ k.col, @tagName(kind), @tagName(dialect) });
@@ -146,7 +151,7 @@ pub fn planTopN(arena: std.mem.Allocator, dialect: Dialect, base_sql: []const u8
         }
     }
     const base = if (where.len == 0) base_sql else try msgfmt.allocPrint(arena, "SELECT * FROM ({s}) _w WHERE {s}", .{ base_sql, where });
-    return try renderTopN(arena, dialect, base, t);
+    return try renderTopN(arena, dialect, base, .{ .rows = t.rows, .keys = keys });
 }
 
 /// `base_sql` ordered with each key's nulls placed as the engine places them, and

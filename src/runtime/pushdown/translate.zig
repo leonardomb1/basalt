@@ -59,6 +59,8 @@ pub const ColFacts = struct {
     /// The column's type as the catalog spells it, with its length, precision and
     /// scale; "" when unknown.
     declared: []const u8 = "",
+    /// The collation the catalog names for the column; "" when it has none or is unknown.
+    collation: []const u8 = "",
 };
 
 pub const Facts = std.StringHashMap(ColFacts);
@@ -72,6 +74,10 @@ pub const Opts = struct {
     /// The types of a statement's expressions over `schema`, shared by its
     /// translations and `datedArith`; one of the call's own when null.
     typing: ?*Typing = null,
+    /// The SQL each column is sent as, by name, for a predicate over several tables'
+    /// columns (a pushed-down join's ON, each column its side's); a column it lacks
+    /// does not translate. Null sends each column as its quoted name.
+    names: ?*const std.StringHashMap([]const u8) = null,
 };
 
 /// A predicate as SQL for `dialect` that keeps the rows `opts.need` asks for, or
@@ -574,6 +580,7 @@ const Tx = struct {
             .field => |q| {
                 if (q.parts.len != 1) return null;
                 if (self.o.check_fields and !inSchema(self.o.schema, q.parts[0])) return null;
+                if (self.o.names) |m| return m.get(q.parts[0]);
                 return try quoteName(self.arena, self.dialect, q.parts[0]);
             },
             .cast => |c| {

@@ -30,7 +30,8 @@
 //! Set by the runtime, never surface syntax: `Read.where` (raw SQL pushed down
 //! from a union stage's `@[where]`, untranslated), `Read.cols` (the columns later
 //! stages provably need; empty is all, since a narrow `SELECT` once fetched all
-//! 300 columns of a wide table), `Join.right_filter` (a WHERE on the right side's
+//! 300 columns of a wide table), `Read.shape` (the schema a SQL read that runs a
+//! pushed-down join hands on), `Join.right_filter` (a WHERE on the right side's
 //! columns pushed into where that side is read) and a window's `top_k`.
 //!
 //! Semantics the nodes carry. A null-aware anti join (`NOT IN (SELECT ...)`),
@@ -342,6 +343,20 @@ pub const Read = struct {
     /// one it never sampled. False when nothing narrowed the read.
     projected: bool = false,
     text_cols: []const []const u8 = &.{},
+    /// Set by the runtime on a SQL query read that stands for engine stages the source
+    /// now runs (a join, an aggregate over one): the schema those stages would have
+    /// output, which the read's rows take in place of the source's own.
+    shape: ?*const ReadShape = null,
+};
+
+/// The columns a pushed-down SQL read hands on: `schema` as the engine stages it stands
+/// for would have typed them, each column's join side in `rel` and `base`, and where
+/// known, the table column each one reads (`origins`), for the catalog's facts.
+pub const ReadShape = struct {
+    schema: types.Schema,
+    origins: []const Origin = &.{},
+
+    pub const Origin = struct { name: []const u8, table: QualName, column: []const u8 };
 };
 
 pub const ReadForm = union(enum) {

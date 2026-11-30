@@ -132,6 +132,12 @@ fn physical(w: anytype, ph: Physical) !void {
         return physical(w, rest);
     }
     if (ph.text.len > 0) return w.writeAll(ph.text);
+    if (ph.join_push) {
+        try w.writeAll("serial; the join runs in the source, unless a key's type or collation keeps it in the engine (decided at run time); else ");
+        var rest = ph;
+        rest.join_push = false;
+        return physical(w, rest);
+    }
     if (ph.prelude) |p| {
         try w.print("{s} read into memory first (", .{p.what});
         try physical(w, p.inner.*);

@@ -395,7 +395,7 @@ fn allNames(arena: std.mem.Allocator, stages: []const ast.Stage) !?std.StringHas
 
 /// Every name the stages up to the next select or aggregate may read, each part of a
 /// qualified one and a clash-renamed `x_r`'s `x` too; null when unprovable.
-fn laterNames(arena: std.mem.Allocator, stages: []const ast.Stage) !?std.StringHashMap(void) {
+pub fn laterNames(arena: std.mem.Allocator, stages: []const ast.Stage) !?std.StringHashMap(void) {
     var set = std.StringHashMap(void).init(arena);
     for (stages) |st| switch (try stageReads(arena, st, &set)) {
         .opaque_ => return null,
