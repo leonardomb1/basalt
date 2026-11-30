@@ -500,10 +500,30 @@ fn decode(bytes: []const u8) ?u21 {
     return std.unicode.utf8Decode(bytes) catch null;
 }
 
+/// How many bytes at the start of `s` take a column each, found sixteen at a time:
+/// all of them when `s` is ASCII, else those before the ASCII byte just ahead of
+/// its first byte past 0x7F, as a variation selector 16 there widens that one. A
+/// walk resuming there has nothing joined, as no ZWJ comes before it.
+fn asciiRun(s: []const u8) usize {
+    const n = 16;
+    const V = @Vector(n, u8);
+    var i: usize = 0;
+    while (i + n <= s.len) : (i += n) {
+        const v: V = s[i..][0..n].*;
+        const high: u16 = @bitCast(v >= @as(V, @splat(0x80)));
+        if (high != 0) return (i + @ctz(high)) -| 1;
+    }
+    while (i < s.len) : (i += 1) {
+        if (s[i] >= 0x80) return i -| 1;
+    }
+    return s.len;
+}
+
 /// The columns `s` takes.
 pub noinline fn width(s: []const u8) usize {
-    var it = Iter{ .s = s };
-    var n: usize = 0;
+    const p = asciiRun(s);
+    var it = Iter{ .s = s, .i = p };
+    var n: usize = p;
     while (it.next()) |c| n += c.cols;
     return n;
 }
@@ -514,8 +534,10 @@ pub const Fit = struct { end: usize, cols: usize };
 /// character, a wide one included, and keeping the marks that follow the last
 /// character kept; `cols` is what the kept part takes.
 pub noinline fn fit(s: []const u8, room: usize) Fit {
-    var it = Iter{ .s = s };
-    var cols: usize = 0;
+    const p = asciiRun(s);
+    if (room < p) return .{ .end = room, .cols = room };
+    var it = Iter{ .s = s, .i = p };
+    var cols: usize = p;
     while (it.next()) |c| {
         if (cols + c.cols > room) return .{ .end = c.start, .cols = cols };
         cols += c.cols;
@@ -538,6 +560,39 @@ test "ASCII and Latin text take a column a character, as the lead-byte count did
         }
         try std.testing.expectEqual(lead, width(s));
     }
+}
+
+test "width and fit skip an ASCII run sixteen bytes at a time and answer as walking every character does" {
+    const Walk = struct {
+        fn width(s: []const u8) usize {
+            var it = Iter{ .s = s };
+            var n: usize = 0;
+            while (it.next()) |c| n += c.cols;
+            return n;
+        }
+        fn fit(s: []const u8, room: usize) Fit {
+            var it = Iter{ .s = s };
+            var cols: usize = 0;
+            while (it.next()) |c| {
+                if (cols + c.cols > room) return .{ .end = c.start, .cols = cols };
+                cols += c.cols;
+            }
+            return .{ .end = s.len, .cols = cols };
+        }
+    };
+    const ascii = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const tails = [_][]const u8{ "", "\u{FE0F}", "\u{FE0F}\u{20E3}x", "\u{0301}", "東京", "\u{200D}😀", "\xff", "\x80a", "é", "\u{2764}\u{FE0F}b" };
+    var buf: [128]u8 = undefined;
+    for ([_]usize{ 0, 1, 2, 15, 16, 17, 31, 32, 33, 47, 62 }) |k| for (tails) |t| {
+        @memcpy(buf[0..k], ascii[0..k]);
+        @memcpy(buf[k..][0..t.len], t);
+        const s = buf[0 .. k + t.len];
+        const w = width(s);
+        try std.testing.expectEqual(Walk.width(s), w);
+        for (0..w + 2) |room| try std.testing.expectEqual(Walk.fit(s, room), fit(s, room));
+    };
+    try std.testing.expectEqual(@as(usize, 18), width("abcdefghijklmnop1\u{FE0F}"));
+    try std.testing.expectEqual(Fit{ .end = 16, .cols = 16 }, fit("abcdefghijklmnop1\u{FE0F}", 17));
 }
 
 test "CJK, Hangul, fullwidth forms and emoji-presentation characters take two columns" {
