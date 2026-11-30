@@ -34,7 +34,7 @@ pub const literal_cfg_msg = "config value must be a literal or env()/secret()";
 
 const sql_keys = schema.keyNames(&schema.sql);
 const joinable_keys = schema.keyNames(&schema.joinable);
-const sqlserver_keys = schema.keyNames(&schema.sqlserver);
+const sqlserver_keys = schema.keyNames(&schema.sqlserver_conn);
 const stream_keys = schema.keyNames(&schema.stream);
 
 fn fileKeys(connector: []const u8) ?[]const []const u8 {

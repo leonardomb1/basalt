@@ -1659,6 +1659,7 @@ test "join_pushdown: the join's WITH option and the connection's are checked, an
         const script = try std.fmt.allocPrint(alloc,
             \\CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', database = 'd', join_pushdown = false);
             \\CREATE CONNECTION my TYPE mysql OPTIONS (host = '127.0.0.1', database = 'd', join_pushdown = 'true');
+            \\CREATE CONNECTION ms TYPE sqlserver OPTIONS (host = '127.0.0.1', database = 'd', join_pushdown = false);
             \\LOAD INTO '$B/o.csv' AS SELECT a.id, b.amt FROM '$B/a.csv' a JOIN '$B/a.csv' b ON b.id = a.id WITH (join_pushdown = {s}) ORDER BY a.id;
         , .{v});
         defer alloc.free(script);

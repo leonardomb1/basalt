@@ -50,14 +50,19 @@ pub const sql = [_]Opt{
     .{ .key = "host" }, .{ .key = "port", .kind = .port }, .{ .key = "database" }, .{ .key = "user" }, .{ .key = "password" }, .{ .key = "tls" },
 } ++ timeouts;
 
-/// PostgreSQL and MySQL take `join_pushdown`: false keeps the joins between their
-/// tables in the engine (`plan/joinpush.zig`).
-pub const joinable = sql ++ [_]Opt{.{ .key = "join_pushdown", .kind = .flag }};
+/// PostgreSQL, MySQL and SQL Server take `join_pushdown`: false keeps the joins
+/// between their tables in the engine (`plan/joinpush.zig`).
+const join_pushdown = [_]Opt{.{ .key = "join_pushdown", .kind = .flag }};
+
+pub const joinable = sql ++ join_pushdown;
 
 pub const sqlserver = sql ++ [_]Opt{
     .{ .key = "auth" }, .{ .key = "domain" },    .{ .key = "realm" },    .{ .key = "kdc" },
     .{ .key = "spn" },  .{ .key = "client_id" }, .{ .key = "resource" }, .{ .key = "token" },
 };
+
+/// A SQL Server connection's options: its read's, then `join_pushdown`.
+pub const sqlserver_conn = sqlserver ++ join_pushdown;
 
 pub const stream = sql ++ [_]Opt{
     .{ .key = "fe_host" },                    .{ .key = "fe_port", .kind = .port },  .{ .key = "be_url" },
@@ -108,7 +113,7 @@ fn tableFor(connector: []const u8) ?Table {
     const conn = registry.Connector.parse(connector) orelse return null;
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return table(&stream);
-    if (conn == .sqlserver) return table(&sqlserver);
+    if (conn == .sqlserver) return table(&sqlserver_conn);
     if (conn == .postgres or conn == .mysql) return table(&joinable);
     return table(&sql);
 }
@@ -413,7 +418,7 @@ test "every table lists its keys in the order unknownOptionMsg names them today"
         .{ "ftp", "host, port, user, password" },
         .{ "postgres", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "mysql", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
-        .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token" },
+        .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token, join_pushdown" },
         .{ "starrocks", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },
         .{ "doris", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },
     };

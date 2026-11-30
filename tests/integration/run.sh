@@ -681,13 +681,16 @@ runs sqlserver && boolrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS 
 # connection's join_pushdown = false, the rows compared; `fewer` asks the first run to
 # read fewer rows (run_complete's rows_read), `=N` exactly N, `>N` more than N (an
 # aggregate the source cannot group as the engine, kept here), `same` as many (the
-# join stays), and the last field words the first run's log must hold. The tables
-# hold NULL keys, clashing names, 'a'/'A' text keys under MySQL's default
-# case-insensitive collation and PostgreSQL char(n) keys.
-joinrt() { # $1 mysql|postgres, $2 OPTIONS(...) body
+# join stays), and the last field words the first run's log must hold; the second
+# field names the dialects a case runs on (`all`, or a comma list). The tables hold
+# NULL keys, clashing names, 'a'/'A' text keys under the default case-insensitive
+# collation of MySQL and SQL Server, PostgreSQL and SQL Server char(n) keys, and on
+# SQL Server Protheus-shaped tables (char(n) under Latin1_General_BIN, float numbers,
+# D_E_L_E_T_), float, real, money and decimal keys and each temporal type.
+joinrt() { # $1 mysql|postgres|sqlserver, $2 OPTIONS(...) body
   local d=$1 bad=0 name only expect q words on off ron roff
   local decl="CREATE CONNECTION db TYPE $1 OPTIONS ($2);" offdecl="CREATE CONNECTION db TYPE $1 OPTIONS ($2, join_pushdown = false);"
-  local ch="CHAR(3)" ch5="CHAR(5)"
+  local ch="CHAR(3)" ch5="CHAR(5)" bin="COLLATE Latin1_General_BIN NOT NULL"
   [ "$d" = mysql ] && { ch="VARCHAR(3)"; ch5="VARCHAR(5)"; }
   if ! brun run -c "$decl
 CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_a; DROP TABLE IF EXISTS it_jp_b; DROP TABLE IF EXISTS it_jp_c; DROP TABLE IF EXISTS it_jp_ch3; DROP TABLE IF EXISTS it_jp_ch5\$\$);
@@ -707,8 +710,27 @@ LOAD INTO db.it_jp_item REPLACE AS SELECT range AS id, range % 2000 AS ped, rang
     report "$d-join-pushdown (setup error)" bad
     return
   fi
+  if [ "$d" = sqlserver ] && ! brun run -c "$decl
+CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_sra; DROP TABLE IF EXISTS it_jp_srj; DROP TABLE IF EXISTS it_jp_ctt; DROP TABLE IF EXISTS it_jp_num; DROP TABLE IF EXISTS it_jp_num2; DROP TABLE IF EXISTS it_jp_tm; DROP TABLE IF EXISTS it_jp_nch\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_sra (RA_FILIAL char(2) $bin, RA_MAT char(6) $bin, RA_NOME char(30) $bin, RA_CODFUNC char(5) $bin, RA_CC char(9) $bin, RA_SALARIO float NOT NULL, D_E_L_E_T_ char(1) $bin, R_E_C_N_O_ int NOT NULL)\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_srj (RJ_FILIAL char(2) $bin, RJ_FUNCAO char(5) $bin, RJ_DESC char(20) $bin, D_E_L_E_T_ char(1) $bin, R_E_C_N_O_ int NOT NULL)\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_ctt (CTT_FILIAL char(2) $bin, CTT_CUSTO char(9) $bin, CTT_DESC01 char(40) $bin, D_E_L_E_T_ char(1) $bin, R_E_C_N_O_ int NOT NULL)\$\$);
+CALL execute_on('db', \$\$WITH n AS (SELECT TOP (300) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects) INSERT INTO it_jp_sra SELECT CASE WHEN i % 10 = 0 THEN '02' ELSE '01' END, RIGHT('000000' + CAST(i AS varchar(6)), 6), 'FUNCIONARIO ' + CAST(i AS varchar(6)), RIGHT('00000' + CAST(i % 45 AS varchar(5)), 5), '999250' + RIGHT('00' + CAST(i % 35 AS varchar(2)), 2), 1500.1 + (i % 97) * 10.3, CASE WHEN i % 17 = 0 THEN '*' ELSE ' ' END, i FROM n\$\$);
+CALL execute_on('db', \$\$WITH n AS (SELECT TOP (40) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i FROM sys.all_objects) INSERT INTO it_jp_srj SELECT '01', RIGHT('00000' + CAST(i AS varchar(5)), 5), 'FUNCAO ' + CAST(i AS varchar(5)), CASE WHEN i = 7 THEN '*' ELSE ' ' END, i + 1 FROM n UNION ALL SELECT '02', RIGHT('00000' + CAST(i AS varchar(5)), 5), 'FUNCAO F2 ' + CAST(i AS varchar(5)), ' ', i + 101 FROM n WHERE i < 10\$\$);
+CALL execute_on('db', \$\$WITH n AS (SELECT TOP (30) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i FROM sys.all_objects) INSERT INTO it_jp_ctt SELECT '  ', '999250' + RIGHT('00' + CAST(i AS varchar(2)), 2), 'CENTRO DE CUSTO ' + CAST(i AS varchar(2)), CASE WHEN i = 3 THEN '*' ELSE ' ' END, i + 1 FROM n\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_num (id int, f float, r real, i int, b bigint, m money, sm smallmoney, dd decimal(10,4))\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_num2 (id int, f float, r real, i int, b bigint, m money, sm smallmoney, dd decimal(10,4))\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_num VALUES (1, 0.1, 0.1, 1, 1, 1, 1, 0.1), (2, CAST(CAST(0.1 AS real) AS float), 0.5, 2, 2, 2.5, 2.5, 2.5), (3, 2, 2, 3, 3, 3, 3, 3), (4, 1e300, 1e30, NULL, NULL, NULL, NULL, NULL), (5, -0e0, 0, 0, 0, 0, 0, 0), (6, 9007199254740993, 3, 2147483647, 9007199254740993, 922337203685477.5807, 214748.3647, 999999.9999)\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_num2 VALUES (1, 0.1, 0.5, 0, 9007199254740993, 2.5, 3, 2.5), (2, 0.5, 2, 2, 3, 1, 0, 1), (3, 2, 0.1, 1, 0, 0, 1, 0.1), (4, 1e300, 1e30, 2147483647, 1, 922337203685477.5807, 2.5, 999999.9999), (5, 0, 0, 3, 2, 3, NULL, 3), (6, 9007199254740992, NULL, NULL, NULL, NULL, NULL, NULL)\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_tm (id int, dt datetime, d2 datetime2(7), d6 datetime2(6), d3 datetime2(3), sdt smalldatetime, dto datetimeoffset(6), dd date, tt time(3))\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_tm VALUES (1, '2024-01-01 00:00:00.003', '2024-01-01 00:00:00.0033333', '2024-01-01 00:00:00.003333', '2024-01-01 00:00:00.003', '2024-01-01 00:00', '2024-01-01 00:00:00.003333 +00:00', '2024-01-01', '00:00:00.003'), (2, '2024-01-01 00:00:00.007', '2024-01-01 00:00:00.0066667', '2024-01-01 00:00:00.006667', '2024-01-01 00:00:00.007', '2024-01-01 00:01', '2024-01-01 02:00:00.006667 +02:00', '2024-01-01', '00:00:00.007'), (3, '2024-01-01 00:01:00', '2024-01-01 00:01:00.0000001', '2024-01-01 00:01:00', '2024-01-01 00:01:00', '2024-01-01 00:01', '2024-01-01 00:01:00 +00:00', '2024-01-02', '00:01:00'), (4, '2024-01-01 00:01:00', '2024-01-01 00:01:00', '2024-01-01 00:01:00.000001', '2024-01-01 00:01:00', '2024-01-01 00:02', '2024-01-01 01:01:00 +01:00', NULL, NULL), (5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)\$\$);
+CALL execute_on('db', \$\$CREATE TABLE it_jp_nch (id int, c char(4) COLLATE Latin1_General_BIN, n nchar(4) COLLATE Latin1_General_BIN, v varchar(4), u uniqueidentifier, bt bit)\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_nch VALUES (1, 'ab', N'ab', 'ab', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1), (2, 'AB', N'ab', 'AB', '6F9619FF-8B86-D011-B42D-00C04FC964FE', 0), (3, 'é', N'é', 'é', NULL, NULL), (4, 'x ', N'x', 'x ', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1)\$\$);"; then
+    report "$d-join-pushdown (SQL Server setup error)" bad
+    return
+  fi
   while IFS='|' read -r name only expect words q; do
-    [ "$only" = both ] || [ "$only" = "$d" ] || continue
+    case ",$only," in ,all,|*",$d,"*) ;; *) continue ;; esac
     $B run --log-format json --log-level info --format csv -c "$decl $q" >"$out/jp_on.csv" 2>"$out/jp_on.log" || { bad=1; echo "  $d $name: failed"; tail -2 "$out/jp_on.log"; continue; }
     $B run --log-format json --log-level info --format csv -c "$offdecl $q" >"$out/jp_off.csv" 2>"$out/jp_off.log" || { bad=1; echo "  $d $name: failed off"; tail -2 "$out/jp_off.log"; continue; }
     if ! cmp -s <(head -1 "$out/jp_on.csv"; tail -n +2 "$out/jp_on.csv" | LC_ALL=C sort) <(head -1 "$out/jp_off.csv"; tail -n +2 "$out/jp_off.csv" | LC_ALL=C sort); then
@@ -727,40 +749,70 @@ LOAD INTO db.it_jp_item REPLACE AS SELECT range AS id, range % 2000 AS ped, rang
     fi
     grep -qF "turned off by the connection's join_pushdown = false" "$out/jp_off.log" || { bad=1; echo "  $d $name: join_pushdown = false did not keep the join in the engine"; }
   done <<'CASES'
-inner_numeric|both|fewer||SELECT a.id, a.v, b.id AS bid, b.w FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 5 WHERE a.v >= 20;
-left_unmatched|both|fewer||SELECT a.id, a.nome, b.id AS bid, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 15;
-left_where_right|both|fewer||SELECT a.id, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.w IS NULL OR b.w > 30;
-null_keys|both|fewer||SELECT b.id, b.a_id, a.v FROM db.it_jp_b b LEFT JOIN db.it_jp_a a ON a.id = b.a_id;
-clash_star|both|fewer||SELECT * FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
-clash_named|both|fewer||SELECT a.id, b.id, a.nome, b.nome, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
-chain|both|fewer||SELECT a.id, b.id AS bid, c.label FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id LEFT JOIN db.it_jp_c c ON c.b_id = b.id WHERE a.v + b.w > 30;
-chain_cte|both|fewer||WITH bb AS (SELECT id, a_id, w AS ww FROM db.it_jp_b WHERE w < 70) SELECT a.id, bb.ww, c.label FROM db.it_jp_a a JOIN bb ON bb.a_id = a.id JOIN db.it_jp_c c ON c.b_id = bb.id;
-residual|both|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > a.v;
-group_by|both|=5||SELECT c.cidade, count(*) AS n, sum(i.qtd) AS q FROM db.it_jp_item i JOIN db.it_jp_ped p ON p.id = i.ped JOIN db.it_jp_cli c ON c.id = p.cli GROUP BY c.cidade;
-group_by_left|both|=7||SELECT a.id, count(b.id) AS n, max(b.w) AS m FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id GROUP BY a.id;
-top_n|both|=10||SELECT p.id, i.qtd FROM db.it_jp_ped p JOIN db.it_jp_item i ON i.ped = p.id WHERE p.st = 1 ORDER BY i.qtd DESC, p.id LIMIT 10;
-text_inner|both|fewer||SELECT a.id, b.id AS bid, a.k, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
-text_inner_count|mysql|>1||SELECT count(*) AS n FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
+inner_numeric|all|fewer||SELECT a.id, a.v, b.id AS bid, b.w FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 5 WHERE a.v >= 20;
+left_unmatched|all|fewer||SELECT a.id, a.nome, b.id AS bid, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > 15;
+left_where_right|all|fewer||SELECT a.id, b.w FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.w IS NULL OR b.w > 30;
+null_keys|all|fewer||SELECT b.id, b.a_id, a.v FROM db.it_jp_b b LEFT JOIN db.it_jp_a a ON a.id = b.a_id;
+clash_star|all|fewer||SELECT * FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
+clash_named|all|fewer||SELECT a.id, b.id, a.nome, b.nome, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id;
+chain|all|fewer||SELECT a.id, b.id AS bid, c.label FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id LEFT JOIN db.it_jp_c c ON c.b_id = b.id WHERE a.v + b.w > 30;
+chain_cte|all|fewer||WITH bb AS (SELECT id, a_id, w AS ww FROM db.it_jp_b WHERE w < 70) SELECT a.id, bb.ww, c.label FROM db.it_jp_a a JOIN bb ON bb.a_id = a.id JOIN db.it_jp_c c ON c.b_id = bb.id;
+residual|all|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > a.v;
+group_by|all|=5||SELECT c.cidade, count(*) AS n, sum(i.qtd) AS q FROM db.it_jp_item i JOIN db.it_jp_ped p ON p.id = i.ped JOIN db.it_jp_cli c ON c.id = p.cli GROUP BY c.cidade;
+group_by_left|all|=7||SELECT a.id, count(b.id) AS n, max(b.w) AS m FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id GROUP BY a.id;
+top_n|all|=10||SELECT p.id, i.qtd FROM db.it_jp_ped p JOIN db.it_jp_item i ON i.ped = p.id WHERE p.st = 1 ORDER BY i.qtd DESC, p.id LIMIT 10;
+text_inner|all|fewer||SELECT a.id, b.id AS bid, a.k, b.k FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
+text_inner_count|mysql,sqlserver|>1||SELECT count(*) AS n FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
 text_inner_count|postgres|=1||SELECT count(*) AS n FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.k;
-text_left|mysql|same|which would match a left row the engine extends with NULLs|SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.k = a.k;
+text_left|mysql,sqlserver|same|which would match a left row the engine extends with NULLs|SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.k = a.k;
 text_left|postgres|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.k = a.k;
-text_right_filter|both|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.nome < 'b-p' AND b.k = 'A';
-char_inner|postgres|fewer||SELECT x.id, y.id AS yid, x.k, y.k FROM db.it_jp_ch3 x JOIN db.it_jp_ch5 y ON y.k = x.k;
-char_left|postgres|same|which would match a left row the engine extends with NULLs|SELECT x.id, y.id AS yid FROM db.it_jp_ch3 x LEFT JOIN db.it_jp_ch5 y ON y.k = x.k;
-hint_off|both|same|turned off by WITH (join_pushdown = false)|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WITH (join_pushdown = false);
-computed_key|both|same|a key computed from an expression|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = CAST(a.id AS VARCHAR);
-right_join|both|same|a RIGHT or FULL join stays in the engine|SELECT a.id, b.id AS bid FROM db.it_jp_a a RIGHT JOIN db.it_jp_b b ON b.a_id = a.id;
+text_right_filter|all|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WHERE b.nome < 'b-p' AND b.k = 'A';
+char_inner|postgres,sqlserver|fewer||SELECT x.id, y.id AS yid, x.k, y.k FROM db.it_jp_ch3 x JOIN db.it_jp_ch5 y ON y.k = x.k;
+char_left|postgres,sqlserver|same|which would match a left row the engine extends with NULLs|SELECT x.id, y.id AS yid FROM db.it_jp_ch3 x LEFT JOIN db.it_jp_ch5 y ON y.k = x.k;
+hint_off|all|same|turned off by WITH (join_pushdown = false)|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WITH (join_pushdown = false);
+computed_key|all|same|a key computed from an expression|SELECT a.id, b.id AS bid FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = CAST(a.id AS VARCHAR);
+right_join|all|same|a RIGHT or FULL join stays in the engine|SELECT a.id, b.id AS bid FROM db.it_jp_a a RIGHT JOIN db.it_jp_b b ON b.a_id = a.id;
+prot_chain|sqlserver|fewer||SELECT r.RA_MAT, r.RA_NOME, j.RJ_DESC, c.CTT_CUSTO, c.CTT_DESC01, r.RA_SALARIO FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE r.D_E_L_E_T_ <> '*' AND j.D_E_L_E_T_ <> '*' AND c.D_E_L_E_T_ <> '*' ORDER BY r.RA_MAT;
+prot_cc_padded|sqlserver|fewer||SELECT r.RA_MAT, r.RA_SALARIO, c.CTT_DESC01 FROM db.it_jp_sra r JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE c.CTT_CUSTO = '99925007 ' AND c.D_E_L_E_T_ <> '*' ORDER BY r.RA_MAT;
+prot_cc_unpadded|sqlserver|fewer||SELECT r.RA_MAT, c.CTT_DESC01 FROM db.it_jp_sra r JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE c.CTT_CUSTO = '99925007' ORDER BY r.RA_MAT;
+prot_left|sqlserver|same|which would match a left row the engine extends with NULLs|SELECT r.RA_MAT, c.CTT_DESC01 FROM db.it_jp_sra r LEFT JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE r.D_E_L_E_T_ <> '*';
+prot_group|sqlserver|>50||SELECT j.RJ_DESC, count(*) AS n, sum(r.RA_SALARIO) AS s FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC WHERE r.D_E_L_E_T_ <> '*' AND j.D_E_L_E_T_ <> '*' GROUP BY j.RJ_DESC;
+float_float|sqlserver|fewer||SELECT x.id, y.id AS yid, x.f FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.f = x.f;
+real_float|sqlserver|fewer||SELECT x.id, y.id AS yid, x.r, y.f FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.f = x.r;
+float_real|sqlserver|fewer||SELECT x.id, y.id AS yid, x.f, y.r FROM db.it_jp_num x LEFT JOIN db.it_jp_num2 y ON y.r = x.f;
+float_bigint|sqlserver|fewer||SELECT x.id, y.id AS yid, x.f, y.b FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.b = x.f;
+float_decimal|sqlserver|same|beside decimal key|SELECT x.id, y.id AS yid FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.dd = x.f;
+money_int|sqlserver|fewer||SELECT x.id, y.id AS yid, x.m FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.i = x.m;
+money_decimal|sqlserver|fewer||SELECT x.id, y.id AS yid, x.m FROM db.it_jp_num x LEFT JOIN db.it_jp_num2 y ON y.dd = x.m;
+money_bigint|sqlserver|same|converted to money|SELECT x.id, y.id AS yid FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.b = x.m;
+smallmoney_int|sqlserver|same|converted to money|SELECT x.id, y.id AS yid FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.i = x.sm;
+datetime|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dt FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.dt = x.dt WITH (key_pushdown = false);
+datetime_left|sqlserver|fewer||SELECT x.id, y.id AS yid FROM db.it_jp_tm x LEFT JOIN db.it_jp_tm y ON y.dt = x.dt WITH (key_pushdown = false);
+datetime_datetime2|sqlserver|same|are of two types|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d2 = x.dt;
+datetime_datetime2_3|sqlserver|same|are of two types|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d3 = x.dt;
+datetime2_7|sqlserver|same|holds a 7th place of a second|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d2 = x.d2;
+datetime2_6_3|sqlserver|fewer||SELECT x.id, y.id AS yid, x.d3, y.d6 FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d6 = x.d3;
+smalldatetime|sqlserver|fewer||SELECT x.id, y.id AS yid, x.sdt FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.sdt = x.sdt;
+datetimeoffset|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dto, y.dto FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.dto = x.dto;
+datetimeoffset_naive|sqlserver|same|are of two types|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d6 = x.dto;
+date_time|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dd, x.tt FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.dd = x.dd AND y.tt = x.tt;
+nchar_char|sqlserver|fewer||SELECT x.id, y.id AS yid, x.c, y.n FROM db.it_jp_nch x JOIN db.it_jp_nch y ON y.n = x.c;
+nchar_char_left|sqlserver|same|which would match a left row the engine extends with NULLs|SELECT x.id, y.id AS yid FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.n = x.c;
+collations|sqlserver|same|are of two collations|SELECT x.id, y.id AS yid FROM db.it_jp_nch x JOIN db.it_jp_nch y ON y.v = x.c;
+guid_bit|sqlserver|fewer||SELECT x.id, y.id AS yid, x.u FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.u = x.u AND y.bt = x.bt;
 CASES
   if $B run -q --format csv -c "$decl SELECT a.id FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.id;" >/dev/null 2>"$out/jp_mixed.log" ||
      ! grep -q "are not comparable" "$out/jp_mixed.log"; then
     bad=1; echo "  $d: a text key against an int one was not refused"
   fi
   $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_a; DROP TABLE IF EXISTS it_jp_b; DROP TABLE IF EXISTS it_jp_c; DROP TABLE IF EXISTS it_jp_ch3; DROP TABLE IF EXISTS it_jp_ch5; DROP TABLE IF EXISTS it_jp_cli; DROP TABLE IF EXISTS it_jp_ped; DROP TABLE IF EXISTS it_jp_item\$\$);" >/dev/null 2>&1 || true
+  [ "$d" = sqlserver ] && { $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_jp_sra; DROP TABLE IF EXISTS it_jp_srj; DROP TABLE IF EXISTS it_jp_ctt; DROP TABLE IF EXISTS it_jp_num; DROP TABLE IF EXISTS it_jp_num2; DROP TABLE IF EXISTS it_jp_tm; DROP TABLE IF EXISTS it_jp_nch\$\$);" >/dev/null 2>&1 || true; }
   if [ $bad = 0 ]; then report "$d-join-pushdown" ok; else report "$d-join-pushdown" bad; fi
 }
 
-runs mysql    && joinrt mysql    "$MYSQL_OPTS"
-runs postgres && joinrt postgres "$PG_OPTS"
+runs mysql     && joinrt mysql     "$MYSQL_OPTS"
+runs postgres  && joinrt postgres  "$PG_OPTS"
+runs sqlserver && joinrt sqlserver "$MSSQL_OPTS"
 
 # A watermark over a source that is not there fails in the source's own words, with
 # no warning first that its aggregate runs engine-side: the schema probe that failed

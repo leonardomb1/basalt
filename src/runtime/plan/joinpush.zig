@@ -23,8 +23,8 @@
 //! a text key the source may match more widely gets the engine's byte-for-byte check
 //! of each pair after the read (`recheck`), which also keeps an aggregate over it in
 //! the engine. `WITH (join_pushdown = false)` on a join, or `join_pushdown = false` in
-//! the connection's OPTIONS, turns it off; SQL Server, StarRocks and Doris keep the
-//! engine's joins. A same-connection join that stays says why in an `info` line.
+//! the connection's OPTIONS, turns it off; StarRocks and Doris keep the engine's
+//! joins. A same-connection join that stays says why in an `info` line.
 
 const Env = @import("../env.zig").Env;
 const ast = @import("../../lang/ast.zig");
@@ -72,8 +72,8 @@ pub fn connectionOff(conn: ast.Connection) bool {
 /// Why the dialect keeps a same-connection join in the engine, or null where it descends.
 pub fn dialectWhy(d: Dialect) ?[]const u8 {
     return switch (d) {
-        .postgres, .mysql => null,
-        .sqlserver, .starrocks, .doris => "join pushdown is enabled for postgres and mysql",
+        .postgres, .mysql, .sqlserver => null,
+        .starrocks, .doris => "join pushdown is enabled for postgres, mysql and sqlserver",
     };
 }
 
@@ -462,8 +462,8 @@ const Chain = struct {
             try cols.append(.{ .ref = self.refs.items[0], .name = self.schema.fields[0].name });
             try origins.append(.{ .name = self.schema.fields[0].name, .table = self.tables.items[0], .column = self.refs.items[0].column });
         }
-        for (fields.items) |f| if (self.dialect == .postgres and f.name.len > 63) {
-            _ = self.stay(self.first, try msgfmt.allocPrint(arena, "column `{s}` is longer than the 63 bytes PostgreSQL keeps of a name", .{f.name}));
+        for (fields.items) |f| if (try join.nameTooLong(arena, self.dialect, f.name)) |why| {
+            _ = self.stay(self.first, why);
             return null;
         };
         const text = try join.render(arena, self.dialect, self.sides.items, self.links.items, cols.items);

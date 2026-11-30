@@ -7,15 +7,22 @@
 //! keys by value: any two numbers numerically, two texts byte for byte, a null never.
 //! A key pair descends only where the source matches those same pairs (`keyPair`):
 //! - an integer or decimal with an integer or decimal, which every source compares
-//!   numerically too, and a float with an integer, or on PostgreSQL with a float of
-//!   its declared width (`floatPair`: the engine reads a float as the text the
-//!   source prints, which a wider type the source compares by does not hold);
+//!   numerically too, but on SQL Server a `money` beside an integer wider than it
+//!   holds, which the source converts to money and fails on (`numberPair`); a float
+//!   with an integer, and a float with a float on PostgreSQL of its declared width,
+//!   on SQL Server of any (`floatPair`: the engine reads a PostgreSQL float as the
+//!   text the source prints, which a wider type the source compares by does not
+//!   hold, where SQL Server sends a float's stored bits and widens a `real` exactly,
+//!   as the engine does);
 //! - a date with a date, a timestamp with a timestamp (every session runs in UTC, so
 //!   a `timestamptz` and a `timestamp`, or a `TIMESTAMP` and a `DATETIME`, meet at the
 //!   UTC wall time the engine reads them as), and a time with a time the catalog
-//!   declares alike (a `timetz` compares its zone too);
-//! - a bool with a bool on PostgreSQL, whose bool is one (MySQL's is a TINYINT);
-//! - two PostgreSQL `uuid`s, equal exactly where their text is;
+//!   declares alike (a `timetz` compares its zone too). On SQL Server a timestamp or
+//!   time pair must be of one declared type of at most 6 places (`msTemporal`);
+//! - a bool with a bool on PostgreSQL and SQL Server, whose bool and `bit` are one
+//!   (MySQL's is a TINYINT);
+//! - two PostgreSQL `uuid`s or SQL Server `uniqueidentifier`s, equal exactly where
+//!   their text is;
 //! - text with text of one character type the catalog names (no MySQL ENUM or SET,
 //!   which may compare by member) and one collation, as
 //!   two collations either fail to compare or pick one. Where both compare bytes
@@ -23,7 +30,8 @@
 //!   padding collation it matches more: an inner join's pairs are checked again byte
 //!   for byte by the engine (`recheck`), and a left join stays in the engine, since a
 //!   pair matched only by the collation would stand where the engine puts the left
-//!   row extended with NULLs.
+//!   row extended with NULLs. SQL Server ignores trailing spaces under every
+//!   collation, binary ones too, so its text keys are always checked again or stay.
 //!
 //! Text never meets another type: MySQL takes `'1x' = 1` as true.
 
@@ -50,20 +58,90 @@ pub fn keyPair(arena: std.mem.Allocator, dialect: Dialect, kind: ast.JoinKind, l
     const lk = l.ty.kind;
     const rk = r.ty.kind;
     return switch (lk) {
-        .int, .decimal => if (rk == .float) floatPair(arena, dialect, r, l) else if (rk.isNumeric()) .plain else mixed(arena, l, r),
+        .int, .decimal => if (rk == .float) floatPair(arena, dialect, r, l) else if (rk.isNumeric()) numberPair(arena, dialect, l, r) else mixed(arena, l, r),
         .float => if (rk.isNumeric()) floatPair(arena, dialect, l, r) else mixed(arena, l, r),
-        .string => if (rk == .string) textPair(arena, kind, l, r) else mixed(arena, l, r),
+        .string => if (rk == .string) textPair(arena, dialect, kind, l, r) else mixed(arena, l, r),
         .date => if (rk == .date) .plain else mixed(arena, l, r),
-        .timestamp => if (rk == .timestamp) .plain else mixed(arena, l, r),
-        .time => if (rk == .time) timePair(arena, l, r) else mixed(arena, l, r),
-        .bool => if (rk != .bool)
-            mixed(arena, l, r)
-        else if (dialect == .postgres)
-            .plain
-        else
-            refuse(arena, "bool keys `{s}` and `{s}` are numbers to {s}, which the engine reads as true or false", .{ l.label, r.label, @tagName(dialect) }),
+        .timestamp => if (rk != .timestamp) mixed(arena, l, r) else if (dialect == .sqlserver) msTemporal(arena, l, r) else .plain,
+        .time => if (rk == .time) timePair(arena, dialect, l, r) else mixed(arena, l, r),
+        .bool => if (rk != .bool) mixed(arena, l, r) else switch (dialect) {
+            .postgres, .sqlserver => .plain,
+            .mysql, .starrocks, .doris => refuse(arena, "bool keys `{s}` and `{s}` are numbers to {s}, which the engine reads as true or false", .{ l.label, r.label, @tagName(dialect) }),
+        },
         .bytes, .array, .@"struct", .map => refuse(arena, "a {s} key (`{s}`) stays in the engine", .{ @tagName(lk), l.label }),
     };
+}
+
+/// Why output column `name` cannot be named so in `dialect`'s query, or null: a
+/// PostgreSQL name keeps 63 bytes, a SQL Server one 128 UTF-16 units.
+pub fn nameTooLong(arena: std.mem.Allocator, dialect: Dialect, name: []const u8) !?[]const u8 {
+    switch (dialect) {
+        .postgres => if (name.len > 63) return try msgfmt.allocPrint(arena, "column `{s}` is longer than the 63 bytes PostgreSQL keeps of a name", .{name}),
+        .sqlserver => {
+            const units = std.unicode.calcUtf16LeLen(name) catch name.len;
+            if (units > 128) return try msgfmt.allocPrint(arena, "column `{s}` is longer than the 128 characters SQL Server takes in a name", .{name});
+        },
+        .mysql, .starrocks, .doris => {},
+    }
+    return null;
+}
+
+/// An integer or decimal key beside another, which every source compares by value.
+/// SQL Server converts an integer beside a `money` to money first, and fails on one
+/// past its range: a `money` meets integers up to `int`, a `smallmoney` up to
+/// `smallint`, as the catalog declares them.
+fn numberPair(arena: std.mem.Allocator, dialect: Dialect, l: KeyCol, r: KeyCol) !Verdict {
+    if (dialect != .sqlserver) return .plain;
+    for ([_][2]KeyCol{ .{ l, r }, .{ r, l } }) |p| {
+        if (p[1].ty.kind != .int) continue;
+        const cap = moneyDigits(p[0]) orelse continue;
+        const digits: i32 = if (p[1].facts) |f| if (msType(f.declared)) |t| t.precision else 99 else 99;
+        if (digits > cap) return refuse(arena, "integer key `{s}` meets money key `{s}` converted to money, which SQL Server fails on past money's range", .{ p[1].label, p[0].label });
+    }
+    return .plain;
+}
+
+/// The widest integer (in digits) SQL Server converts to money key `k`'s type, 0
+/// where `k` may be money but the catalog does not say; null for no money.
+fn moneyDigits(k: KeyCol) ?i32 {
+    if (k.ty.kind != .decimal) return null;
+    if (k.facts) |f| if (msType(f.declared)) |t| {
+        if (t.len == 8 and t.precision == 19 and t.scale == 4) return 10;
+        if (t.len == 4 and t.precision == 10 and t.scale == 4) return 5;
+        return null;
+    };
+    if (k.ty.scale == 4 and (k.ty.precision == 19 or k.ty.precision == 10)) return 0;
+    return null;
+}
+
+/// A SQL Server column's type as its catalog facts spell it:
+/// `name(max_length,precision,scale)`.
+const MsType = struct { name: []const u8, len: i32, precision: i32, scale: i32 };
+
+fn msType(declared: []const u8) ?MsType {
+    if (declared.len == 0 or declared[declared.len - 1] != ')') return null;
+    const open = std.mem.lastIndexOfScalar(u8, declared, '(') orelse return null;
+    var it = std.mem.splitScalar(u8, declared[open + 1 .. declared.len - 1], ',');
+    var n: [3]i32 = undefined;
+    for (&n) |*x| x.* = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    return .{ .name = declared[0..open], .len = n[0], .precision = n[1], .scale = n[2] };
+}
+
+/// Two SQL Server timestamp or time keys, which meet as the engine's only when the
+/// catalog declares them of one type of at most 6 places: SQL Server compares a
+/// `datetime` beside a `datetime2` at the `datetime`'s 1/300 s, which the engine
+/// reads cut to the microsecond, a `datetimeoffset` beside a naive type by its own
+/// rule, and a 7th place the engine does not read.
+fn msTemporal(arena: std.mem.Allocator, l: KeyCol, r: KeyCol) !Verdict {
+    var ts: [2]MsType = undefined;
+    for ([_]KeyCol{ l, r }, &ts) |k, *t| t.* = (if (k.facts) |f| msType(f.declared) else null) orelse
+        return refuse(arena, "the catalog does not declare the type of key `{s}`", .{k.label});
+    if (!std.ascii.eqlIgnoreCase(ts[0].name, ts[1].name))
+        return refuse(arena, "keys `{s}` ({s}) and `{s}` ({s}) are of two types, which SQL Server converts one to the other to compare", .{ l.label, ts[0].name, r.label, ts[1].name });
+    for ([_]KeyCol{ l, r }, ts) |k, t| if (t.scale > 6)
+        return refuse(arena, "key `{s}` ({s}({d})) holds a 7th place of a second, which SQL Server compares and the engine reads cut to the microsecond", .{ k.label, t.name, t.scale });
+    return .plain;
 }
 
 fn mixed(arena: std.mem.Allocator, l: KeyCol, r: KeyCol) !Verdict {
@@ -74,17 +152,25 @@ fn refuse(arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) !Ve
     return .{ .refuse = try msgfmt.allocPrint(arena, fmt, args) };
 }
 
-/// A float key `f` beside numeric key `o`. The engine reads a float back as the text
-/// the source prints, the shortest that reads back to it as stored: an integer matches
-/// alike either way, and two floats of one declared width do, but a `real` beside a
-/// `double` or a decimal is widened by the source from its stored bits, which that
-/// text does not hold (`0.1` as a `real` is not the `double` 0.1). MySQL may print a
-/// FLOAT short of the digits that tell two apart, so its float pairs stay.
+/// A float key `f` beside numeric key `o`. The engine reads a PostgreSQL or MySQL
+/// float back as the text the source prints, the shortest that reads back to it as
+/// stored: an integer matches alike either way, and two floats of one declared width
+/// do, but a `real` beside a `double` or a decimal is widened by the source from its
+/// stored bits, which that text does not hold (`0.1` as a `real` is not the `double`
+/// 0.1). MySQL may print a FLOAT short of the digits that tell two apart, so its float
+/// pairs stay. SQL Server sends a `float` or `real` as its stored bits, a `real`
+/// widened to a double here exactly as the source widens it beside a `float`, so
+/// any two floats meet alike; a decimal, `money` included, is converted to a float
+/// by the source by its own rounding, and stays.
 fn floatPair(arena: std.mem.Allocator, dialect: Dialect, f: KeyCol, o: KeyCol) !Verdict {
     switch (o.ty.kind) {
         .int => return .plain,
         .float => {
-            if (dialect == .postgres) if (f.facts) |ff| if (o.facts) |of| if (ff.declared.len > 0 and sameFamily(ff.declared, of.declared)) return .plain;
+            switch (dialect) {
+                .sqlserver => return .plain,
+                .postgres => if (f.facts) |ff| if (o.facts) |of| if (ff.declared.len > 0 and sameFamily(ff.declared, of.declared)) return .plain,
+                .mysql, .starrocks, .doris => {},
+            }
             return refuse(arena, "float keys `{s}` and `{s}` meet as the source stores them, which the engine reads back rounded", .{ f.label, o.label });
         },
         .decimal => return refuse(arena, "float key `{s}` beside decimal key `{s}` meets as the source stores it, which the engine reads back rounded", .{ f.label, o.label }),
@@ -92,12 +178,17 @@ fn floatPair(arena: std.mem.Allocator, dialect: Dialect, f: KeyCol, o: KeyCol) !
     }
 }
 
-fn textPair(arena: std.mem.Allocator, kind: ast.JoinKind, l: KeyCol, r: KeyCol) !Verdict {
+/// Two text keys (see the file's header); a SQL Server `text` or `ntext`, which it
+/// cannot compare by `=`, stays too.
+fn textPair(arena: std.mem.Allocator, dialect: Dialect, kind: ast.JoinKind, l: KeyCol, r: KeyCol) !Verdict {
     const lf = l.facts orelse return refuse(arena, "the catalog does not describe text key `{s}`", .{l.label});
     const rf = r.facts orelse return refuse(arena, "the catalog does not describe text key `{s}`", .{r.label});
-    if (std.ascii.eqlIgnoreCase(lf.declared, "uuid") and std.ascii.eqlIgnoreCase(rf.declared, "uuid")) return .plain;
+    if (isUuid(lf.declared) and isUuid(rf.declared)) return .plain;
     for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| for ([_][]const u8{ "enum(", "set(" }) |p| if (std.ascii.startsWithIgnoreCase(kf[1].declared, p))
         return refuse(arena, "key `{s}` is an {s}, which MySQL may compare by its members' places", .{ kf[0].label, p[0 .. p.len - 1] });
+    if (dialect == .sqlserver) for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| if (msType(kf[1].declared)) |t|
+        for ([_][]const u8{ "text", "ntext" }) |legacy| if (std.ascii.eqlIgnoreCase(t.name, legacy))
+            return refuse(arena, "key `{s}` is a SQL Server {s}, which it cannot compare by =", .{ kf[0].label, legacy });
     for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| if (!kf[1].text)
         return refuse(arena, "key `{s}` is read as text but is no character type in the source, which compares it its own way", .{kf[0].label});
     if (lf.collation.len == 0 or !std.mem.eql(u8, lf.collation, rf.collation))
@@ -111,7 +202,14 @@ fn shown(collation: []const u8) []const u8 {
     return if (collation.len > 0) collation else "unknown collation";
 }
 
-fn timePair(arena: std.mem.Allocator, l: KeyCol, r: KeyCol) !Verdict {
+/// Whether a declared type is a PostgreSQL `uuid` or a SQL Server `uniqueidentifier`,
+/// which the source compares by its 16 bytes and the engine reads as their text.
+fn isUuid(declared: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(declared, "uuid") or (declared.len > 0 and sameFamily(declared, "uniqueidentifier"));
+}
+
+fn timePair(arena: std.mem.Allocator, dialect: Dialect, l: KeyCol, r: KeyCol) !Verdict {
+    if (dialect == .sqlserver) return msTemporal(arena, l, r);
     const lf = l.facts orelse return refuse(arena, "the catalog does not declare the type of time key `{s}`", .{l.label});
     const rf = r.facts orelse return refuse(arena, "the catalog does not declare the type of time key `{s}`", .{r.label});
     if (lf.declared.len == 0 or rf.declared.len == 0 or !sameFamily(lf.declared, rf.declared))
@@ -332,6 +430,143 @@ test "keyPair: text keys descend as is where both compare bytes unpadded, an inn
     try testing.expect(try keyPair(a, .postgres, .left, k(pg_uuid), k(pg_uuid)) == .plain);
     const en = ColFacts{ .text = true, .pads = true, .collation = "utf8mb4_0900_ai_ci", .declared = "enum('a','b')" };
     try testing.expect(try keyPair(a, .mysql, .inner, k(en), k(ci)) == .refuse);
+}
+
+test "render: SQL Server brackets each name, a `]` doubled, each side a derived table under its alias" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const sides = [_][]const u8{
+        "SELECT [RA_FILIAL], [RA_MAT], [RA_CODFUNC], [RA_CC] FROM [dbo].[SRA010]",
+        "SELECT [RJ_FILIAL], [RJ_FUNCAO], [RJ_DESC] FROM [dbo].[SRJ010] WHERE ((NOT ([D_E_L_E_T_] = '*' AND DATALENGTH([D_E_L_E_T_]) = 1)))",
+        "SELECT [CTT_CUSTO], [CTT_DESC01] FROM [dbo].[CTT010]",
+    };
+    const k1 = [_][2]Ref{
+        .{ .{ .side = 0, .column = "RA_FILIAL" }, .{ .side = 1, .column = "RJ_FILIAL" } },
+        .{ .{ .side = 0, .column = "RA_CODFUNC" }, .{ .side = 1, .column = "RJ_FUNCAO" } },
+    };
+    const k2 = [_][2]Ref{.{ .{ .side = 0, .column = "RA_CC" }, .{ .side = 2, .column = "CTT_CUSTO" } }};
+    const links = [_]Link{ .{ .kind = .inner, .keys = &k1 }, .{ .kind = .left, .keys = &k2, .on = "_j2.[CTT_DESC01] <> _j1.[RJ_DESC]" } };
+    const cols = [_]Col{
+        .{ .ref = .{ .side = 0, .column = "RA_MAT" }, .name = "RA_MAT" },
+        .{ .ref = .{ .side = 1, .column = "RJ_DESC" }, .name = "RJ_DESC" },
+        .{ .ref = .{ .side = 2, .column = "CTT_DESC01" }, .name = "x]y" },
+    };
+    try testing.expectEqualStrings(
+        "SELECT _j0.[RA_MAT] AS [RA_MAT], _j1.[RJ_DESC] AS [RJ_DESC], _j2.[CTT_DESC01] AS [x]]y]" ++
+            " FROM (SELECT [RA_FILIAL], [RA_MAT], [RA_CODFUNC], [RA_CC] FROM [dbo].[SRA010]) _j0" ++
+            " JOIN (SELECT [RJ_FILIAL], [RJ_FUNCAO], [RJ_DESC] FROM [dbo].[SRJ010] WHERE ((NOT ([D_E_L_E_T_] = '*' AND DATALENGTH([D_E_L_E_T_]) = 1)))) _j1" ++
+            " ON _j0.[RA_FILIAL] = _j1.[RJ_FILIAL] AND _j0.[RA_CODFUNC] = _j1.[RJ_FUNCAO]" ++
+            " LEFT JOIN (SELECT [CTT_CUSTO], [CTT_DESC01] FROM [dbo].[CTT010]) _j2 ON _j0.[RA_CC] = _j2.[CTT_CUSTO] AND (_j2.[CTT_DESC01] <> _j1.[RJ_DESC])",
+        try render(a, .sqlserver, &sides, &links, &cols),
+    );
+    try testing.expectEqualStrings("_j3.[a]]b]", try colSql(a, .sqlserver, .{ .side = 3, .column = "a]b" }));
+}
+
+test "nameTooLong: 63 bytes on PostgreSQL, 128 UTF-16 units on SQL Server" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const n64 = "x" ** 64;
+    const n128 = "x" ** 128;
+    try testing.expect(try nameTooLong(a, .postgres, n64) != null);
+    try testing.expect(try nameTooLong(a, .postgres, n64[1..]) == null);
+    try testing.expect(try nameTooLong(a, .sqlserver, n128) == null);
+    try testing.expect(try nameTooLong(a, .sqlserver, n128 ++ "x") != null);
+    try testing.expect(try nameTooLong(a, .sqlserver, "ç" ** 128) == null);
+    try testing.expect(try nameTooLong(a, .sqlserver, "\u{1F600}" ** 65) != null);
+    try testing.expect(try nameTooLong(a, .mysql, n128 ++ n128) == null);
+}
+
+test "keyPair on SQL Server: any two floats, money beside an integer it holds, temporals of one declared type to the microsecond, bits, uniqueidentifiers, text always padded" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const k = struct {
+        fn of(ty: types.Type, declared: ?[]const u8) KeyCol {
+            return .{ .label = "k", .ty = ty, .facts = if (declared) |d| ColFacts{ .text = false, .declared = d } else null };
+        }
+    }.of;
+    const I = types.Type.init(.int);
+    const F = types.Type.init(.float);
+    const T = types.Type.init(.timestamp);
+    const M = types.Type.decimal(19, 4);
+    const SM = types.Type.decimal(10, 4);
+    const ms = Dialect.sqlserver;
+
+    try testing.expect(try keyPair(a, ms, .inner, k(F, "float(8,53,0)"), k(F, "real(4,24,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(F, null), k(F, null)) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(F, "float(8,53,0)"), k(I, "bigint(8,19,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(F, "float(8,53,0)"), k(types.Type.decimal(18, 2), "decimal(9,18,2)")) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(M, "money(8,19,4)"), k(F, "float(8,53,0)")) == .refuse);
+
+    try testing.expect(try keyPair(a, ms, .inner, k(M, "money(8,19,4)"), k(I, "int(4,10,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(I, "bigint(8,19,0)"), k(M, "money(8,19,4)")) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(SM, "smallmoney(4,10,4)"), k(I, "smallint(2,5,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(SM, "smallmoney(4,10,4)"), k(I, "int(4,10,0)")) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(M, "money(8,19,4)"), k(I, null)) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(M, "decimal(9,19,4)"), k(I, "bigint(8,19,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(M, null), k(I, "int(4,10,0)")) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(types.Type.decimal(38, 10), null), k(I, null)) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(M, "money(8,19,4)"), k(SM, "smallmoney(4,10,4)")) == .plain);
+    try testing.expect(try keyPair(a, .postgres, .inner, k(M, null), k(I, null)) == .plain);
+
+    try testing.expect(try keyPair(a, ms, .left, k(T, "datetime(8,23,3)"), k(T, "datetime(8,23,3)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(T, "smalldatetime(4,16,0)"), k(T, "smalldatetime(4,16,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(T, "datetime2(8,26,6)"), k(T, "datetime2(7,23,3)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(T, "datetimeoffset(10,33,6)"), k(T, "datetimeoffset(10,33,6)")) == .plain);
+    const two = try keyPair(a, ms, .inner, k(T, "datetime(8,23,3)"), k(T, "datetime2(8,27,7)"));
+    try testing.expect(std.mem.indexOf(u8, two.refuse, "two types") != null);
+    const seventh = try keyPair(a, ms, .inner, k(T, "datetime2(8,27,7)"), k(T, "datetime2(8,27,7)"));
+    try testing.expect(std.mem.indexOf(u8, seventh.refuse, "7th place") != null);
+    try testing.expect(try keyPair(a, ms, .inner, k(T, "datetimeoffset(10,33,6)"), k(T, "datetime2(8,26,6)")) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, k(T, null), k(T, "datetime(8,23,3)")) == .refuse);
+    try testing.expect(try keyPair(a, .postgres, .inner, k(T, null), k(T, null)) == .plain);
+    const Tm = types.Type.init(.time);
+    try testing.expect(try keyPair(a, ms, .inner, k(Tm, "time(4,12,3)"), k(Tm, "time(5,15,6)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .inner, k(Tm, "time(5,16,7)"), k(Tm, "time(5,16,7)")) == .refuse);
+    const D = types.Type.init(.date);
+    try testing.expect(try keyPair(a, ms, .left, k(D, "date(3,10,0)"), k(D, "date(3,10,0)")) == .plain);
+    try testing.expect(try keyPair(a, ms, .left, k(D, null), k(T, "datetime(8,23,3)")) == .refuse);
+
+    const B = types.Type.init(.bool);
+    try testing.expect(try keyPair(a, ms, .left, k(B, "bit(1,1,0)"), k(B, "bit(1,1,0)")) == .plain);
+
+    const S = types.Type.init(.string);
+    const guid = ColFacts{ .text = false, .declared = "uniqueidentifier(16,0,0)" };
+    try testing.expect(try keyPair(a, ms, .left, .{ .label = "g", .ty = S, .facts = guid }, .{ .label = "h", .ty = S, .facts = guid }) == .plain);
+    const bin = ColFacts{ .text = true, .byte_order = true, .pads = true, .collation = "Latin1_General_BIN", .declared = "char(9,0,0)" };
+    const bin_n = ColFacts{ .text = true, .byte_order = true, .pads = true, .wide = true, .collation = "Latin1_General_BIN", .declared = "nvarchar(18,0,0)" };
+    const ci = ColFacts{ .text = true, .pads = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "varchar(10,0,0)" };
+    const t = struct {
+        fn of(f: ColFacts) KeyCol {
+            return .{ .label = "t", .ty = types.Type.init(.string), .facts = f };
+        }
+    }.of;
+    try testing.expect(try keyPair(a, ms, .inner, t(bin), t(bin)) == .recheck);
+    try testing.expect(try keyPair(a, ms, .inner, t(bin), t(bin_n)) == .recheck);
+    try testing.expect(try keyPair(a, ms, .left, t(bin), t(bin)) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, t(ci), t(ci)) == .recheck);
+    try testing.expect(try keyPair(a, ms, .left, t(ci), t(ci)) == .refuse);
+    try testing.expect(try keyPair(a, ms, .inner, t(ci), t(bin)) == .refuse);
+    const legacy = ColFacts{ .text = true, .pads = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "text(16,0,0)" };
+    try testing.expect(std.mem.indexOf(u8, (try keyPair(a, ms, .inner, t(legacy), t(legacy))).refuse, "SQL Server text") != null);
+    const vmax = ColFacts{ .text = true, .pads = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "varchar(-1,0,0)" };
+    try testing.expect(try keyPair(a, ms, .inner, t(vmax), t(vmax)) == .recheck);
+    try testing.expect(try keyPair(a, .mysql, .inner, t(.{ .text = true, .pads = true, .collation = "c", .declared = "text" }), t(.{ .text = true, .pads = true, .collation = "c", .declared = "text" })) == .recheck);
+}
+
+test "msType: a SQL Server type as its catalog facts spell it" {
+    const m = msType("datetime2(8,27,7)").?;
+    try testing.expectEqualStrings("datetime2", m.name);
+    try testing.expectEqual(@as(i32, 8), m.len);
+    try testing.expectEqual(@as(i32, 27), m.precision);
+    try testing.expectEqual(@as(i32, 7), m.scale);
+    try testing.expectEqual(@as(i32, -1), msType("nvarchar(-1,0,0)").?.len);
+    try testing.expect(msType("timestamp(3) without time zone") == null);
+    try testing.expect(msType("money") == null);
+    try testing.expect(msType("") == null);
+    try testing.expect(msType("x(1,2)") == null);
 }
 
 test "sameFamily: a precision in parentheses aside, the declared names must be one" {
