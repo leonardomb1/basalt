@@ -71,14 +71,16 @@ CREATE CONNECTION legado TYPE mysql OPTIONS (host = 'mysql.internal', database =
 ```
 
 On SQL Server, which compares text ignoring trailing spaces under every
-collation (and case under the default one), a join on text keys — a Protheus
-`RA_CC = CTT_CUSTO` between `char(n)` columns — runs there with the engine
-checking each pair again byte for byte, which keeps an aggregate or a top-N over
-it in the engine, and a `LEFT JOIN` on a text key stays in the engine; a join on
-numbers, `float`s included, dates, `datetime`s and the other temporal types of
-one declared type to the microsecond, `bit`s or `uniqueidentifier`s runs there
-as is. StarRocks and Doris keep their joins in the engine for now, and take no
-`join_pushdown`.
+collation (and case under the default one), a join on text keys under a binary
+collation — a Protheus `RA_CC = CTT_CUSTO` between `char(n)` columns under
+`Latin1_General_BIN` — runs there with the keys' byte lengths compared too, so
+`LEFT JOIN`s and an aggregate or a top-N over the join run there as well; under
+any other collation an inner join runs there with the engine checking each pair
+again byte for byte, which keeps an aggregate or a top-N over it in the engine,
+and a `LEFT JOIN` on a text key stays in the engine. A join on numbers, `float`s
+included, dates, `datetime`s and the other temporal types of one declared type
+to the microsecond, `bit`s or `uniqueidentifier`s runs there as is. StarRocks
+and Doris keep their joins in the engine for now, and take no `join_pushdown`.
 
 ## PostgreSQL and MySQL
 
@@ -246,6 +248,13 @@ reference). Fix it at the source (for example `REPLACE` it) or read the column `
 A column name or a server error message with one shows U+FFFD in its place. A bulk load
 (`LOAD INTO`) refuses text that is not valid UTF-8, naming the column, rather
 than repairing it.
+
+**Date-times:** a `datetime` holds 1/300 s ticks and reads to the microsecond
+below its own (`.003` as `.003333`); a `datetime2`, `datetimeoffset` or `time`
+of 7 places reads its first 6 (a `datetimeoffset` as its UTC instant), a
+`smalldatetime` and the others exactly. A filter or a join's keys sent to such a
+column are written for its declared type, so the database keeps the rows basalt
+would ([SQL Server date-times](../language/pushdown.md)).
 
 A load into an existing SQL Server table reads its columns first: a `(max)`
 column (`varchar(max)`, `nvarchar(max)`) takes each value whole, a `NOT NULL`

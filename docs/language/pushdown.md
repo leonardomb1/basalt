@@ -96,7 +96,12 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
     which keeps every row basalt keeps. Elsewhere they stay in the engine.
   - `<>`, `NOT (… = …)` and `IS NOT EMPTY` on text negate an equality the
     collation widens, so they descend only where it compares bytes — on
-    SQL Server with an exact form, `NOT (col = 'x' AND DATALENGTH(col) = 1)`.
+    SQL Server with an exact form, `NOT (col = 'x' AND DATALENGTH(col) = 1)`,
+    which also tells a literal's trailing spaces apart, so Protheus'
+    `D_E_L_E_T_ = ' '` descends exactly too.
+  - A SQL Server `text` or `ntext` column, which SQL Server compares by no `=`,
+    goes as its `VARCHAR(MAX)` or `NVARCHAR(MAX)` (same text, same collation),
+    in a `WHERE` and in a join's key list alike.
   - `length()` and `strpos()` never descend (MySQL's `LENGTH` counts bytes, SQL
     Server's `LEN` drops trailing spaces), nor a `LIKE` pattern holding `_` (a
     byte in a SQL Server `varchar` under a UTF-8 collation); SQL Server's `[` is
@@ -105,6 +110,33 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
 
   `EXPLAIN` does not connect, so it says `text comparisons decided by the
   collation at run time` where the catalog will decide.
+- **SQL Server date-times follow the column's declared type.** basalt reads
+  every date-time to the microsecond, but SQL Server compares what it stores:
+  a `datetime` in 1/300 s ticks, read here cut to the microsecond (`.003` as
+  `.003333`), and a `datetime2`, `datetimeoffset` or `time` of 7 places a
+  digit past it. Sent as a `DATETIME2`, `dt <= '2024-01-01 00:00:00.003333'`
+  dropped the `.003` row basalt keeps (and as text failed to convert), and
+  `d2 = TIMESTAMP '…00'` dropped the `.0000001` ones basalt reads as equal.
+  So, asking the catalog once per run and table, a comparison with such a
+  column and a value descends as its type keeps exactly basalt's rows:
+  - a `datetime` against the DATETIME of the tick basalt reads on the value's
+    side (`dt <= '…00.003333'` as `dt <= CAST(CAST('…00.003' AS DATETIME2) AS
+    DATETIME)`, `=` of a value no tick reads as matching nothing), so no
+    compatibility level's conversion bears on it;
+  - one of 7 places reaching the next microsecond (`d2 <= v` as `d2 < v +
+    1 µs`, `=` as the range of that microsecond);
+  - a `smalldatetime`, or one of at most 6 places, against a `DATETIME2` (or
+    `TIME`) literal, never text, which SQL Server would round to the column's
+    type first — a `smalldatetime` to its minute.
+
+  A join's keys handed to such a column go alike: a `datetime`'s as its ticks,
+  a 7-place one's as their range. Where the catalog does not answer (a
+  `QUERY(...)` read), a comparison with a column the probe types as a date-time
+  goes a millisecond wider each way, for basalt to filter again, and stays here
+  where it must be exact (an aggregate's `WHERE`); `IS [NOT] DISTINCT FROM`
+  and a comparison of two such columns of different types stay here too. A
+  `GROUP BY` or `COUNT(DISTINCT …)` over a 7-place column stays in the engine,
+  as SQL Server would part values basalt reads as one.
 - **Through a union** — a `WHERE` right after `EACH TABLE OF` or a
   `UNION [ALL] BY NAME` descends into every branch that is a SQL table read:
   each `AND`ed part naming only columns that branch's table has (by its
@@ -165,12 +197,18 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
     text with text of one collation — never text with a number, which MySQL
     matches (`'1x' = 1`). Under a collation that folds case, accents or
     trailing spaces (MySQL's default ones, a PostgreSQL `char(n)`, every SQL
-    Server one, which ignores trailing spaces even when binary, so a Protheus
-    `char(n)` key too), the database matches more pairs than the engine: an
-    inner join then descends and the engine checks each pair again byte for
-    byte, which keeps an aggregate or a top-N over it in the engine, while a
-    left join stays, as a pair matched only by the collation would stand where
-    the engine puts the left row extended with NULLs.
+    Server one, which ignores trailing spaces even when binary), the database
+    matches more pairs than the engine: an inner join then descends and the
+    engine checks each pair again byte for byte, which keeps an aggregate or a
+    top-N over it in the engine, while a left join stays, as a pair matched
+    only by the collation would stand where the engine puts the left row
+    extended with NULLs. On SQL Server under a binary collation (`_BIN2`, or
+    `_BIN` on a `char`/`varchar`), with both keys `nchar`/`nvarchar` or
+    neither, the key goes as `a = b AND DATALENGTH(a) = DATALENGTH(b)`, which
+    is the engine's byte equality, trailing spaces included (a `char(5)` never
+    meets a `char(3)`, a `char(3)` `'ab '` meets a `varchar` `'ab '` but not
+    `'ab'`), so the join descends as is, left joins and an aggregate or top-N
+    over it included: Protheus' `char(n)` keys under `Latin1_General_BIN`.
 
   A chain descends join by join while each passes, the first refused and the
   rest running in the engine over the joined read. The joined query runs as one
