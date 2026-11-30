@@ -10,7 +10,8 @@
 # Suite names: mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 arrow
 # stdout kernel
 # (arrow needs `uv`: it reads the stream back with pyarrow; stdout needs nothing;
-# kernel needs python3; azure and s3 need python3, to put the Delta table)
+# kernel needs python3 and boots PostgreSQL; azure and s3 need python3, to put the
+# Delta table)
 # Scripts are Basalt SQL (the BSL parser was removed in v0.2.0); connection
 # attrs are passed as `OPTIONS(...)` bodies.
 set -euo pipefail
@@ -42,6 +43,7 @@ for s in $SUITES; do
     azure)     services="$services azurite" ;;
     s3)        services="$services s3" ;;
     parquet)   services="$services static static-norange" ;;  # local fixtures, plus HTTP
+    kernel)    services="$services postgres" ;;  # the session catalog cache
   esac
 done
 
@@ -2717,7 +2719,8 @@ assert (e["line"], e["col"], e["end_line"], e["end_col"]) == (2, 14, 2, 18), e
 fi
 
 # `basalt kernel`: the session protocol a notebook drives. The driver speaks it
-# over pipes to the real binary and prints its own PASS/FAIL lines.
+# over pipes to the real binary and prints its own PASS/FAIL lines; its session
+# catalog cache is driven against the PostgreSQL container.
 if runs kernel; then
   if ! command -v python3 >/dev/null; then
     report "kernel (python3 not installed, skipped)" bad

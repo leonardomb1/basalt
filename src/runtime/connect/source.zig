@@ -29,6 +29,8 @@ const pqdecode = @import("../../format/parquet/read.zig");
 const queryParams = @import("../connect.zig").queryParams;
 const readReport = @import("../connect.zig").readReport;
 const readSql = @import("sql_read.zig").readSql;
+const checkRead = @import("sql_read.zig").checkRead;
+const catalog = @import("catalog_cache.zig");
 const resolveDbConfig = @import("dbconfig.zig").resolveDbConfig;
 const s3 = @import("../../store/s3.zig");
 const sql = @import("../../db/sql.zig");
@@ -299,8 +301,12 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
             return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "{s} read failed ({s}): {s}", .{ conn.connector, @errorName(e), c.lastError() }));
         };
         s.report = try readReport(env, conn.connector);
+        if (!env.probing and !changes.asked(hints)) checkRead(env, rd_eff, s.schema()) catch |e| {
+            s.close();
+            return e;
+        };
         env.pipe.sql_desc = try sqlDescFor(env, info.kind, info.dialect, cfg, query, rd_eff);
-        const inner = if (rd_eff.shape) |sh| shapedSource(env, s.source(), sh) catch |e| {
+        const inner = if (rd_eff.shape) |sh| shapedSource(env, rd.connector, s.source(), sh) catch |e| {
             s.close();
             return e;
         } else s.source();
@@ -312,14 +318,19 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
 /// A pushed-down read's rows under the schema it stands for (`ast.Read.shape`): the
 /// source's columns by position, named, typed nullable and tagged with their join
 /// side as the engine stages it replaces would have made them. A column of another
-/// kind than planned fails the read, as its rows would not be the ones planned.
-fn shapedSource(env: *Env, inner: driver.Source, shape: *const ast.ReadShape) !driver.Source {
+/// kind than planned fails the read, as its rows would not be the ones planned, and
+/// drops the catalog answers kept for its database, which it may have been planned on.
+fn shapedSource(env: *Env, connector: []const u8, inner: driver.Source, shape: *const ast.ReadShape) !driver.Source {
     const got = inner.schema();
     const want = shape.schema.fields;
-    if (got.fields.len != want.len)
+    if (got.fields.len != want.len) {
+        catalog.dropKept(env, connector);
         return planErr(env.diag, try msgfmt.allocPrint(env.arena, "a pushed-down query returned {d} columns, not the {d} planned", .{ got.fields.len, want.len }));
-    for (got.fields, want) |g, w| if (g.ty.kind != w.ty.kind)
+    }
+    for (got.fields, want) |g, w| if (g.ty.kind != w.ty.kind) {
+        catalog.dropKept(env, connector);
         return planErr(env.diag, try msgfmt.allocPrint(env.arena, "a pushed-down query returned `{s}` as {s}, not the {s} planned", .{ w.name, @tagName(g.ty.kind), @tagName(w.ty.kind) }));
+    };
     const s = try env.arena.create(ShapedSource);
     s.* = .{ .inner = inner, .schema = &shape.schema };
     return .{ .ptr = s, .vtable = &ShapedSource.vtable, .stop = inner.stop };

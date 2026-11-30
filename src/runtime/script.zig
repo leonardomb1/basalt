@@ -549,6 +549,9 @@ fn forWorker(ctx: *ForCtx, _: usize) void {
         var w_env = ctx.base.*;
         w_env.arena = w_arena.allocator();
         w_env.folder_memo = .empty;
+        w_env.catalog_dirty = .empty;
+        w_env.catalog_used = .empty;
+        w_env.catalog_notes = .empty;
         w_env.tables = null;
         w_env.gpa = gpa;
         w_env.sources = &w_sources;

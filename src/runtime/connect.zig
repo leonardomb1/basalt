@@ -419,9 +419,11 @@ test "an http connection reads user/password only where its auth uses them" {
 }
 
 test {
+    _ = @import("connect/catalog_cache.zig");
     _ = @import("connect/changes_pg.zig");
     _ = @import("connect/dbconfig.zig");
     _ = @import("connect/facts.zig");
+    _ = @import("connect/prefetch.zig");
     _ = @import("connect/lane_sink.zig");
     _ = @import("connect/options_schema.zig");
     _ = @import("connect/register.zig");

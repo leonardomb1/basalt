@@ -101,7 +101,8 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
 /// `execute_on(conn, sql)`: `sql` sent as written to database connection `conn`, on a
 /// connection of its own closed after, so a `SET` or temporary table it makes is gone
 /// for what reads next. It runs once, never again after a failure, and under `EXPLAIN
-/// ANALYZE` is only named.
+/// ANALYZE` is only named. What the catalog cache kept of the connection's database
+/// is dropped once it ran, as it may have changed any table there.
 fn executeOn(env: *Env, args: []const Value, dry: bool) !void {
     const name = switch (args[0]) {
         .string => |s| s,
@@ -121,6 +122,7 @@ fn executeOn(env: *Env, args: []const Value, dry: bool) !void {
     }
     const cfg = try dbconfig.resolveDbConfig(env, conn, info.port);
     const t0 = std.time.milliTimestamp();
+    defer @import("connect/catalog_cache.zig").dropKept(env, name);
     const changed: ?u64 = switch (info.kind) {
         inline else => |k| blk: {
             const c = connect.SqlDriver(k).connect(env.gpa, cfg) catch |e|

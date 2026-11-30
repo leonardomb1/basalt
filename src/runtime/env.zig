@@ -33,7 +33,6 @@ const smb = @import("../store/smb.zig");
 const ftp = @import("../store/ftp.zig");
 const analyze = @import("analyze.zig");
 const obs = @import("../exec/obs.zig");
-const pushdown = @import("pushdown.zig");
 const Value = @import("../exec/value.zig").Value;
 const arrow = @import("../format/arrow/write.zig");
 const Space = @import("../exec/space.zig").Space;
@@ -180,107 +179,15 @@ pub const RunOptions = struct {
     stdin_free: bool = false,
     /// The bytes of a CSV, NDJSON or record file one morsel covers; tests shrink it.
     morsel_bytes: usize = 4 << 20,
+    /// A session's catalog answers, kept across its runs (the kernel's, the REPL's);
+    /// null gives the run one of its own.
+    catalog_cache: ?*CatalogCache = null,
 
     /// The lanes a query may fan out on: the `-j` given, or one per physical core.
     pub fn lanes(self: RunOptions) usize {
         return self.threads orelse @import("parallel.zig").defaultLanes();
     }
 };
-
-/// Catalog answers asked once per run and shared by parallel loop workers. Each is
-/// asked outside `mu`, so one table's round trip never holds up another's.
-pub const FactsCache = struct {
-    mu: std.Thread.Mutex = .{},
-    settled: std.Thread.Condition = .{},
-    arena: std.heap.ArenaAllocator,
-    facts: OnceMap(*const pushdown.Facts, adoptFacts) = .{},
-    rows: OnceMap(?u64, null) = .{},
-
-    pub fn init(gpa: std.mem.Allocator) FactsCache {
-        return .{ .arena = std.heap.ArenaAllocator.init(gpa) };
-    }
-    pub fn deinit(self: *FactsCache) void {
-        self.arena.deinit();
-    }
-};
-
-/// Copies facts built in a private arena into the cache's: each column's name and
-/// its declared type, the text a union's `schema_from` compares, which pointed into
-/// the freed arena when only the name was copied.
-fn adoptFacts(f: *const pushdown.Facts, ca: std.mem.Allocator) error{OutOfMemory}!*const pushdown.Facts {
-    const out = try ca.create(pushdown.Facts);
-    out.* = pushdown.Facts.init(ca);
-    try out.ensureTotalCapacity(f.count());
-    var it = f.iterator();
-    while (it.next()) |e| {
-        var v = e.value_ptr.*;
-        v.declared = try ca.dupe(u8, v.declared);
-        out.putAssumeCapacity(try ca.dupe(u8, e.key_ptr.*), v);
-    }
-    return out;
-}
-
-test "cached facts keep each column's declared type once the arena they were built in is gone" {
-    var cache = FactsCache.init(std.testing.allocator);
-    defer cache.deinit();
-    const Build = struct {
-        fn compute(_: void, scratch: std.mem.Allocator) !*const pushdown.Facts {
-            const f = try scratch.create(pushdown.Facts);
-            f.* = pushdown.Facts.init(scratch);
-            for ([_][]const u8{ "S_T_A_M_P_", "C5_NUM" }, [_][]const u8{ "datetime(8,23,3)", "varchar(6,0,0)" }) |name, ty| {
-                try f.put(try scratch.dupe(u8, name), .{ .text = false, .declared = try scratch.dupe(u8, ty) });
-            }
-            return f;
-        }
-    };
-    const got = try cache.facts.get(&cache, "erp\x00SC5030", {}, Build.compute);
-    try std.testing.expectEqualStrings("datetime(8,23,3)", got.get("S_T_A_M_P_").?.declared);
-    try std.testing.expectEqualStrings("varchar(6,0,0)", got.get("C5_NUM").?.declared);
-}
-
-/// Answers computed at most once per key across threads: the first asker claims the
-/// key and computes outside the lock, askers of the same key wait for it, and other
-/// keys go ahead. A failed computation gives the key up, and the next waiter tries.
-/// `adopt` copies an answer out of the computation's private arena, which is gone
-/// once it is published; null keeps the answer as it is.
-pub fn OnceMap(comptime V: type, comptime adopt: ?fn (V, std.mem.Allocator) error{OutOfMemory}!V) type {
-    return struct {
-        map: std.StringHashMapUnmanaged(?V) = .{},
-
-        const Self = @This();
-
-        /// The answer under `key`, from `compute(ctx, scratch)` when no thread has one yet.
-        pub fn get(self: *Self, c: *FactsCache, key: []const u8, ctx: anytype, comptime compute: anytype) !V {
-            c.mu.lock();
-            defer c.mu.unlock();
-            while (self.map.get(key)) |slot| {
-                if (slot) |v| return v;
-                c.settled.wait(&c.mu);
-            }
-            const ca = c.arena.allocator();
-            try self.map.put(ca, try ca.dupe(u8, key), null);
-
-            c.mu.unlock();
-            var scratch = std.heap.ArenaAllocator.init(c.arena.child_allocator);
-            defer scratch.deinit();
-            const got = compute(ctx, scratch.allocator());
-            c.mu.lock();
-
-            defer c.settled.broadcast();
-            const v = keep(got, ca) catch |e| {
-                _ = self.map.remove(key);
-                return e;
-            };
-            self.map.getPtr(key).?.* = v;
-            return v;
-        }
-
-        fn keep(got: anytype, ca: std.mem.Allocator) !V {
-            const v = try got;
-            return if (adopt) |f| f(v, ca) else v;
-        }
-    };
-}
 
 pub const LoadDone = struct {
     ordinal: u64,
@@ -385,6 +292,7 @@ pub const FolderRead = struct {
 pub const FolderMemo = struct { path: []const u8, want: ?analyze.FileFormat, at: lake.At, read: FolderRead };
 
 pub const Probed = struct { key: []const u8, schema: types.Schema };
+pub const CatalogCache = @import("connect/catalog_cache.zig").CatalogCache;
 pub const ChangeMeta = struct { key: []const u8, meta: @import("connect/changes.zig").Meta };
 
 pub const Env = struct {
@@ -408,7 +316,16 @@ pub const Env = struct {
 
     params_expr: *std.StringHashMap(*const ast.Expr),
     errctx: *op.ErrCtx,
-    facts_cache: ?*FactsCache = null,
+    /// What database catalogs answered, for the run or the session (`connect/catalog_cache.zig`).
+    catalog_cache: ?*CatalogCache = null,
+    /// This run's id in `catalog_cache`, which tells its own answers from earlier runs'.
+    catalog_run: u64 = 0,
+    /// The servers the running statement may change, whose answers go as it ends.
+    catalog_dirty: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The servers whose answers an earlier run got and the running statement used.
+    catalog_used: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// What the running statement took from the session cache, for `EXPLAIN ANALYZE`.
+    catalog_notes: std.ArrayListUnmanaged(@import("connect/catalog_cache.zig").Note) = .empty,
     /// The run's idle SQL connections (`connect/pool.zig`).
     conn_pool: ?*@import("connect/pool.zig").Pool = null,
     /// Connections holding open the transaction whose snapshot a page-range read's
@@ -513,6 +430,7 @@ pub const Env = struct {
         self.probes = .empty;
         self.change_meta = .empty;
         self.pg_feeds = .empty;
+        @import("connect/catalog_cache.zig").endStatement(self);
     }
 
     pub fn takeResult(self: *Env) arrow.ResultInfo {
@@ -985,100 +903,4 @@ test "terminate: the first signal aborts the run, a second exits" {
     try std.testing.expect(terminate());
     try std.testing.expect(driver.aborting());
     try std.testing.expect(!terminate());
-}
-
-const OnceTest = struct {
-    asked: std.atomic.Value(u32) = .init(0),
-    b_asked: std.Thread.ResetEvent = .{},
-    claimed: std.Thread.ResetEvent = .{},
-    release: std.Thread.ResetEvent = .{},
-
-    fn slow(t: *OnceTest, _: std.mem.Allocator) error{}!?u64 {
-        _ = t.asked.fetchAdd(1, .monotonic);
-        t.claimed.set();
-        t.release.timedWait(5 * std.time.ns_per_s) catch {};
-        return 42;
-    }
-    fn waitsForB(t: *OnceTest, _: std.mem.Allocator) error{Timeout}!?u64 {
-        t.claimed.set();
-        try t.b_asked.timedWait(5 * std.time.ns_per_s);
-        return 1;
-    }
-    fn b(t: *OnceTest, _: std.mem.Allocator) error{}!?u64 {
-        t.b_asked.set();
-        return 2;
-    }
-    fn fails(t: *OnceTest, _: std.mem.Allocator) error{Unreachable}!?u64 {
-        t.claimed.set();
-        t.release.timedWait(5 * std.time.ns_per_s) catch {};
-        return error.Unreachable;
-    }
-};
-
-test "facts cache: one key is asked once while its other askers wait" {
-    var cache = FactsCache.init(std.testing.allocator);
-    defer cache.deinit();
-    var t = OnceTest{};
-    var got: [4]?u64 = @splat(null);
-    const Run = struct {
-        fn go(c: *FactsCache, tt: *OnceTest, out: *?u64) void {
-            out.* = c.rows.get(c, "pg\x00t", tt, OnceTest.slow) catch null;
-        }
-    };
-    var threads: [4]std.Thread = undefined;
-    threads[0] = try std.Thread.spawn(.{}, Run.go, .{ &cache, &t, &got[0] });
-    try t.claimed.timedWait(5 * std.time.ns_per_s);
-    for (threads[1..], got[1..]) |*th, *g| th.* = try std.Thread.spawn(.{}, Run.go, .{ &cache, &t, g });
-    std.Thread.sleep(20 * std.time.ns_per_ms);
-    t.release.set();
-    for (threads) |th| th.join();
-    try std.testing.expectEqual(@as(u32, 1), t.asked.load(.monotonic));
-    for (got) |g| try std.testing.expectEqual(@as(?u64, 42), g);
-}
-
-test "facts cache: another key is asked while the first is still out" {
-    var cache = FactsCache.init(std.testing.allocator);
-    defer cache.deinit();
-    var t = OnceTest{};
-    var a_err: ?anyerror = null;
-    const Run = struct {
-        fn go(c: *FactsCache, tt: *OnceTest, err: *?anyerror) void {
-            _ = c.rows.get(c, "pg\x00a", tt, OnceTest.waitsForB) catch |e| {
-                err.* = e;
-            };
-        }
-    };
-    const th = try std.Thread.spawn(.{}, Run.go, .{ &cache, &t, &a_err });
-    try t.claimed.timedWait(5 * std.time.ns_per_s);
-    try std.testing.expectEqual(@as(?u64, 2), try cache.rows.get(&cache, "pg\x00b", &t, OnceTest.b));
-    th.join();
-    try std.testing.expectEqual(@as(?anyerror, null), a_err);
-}
-
-test "facts cache: a failed ask gives its key to the next asker" {
-    var cache = FactsCache.init(std.testing.allocator);
-    defer cache.deinit();
-    var t = OnceTest{};
-    var first: ?anyerror = null;
-    const Run = struct {
-        fn go(c: *FactsCache, tt: *OnceTest, err: *?anyerror) void {
-            _ = c.rows.get(c, "pg\x00t", tt, OnceTest.fails) catch |e| {
-                err.* = e;
-            };
-        }
-    };
-    const th = try std.Thread.spawn(.{}, Run.go, .{ &cache, &t, &first });
-    try t.claimed.timedWait(5 * std.time.ns_per_s);
-    const Release = struct {
-        fn go(tt: *OnceTest) void {
-            std.Thread.sleep(20 * std.time.ns_per_ms);
-            tt.release.set();
-        }
-    };
-    const rel = try std.Thread.spawn(.{}, Release.go, .{&t});
-    try std.testing.expectEqual(@as(?u64, 42), try cache.rows.get(&cache, "pg\x00t", &t, OnceTest.slow));
-    th.join();
-    rel.join();
-    try std.testing.expectEqual(@as(?anyerror, error.Unreachable), first);
-    try std.testing.expectEqual(@as(u32, 1), t.asked.load(.monotonic));
 }

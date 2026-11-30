@@ -87,6 +87,7 @@ pub const LetHook = @import("env.zig").LetHook;
 pub const LoadDone = @import("env.zig").LoadDone;
 pub const LoadHook = @import("env.zig").LoadHook;
 pub const ResultInfo = arrow.ResultInfo;
+pub const CatalogCache = @import("env.zig").CatalogCache;
 pub const SummaryMode = @import("env.zig").SummaryMode;
 pub const terminate = @import("env.zig").terminate;
 
@@ -247,9 +248,12 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     var scan = driver.ScanTally{};
     env.scan = &scan;
     var loads = obs.LoadTally{};
-    var facts_cache = env_mod.FactsCache.init(gpa);
-    defer facts_cache.deinit();
-    env.facts_cache = &facts_cache;
+    var own_catalog = env_mod.CatalogCache.init(gpa);
+    defer own_catalog.deinit();
+    const catalog = opts.catalog_cache orelse &own_catalog;
+    env.catalog_cache = catalog;
+    env.catalog_run = catalog.beginRun();
+    defer catalog.endRun();
     env.conn_pool = &conn_pool;
     env.loads = &loads;
     env.items = opts.items and (manyLoads(program.stmts[1..]) or opts.log.format == .json);

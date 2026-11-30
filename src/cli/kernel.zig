@@ -32,7 +32,7 @@
 //!                               queued (dropped and answered `cancelled`); with
 //!                               no id, the running one, else the next; the
 //!                               session survives
-//!   {"op":"reset"}              forget every declaration
+//!   {"op":"reset"}              forget every declaration and catalog answer
 //!   {"op":"close"}              exit (as does EOF on stdin)
 //!
 //! `id` is echoed on every frame the request produces; `params` binds PARAMs for
@@ -87,6 +87,12 @@
 //! bytes still frame, just without a boundary. The status goes only after fd 1
 //! is handed back and the pump has drained. Loads are recorded under a lock
 //! because the workers of a parallel `FOR EACH` report them.
+//!
+//! What database catalogs answer the session's scripts (a table's column facts,
+//! row count and columns, a probe's columns) is kept across them in one
+//! `CatalogCache` (`runtime/connect/catalog_cache.zig`), each answer for
+//! `--catalog-ttl` seconds (300), until `reset`, or until a script may have
+//! changed its database, so a query run again asks the catalog nothing.
 //!
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
@@ -284,6 +290,8 @@ const Opts = struct {
     max_rows: ?u64 = null,
     threads: ?usize = null,
     log: runtime.LogConfig = .{},
+    /// The session's catalog answers, kept across its scripts until `reset`.
+    catalog: ?*runtime.CatalogCache = null,
 };
 
 pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
@@ -293,14 +301,26 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     defer stderr.flush() catch {};
 
     var fl = Flags{ .log = .{ .level = .warn, .summary = .none } };
+    var catalog_cache = runtime.CatalogCache.init(alloc);
+    defer catalog_cache.deinit();
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
+            const v = if (i + 1 < args.len) args[i + 1] else "";
+            i += 1;
+            const secs = std.fmt.parseInt(u32, v, 10) catch {
+                try stderr.print("error: --catalog-ttl takes the seconds a session keeps what database catalogs answered (0 keeps nothing past a script), not `{s}`\n", .{v});
+                return 2;
+            };
+            catalog_cache.ttl_ms = @as(i64, secs) * std.time.ms_per_s;
+            continue;
+        }
         if (!((try sharedFlag(args, &i, &fl, .{ .output = true }, stderr)) orelse return 2)) {
             try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{args[i]});
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log };
+    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -358,6 +378,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             catalog.deinit();
             catalog = cli.Catalog.init(alloc);
             shared.catalog_mu.unlock();
+            catalog_cache.clear();
             try reply(a, &out, req.id, .{ .ok = true });
         } else if (std.mem.eql(u8, req.op, "close")) {
             try reply(a, &out, req.id, .{ .ok = true });
@@ -1077,6 +1098,7 @@ fn runScript(
             _ = runtime.run(gpa, entry.prog, .{
                 .params = params,
                 .log = opts.log,
+                .catalog_cache = opts.catalog,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
@@ -1145,6 +1167,7 @@ fn runScript(
             .params = params,
             .threads = opts.threads,
             .log = opts.log,
+            .catalog_cache = opts.catalog,
             .explain = entry.prog.explain == .analyze,
             .stdout_format = format,
             .items = false,

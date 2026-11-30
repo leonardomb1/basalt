@@ -190,9 +190,10 @@ fn usage(w: anytype) !void {
         \\               every built-in function, keyword and type, with signatures
         \\               and docs
         \\  basalt repl  interactive read-eval-print loop
-        \\  basalt kernel [--format FMT] [-j N]
+        \\  basalt kernel [--format FMT] [-j N] [--catalog-ttl S]
         \\               a session for a notebook: NDJSON requests on stdin, framed
-        \\               results and a JSON status per script on stdout
+        \\               results and a JSON status per script on stdout; what
+        \\               database catalogs answered is kept S seconds (300)
         \\  basalt version  print the version and exit
         \\  basalt help  show this help
         \\

@@ -1,18 +1,25 @@
 //! What a SQL table's catalog says of its columns (types, collation, nullability),
-//! asked once per run and cached, for the pushdown rules.
+//! asked once and kept (`catalog_cache.zig`), for the pushdown rules.
+//!
+//! On SQL Server, PostgreSQL and MySQL one catalog query (`batchQuery`) answers both a
+//! table's column facts and its row statistic (`plan/estimate.zig`), and answers them
+//! for every table a statement reads on one server at once (`prefetch.zig`): each was a
+//! round trip of its own. A batch that cannot be asked falls back to the query of each,
+//! as before; StarRocks and Doris are asked that way only.
 
 const Env = @import("../env.zig").Env;
 const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
 const Value = @import("../../exec/value.zig").Value;
 const ast = @import("../../lang/ast.zig");
+const catalog = @import("catalog_cache.zig");
 const catalogQuery = @import("../plan/estimate.zig").catalogQuery;
 const pushdown = @import("../pushdown.zig");
 const split = @import("split.zig");
 const sql = @import("../../db/sql.zig");
-const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
 const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
+const valueRows = @import("../plan/estimate.zig").valueRows;
 
 /// Per-column text and collation facts that decide which text comparisons may
 /// descend. A catalog that cannot be asked answers nothing, keeping them in the engine.
@@ -24,24 +31,32 @@ pub fn columnFacts(env: *Env, rd: ast.Read) !?*const pushdown.Facts {
 
 /// `columnFacts` of table `table` of connection `connector`.
 fn tableFacts(env: *Env, connector: []const u8, table: ast.QualName) !?*const pushdown.Facts {
-    const conn = env.connections.get(connector) orelse return null;
-    const info = sqlConnInfo(conn) orelse return null;
-    const cache = env.facts_cache orelse return null;
-    const key = try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ connector, try qualStr(env.arena, table) });
-    const Ask = struct { env: *Env, conn: ast.Connection, info: SqlConnInfo, parts: []const []const u8, name: []const u8 };
-    const ask = Ask{ .env = env, .conn = conn, .info = info, .parts = table.parts, .name = key[connector.len + 1 ..] };
-    return try cache.facts.get(cache, key, ask, struct {
-        fn compute(x: Ask, scratch: std.mem.Allocator) !*const pushdown.Facts {
-            const facts = try scratch.create(pushdown.Facts);
-            facts.* = pushdown.Facts.init(scratch);
-            probeFacts(x.env, scratch, x.conn, x.info, x.parts, facts) catch |e| {
+    const cache = env.catalog_cache orelse return null;
+    const tk = catalog.tableKey(env, connector, table.parts) orelse return null;
+    const Ask = struct { env: *Env, tk: catalog.TableKey, parts: []const []const u8 };
+    const got = cache.get(.facts, tk.key, env.catalog_run, Ask{ .env = env, .tk = tk, .parts = table.parts }, struct {
+        fn compute(x: Ask, a: std.mem.Allocator, c: catalog.Claim) !catalog.Answer(*const pushdown.Facts) {
+            const facts = try a.create(pushdown.Facts);
+            facts.* = pushdown.Facts.init(a);
+            var rows: ?u64 = null;
+            if (try askTable(x.env, x.tk, x.parts, facts, &rows)) {
+                x.env.catalog_cache.?.offer(.rows, c, rows, null, true, x.env.catalog_run);
+                return .{ .value = facts };
+            }
+            probeFacts(x.env, a, x.tk.server.conn, x.tk.server.info, x.parts, facts) catch |e| {
                 if (e == error.OutOfMemory) return e;
                 facts.clearRetainingCapacity();
-                x.env.log.log(.debug, "catalog facts for {s}: not available ({s}); text comparisons stay in the engine", .{ x.name, @errorName(e) });
+                x.env.log.log(.debug, "catalog facts for {s}: not available ({s}); text comparisons stay in the engine", .{ x.tk.name, @errorName(e) });
+                return .{ .value = facts, .keep = false };
             };
-            return facts;
+            return .{ .value = facts };
         }
-    }.compute);
+    }.compute) catch |e| switch (e) {
+        error.CatalogUnanswered => return null,
+        else => return e,
+    };
+    if (got.age_ms) |age| try catalog.noteCached(env, tk.server.key, tk.name, .facts, age);
+    return got.value;
 }
 
 /// The facts of a pushed-down read's columns, each its table column's under the name
@@ -63,6 +78,67 @@ pub fn factsIfWanted(env: *Env, rd: ast.Read, dialect: sql.Dialect, stages: []co
     return columnFacts(env, rd);
 }
 
+/// One table's answers to `batchQuery`: its facts, in the memory `facts` was made in,
+/// and its row statistic.
+pub const TableAnswer = struct { facts: *pushdown.Facts, rows: ?u64 = null };
+
+/// Table `parts`' facts and row statistic in one round trip (`batchQuery`), into
+/// `facts` and `rows`; false, `facts` empty, where the dialect has no such query or
+/// asking it failed, for the query of each to be asked instead.
+pub fn askTable(env: *Env, tk: catalog.TableKey, parts: []const []const u8, facts: *pushdown.Facts, rows: *?u64) !bool {
+    const q = (try batchQuery(env.arena, tk.server.info.dialect, &.{parts})) orelse return false;
+    var answers = [_]TableAnswer{.{ .facts = facts }};
+    catalogQuery(env, tk.server.conn, tk.server.info, q, @as([]TableAnswer, &answers), takeRows) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        facts.clearRetainingCapacity();
+        env.log.log(.debug, "catalog of {s}: one query for its facts and rows failed ({s}); asking each", .{ tk.name, @errorName(e) });
+        return false;
+    };
+    rows.* = answers[0].rows;
+    return true;
+}
+
+/// A batch of `batchQuery`'s rows into `answers`, by the table index leading each.
+pub fn takeRows(answers: []TableAnswer, b: anytype) !void {
+    var r: usize = 0;
+    while (r < b.len) : (r += 1) {
+        const k = index(b.columns[0].getValue(r)) orelse continue;
+        if (k >= answers.len) continue;
+        const ans = &answers[k];
+        switch (b.columns[1].getValue(r)) {
+            .string => |name| try ans.facts.put(try ans.facts.allocator.dupe(u8, name), try colFacts(ans.facts.allocator, b, r, 1)),
+            else => ans.rows = valueRows(b.columns[9].getValue(r)),
+        }
+    }
+}
+
+fn index(v: Value) ?usize {
+    return switch (v) {
+        .int => |i| std.math.cast(usize, i),
+        .string => |s| std.fmt.parseInt(usize, std.mem.trim(u8, s, " "), 10) catch null,
+        else => null,
+    };
+}
+
+/// Row `r`'s facts, `factsQuery`'s columns starting at column `at` of the batch.
+fn colFacts(ca: std.mem.Allocator, b: anytype, r: usize, at: usize) !pushdown.ColFacts {
+    return .{
+        .text = flag(b.columns[at + 1].getValue(r)),
+        .byte_order = flag(b.columns[at + 2].getValue(r)),
+        .pads = flag(b.columns[at + 3].getValue(r)),
+        .wide = flag(b.columns[at + 4].getValue(r)),
+        .eq_bytes = flag(b.columns[at + 5].getValue(r)),
+        .declared = switch (b.columns[at + 6].getValue(r)) {
+            .string => |t| try ca.dupe(u8, t),
+            else => "",
+        },
+        .collation = if (b.columns.len < at + 8) "" else switch (b.columns[at + 7].getValue(r)) {
+            .string => |t| try ca.dupe(u8, t),
+            else => "",
+        },
+    };
+}
+
 fn probeFacts(env: *Env, ca: std.mem.Allocator, conn: ast.Connection, info: SqlConnInfo, parts: []const []const u8, out: *pushdown.Facts) !void {
     const Ctx = struct { ca: std.mem.Allocator, out: *pushdown.Facts };
     try catalogQuery(env, conn, info, try factsQuery(env.arena, info.dialect, parts), Ctx{ .ca = ca, .out = out }, struct {
@@ -71,21 +147,7 @@ fn probeFacts(env: *Env, ca: std.mem.Allocator, conn: ast.Connection, info: SqlC
             while (r < b.len) : (r += 1) {
                 const name = b.columns[0].getValue(r);
                 if (name.isNull()) continue;
-                try cx.out.put(try cx.ca.dupe(u8, name.string), .{
-                    .text = flag(b.columns[1].getValue(r)),
-                    .byte_order = flag(b.columns[2].getValue(r)),
-                    .pads = flag(b.columns[3].getValue(r)),
-                    .wide = flag(b.columns[4].getValue(r)),
-                    .eq_bytes = flag(b.columns[5].getValue(r)),
-                    .declared = switch (b.columns[6].getValue(r)) {
-                        .string => |t| try cx.ca.dupe(u8, t),
-                        else => "",
-                    },
-                    .collation = if (b.columns.len < 8) "" else switch (b.columns[7].getValue(r)) {
-                        .string => |t| try cx.ca.dupe(u8, t),
-                        else => "",
-                    },
-                });
+                try cx.out.put(try cx.ca.dupe(u8, name.string), try colFacts(cx.ca, b, r, 0));
             }
         }
     }.rows);
@@ -100,6 +162,60 @@ fn flag(v: Value) bool {
     };
 }
 
+const mssql_cols =
+    \\c.name,
+    \\ CASE WHEN c.collation_name IS NULL THEN 0 ELSE 1 END,
+    \\ CASE WHEN c.collation_name LIKE '%[_]BIN2%' THEN 1
+    \\      WHEN c.collation_name LIKE '%[_]BIN' AND TYPE_NAME(c.system_type_id) IN ('char', 'varchar', 'text') THEN 1 ELSE 0 END,
+    \\ 1,
+    \\ CASE WHEN TYPE_NAME(c.system_type_id) IN ('nchar', 'nvarchar', 'ntext') THEN 1 ELSE 0 END,
+    \\ 0,
+    \\ CONCAT(TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ')'),
+    \\ c.collation_name
+;
+
+const pg_cols =
+    \\a.attname,
+    \\ CASE WHEN t.typcategory = 'S' THEN 1 ELSE 0 END,
+    \\ CASE WHEN t.typcategory <> 'S' OR t.typname = 'citext' THEN 0
+    \\      WHEN co.collname IN ('C', 'POSIX', 'ucs_basic') THEN 1
+    \\      WHEN prov = 'b' THEN 1
+    \\      WHEN prov <> 'c' THEN 0
+    \\      WHEN version() LIKE '%-musl%' THEN 1
+    \\      WHEN locale IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8') THEN 1
+    \\      ELSE 0 END,
+    \\ CASE WHEN t.typname = 'bpchar' THEN 1 ELSE 0 END,
+    \\ 0,
+    \\ CASE WHEN t.typcategory <> 'S' OR t.typname IN ('citext', 'bpchar') THEN 0
+    \\      WHEN coalesce((to_jsonb(co) ->> 'collisdeterministic')::boolean, true) THEN 1
+    \\      ELSE 0 END,
+    \\ format_type(a.atttypid, a.atttypmod),
+    \\ CAST(co.collname AS text)
+;
+
+const pg_joins =
+    \\JOIN pg_type t ON t.oid = a.atttypid
+    \\LEFT JOIN pg_collation co ON co.oid = a.attcollation
+    \\CROSS JOIN pg_database d
+    \\CROSS JOIN LATERAL (SELECT
+    \\   CASE WHEN co.collname = 'default' THEN coalesce(to_jsonb(d) ->> 'datlocprovider', 'c')
+    \\        ELSE coalesce(to_jsonb(co) ->> 'collprovider', 'c') END AS prov,
+    \\   CASE WHEN co.collname = 'default' THEN d.datcollate ELSE to_jsonb(co) ->> 'collcollate' END AS locale) x
+;
+
+const mysql_cols =
+    \\c.COLUMN_NAME,
+    \\ CASE WHEN c.COLLATION_NAME IS NULL THEN 0 ELSE 1 END,
+    \\ CASE WHEN c.COLLATION_NAME = 'binary' OR RIGHT(c.COLLATION_NAME, 4) = '_bin' THEN 1 ELSE 0 END,
+    \\ CASE WHEN co.PAD_ATTRIBUTE = 'NO PAD' THEN 0 ELSE 1 END,
+    \\ CASE WHEN c.CHARACTER_SET_NAME IN ('ucs2', 'utf16', 'utf16le', 'utf32') THEN 1 ELSE 0 END,
+    \\ CASE WHEN (c.COLLATION_NAME = 'binary' OR RIGHT(c.COLLATION_NAME, 4) = '_bin') AND co.PAD_ATTRIBUTE = 'NO PAD' THEN 1 ELSE 0 END,
+    \\ c.COLUMN_TYPE,
+    \\ c.COLLATION_NAME
+;
+
+const mysql_from = "FROM information_schema.COLUMNS c LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME";
+
 /// One row per column: name, is text, compares by byte, ignores trailing spaces,
 /// multi-byte, equal only by bytes, its declared type as the catalog spells it, and
 /// its collation's name.
@@ -108,63 +224,10 @@ fn flag(v: Value) bool {
 fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []const u8) ![]const u8 {
     const table = parts[parts.len - 1];
     switch (dialect) {
-        .sqlserver => {
-            return msgfmt.allocPrint(arena,
-                \\SELECT c.name,
-                \\ CASE WHEN c.collation_name IS NULL THEN 0 ELSE 1 END,
-                \\ CASE WHEN c.collation_name LIKE '%[_]BIN2%' THEN 1
-                \\      WHEN c.collation_name LIKE '%[_]BIN' AND TYPE_NAME(c.system_type_id) IN ('char', 'varchar', 'text') THEN 1 ELSE 0 END,
-                \\ 1,
-                \\ CASE WHEN TYPE_NAME(c.system_type_id) IN ('nchar', 'nvarchar', 'ntext') THEN 1 ELSE 0 END,
-                \\ 0,
-                \\ CONCAT(TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ')'),
-                \\ c.collation_name
-                \\FROM sys.columns c WHERE c.object_id = OBJECT_ID({s})
-            , .{try split.catalogObjectLit(arena, dialect, parts)});
-        },
-        .postgres => {
-            return msgfmt.allocPrint(arena,
-                \\SELECT a.attname,
-                \\ CASE WHEN t.typcategory = 'S' THEN 1 ELSE 0 END,
-                \\ CASE WHEN t.typcategory <> 'S' OR t.typname = 'citext' THEN 0
-                \\      WHEN co.collname IN ('C', 'POSIX', 'ucs_basic') THEN 1
-                \\      WHEN prov = 'b' THEN 1
-                \\      WHEN prov <> 'c' THEN 0
-                \\      WHEN version() LIKE '%-musl%' THEN 1
-                \\      WHEN locale IN ('C', 'POSIX', 'C.UTF-8', 'C.utf8') THEN 1
-                \\      ELSE 0 END,
-                \\ CASE WHEN t.typname = 'bpchar' THEN 1 ELSE 0 END,
-                \\ 0,
-                \\ CASE WHEN t.typcategory <> 'S' OR t.typname IN ('citext', 'bpchar') THEN 0
-                \\      WHEN coalesce((to_jsonb(co) ->> 'collisdeterministic')::boolean, true) THEN 1
-                \\      ELSE 0 END,
-                \\ format_type(a.atttypid, a.atttypmod),
-                \\ CAST(co.collname AS text)
-                \\FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-                \\LEFT JOIN pg_collation co ON co.oid = a.attcollation
-                \\CROSS JOIN pg_database d
-                \\CROSS JOIN LATERAL (SELECT
-                \\   CASE WHEN co.collname = 'default' THEN coalesce(to_jsonb(d) ->> 'datlocprovider', 'c')
-                \\        ELSE coalesce(to_jsonb(co) ->> 'collprovider', 'c') END AS prov,
-                \\   CASE WHEN co.collname = 'default' THEN d.datcollate ELSE to_jsonb(co) ->> 'collcollate' END AS locale) x
-                \\WHERE a.attrelid = {s}::regclass AND a.attnum > 0 AND NOT a.attisdropped AND d.datname = current_database()
-            , .{try split.catalogObjectLit(arena, dialect, parts)});
-        },
-        .mysql => {
-            const schema = try sql.schemaLit(arena, dialect, parts);
-            return msgfmt.allocPrint(arena,
-                \\SELECT c.COLUMN_NAME,
-                \\ CASE WHEN c.COLLATION_NAME IS NULL THEN 0 ELSE 1 END,
-                \\ CASE WHEN c.COLLATION_NAME = 'binary' OR RIGHT(c.COLLATION_NAME, 4) = '_bin' THEN 1 ELSE 0 END,
-                \\ CASE WHEN co.PAD_ATTRIBUTE = 'NO PAD' THEN 0 ELSE 1 END,
-                \\ CASE WHEN c.CHARACTER_SET_NAME IN ('ucs2', 'utf16', 'utf16le', 'utf32') THEN 1 ELSE 0 END,
-                \\ CASE WHEN (c.COLLATION_NAME = 'binary' OR RIGHT(c.COLLATION_NAME, 4) = '_bin') AND co.PAD_ATTRIBUTE = 'NO PAD' THEN 1 ELSE 0 END,
-                \\ c.COLUMN_TYPE,
-                \\ c.COLLATION_NAME
-                \\FROM information_schema.COLUMNS c LEFT JOIN information_schema.COLLATIONS co ON co.COLLATION_NAME = c.COLLATION_NAME
-                \\WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {s}
-            , .{ schema, try split.catalogNameLit(arena, dialect, table) });
-        },
+        .sqlserver => return msgfmt.allocPrint(arena, "SELECT " ++ mssql_cols ++ "\nFROM sys.columns c WHERE c.object_id = OBJECT_ID({s})", .{try split.catalogObjectLit(arena, dialect, parts)}),
+        .postgres => return msgfmt.allocPrint(arena, "SELECT " ++ pg_cols ++ "\nFROM pg_attribute a " ++ pg_joins ++
+            "\nWHERE a.attrelid = {s}::regclass AND a.attnum > 0 AND NOT a.attisdropped AND d.datname = current_database()", .{try split.catalogObjectLit(arena, dialect, parts)}),
+        .mysql => return msgfmt.allocPrint(arena, "SELECT " ++ mysql_cols ++ "\n" ++ mysql_from ++ "\nWHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {s}", .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, table) }),
         .starrocks, .doris => {
             const schema = try sql.schemaLit(arena, dialect, parts);
             return msgfmt.allocPrint(arena,
@@ -182,6 +245,61 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
     }
 }
 
+/// One query answering `factsQuery` and `estimate.statsQuery` for each of `tables`,
+/// in one round trip and one plan: a row per column, its table's index in `tables`
+/// then `factsQuery`'s columns and a NULL, and a row per table, its index, a NULL
+/// name and facts, and its row statistic last. A table the catalog lacks has no
+/// column rows and a NULL statistic. Null for StarRocks and Doris, asked as before.
+pub fn batchQuery(arena: std.mem.Allocator, dialect: sql.Dialect, tables: []const []const []const u8) !?[]const u8 {
+    if (tables.len == 0) return null;
+    var list = std.array_list.Managed(u8).init(arena);
+    const w = list.writer();
+    switch (dialect) {
+        .sqlserver, .postgres => {
+            for (tables, 0..) |parts, k| {
+                if (k > 0) try w.writeAll(", ");
+                const lit = try split.catalogObjectLit(arena, dialect, parts);
+                if (dialect == .sqlserver) try w.print("({d}, OBJECT_ID({s}))", .{ k, lit }) else try w.print("({d}, to_regclass({s}))", .{ k, lit });
+            }
+            const ids = list.items;
+            if (dialect == .sqlserver) return try msgfmt.allocPrint(arena, "SELECT o.k, " ++ mssql_cols ++ ", CAST(NULL AS bigint)\nFROM (VALUES {s}) o(k, id) JOIN sys.columns c ON c.object_id = o.id" ++
+                "\nUNION ALL\nSELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES {s}) o(k, id)", .{ ids, ids });
+            return try msgfmt.allocPrint(arena, "SELECT o.k, " ++ pg_cols ++ ", CAST(NULL AS bigint)\nFROM (VALUES {s}) o(k, id) JOIN pg_attribute a ON a.attrelid = o.id " ++ pg_joins ++
+                "\nWHERE a.attnum > 0 AND NOT a.attisdropped AND d.datname = current_database()" ++
+                "\nUNION ALL\nSELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, CAST(c.reltuples AS BIGINT)\nFROM (VALUES {s}) o(k, id) JOIN pg_class c ON c.oid = o.id", .{ ids, ids });
+        },
+        .mysql => {
+            const lits = try arena.alloc([2][]const u8, tables.len);
+            for (tables, lits) |parts, *l| l.* = .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, parts[parts.len - 1]) };
+            return try msgfmt.allocPrint(arena, "SELECT {s}, " ++ mysql_cols ++ ", NULL\n" ++ mysql_from ++ "\nWHERE {s}\nUNION ALL\nSELECT {s}, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE {s}", .{
+                try tableIndex(arena, lits, "c"), try anyTable(arena, lits, "c"),
+                try tableIndex(arena, lits, "t"), try anyTable(arena, lits, "t"),
+            });
+        },
+        .starrocks, .doris => return null,
+    }
+}
+
+/// `CASE WHEN <is table 0> THEN 0 ... END` over the catalog view aliased `alias`, each
+/// table by its schema and name literals.
+fn tableIndex(arena: std.mem.Allocator, lits: []const [2][]const u8, alias: []const u8) ![]const u8 {
+    var out = std.array_list.Managed(u8).init(arena);
+    try out.appendSlice("CASE");
+    for (lits, 0..) |l, k| try out.writer().print(" WHEN {s}.TABLE_SCHEMA = {s} AND {s}.TABLE_NAME = {s} THEN {d}", .{ alias, l[0], alias, l[1], k });
+    try out.appendSlice(" END");
+    return out.items;
+}
+
+/// `(<is table 0>) OR (<is table 1>) ...` over the catalog view aliased `alias`.
+fn anyTable(arena: std.mem.Allocator, lits: []const [2][]const u8, alias: []const u8) ![]const u8 {
+    var out = std.array_list.Managed(u8).init(arena);
+    for (lits, 0..) |l, k| {
+        if (k > 0) try out.appendSlice(" OR ");
+        try out.writer().print("({s}.TABLE_SCHEMA = {s} AND {s}.TABLE_NAME = {s})", .{ alias, l[0], alias, l[1] });
+    }
+    return out.items;
+}
+
 pub fn qualStr(arena: std.mem.Allocator, q: ast.QualName) ![]const u8 {
     if (q.parts.len == 1) return q.parts[0];
     return std.mem.join(arena, ".", q.parts);
@@ -192,9 +310,75 @@ test "facts: the SQL Server catalog query names the table with an N literal, so 
     defer ar.deinit();
     const a = ar.allocator();
     const q = try factsQuery(a, .sqlserver, &.{ "dbo", "Ação" });
-    try std.testing.expect(std.mem.endsWith(u8, q, "WHERE c.object_id = OBJECT_ID(N'[dbo].[Ação]')"));
+    try std.testing.expect(std.mem.startsWith(u8, q, "SELECT c.name,\n CASE WHEN c.collation_name IS NULL THEN 0 ELSE 1 END,\n"));
+    try std.testing.expect(std.mem.endsWith(u8, q, " c.collation_name\nFROM sys.columns c WHERE c.object_id = OBJECT_ID(N'[dbo].[Ação]')"));
     const pg = try factsQuery(a, .postgres, &.{ "s", "Ação" });
+    try std.testing.expect(std.mem.indexOf(u8, pg, "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid\nLEFT JOIN pg_collation co") != null);
     try std.testing.expect(std.mem.indexOf(u8, pg, "a.attrelid = '\"s\".\"Ação\"'::regclass") != null);
     const my = try factsQuery(a, .mysql, &.{ "db", "Ação" });
     try std.testing.expect(std.mem.endsWith(u8, my, "WHERE c.TABLE_SCHEMA = 'db' AND c.TABLE_NAME = 'Ação'"));
+}
+
+test "facts: one catalog query asks the facts and row statistic of several tables, per dialect" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const tables = [_][]const []const u8{ &.{ "dbo", "SRA010" }, &.{ "dbo", "a]b" } };
+    const ms = (try batchQuery(a, .sqlserver, &tables)).?;
+    try std.testing.expect(std.mem.startsWith(u8, ms, "SELECT o.k, c.name,\n"));
+    try std.testing.expect(std.mem.indexOf(u8, ms, " c.collation_name, CAST(NULL AS bigint)\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id) JOIN sys.columns c ON c.object_id = o.id\nUNION ALL\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, ms, "SELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id)"));
+
+    const pg = (try batchQuery(a, .postgres, &.{ &.{ "public", "o'k" }, &.{"t"} })).?;
+    try std.testing.expect(std.mem.indexOf(u8, pg, "FROM (VALUES (0, to_regclass('\"public\".\"o''k\"')), (1, to_regclass('\"t\"'))) o(k, id) JOIN pg_attribute a ON a.attrelid = o.id JOIN pg_type t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pg, "\nWHERE a.attnum > 0 AND NOT a.attisdropped AND d.datname = current_database()\nUNION ALL\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, pg, "CAST(c.reltuples AS BIGINT)\nFROM (VALUES (0, to_regclass('\"public\".\"o''k\"')), (1, to_regclass('\"t\"'))) o(k, id) JOIN pg_class c ON c.oid = o.id"));
+
+    const my = (try batchQuery(a, .mysql, &.{ &.{ "erp", "t" }, &.{"u"} })).?;
+    try std.testing.expect(std.mem.startsWith(u8, my, "SELECT CASE WHEN c.TABLE_SCHEMA = 'erp' AND c.TABLE_NAME = 't' THEN 0 WHEN c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = 'u' THEN 1 END, c.COLUMN_NAME,\n"));
+    try std.testing.expect(std.mem.indexOf(u8, my, "\nWHERE (c.TABLE_SCHEMA = 'erp' AND c.TABLE_NAME = 't') OR (c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = 'u')\nUNION ALL\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, my, "SELECT CASE WHEN t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't' THEN 0 WHEN t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u' THEN 1 END, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE (t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't') OR (t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u')"));
+
+    try std.testing.expect((try batchQuery(a, .starrocks, &tables)) == null);
+    try std.testing.expect((try batchQuery(a, .doris, &tables)) == null);
+}
+
+test "facts: a batch's rows land on their tables, a column's facts by its name and a table's statistic on its own row" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const column = @import("../../exec/column.zig");
+    const Batch = @import("../../exec/batch.zig").Batch;
+    const int = types.Type.init(.int).asNullable();
+    const str = types.Type.init(.string).asNullable();
+    const tys = [_]types.Type{ int, str, int, int, int, int, int, str, str, int };
+    const rows = [_][10]Value{
+        .{ .{ .int = 1 }, .{ .string = "RJ_DESC" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "char(20,0,0)" }, .{ .string = "Latin1_General_CI_AS" }, .null },
+        .{ .{ .int = 0 }, .{ .string = "RA_SALARIO" }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "float(8,53,0)" }, .null, .null },
+        .{ .{ .int = 0 }, .null, .null, .null, .null, .null, .null, .null, .null, .{ .int = 3000 } },
+        .{ .{ .int = 1 }, .null, .null, .null, .null, .null, .null, .null, .null, .null },
+        .{ .{ .int = 7 }, .{ .string = "stray" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .null, .null, .null },
+    };
+    var fields: [10]types.Schema.Field = undefined;
+    var cols: [10]column.Column = undefined;
+    for (&fields, &cols, tys, 0..) |*f, *c, ty, i| {
+        f.* = .{ .name = "x", .ty = ty };
+        var b = column.Builder.init(a, ty);
+        for (rows) |row| try b.append(row[i]);
+        c.* = try b.finish();
+    }
+    const schema = types.Schema{ .fields = &fields };
+    var f0 = pushdown.Facts.init(a);
+    var f1 = pushdown.Facts.init(a);
+    var answers = [_]TableAnswer{ .{ .facts = &f0, .rows = 5 }, .{ .facts = &f1, .rows = 5 } };
+    try takeRows(&answers, Batch{ .schema = &schema, .columns = &cols, .len = rows.len });
+    try std.testing.expectEqual(@as(?u64, 3000), answers[0].rows);
+    try std.testing.expectEqual(@as(?u64, null), answers[1].rows);
+    try std.testing.expectEqual(@as(usize, 1), f0.count());
+    try std.testing.expect(!f0.get("RA_SALARIO").?.text);
+    try std.testing.expectEqualStrings("float(8,53,0)", f0.get("RA_SALARIO").?.declared);
+    const desc = f1.get("RJ_DESC").?;
+    try std.testing.expect(desc.text and !desc.byte_order and desc.pads);
+    try std.testing.expectEqualStrings("Latin1_General_CI_AS", desc.collation);
+    try std.testing.expect(f1.get("stray") == null);
 }

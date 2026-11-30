@@ -14,12 +14,12 @@ import time
 
 
 class Kernel:
-    def __init__(self, binary, *args):
+    def __init__(self, binary, *args, stderr=subprocess.PIPE):
         self.p = subprocess.Popen(
             [binary, "kernel", *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr,
         )
 
     def send(self, **req):
@@ -78,6 +78,103 @@ def report(name, ok, detail=""):
 
 def rows(data):
     return [json.loads(l) for l in data.decode().splitlines() if l]
+
+
+# The integration PostgreSQL (tests/integration/compose.yaml), which run.sh starts
+# for this suite.
+PG = "host = '127.0.0.1', port = 35432, user = 'postgres', password = 'it', database = 'it'"
+
+
+def asked(report):
+    """(catalog round trips, session cache nodes) of one EXPLAIN ANALYZE report."""
+    trips = sum(1 for l in report.splitlines() if l.endswith(" lookup") or l.endswith(", schema probe"))
+    return trips, report.count("catalog cache (#")
+
+
+class Explained:
+    """A kernel whose stderr goes to a file, read back one EXPLAIN ANALYZE at a time."""
+
+    def __init__(self, binary, *args):
+        self.path = os.path.join(tempfile.mkdtemp(), "stderr.log")
+        with open(self.path, "w") as err:
+            self.k = Kernel(binary, "--format", "json", "-j", "1", *args, stderr=err)
+        self.pos = 0
+
+    def explain(self, script):
+        """The status of running `script` and the (round trips, cache nodes) of its report."""
+        _, st = self.k.run(script)
+        with open(self.path) as f:
+            f.seek(self.pos)
+            text = f.read()
+            self.pos = f.tell()
+        reports = text.split("Summary\n")[1:]
+        return st, asked(reports[-1]) if reports else (None, None)
+
+
+def catalog_cache(binary):
+    decl = (f"CREATE CONNECTION kc TYPE postgres OPTIONS ({PG}, join_pushdown = false);\n"
+            f"CREATE CONNECTION kj TYPE postgres OPTIONS ({PG});")
+    q = "SELECT a.name, b.v FROM {c}.it_kcache_a a JOIN {c}.it_kcache_b b ON a.id = b.id WHERE a.name = 'n7';"
+    e = Explained(binary)
+    k = e.k
+    _, st = k.run(decl + "\nLOAD INTO kc.it_kcache_a REPLACE AS SELECT range AS id, 'n' || CAST(range AS VARCHAR) AS name FROM RANGE(40);\n"
+                  "LOAD INTO kc.it_kcache_b REPLACE AS SELECT range AS id, range * 2 AS v FROM RANGE(40);")
+    report("catalog cache: the tables load", st["ok"], st)
+
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    st2, two = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    report("catalog cache: a join asks its tables' catalogs once; run again it asks nothing and says what it took from the session",
+           st1["ok"] and st2["ok"] and one[0] >= 3 and one[1] == 0 and two == (0, 2), (st1, one, two))
+    data, st = k.run(q.format(c="kc"))
+    report("catalog cache: a query planned on what the session kept answers as before",
+           st["ok"] and rows(data) == [{"name": "n7", "v": 14}], (data, st))
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kj"))
+    st2, two = e.explain("EXPLAIN ANALYZE " + q.format(c="kj"))
+    report("catalog cache: a pushed-down join's probe of its one query is kept too, by its SQL",
+           st1["ok"] and st2["ok"] and one[0] >= 1 and two == (0, 3), (st1, one, two))
+
+    _, st = k.run("LOAD INTO kc.it_kcache_b REPLACE AS SELECT range AS id, range * 3 AS v FROM RANGE(40);")
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    data, st2 = k.run(q.format(c="kc"))
+    report("catalog cache: a LOAD into one of the tables drops what the session kept of its database, asked anew by the next run",
+           st["ok"] and st1["ok"] and one[0] >= 3 and one[1] == 0 and rows(data) == [{"name": "n7", "v": 21}], (st, one, data, st2))
+
+    k.run("CALL execute_on('kc', $$SELECT 1$$);")
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    report("catalog cache: execute_on drops what the session kept of its database", st1["ok"] and one[0] >= 3 and one[1] == 0, (st1, one))
+
+    k.run("SELECT COUNT(*) AS n FROM kc.query('SELECT 1 AS x');")
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    report("catalog cache: a query read drops what the session kept of its database", st1["ok"] and one[0] >= 3 and one[1] == 0, (st1, one))
+
+    changed = subprocess.run([binary, "run", "-q", "-c", decl + "\nCALL execute_on('kc', $$ALTER TABLE it_kcache_b ALTER COLUMN v TYPE text USING 'w' || v$$);"],
+                             capture_output=True, text=True)
+    data, st = k.run(q.format(c="kc"))
+    data2, st2 = k.run(q.format(c="kc"))
+    msg = (st.get("error") or {}).get("msg", "")
+    report("catalog cache: a table changed behind the session fails the read saying so, and the next run reads it anew",
+           changed.returncode == 0 and not st["ok"] and "changed after its columns were read" in msg and "`v`" in msg
+           and st2["ok"] and rows(data2) == [{"name": "n7", "v": "w21"}], (changed.stderr, st, data2, st2))
+
+    k.send(op="reset", id="cr")
+    k.reply()
+    k.run(decl)
+    st1, one = e.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    report("catalog cache: reset forgets what the session kept", st1["ok"] and one[0] >= 3 and one[1] == 0, (st1, one))
+
+    t = Explained(binary, "--catalog-ttl", "1")
+    t.k.run(decl)
+    st1, one = t.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    st2, two = t.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    time.sleep(1.2)
+    st3, three = t.explain("EXPLAIN ANALYZE " + q.format(c="kc"))
+    report("catalog cache: an answer older than --catalog-ttl is asked again",
+           st1["ok"] and st3["ok"] and one[0] >= 3 and two == (0, 2) and three[0] >= 3 and three[1] == 0, (one, two, three))
+    t.k.close()
+
+    _, st = k.run("CALL execute_on('kc', $$DROP TABLE it_kcache_a, it_kcache_b$$);")
+    report("catalog cache: the tables are dropped", st["ok"], st)
+    k.close()
 
 
 def main(binary):
@@ -555,6 +652,8 @@ def main(binary):
 
     code = k.close()
     report("close exits 0", code == 0, code)
+
+    catalog_cache(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0

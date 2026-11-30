@@ -207,6 +207,21 @@ pub const Profile = struct {
         return r;
     }
 
+    /// Request `r` named anew as `text`, counting `n`: a node whose text grows as the
+    /// statement goes on (what it took from a session's catalog cache).
+    pub fn relabel(self: *Profile, r: *Request, text: []const u8, n: u64) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        const l = try self.gpa.dupe(u8, text);
+        errdefer self.gpa.free(l);
+        const t = try self.gpa.dupe(u8, text);
+        self.gpa.free(r.label);
+        self.gpa.free(r.text);
+        r.label = l;
+        r.text = t;
+        r.rows = n;
+    }
+
     /// Where the layers below the run report what they do while this profile collects.
     pub fn tracer(self: *Profile) trace.Tracer {
         return .{ .ptr = self, .begin = traceBegin, .end = traceEnd };

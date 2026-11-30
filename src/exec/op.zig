@@ -489,6 +489,8 @@ pub const Request = struct {
         stat,
         download,
         login,
+        /// Catalog answers a session kept from an earlier run, used instead of asking.
+        cached,
 
         /// The node's name when it is no scan of a source's rows: work on a store.
         pub fn verb(self: Purpose) ?[]const u8 {
@@ -501,6 +503,7 @@ pub const Request = struct {
                 .stat => "stat",
                 .download => "download",
                 .login => "login",
+                .cached => "catalog cache",
             };
         }
 
@@ -511,6 +514,7 @@ pub const Request = struct {
                 .replay => "live files",
                 .log_read, .footer => "reads",
                 .download => "files",
+                .cached => "answers",
                 else => "calls",
             };
         }

@@ -17,7 +17,9 @@ const buildParallelSink = @import("../connect.zig").buildParallelSink;
 const buildPipeline = @import("../plan.zig").buildPipeline;
 const buildProject = @import("../plan.zig").buildProject;
 const buildStage = @import("../plan.zig").buildStage;
+const catalog = @import("../connect/catalog_cache.zig");
 const driver = @import("../../exec/driver.zig");
+const prefetch = @import("../connect/prefetch.zig");
 const descendLeadingWhere = @import("../plan.zig").descendLeadingWhere;
 const buildPipelineLateLead = @import("../plan.zig").buildPipelineLateLead;
 const chunk_copy = @import("chunk_copy.zig");
@@ -121,14 +123,21 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     if (last != .write) return planErr(env.diag, "a top-level query must be a `LOAD INTO` or a terminal `SELECT`");
     if (last.write.delete != null or last.write.update != null) {
         defer env.endStatement(!env.explain and !opts_in.explain);
+        if (!env.explain and !opts_in.explain) catalog.markChanged(env, last.write.connector);
         const dml = @import("dml.zig");
-        return if (last.write.delete != null) dml.runDelete(env, out, opts_in, stats, lanes_used, batch_arena) else dml.runUpdate(env, out, opts_in, stats, lanes_used, batch_arena);
+        const ran = if (last.write.delete != null) dml.runDelete(env, out, opts_in, stats, lanes_used, batch_arena) else dml.runUpdate(env, out, opts_in, stats, lanes_used, batch_arena);
+        ran catch |e| {
+            catalog.statementFailed(env);
+            return e;
+        };
+        return;
     }
     env.sink_name = sinkLabel(env, last.write);
     if (!env.explain and !std.mem.eql(u8, last.write.connector, "stdout")) env.wrote_sink = true;
     const is_load = !env.explain and !std.mem.eql(u8, last.write.connector, "stdout");
     if (is_load) env.last_target = try targetLabel(arena, last.write);
     defer env.endStatement(is_load);
+    if (is_load) catalog.markChanged(env, last.write.connector);
     var prof: Profile = undefined;
     const own_profile = opts_in.explain and env.profile == null;
     if (own_profile) {
@@ -172,6 +181,7 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     const held0: u64 = if (own_profile) if (env.space) |sp| sp.restartPeak() else 0 else 0;
     runOutputBody(env, opts_in, stages, last, stats, lanes_used, batch_arena) catch |e| {
         load_err = e;
+        catalog.statementFailed(env);
         return e;
     };
     if (own_profile) {
@@ -1194,6 +1204,8 @@ fn sideOf(schemas: []const ?types.Schema, name: []const u8) enum { yes, no, unkn
 
 fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last: @FieldType(ast.Stage, "node"), stats: *Stats, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!void {
     var opts = opts_in;
+    var asked = try prefetch.start(env, stages_in);
+    defer asked.finish();
     const api = callsApi(env, stages_in, 0);
     if (api) opts.threads = 1;
     const arena = env.arena;

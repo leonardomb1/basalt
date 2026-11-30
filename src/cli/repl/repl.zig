@@ -40,6 +40,8 @@ pub const Session = struct {
     last_entry: ?[]u8 = null,
     result_block: ?[]u8 = null,
     announce: bool = true,
+    /// What database catalogs answered, kept across entries until `\reset`.
+    catalog_cache: ?*runtime.CatalogCache = null,
 
     pub fn completer(self: *Session) Completer {
         return .{ .gpa = self.decls.gpa, .decls = &self.decls, .catalog = &self.catalog };
@@ -194,6 +196,9 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
     var sess = Session{ .decls = DeclStore.init(alloc), .tty = std.posix.isatty(std.fs.File.stdin().handle), .catalog = Catalog.init(alloc) };
     defer sess.decls.deinit();
     defer sess.catalog.deinit();
+    var catalog_cache = runtime.CatalogCache.init(alloc);
+    defer catalog_cache.deinit();
+    sess.catalog_cache = &catalog_cache;
 
     var editor: ?Editor = if (sess.tty) Editor.init(alloc) else null;
     defer if (editor) |*e| e.deinit();
@@ -445,6 +450,7 @@ fn metaCommand(t: []const u8, sess: *Session, msg: *std.Io.Writer) !void {
     }
     if (std.mem.eql(u8, cmd, "\\reset")) {
         sess.decls.clear();
+        if (sess.catalog_cache) |c| c.clear();
         return msg.writeAll("reset: declarations forgotten\n");
     }
     if (std.mem.eql(u8, cmd, "\\format") or std.mem.eql(u8, cmd, "\\f")) {
@@ -531,6 +537,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
             var rdiag: runtime.Diag = .{};
             _ = runtime.run(alloc, prog, .{
                 .log = .{ .summary = .none, .level = .err },
+                .catalog_cache = sess.catalog_cache,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try sess.decls.heldLets(a),
@@ -576,6 +583,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
     _ = runtime.run(alloc, prepared, .{
         .on_let = freezer.hook(),
         .held = try sess.decls.heldLets(a),
+        .catalog_cache = sess.catalog_cache,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = sess.format,
         .explain = prog.explain == .analyze,
@@ -617,6 +625,7 @@ fn rerunWithSearch(gpa: std.mem.Allocator, sess: *Session, text: []const u8, acc
     var rdiag: runtime.Diag = .{};
     _ = runtime.run(gpa, try appendDisplaySinks(a, prog), .{
         .held = try sess.decls.heldLets(a),
+        .catalog_cache = sess.catalog_cache,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = .table,
         .progress = sess.tty and std.posix.isatty(std.fs.File.stderr().handle),

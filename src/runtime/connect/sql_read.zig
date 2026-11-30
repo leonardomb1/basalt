@@ -22,6 +22,7 @@ const sql = @import("../../db/sql.zig");
 const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
 const std = @import("std");
 const changes = @import("changes.zig");
+const catalog = @import("catalog_cache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const observe = @import("observe.zig");
 const columnFacts = @import("facts.zig").columnFacts;
@@ -237,9 +238,23 @@ pub fn tableColumnsAmong(env: *Env, rd: ast.Read, hints: []const ast.Hint, names
 /// table joined twice asks the same question, each a round trip. Its empty reply is
 /// read to the end, so its connection goes back to the run's pool. A pushed-down
 /// join's read (`ast.Read.shape`) keeps each column's join side.
+///
+/// What a probe returned is kept in the catalog cache by its server and SQL, a
+/// table's or a query's (a pushed-down join's, probed once as it is planned and again
+/// as the run plans its read), for the run or the session; a table's probe is cut from
+/// a zero-row read of all its columns when one is kept (`catalog_cache.projected`), as
+/// a statement's prefetch asks (`prefetch.zig`). A probe of the columns of a table that
+/// a kept read of all of them lacks, as spelled in any case, tells that read is stale:
+/// its server's answers are dropped.
 pub fn probedSchema(env: *Env, probe: ast.Read, hints: []const ast.Hint) !types.Schema {
     const key = if (probe.form == .table) try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ probe.connector, try readSql(env, probe) }) else "";
     if (key.len > 0) for (env.probes.items) |p| if (std.mem.eql(u8, p.key, key)) return p.schema;
+    const kept = try keptProbe(env, probe, hints);
+    if (kept.schema) |s| {
+        const schema = if (probe.shape) |sh| sh.schema else s;
+        if (key.len > 0) try env.probes.append(env.arena, .{ .key = key, .schema = schema });
+        return schema;
+    }
     const src = blk: {
         const was = env.probing;
         env.probing = true;
@@ -247,12 +262,97 @@ pub fn probedSchema(env: *Env, probe: ast.Read, hints: []const ast.Hint) !types.
         break :blk try openSourceProjected(env, probe, hints, null, &.{});
     };
     defer src.close();
-    const schema = if (probe.shape) |sh| sh.schema else try dupeSchema(env.arena, src.schema());
+    const got = try dupeSchema(env.arena, src.schema());
+    const schema = if (probe.shape) |sh| sh.schema else got;
     if (key.len > 0) try env.probes.append(env.arena, .{ .key = key, .schema = schema });
     var scratch = std.heap.ArenaAllocator.init(env.gpa);
     defer scratch.deinit();
     _ = src.next(scratch.allocator()) catch null;
+    try keepProbe(env, probe, kept, got);
     return schema;
+}
+
+/// Where a probe's answer is kept in the catalog cache, and the answer when it is.
+const Kept = struct {
+    schema: ?types.Schema = null,
+    server: ?catalog.Server = null,
+    key: []const u8 = "",
+    table: ?catalog.TableKey = null,
+    all: ?types.Schema = null,
+};
+
+/// Probe `probe`'s columns as the catalog cache has them: its own, or a table's cut
+/// from a read of all of its columns, which a prefetch may still be asking.
+fn keptProbe(env: *Env, probe: ast.Read, hints: []const ast.Hint) !Kept {
+    const cache = env.catalog_cache orelse return .{};
+    if (changes.asked(hints)) return .{};
+    switch (probe.form) {
+        .table, .query => {},
+        .path, .builtin, .unit, .values => return .{},
+    }
+    const server = catalog.serverOf(env, probe.connector) orelse return .{};
+    var out = Kept{ .server = server, .key = try catalog.probeKey(env.arena, server, try readSql(env, probe)) };
+    const name = if (probe.form == .table) try qualStr(env.arena, probe.form.table) else "query";
+    if (cache.probe(out.key, env.catalog_run)) |got| {
+        out.schema = try catalog.dupeSchema(env.arena, got.value);
+        if (got.age_ms) |age| try catalog.noteCached(env, server.key, name, .columns, age);
+        return out;
+    }
+    if (probe.form != .table or !std.mem.eql(u8, probe.where, "1 = 0")) return out;
+    const tk = catalog.tableKey(env, probe.connector, probe.form.table.parts) orelse return out;
+    out.table = tk;
+    const all = cache.columns(tk.key, env.catalog_run, true) orelse return out;
+    out.all = all.value;
+    out.schema = (try catalog.projected(env.arena, all.value, probe.cols)) orelse return out;
+    if (all.age_ms) |age| try catalog.noteCached(env, server.key, tk.name, .columns, age);
+    return out;
+}
+
+/// Keeps what probe `probe` returned (`got`) where `kept` says, a read of all of a
+/// table's columns as that table's columns too; drops its server's answers when a
+/// kept read of all of them lacks one it returned.
+fn keepProbe(env: *Env, probe: ast.Read, kept: Kept, got: types.Schema) !void {
+    const cache = env.catalog_cache orelse return;
+    const server = kept.server orelse return;
+    if (kept.all) |all| if (try catalog.mismatch(env.arena, got, all, false, false) != null) cache.dropServer(server.key);
+    try cache.keepProbe(kept.key, got, env.catalog_run);
+    const tk = kept.table orelse return;
+    if (probe.cols.len > 0) return;
+    const arena = try cache.gpa.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(cache.gpa);
+    const all = catalog.dupeSchema(arena.allocator(), got) catch |e| {
+        arena.deinit();
+        cache.gpa.destroy(arena);
+        return e;
+    };
+    const pin = cache.pin(tk.key) catch |e| {
+        arena.deinit();
+        cache.gpa.destroy(arena);
+        return e;
+    };
+    cache.offer(.columns, pin, all, arena, true, env.catalog_run);
+}
+
+/// Whether a table read that just opened returns the columns its statement was
+/// planned on, as the catalog cache holds them: a read of all of the table's against
+/// its kept columns, a narrower one each of its columns against them or its own kept
+/// probe. A table changed since fails the statement saying so, its server's answers
+/// dropped, rather than rows typed by stale columns.
+pub fn checkRead(env: *Env, rd: ast.Read, got: types.Schema) !void {
+    if (rd.form != .table or rd.shape != null) return;
+    const cache = env.catalog_cache orelse return;
+    const tk = catalog.tableKey(env, rd.connector, rd.form.table.parts) orelse return;
+    const why = if (cache.columns(tk.key, env.catalog_run, false)) |all|
+        try catalog.mismatch(env.arena, got, all.value, rd.cols.len == 0, false)
+    else blk: {
+        var probe = rd;
+        probe.where = "1 = 0";
+        const own = cache.probe(try catalog.probeKey(env.arena, tk.server, try readSql(env, probe)), env.catalog_run) orelse return;
+        break :blk try catalog.mismatch(env.arena, got, own.value, false, true);
+    };
+    const w = why orelse return;
+    cache.dropServer(tk.server.key);
+    return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} table `{s}` changed after its columns were read to plan this statement: {s}; the catalog answers kept for its database are dropped, and running the statement again reads them anew", .{ @tagName(tk.server.info.dialect), tk.name, w }));
 }
 
 /// Under a `SELECT * EXCEPT (...)` past the read's filters, each condition of those
@@ -439,7 +539,7 @@ pub fn planSplit(env: *Env, desc: SqlDesc, lead: ast.Stage, threads: usize, w: a
         key = .{ .col = col, .kind = hints.kind orelse .auto };
     } else if (desc.read.form == .table) {
         if (desc.dialect == .postgres) if (try pagePlan(env, desc, prober, m, forced)) |p| return p;
-        const info = (try split.introspectKey(env.arena, prober, desc.dialect, desc.read.form.table.parts)) orelse return null;
+        const info = (try keptSplit(.key, env, desc, prober)) orelse return null;
         if (!forced and info.est_rows < split.min_rows_to_split) return null;
         key = info.key;
     } else {
@@ -479,7 +579,7 @@ pub fn planSplit(env: *Env, desc: SqlDesc, lead: ast.Stage, threads: usize, w: a
 /// `split.min_pages_page_split` pages), a server before PostgreSQL 14, or one that
 /// exports no snapshot, as a standby may not.
 fn pagePlan(env: *Env, desc: SqlDesc, prober: split.Prober, m: usize, forced: bool) !?split.Plan {
-    const pg = (try split.tablePages(env.arena, prober, desc.read.form.table.parts)) orelse return null;
+    const pg = (try keptSplit(.pages, env, desc, prober)) orelse return null;
     const big = if (pg.est_rows >= 0) pg.est_rows >= split.min_rows_page_split else pg.pages >= split.min_pages_page_split;
     if (!forced and !big) return null;
     const preds = try split.pageRangePreds(env.arena, pg.pages, m);
@@ -494,6 +594,29 @@ fn pagePlan(env: *Env, desc: SqlDesc, prober: split.Prober, m: usize, forced: bo
         .base_sql = try readSql(env, rd),
         .reach = .{ .inner = true, .own_where = own_where, .snapshot = snap },
     };
+}
+
+/// The key a table read is cut by (`.key`, `split.introspectKey`) or its size in
+/// pages (`.pages`, `split.tablePages`), asked once and kept in the catalog cache as
+/// the table's other catalog answers are.
+fn keptSplit(comptime part: catalog.Part, env: *Env, desc: SqlDesc, prober: split.Prober) !catalog.ValueOf(part) {
+    const parts = desc.read.form.table.parts;
+    const Ask = struct { prober: split.Prober, dialect: sql.Dialect, parts: []const []const u8 };
+    const ask = struct {
+        fn compute(x: Ask, a: std.mem.Allocator, _: catalog.Claim) !catalog.Answer(catalog.ValueOf(part)) {
+            return .{ .value = switch (part) {
+                .key => try split.introspectKey(a, x.prober, x.dialect, x.parts),
+                .pages => try split.tablePages(a, x.prober, x.parts),
+                .facts, .rows, .columns => comptime unreachable,
+            } };
+        }
+    }.compute;
+    const x = Ask{ .prober = prober, .dialect = desc.dialect, .parts = parts };
+    const cache = env.catalog_cache orelse return (try ask(x, env.arena, undefined)).value;
+    const tk = catalog.tableKey(env, desc.read.connector, parts) orelse return (try ask(x, env.arena, undefined)).value;
+    const got = try cache.get(part, tk.key, env.catalog_run, x, ask);
+    if (got.age_ms) |age| try catalog.noteCached(env, tk.server.key, tk.name, part, age);
+    return got.value;
 }
 
 /// A snapshot exported by a read-only repeatable-read transaction held open on a

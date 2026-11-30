@@ -16,14 +16,18 @@
 //!
 //! A catalog answer is a statistic, not a count: a table never analyzed reports
 //! nothing or a negative or zero count, all read as unknown. Each table is asked
-//! once per run (cached with the catalog facts), on its own connection, and any
-//! failure, from connecting to an unexpected value, is unknown and leaves the
-//! run's diagnostics as they were.
+//! once per run, or per session in the kernel and the REPL, beside its column facts
+//! where one query answers both (`connect/catalog_cache.zig`, `connect/facts.zig`),
+//! and any failure, from connecting to an unexpected value, is unknown for the run
+//! and leaves the run's diagnostics as they were.
 
 const Env = @import("../env.zig").Env;
 const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
 const Value = @import("../../exec/value.zig").Value;
 const ast = @import("../../lang/ast.zig");
+const askTable = @import("../connect/facts.zig").askTable;
+const catalog = @import("../connect/catalog_cache.zig");
+const Facts = @import("../pushdown.zig").Facts;
 const pooledSql = @import("../connect.zig").pooledSql;
 const lookupLabel = @import("../connect/sql_read.zig").lookupLabel;
 const observe = @import("../connect/observe.zig");
@@ -33,7 +37,6 @@ const pqread = @import("../../format/parquet/read.zig");
 const resolveDbConfig = @import("../connect/dbconfig.zig").resolveDbConfig;
 const split = @import("../connect/split.zig");
 const sql = @import("../../db/sql.zig");
-const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
 const std = @import("std");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
@@ -138,24 +141,40 @@ fn sampledRows(path: []const u8, size: u64) ?u64 {
     return std.math.cast(u64, std.math.mulWide(u64, size, lines) / n);
 }
 
-/// A SQL table's row count from its catalog, asked once per run; null when the
-/// catalog has none or cannot be asked.
+/// A SQL table's row count from its catalog, asked once (`connect/catalog_cache.zig`),
+/// with its column facts where one query answers both; null when the catalog has
+/// none or cannot be asked.
 pub fn sqlRows(env: *Env, rd: ast.Read) ?u64 {
     if (rd.form != .table) return null;
-    const conn = env.connections.get(rd.connector) orelse return null;
-    const info = sqlConnInfo(conn) orelse return null;
-    const cache = env.facts_cache orelse return null;
-    const key = std.mem.join(env.arena, "\x00", &.{ rd.connector, std.mem.join(env.arena, ".", rd.form.table.parts) catch return null }) catch return null;
-    const Ask = struct { env: *Env, conn: ast.Connection, info: SqlConnInfo, parts: []const []const u8, name: []const u8 };
-    const ask = Ask{ .env = env, .conn = conn, .info = info, .parts = rd.form.table.parts, .name = key[rd.connector.len + 1 ..] };
-    return cache.rows.get(cache, key, ask, struct {
-        fn compute(x: Ask, _: std.mem.Allocator) error{}!?u64 {
-            return askCatalog(x.env, x.conn, x.info, x.parts) catch |e| {
-                x.env.log.log(.debug, "row estimate for {s}: not available ({s})", .{ x.name, @errorName(e) });
-                return null;
+    const cache = env.catalog_cache orelse return null;
+    const tk = catalog.tableKey(env, rd.connector, rd.form.table.parts) orelse return null;
+    const Ask = struct { env: *Env, tk: catalog.TableKey, parts: []const []const u8 };
+    const got = cache.get(.rows, tk.key, env.catalog_run, Ask{ .env = env, .tk = tk, .parts = rd.form.table.parts }, struct {
+        fn compute(x: Ask, _: std.mem.Allocator, c: catalog.Claim) !catalog.Answer(?u64) {
+            const cc = x.env.catalog_cache.?;
+            const fa = try cc.gpa.create(std.heap.ArenaAllocator);
+            fa.* = std.heap.ArenaAllocator.init(cc.gpa);
+            var asked = false;
+            var rows: ?u64 = null;
+            if (fa.allocator().create(Facts)) |facts| {
+                facts.* = Facts.init(fa.allocator());
+                if (askTable(x.env, x.tk, x.parts, facts, &rows) catch false) {
+                    cc.offer(.facts, c, facts, fa, true, x.env.catalog_run);
+                    asked = true;
+                }
+            } else |_| {}
+            if (asked) return .{ .value = rows };
+            fa.deinit();
+            cc.gpa.destroy(fa);
+            const n = askCatalog(x.env, x.tk.server.conn, x.tk.server.info, x.parts) catch |e| {
+                x.env.log.log(.debug, "row estimate for {s}: not available ({s})", .{ x.tk.name, @errorName(e) });
+                return .{ .value = null, .keep = false };
             };
+            return .{ .value = n };
         }
-    }.compute) catch null;
+    }.compute) catch return null;
+    if (got.age_ms) |age| catalog.noteCached(env, tk.server.key, tk.name, .rows, age) catch {};
+    return got.value;
 }
 
 fn askCatalog(env: *Env, conn: ast.Connection, info: SqlConnInfo, parts: []const []const u8) !?u64 {
@@ -348,13 +367,17 @@ test "estimate: a SQL table whose catalog cannot be asked is unknown, asked once
     var rows = obs.RowCounter.init(0);
     var json = std.StringHashMap(std.json.Value).init(a);
     const fns = std.StringHashMap(ast.FnDecl).init(a);
-    var cache = env_mod.FactsCache.init(testing.allocator);
+    var cache = env_mod.CatalogCache.init(testing.allocator);
     defer cache.deinit();
-    var env = Env{ .arena = a, .gpa = testing.allocator, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = &diag, .log = &log, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows, .json_params = &json, .fns = &fns, .facts_cache = &cache };
+    var env = Env{ .arena = a, .gpa = testing.allocator, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = &diag, .log = &log, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows, .json_params = &json, .fns = &fns, .catalog_cache = &cache, .catalog_run = cache.beginRun() };
+    defer cache.endRun();
 
     const rd = ast.Read{ .connector = "pg", .form = .{ .table = .{ .parts = &.{ "public", "t" } } } };
     try testing.expectEqual(@as(?u64, null), sqlRows(&env, rd));
-    try testing.expectEqual(@as(usize, 1), cache.rows.map.count());
+    try testing.expectEqual(@as(usize, 1), cache.tables.count());
+    var it = cache.tables.valueIterator();
+    const t = it.next().?.*;
+    try testing.expect(t.rows.state == .ready and !t.rows.keep and t.facts.state == .absent);
     try testing.expectEqual(@as(?u64, null), sqlRows(&env, rd));
     try testing.expectEqual(@as(usize, 0), diag.msg.len);
     try testing.expect(!ofRead(&env, .{ .connector = "pg", .form = .{ .query = "SELECT 1" } }).known());
