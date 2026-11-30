@@ -9,15 +9,16 @@ const ast = @import("../../lang/ast.zig");
 const eval = @import("../../exec/eval.zig");
 const Value = @import("../../exec/value.zig").Value;
 
-/// Whether `e` reads a column (or a lambda's parameter), calls what gives a new
-/// value each time, or reads a clock the statement has not stamped (`now()` is
-/// folded only at the statement's instant), so it cannot be folded.
+/// Whether `e` reads a column (or a lambda's parameter, or a whole row, as a
+/// `search` does), calls what gives a new value each time, or reads a clock the
+/// statement has not stamped (`now()` is folded only at the statement's instant),
+/// so it cannot be folded.
 pub fn readsColumn(e: *const ast.Expr) bool {
     const S = struct {
         fn hit(_: void, n: *const ast.Expr) ?bool {
             return switch (n.*) {
                 .field, .lambda_var => true,
-                .call => |c| if (volatile_fns.has(c.name) or (clock_fns.has(c.name) and c.now_us == null)) true else null,
+                .call => |c| if (volatile_fns.has(c.name) or (clock_fns.has(c.name) and c.now_us == null) or std.mem.eql(u8, c.name, "search")) true else null,
                 else => null,
             };
         }
@@ -57,7 +58,7 @@ test "value: a constant folds, a column, random(), an unstamped clock or a faile
     var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
     try std.testing.expectEqual(@as(i64, 3), (try value(a, try parser.parseExprStr(a, "1 + 2", &pd))).?.int);
     try std.testing.expect((try value(a, try parser.parseExprStr(a, "CAST('2025-12-11' AS DATE)", &pd))).? == .date);
-    for ([_][]const u8{ "x + 1", "random()", "now()", "uuid()" }) |src|
+    for ([_][]const u8{ "x + 1", "random()", "now()", "uuid()", "search(*, 'a')" }) |src|
         try std.testing.expect((try value(a, try parser.parseExprStr(a, src, &pd))) == null);
     try std.testing.expect((try value(a, try parser.parseExprStr(a, "CAST('bad' AS DATE)", &pd))) == null);
     try std.testing.expect(eval.takeFailure(error.CastFailed) == null);
