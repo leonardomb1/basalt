@@ -1364,10 +1364,14 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         const agg_shape: ?SinkShape = if (sql) |s| s.whole_agg else null;
         var cwhy: []const u8 = "";
         const topn_shaped = (try pushdown.classifyTopN(arena, stages[0 .. stages.len - 1], &cwhy)) != null;
+        var probe_err: ?anyerror = null;
         const schema: ?types.Schema = if (agg_shape != null or topn_shaped or hasSort(stages)) blk: {
             var probe = stages[0].node.read;
             probe.where = "1 = 0";
-            break :blk sql_read.probedSchema(env, probe, stages[0].hints) catch null;
+            break :blk sql_read.probedSchema(env, probe, stages[0].hints) catch |e| {
+                probe_err = e;
+                break :blk null;
+            };
         } else null;
         var why: []const u8 = "the pipeline is not read -> filter* -> aggregate";
         if (agg_shape) |shape| if (schema) |sch| if (try wholeAggStages(env, stages, shape, desc, sch, &why)) |ns| {
@@ -1375,8 +1379,12 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
             whole_agg = true;
             if (env.profile) |p| p.path = "serial; the aggregate runs in the source";
         };
-        if (!whole_agg and hasAggregate(stages))
-            env.log.log(.warn, "aggregate over {s} runs engine-side, not in the source ({s}); every matching row is streamed here to be grouped", .{ @tagName(desc.dialect), why });
+        if (!whole_agg and hasAggregate(stages)) {
+            if (probe_err) |e|
+                env.log.log(.debug, "aggregate over {s} runs engine-side: the source's columns could not be probed: {s}", .{ @tagName(desc.dialect), if (env.diag.msg.len > 0) env.diag.msg else @errorName(e) })
+            else
+                env.log.log(.warn, "aggregate over {s} runs engine-side, not in the source ({s}); every matching row is streamed here to be grouped", .{ @tagName(desc.dialect), why });
+        }
         if (!whole_agg) if (schema) |sch| {
             var twhy: []const u8 = "";
             if (try topNStages(env, stages, desc, sch, &twhy)) |ns| {

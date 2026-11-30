@@ -669,6 +669,21 @@ runs sqlserver && pushrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS 
 runs postgres  && boolrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_bool
 runs sqlserver && boolrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_bool
 
+# A watermark over a source that is not there fails in the source's own words, with
+# no warning first that its aggregate runs engine-side: the schema probe that failed
+# was swallowed, and the warning gave a stock reason that was not why.
+probefailrt() { # $1 label, $2 declaration, $3 the missing source, $4 the words the error has
+  $B run -c "$2 LET w = (SELECT max(ts) FROM $3); SELECT \$w AS w;" >"$out/probefail_$1.log" 2>&1 || true
+  if grep -q "$4" "$out/probefail_$1.log" && ! grep -q "engine-side" "$out/probefail_$1.log"; then
+    report "$1-missing-source-error" ok
+  else
+    report "$1-missing-source-error" bad; head -3 "$out/probefail_$1.log"
+  fi
+}
+runs mysql    && probefailrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);" db.it_no_such_table "doesn't exist"
+runs postgres && probefailrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);" db.it_no_such_table "does not exist"
+runs parquet  && probefailrt parquet "" "'$out/no_such.parquet'" "FileNotFound"
+
 # A QUERY batch runs to its end: statements before the SELECT and after it both
 # run, a second result set is refused rather than dropped or appended, and an
 # error after the rows fails the read with the server's message.
