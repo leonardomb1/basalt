@@ -570,6 +570,43 @@ test "renderFitted measures CJK, emoji, a combining mark, a ZWJ family and a fla
     );
 }
 
+test "renderFitted pads Thai, Hebrew and Arabic marks, a zero-width space and decomposed Hangul by the columns a terminal draws, a soft hyphen one" {
+    const names = [_][]const u8{ "k", "v" };
+    const tys = [_][]const u8{ "string", "int" };
+    const right = [_]bool{ false, true };
+    const cells = [_]?[]const u8{
+        "\u{0E17}\u{0E35}\u{0E48}",                                                 "1",
+        "a\u{200B}b",                                                               "2",
+        "\u{1112}\u{1161}\u{11AB}\u{1100}\u{116E}\u{11A8}",                         "3",
+        "\u{05E9}\u{05B8}\u{05C1}\u{05DC}\u{05D5}\u{05B9}\u{05DD}",                 "4",
+        "\u{0645}\u{064E}\u{0631}\u{0652}\u{062D}\u{064E}\u{0628}\u{064B}\u{0627}", "5",
+        "co\u{00AD}op",                                                             "6",
+        "abc",                                                                      "7",
+    };
+    const g = Grid{ .names = &names, .types = &tys, .right = &right, .cells = &cells, .total_rows = 7 };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderFitted(&w, g, .{ .width = 80 });
+    try std.testing.expectEqualStrings(
+        "k         v\n" ++
+            "string  int\n" ++
+            "------  ---\n" ++
+            "\u{0E17}\u{0E35}\u{0E48}         1\n" ++
+            "a\u{200B}b        2\n" ++
+            "\u{1112}\u{1161}\u{11AB}\u{1100}\u{116E}\u{11A8}      3\n" ++
+            "\u{05E9}\u{05B8}\u{05C1}\u{05DC}\u{05D5}\u{05B9}\u{05DD}      4\n" ++
+            "\u{0645}\u{064E}\u{0631}\u{0652}\u{062D}\u{064E}\u{0628}\u{064B}\u{0627}     5\n" ++
+            "co\u{00AD}op     6\n" ++
+            "abc       7\n" ++
+            "(7 rows)\n",
+        w.buffered(),
+    );
+
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "\u{0E17}\u{0E35}\u{0E48}\u{0E17}\u{0E35}\u{0E48}x", 2, false);
+    try std.testing.expectEqualStrings("\u{0E17}\u{0E35}\u{0E48}…", w.buffered());
+}
+
 test "renderFitted gives a text-style symbol one column and an emoji-presentation one two: ✓ ★ ❤ one, ✅ ⭐ and ❤ with VS16 two" {
     const names = [_][]const u8{ "k", "v" };
     const tys = [_][]const u8{ "string", "int" };
