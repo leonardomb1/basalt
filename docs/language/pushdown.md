@@ -179,8 +179,12 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
 - **Whole-aggregate pushdown** — `read <sql> | filters | GROUP BY` descends as
   one grouped query when every filter translates, the group keys are bare
   columns, and the aggregates are `COUNT SUM AVG MIN MAX` of bare columns,
-  `DISTINCT` or not; over a join that descended, a column may be named by its
-  side (`GROUP BY c.cidade`, `SUM(i.qtd)`). The source computes the arithmetic: `AVG` averages the
+  `DISTINCT` or not, or `SUM` and `AVG` of `+`, `-` and `*` over numeric columns
+  and integer or decimal literals (`sum(qtd * preco)`): `INT` columns are cast to
+  the source's 64-bit integer first, `DECIMAL` arithmetic descends on PostgreSQL
+  and on MySQL up to its 30 places, and a division never does (an `INT` divided
+  by an `INT` truncates here, not on MySQL); over a join that descended, a column
+  may be named by its side (`GROUP BY c.cidade`, `SUM(i.qtd * i.preco)`). The source computes the arithmetic: `AVG` averages the
   column cast to a float, sums and extremes of decimals, floats, dates and
   timestamps are the source's, and each result is cast to the type the engine
   planned. `HAVING`/sort/limit still run in the engine on the tiny grouped
