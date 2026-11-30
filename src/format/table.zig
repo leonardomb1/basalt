@@ -570,6 +570,46 @@ test "renderFitted measures CJK, emoji, a combining mark, a ZWJ family and a fla
     );
 }
 
+test "renderFitted gives a text-style symbol one column and an emoji-presentation one two: ✓ ★ ❤ one, ✅ ⭐ and ❤ with VS16 two" {
+    const names = [_][]const u8{ "k", "v" };
+    const tys = [_][]const u8{ "string", "int" };
+    const right = [_]bool{ false, true };
+    const cells = [_]?[]const u8{
+        "\u{2713}",         "1",
+        "\u{2605}",         "2",
+        "\u{2705}",         "3",
+        "\u{2B50}",         "4",
+        "\u{2764}",         "5",
+        "\u{2764}\u{FE0F}", "6",
+    };
+    for ([_][]const u8{ "\u{2713}", "\u{2605}", "\u{2764}" }) |s| try std.testing.expectEqual(@as(usize, 1), displayWidth(s));
+    for ([_][]const u8{ "\u{2705}", "\u{2B50}", "\u{2764}\u{FE0F}" }) |s| try std.testing.expectEqual(@as(usize, 2), displayWidth(s));
+    const g = Grid{ .names = &names, .types = &tys, .right = &right, .cells = &cells, .total_rows = 6 };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderFitted(&w, g, .{ .width = 80 });
+    try std.testing.expectEqualStrings(
+        "k         v\n" ++
+            "string  int\n" ++
+            "------  ---\n" ++
+            "\u{2713}         1\n" ++
+            "\u{2605}         2\n" ++
+            "\u{2705}        3\n" ++
+            "\u{2B50}        4\n" ++
+            "\u{2764}         5\n" ++
+            "\u{2764}\u{FE0F}        6\n" ++
+            "(6 rows)\n",
+        w.buffered(),
+    );
+
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "\u{2764}\u{FE0F}\u{2605}", 2, false);
+    try std.testing.expectEqualStrings("… ", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "\u{2764}\u{2605}x", 2, false);
+    try std.testing.expectEqualStrings("\u{2764}…", w.buffered());
+}
+
 test "a cut cell ends on a character: a wide one that would straddle the … is left out and its column padded" {
     var buf: [64]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
