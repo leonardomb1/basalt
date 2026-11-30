@@ -38,11 +38,22 @@ pub const Conn = struct {
     /// `E` in a failed one.
     tx_status: u8 = 'I',
 
-    /// The login phase runs from the dial to the first ReadyForQuery.
+    /// The login phase runs from the dial to the first ReadyForQuery. A refused login
+    /// (a wrong password or database, an auth method or TLS the server will not do)
+    /// leaves the server's words as the thread's note, as `user@host:port: <words>`,
+    /// before `close` frees them; never the password.
     pub fn connect(gpa: std.mem.Allocator, host: []const u8, port: u16, user: []const u8, password: []const u8, database: []const u8, tls_mode: sql.TlsMode, to: netconn.Timeouts) !*Conn {
+        netconn.clearNote();
         const self = try wire.Conn.dial(Conn, gpa, host, port, to);
         errdefer self.close();
-        self.login(host, user, password, database, tls_mode) catch |e| return self.wire.loginFailed(e, host, port);
+        self.login(host, user, password, database, tls_mode) catch |e| {
+            switch (e) {
+                error.PgAuthFailed, error.PgAuthUnsupported, error.PgTlsRefused => if (self.wire.last_error.len > 0)
+                    netconn.explainf(e, "{s}@{s}:{d}: {s}", .{ user, host, port, self.wire.last_error }),
+                else => {},
+            }
+            return self.wire.loginFailed(e, host, port);
+        };
         self.wire.sessionUp();
         return self;
     }
@@ -63,7 +74,10 @@ pub const Conn = struct {
         try self.wire.flush();
         var resp: [1]u8 = undefined;
         try self.wire.rd().readSliceAll(&resp);
-        if (resp[0] != 'S') return error.PgTlsRefused;
+        if (resp[0] != 'S') {
+            try self.wire.setError("the server does not accept TLS (it declined the SSLRequest); its connections are plain text, which `tls = 'off'` asks for");
+            return error.PgTlsRefused;
+        }
         try self.wire.startTls(host, mode);
     }
 
@@ -117,7 +131,10 @@ pub const Conn = struct {
                             try self.sendMd5(user, password, p[4..8]);
                         },
                         10 => try self.scram(password),
-                        else => return error.PgAuthUnsupported,
+                        else => {
+                            try self.wire.printError("the server asks for authentication method {d} ({s}); basalt speaks trust, password over TLS, md5 and SCRAM-SHA-256", .{ code, authName(code) });
+                            return error.PgAuthUnsupported;
+                        },
                     }
                 },
                 'E' => {
@@ -191,7 +208,12 @@ pub const Conn = struct {
         try init_msg.appendSlice(client_first);
         try self.writeMsg('p', init_msg.items);
 
-        if ((try self.readMsg()) != 'R' or (try authCode(self.wire.msg.items)) != 11) return error.PgAuthFailed;
+        const first = try self.readMsg();
+        if (first == 'E') {
+            try self.serverError(self.wire.msg.items);
+            return error.PgAuthFailed;
+        }
+        if (first != 'R' or (try authCode(self.wire.msg.items)) != 11) return error.PgAuthFailed;
         const server_first = try a.dupe(u8, self.wire.msg.items[4..]);
         const sr = scramAttr(server_first, 'r') orelse return error.PgProtocol;
         if (!std.mem.startsWith(u8, sr, client_nonce) or sr.len == client_nonce.len) {
@@ -732,6 +754,17 @@ fn authCode(p: []const u8) !i32 {
     return r.int(i32);
 }
 
+/// The method an AuthenticationRequest code basalt does not speak stands for.
+fn authName(code: i32) []const u8 {
+    return switch (code) {
+        2 => "Kerberos V5",
+        6 => "SCM credential",
+        7, 8 => "GSSAPI",
+        9 => "SSPI",
+        else => "unknown",
+    };
+}
+
 /// The rows a CommandComplete tag says its statement changed: the last number of an
 /// INSERT, UPDATE, DELETE, MERGE or COPY tag, null for any other statement.
 fn changedRows(p: []const u8) ?u64 {
@@ -919,5 +952,28 @@ test "a cleartext password request on a plain connection, and a SCRAM nonce that
         srv.auth = auth;
         try std.testing.expectError(error.PgAuthFailed, Conn.connect(gpa, "127.0.0.1", srv.port(), "u", "p", "d", .off, .{ .connect_s = 5 }));
         try std.testing.expect(!srv.answered.load(.seq_cst));
+    }
+}
+
+test "a refused login keeps the server's words as the note, as user@host:port: words, and never the password" {
+    const fake = @import("../testing/postgres_fake.zig");
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { auth: fake.Auth, tls: sql.TlsMode = .off, err: anyerror, words: []const u8 }{
+        .{ .auth = .md5_refused, .err = error.PgAuthFailed, .words = "password authentication failed for user \"u\"" },
+        .{ .auth = .no_database, .err = error.PgAuthFailed, .words = "database \"d\" does not exist" },
+        .{ .auth = .gss, .err = error.PgAuthUnsupported, .words = "the server asks for authentication method 7 (GSSAPI)" },
+        .{ .auth = .trust, .tls = .require, .err = error.PgTlsRefused, .words = "the server does not accept TLS" },
+    };
+    for (cases) |c| {
+        const srv = try fake.FakePg.start(gpa, &.{});
+        defer srv.finish();
+        srv.auth = c.auth;
+        try std.testing.expectError(c.err, Conn.connect(gpa, "127.0.0.1", srv.port(), "u", "s3cret", "d", c.tls, .{ .connect_s = 5 }));
+        var want: [64]u8 = undefined;
+        const head = try std.fmt.bufPrint(&want, "u@127.0.0.1:{d}: ", .{srv.port()});
+        const note = netconn.noteFor(c.err);
+        try std.testing.expect(std.mem.startsWith(u8, note, head));
+        try std.testing.expect(std.mem.startsWith(u8, note[head.len..], c.words));
+        try std.testing.expect(std.mem.indexOf(u8, note, "s3cret") == null);
     }
 }

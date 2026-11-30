@@ -33,9 +33,11 @@ pub const Table = struct {
     est_rows: i64 = 0,
 };
 
-/// How the fake answers a login: at once, asking first for a cleartext password, or
-/// with a SCRAM server-first whose nonce is not the one the client sent.
-pub const Auth = enum { trust, cleartext, scram_foreign_nonce };
+/// How the fake answers a login: at once, asking first for a cleartext password,
+/// with a SCRAM server-first whose nonce is not the one the client sent, refusing
+/// the md5 password it asked for, asking for GSSAPI, or as a server without the
+/// database the client named.
+pub const Auth = enum { trust, cleartext, scram_foreign_nonce, md5_refused, gss, no_database };
 
 pub const FakePg = struct {
     gpa: std.mem.Allocator,
@@ -169,6 +171,26 @@ pub const FakePg = struct {
                 try w.flush();
                 _ = takeMessage(r, a) catch return;
                 self.answered.store(true, .seq_cst);
+            },
+            .md5_refused => {
+                try message(w, 'R', &.{ 0, 0, 0, 5, 's', 'a', 'l', 't' });
+                try w.flush();
+                _ = takeMessage(r, a) catch return;
+                self.answered.store(true, .seq_cst);
+                try message(w, 'E', "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed for user \"u\"\x00\x00");
+                try w.flush();
+                return;
+            },
+            .gss => {
+                try message(w, 'R', &.{ 0, 0, 0, 7 });
+                try w.flush();
+                return;
+            },
+            .no_database => {
+                try message(w, 'R', &.{ 0, 0, 0, 0 });
+                try message(w, 'E', "SFATAL\x00VFATAL\x00C3D000\x00Mdatabase \"d\" does not exist\x00\x00");
+                try w.flush();
+                return;
             },
         }
         try message(w, 'R', &.{ 0, 0, 0, 0 });
