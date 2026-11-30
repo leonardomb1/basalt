@@ -499,6 +499,26 @@ test "GROUP BY, HAVING and ORDER BY bind only the same expression; unselected ke
     }
 }
 
+test "a GROUP BY key written with its table is the input column, so an item named like it is computed over each group, ROLLUP's subtotals included" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const q_csv = "\"Valor Total\",cat\n10,x\n20,y\n30,x\n-5,\n";
+    const d = "WITH d AS (SELECT 'x' AS k, 'Xis' AS nome UNION ALL SELECT 'y', 'Ypsilon') ";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT coalesce(t.cat, 'x') AS cat, sum(t.\"Valor Total\") AS s FROM '$IN' t GROUP BY t.cat ORDER BY s", .want = "cat,s\nx,-5\ny,20\nx,40\n" },
+        .{ .q = "SELECT coalesce(t.cat, 'todas') AS cat, sum(t.\"Valor Total\") AS s FROM '$IN' t GROUP BY ROLLUP (t.cat) ORDER BY s", .want = "cat,s\ntodas,-5\ny,20\nx,40\ntodas,55\n" },
+        .{ .q = d ++ "SELECT coalesce(d.nome, 'TOTAL') AS nome, sum(t.\"Valor Total\") AS s FROM '$IN' t JOIN d ON d.k = t.cat GROUP BY ROLLUP (d.nome) ORDER BY s", .want = "nome,s\nYpsilon,20\nXis,40\nTOTAL,60\n" },
+        .{ .q = d ++ "SELECT upper(t.cat) AS cat, count(*) AS n FROM '$IN' t JOIN d ON d.k = t.cat GROUP BY t.cat ORDER BY n", .want = "cat,n\nY,1\nX,2\n" },
+        .{ .q = "SELECT t.cat AS cat, count(*) AS n FROM '$IN' t WHERE t.cat <> '' GROUP BY t.cat ORDER BY n", .want = "cat,n\ny,1\nx,2\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, q_csv, c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}
+
 test "a bare GROUP BY name is the input column before a SELECT alias of it; ORDER BY takes the output name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

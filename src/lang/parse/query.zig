@@ -968,6 +968,18 @@ fn groupNameHome(self: *Parser, raw: anytype, n: []const u8, aliases: *const Ali
     return .input;
 }
 
+/// Whether a GROUP BY key written with its table (`d.g`) shares its name with a SELECT
+/// item that computes something else (`coalesce(d.g, 'x') AS g`). Such a key is the
+/// input column, never the alias, so the item is computed over each group, as one
+/// over a bare key the alias shadows is.
+fn qualKeyShadowed(self: *Parser, raw: anytype, key: ast.QualName, aliases: *const AliasSet) Error!bool {
+    for (raw) |ri| if (ri == .item and ri.item == .computed and std.mem.eql(u8, ri.item.computed.name, key.last())) {
+        const e = try self.stripExpr(ri.item.computed.expr, aliases);
+        return !(e.* == .field and !e.field.dollar and qualEql(stripQual(e.field, aliases), stripQual(key, aliases)));
+    };
+    return false;
+}
+
 /// `DISTINCT ON` keys are written against the input, as in Postgres: a key the list
 /// renamed is repointed at its output, one it does not project rides as a hidden
 /// column. Returns the projection that drops those again, or null.
@@ -1919,6 +1931,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                             .input_under_alias => try k.input_named.append(n),
                             .alias => try unambiguous(self_, k.dups, n, "GROUP BY", gpos),
                         }
+                    } else if (try qualKeyShadowed(self_, k.raw.items, ge.field, k.aliases)) {
+                        try k.input_named.append(ge.field.last());
                     }
                     q = stripQual(ge.field, k.aliases);
                 } else {
