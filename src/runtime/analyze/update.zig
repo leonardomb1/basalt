@@ -86,15 +86,21 @@ pub const Sql = struct {
     src_cols: []const []const u8,
 };
 
-pub const Built = union(enum) { sql: Sql, unsendable: *const ast.Expr, unbound: []const u8 };
+/// An expression a DML statement cannot send as written, and whether it does
+/// arithmetic on a date, time or timestamp, which the refusal then names.
+pub const Unsent = struct { e: *const ast.Expr, dated: bool = false };
+
+pub const Built = union(enum) { sql: Sql, unsendable: Unsent, unbound: []const u8 };
 
 /// The SQL of an UPDATE of `table` (alias `alias`) with shape `sh`, its `$` values
 /// bound from `params`; or the first expression that cannot be sent as written, or a
-/// `$` `params` does not bind. `offline` skips an expression reading a value the
-/// analysis holds a NULL in place of.
-pub fn build(arena: std.mem.Allocator, u: ast.Update, table: []const u8, sh: Shape, d: sql.Dialect, params: *const ParamMap, offline: bool) !Built {
+/// `$` `params` does not bind. `schema` types the columns the expressions read (the
+/// table's, and the FROM source's by their staged names), so arithmetic on a date
+/// goes only in a form of the dialect's own. `offline` skips an expression reading a
+/// value the analysis holds a NULL in place of.
+pub fn build(arena: std.mem.Allocator, u: ast.Update, table: []const u8, sh: Shape, d: sql.Dialect, schema: types.Schema, params: *const ParamMap, offline: bool) !Built {
     var src = std.array_list.Managed([]const u8).init(arena);
-    var cx = Cx{ .arena = arena, .alias = u.alias, .table = table, .from = u.from, .src = &src };
+    var cx = Cx{ .arena = arena, .alias = u.alias, .table = table, .from = u.from, .src = &src, .schema = schema };
     var keys = std.array_list.Managed([]const u8).init(arena);
     if (sh.from) |j| for (j.left_keys, j.right_keys) |lk, rk| {
         try cx.use(rk.last());
@@ -106,7 +112,7 @@ pub fn build(arena: std.mem.Allocator, u: ast.Update, table: []const u8, sh: Sha
         switch (try one(&cx, e, d, params, offline, .pred)) {
             .text => |t| try conds.append(t),
             .skip => {},
-            .unsendable => return .{ .unsendable = e },
+            .unsendable => |dated| return .{ .unsendable = .{ .e = e, .dated = dated } },
             .unbound => |n| return .{ .unbound = n },
         }
     };
@@ -114,7 +120,7 @@ pub fn build(arena: std.mem.Allocator, u: ast.Update, table: []const u8, sh: Sha
     for (u.sets) |s| switch (try one(&cx, s.expr, d, params, offline, .value)) {
         .text => |t| try sets.append(try msgfmt.allocPrint(arena, "{s} = {s}", .{ try sql.quoteIdent(arena, d, s.column), t })),
         .skip => {},
-        .unsendable => return .{ .unsendable = s.expr },
+        .unsendable => |dated| return .{ .unsendable = .{ .e = s.expr, .dated = dated } },
         .unbound => |n| return .{ .unbound = n },
     };
     return .{ .sql = .{ .sets = sets.items, .conds = conds.items, .keys = keys.items, .src_cols = src.items } };
@@ -132,19 +138,20 @@ pub fn exprText(arena: std.mem.Allocator, e: *const ast.Expr) ![]const u8 {
     return aw.written();
 }
 
-const One = union(enum) { text: []const u8, skip, unsendable, unbound: []const u8 };
+const One = union(enum) { text: []const u8, skip, unsendable: bool, unbound: []const u8 };
 
 fn one(cx: *Cx, e: *const ast.Expr, d: sql.Dialect, params: *const ParamMap, offline: bool, as: enum { pred, value }) !One {
     if (offline and try analyze.readsRunValue(cx.arena, e, params)) return .skip;
     const bound = try analyze.substExpr(cx.arena, e, params);
     const refs = try analyze.dollarRefs(cx.arena, bound);
     if (refs.len > 0) return if (offline) .skip else .{ .unbound = refs[0].last() };
-    const bare = (try cx.rename(bound)) orelse return .unsendable;
+    const bare = (try cx.rename(bound)) orelse return .{ .unsendable = false };
+    const opts = translate.Opts{ .schema = cx.schema, .need = .source };
     const text = switch (as) {
-        .pred => try translate.translatePred(cx.arena, bare, d, .{ .need = .source }),
-        .value => try translate.translateValue(cx.arena, bare, d, .{ .need = .source }),
+        .pred => try translate.translatePred(cx.arena, bare, d, opts),
+        .value => try translate.translateValue(cx.arena, bare, d, opts),
     };
-    return if (text) |t| .{ .text = t } else .unsendable;
+    return if (text) |t| .{ .text = t } else .{ .unsendable = try translate.datedArith(cx.arena, bare, cx.schema) };
 }
 
 /// Renames an expression's columns for the statement: the table's bare, the FROM
@@ -155,6 +162,7 @@ const Cx = struct {
     table: []const u8,
     from: ?[]const u8,
     src: *std.array_list.Managed([]const u8),
+    schema: types.Schema = .{ .fields = &.{} },
     bad: bool = false,
 
     fn use(self: *Cx, col: []const u8) !void {

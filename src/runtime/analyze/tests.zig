@@ -818,6 +818,54 @@ test "analyze: a quoted literal compared with a TIME is that TIME's CAST, and on
     _ = try ctx.typeOf(try parser.parseExprStr(a, "tm BETWEEN '08:00' AND '18:00:00.5'", &pd));
 }
 
+test "analyze: DML arithmetic on the table's dates, typed by its columns, goes as each dialect's day count or is refused saying why" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const an = @import("../analyze.zig");
+    const Dialect = @import("../../db/sql.zig").Dialect;
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "d1", .ty = types.Type.init(.date) },
+        .{ .name = "d2", .ty = types.Type.init(.date) },
+        .{ .name = "n", .ty = types.Type.init(.int) },
+    } };
+    const params = ParamMap.init(a);
+    const dated = "arithmetic on a date, time or timestamp means something else in each database (MySQL's `-` subtracts them as YYYYMMDD numbers), so only DATE - DATE is sent, as the days between, and only to postgres and mysql";
+    for ([_]struct { Dialect, []const u8, ?[]const u8 }{
+        .{ .postgres, "DELETE FROM db.t x WHERE x.d1 - x.d2 > 30", "((\"d1\" - \"d2\") > 30)" },
+        .{ .mysql, "DELETE FROM db.t x WHERE x.d1 - x.d2 > 30", "(DATEDIFF(`d1`, `d2`) > 30)" },
+        .{ .sqlserver, "DELETE FROM db.t x WHERE x.d1 - x.d2 > 30", null },
+        .{ .mysql, "DELETE FROM db.t WHERE d1 - n > d2", null },
+        .{ .mysql, "UPDATE db.t SET n = d1 - d2 WHERE n - 1 > 0", "`n` = DATEDIFF(`d1`, `d2`)" },
+        .{ .doris, "UPDATE db.t SET n = d1 - d2", null },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ @tagName(c[0]), c[1] });
+        const prog = try parse(a, try std.fmt.allocPrint(a, "CREATE CONNECTION db TYPE {s} OPTIONS (host = 'h', database = 'd');\n{s};", .{ @tagName(c[0]), c[1] }));
+        var conns = std.StringHashMap(ast.Connection).init(a);
+        var out: ?ast.Pipeline = null;
+        for (prog.stmts) |s| switch (s) {
+            .connection => |k| try conns.put(k.name, k),
+            .output => |p| out = p,
+            else => {},
+        };
+        const stages = out.?.stages[1 .. out.?.stages.len - 1];
+        const w = out.?.stages[out.?.stages.len - 1].node.write;
+        const why = if (w.delete != null) try an.deleteProblem(a, w, stages, &conns, &params, schema, false) else try an.updateProblem(a, w, stages, &conns, &params, schema, false);
+        const want = c[2] orelse {
+            try std.testing.expect(std.mem.indexOf(u8, why.?, dated) != null);
+            continue;
+        };
+        try std.testing.expect(why == null);
+        if (w.delete != null) {
+            try std.testing.expectEqualStrings(want, (try an.deleteConds(a, w, stages, c[0], schema, &params, false)).sql[0]);
+        } else {
+            var shape_why: []const u8 = "";
+            const sh = (try @import("update.zig").shapeOf(a, w.update.?, stages, &shape_why)).?;
+            try std.testing.expectEqualStrings(want, (try @import("update.zig").build(a, w.update.?, "t", sh, c[0], schema, &params, false)).sql.sets[0]);
+        }
+    }
+}
+
 test "analyze: a dotted name into a text column, as an API's JSON object often arrives, shows the json_get that reads the rest of the path" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

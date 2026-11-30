@@ -71,7 +71,13 @@ The conditions on the table's columns go to the database as SQL, as they are
 written, so the database decides them as it would its own statement: its
 collation compares the text, its functions run. A `$param`, `LET` or loop
 variable in them is sent as its value. A condition that cannot be sent, such as
-one calling a function only basalt has, is an error naming it.
+one calling a function only basalt has, is an error naming it. Arithmetic is the
+exception to "as written": each database reads it on a date its own way (MySQL's
+`-` subtracts two dates as YYYYMMDD numbers), so the run first reads the table's
+column types, and sends `DATE - DATE` as the number of days between, `d1 - d2` on
+PostgreSQL and `DATEDIFF(d1, d2)` on MySQL; any other arithmetic on a date, time or
+timestamp, and `DATE - DATE` to SQL Server, StarRocks or Doris, is an error saying
+so (`CALL execute_on` runs the database's own SQL).
 Each subquery runs in basalt, and its key columns load, on the lanes as any load,
 into a staging table of the run's own on the target database. Then one statement,
 `DELETE FROM t WHERE ... AND [NOT] EXISTS (SELECT 1 FROM staging WHERE ...)`,

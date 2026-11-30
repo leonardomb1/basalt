@@ -1694,7 +1694,7 @@ const Ctx = struct {
             self.diag.stamp(stages[stages.len - 1].pos);
             return fail(self.diag, "{s}", .{why});
         };
-        if (w.delete != null) if (try deleteProblem(self.arena, w, stages[1 .. stages.len - 1], self.connections, self.params, true)) |why| {
+        if (w.delete != null) if (try deleteProblem(self.arena, w, stages[1 .. stages.len - 1], self.connections, self.params, source.schema orelse .{ .fields = &.{} }, true)) |why| {
             self.diag.stamp(stages[stages.len - 1].pos);
             return fail(self.diag, "{s}", .{why});
         };
@@ -2230,29 +2230,45 @@ const Ctx = struct {
 
 /// Why a `DELETE FROM` cannot run, from its table and the stages between its table
 /// read and its write: a table that is neither a database's nor a Delta folder, or a
-/// condition its one statement cannot carry. Null when it can run. `offline` (the
-/// analysis) leaves a condition reading a value only the run knows to the run.
-pub fn deleteProblem(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, connections: *const std.StringHashMap(ast.Connection), params: *const ParamMap, offline: bool) !?[]const u8 {
+/// condition its one statement cannot carry. Null when it can run. `schema` types the
+/// table's columns when known; `offline` (the analysis) leaves a condition reading a
+/// value only the run knows to the run.
+pub fn deleteProblem(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, connections: *const std.StringHashMap(ast.Connection), params: *const ParamMap, schema: types.Schema, offline: bool) !?[]const u8 {
     if (connections.get(w.connector)) |conn| {
         const info = connect.sqlConnInfo(conn) orelse return "`DELETE FROM` deletes from a database table (postgres, mysql, sqlserver, starrocks, doris) or a Delta table's folder";
         if (deleteShapeProblem(stages)) |why| return why;
-        return switch (try deleteConds(arena, w, stages, info.dialect, params, offline)) {
+        return switch (try deleteConds(arena, w, stages, info.dialect, schema, params, offline)) {
             .sql, .unbound => null,
-            .unsendable => |e| try msgfmt.allocPrint(arena, "DELETE FROM {s}: `{s}` cannot be sent to {s} as written; the condition runs in the database, so it takes the table's columns, constants and the functions {s} has", .{ w.target, try exprText(arena, e), @tagName(info.dialect), @tagName(info.dialect) }),
+            .unsendable => |x| try unsentWhy(arena, try msgfmt.allocPrint(arena, "DELETE FROM {s}", .{w.target}), x, info.dialect, try msgfmt.allocPrint(arena, "the condition runs in the database, so it takes the table's columns, constants and the functions {s} has", .{@tagName(info.dialect)})),
         };
     }
     return deleteShapeProblem(stages);
 }
 
-pub const DeleteConds = union(enum) { sql: []const []const u8, unsendable: *const ast.Expr, unbound: []const u8 };
+/// Why DML expression `x` cannot be sent to `d` as written: for arithmetic on a date,
+/// time or timestamp, that each database reads it its own way; else `general`.
+fn unsentWhy(arena: std.mem.Allocator, what: []const u8, x: update_rules.Unsent, d: sql.Dialect, general: []const u8) ![]const u8 {
+    const text = try exprText(arena, x.e);
+    if (x.dated) return msgfmt.allocPrint(arena, "{s}: `{s}` cannot be sent to {s} as written: arithmetic on a date, time or timestamp means something else in each database (MySQL's `-` subtracts them as YYYYMMDD numbers), so only DATE - DATE is sent, as the days between, and only to postgres and mysql; CALL execute_on runs {s}'s own SQL", .{ what, text, @tagName(d), @tagName(d) });
+    return msgfmt.allocPrint(arena, "{s}: `{s}` cannot be sent to {s} as written; {s}", .{ what, text, @tagName(d), general });
+}
+
+/// Why an UPDATE of `target` cannot send expression `x` to `d` as written.
+pub fn updateUnsent(arena: std.mem.Allocator, target: []const u8, x: update_rules.Unsent, d: sql.Dialect) ![]const u8 {
+    return unsentWhy(arena, try msgfmt.allocPrint(arena, "UPDATE {s}", .{target}), x, d, try msgfmt.allocPrint(arena, "it runs in the database, so it takes the table's columns, the FROM source's, constants and the functions {s} has", .{@tagName(d)}));
+}
+
+pub const DeleteConds = union(enum) { sql: []const []const u8, unsendable: update_rules.Unsent, unbound: []const u8 };
 
 /// A DELETE's conditions on its table as SQL in `d`, as the statement sends them
 /// (`pushdown/translate`, `need = .source`: the database decides its own text
 /// comparisons), each `$param` and LET its value and the table's alias or name
 /// dropped from its columns; or the first that cannot be sent as written, or a `$`
-/// that `params` does not bind. `offline`, a condition reading a value the analysis
-/// holds a NULL in place of (a query LET, an `env()`, a loop variable) is skipped.
-pub fn deleteConds(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, d: sql.Dialect, params: *const ParamMap, offline: bool) !DeleteConds {
+/// that `params` does not bind. `schema` types the table's columns, so arithmetic on
+/// a date goes only in a form of the dialect's own. `offline`, a condition reading a
+/// value the analysis holds a NULL in place of (a query LET, an `env()`, a loop
+/// variable) is skipped.
+pub fn deleteConds(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, d: sql.Dialect, schema: types.Schema, params: *const ParamMap, offline: bool) !DeleteConds {
     const table = dmlTable(w.target);
     var out = std.array_list.Managed([]const u8).init(arena);
     for (stages) |st| if (st.node == .filter) {
@@ -2263,7 +2279,8 @@ pub fn deleteConds(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.S
             return .{ .unbound = q.last() };
         }
         const own = try stripTableRef(arena, @constCast(bound), w.delete.?.alias, table);
-        try out.append((try translate.translatePred(arena, own, d, .{ .need = .source })) orelse return .{ .unsendable = st.node.filter });
+        const sent = try translate.translatePred(arena, own, d, .{ .schema = schema, .need = .source });
+        try out.append(sent orelse return .{ .unsendable = .{ .e = st.node.filter, .dated = try translate.datedArith(arena, own, schema) } });
     };
     return .{ .sql = out.items };
 }
@@ -2348,9 +2365,9 @@ pub fn updateProblem(arena: std.mem.Allocator, w: ast.Write, stages: []const ast
         return try msgfmt.allocPrint(arena, "`UPDATE` sets column `{s}`, which {s} lacks", .{ st.column, w.target });
     if (connections.get(w.connector)) |conn| {
         const info = connect.sqlConnInfo(conn) orelse return "`UPDATE` changes a database table (postgres, mysql, sqlserver, starrocks, doris) or a Delta table's folder";
-        return switch (try update_rules.build(arena, u, dmlTable(w.target), sh, info.dialect, params, offline)) {
+        return switch (try update_rules.build(arena, u, dmlTable(w.target), sh, info.dialect, table_schema orelse .{ .fields = &.{} }, params, offline)) {
             .sql, .unbound => null,
-            .unsendable => |e| try msgfmt.allocPrint(arena, "UPDATE {s}: `{s}` cannot be sent to {s} as written; it runs in the database, so it takes the table's columns, the FROM source's, constants and the functions {s} has", .{ w.target, try exprText(arena, e), @tagName(info.dialect), @tagName(info.dialect) }),
+            .unsendable => |x| try updateUnsent(arena, w.target, x, info.dialect),
         };
     }
     return null;

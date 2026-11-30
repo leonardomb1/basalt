@@ -39,6 +39,8 @@ const eval = @import("../../exec/eval.zig");
 const print = @import("../../lang/print.zig");
 const types = @import("../../lang/types.zig");
 const warnLog = @import("../connect/formats_open.zig").warnLog;
+const sql_read = @import("../connect/sql_read.zig");
+const translate = @import("../pushdown/translate.zig");
 
 const Env = env_mod.Env;
 const RunOptions = env_mod.RunOptions;
@@ -53,7 +55,10 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const stages = out.stages;
     const w = stages[stages.len - 1].node.write;
     const between = stages[1 .. stages.len - 1];
-    if (try analyze.deleteProblem(env.arena, w, between, env.connections, env.params_expr, false)) |why| return planErr(env.diag, why);
+    const dry = env.explain or opts.explain;
+    const arith = sendsArith(between, &.{});
+    const schema = if (arith and !dry) try tableSchema(env, w, stages[0]) else no_schema;
+    if (try analyze.deleteProblem(env.arena, w, between, env.connections, env.params_expr, schema, false)) |why| return planErr(env.diag, why);
     const conn = env.connections.get(w.connector) orelse {
         if (!folder.isFolder(w.target)) return file_dml.run(env, w, stages[0], between, .delete, opts, stats);
         return runDeleteDelta(env, w, between, opts, stats);
@@ -62,7 +67,7 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const d = info.dialect;
     const table = analyze.dmlTable(w.target);
     var conds = std.array_list.Managed([]const u8).init(env.arena);
-    switch (try analyze.deleteConds(env.arena, w, between, d, env.params_expr, false)) {
+    switch (try analyze.deleteConds(env.arena, w, between, d, schema, env.params_expr, false)) {
         .sql => |texts| try conds.appendSlice(texts),
         .unbound => |name| return planErr(env.diag, try msgfmt.allocPrint(env.arena, "DELETE FROM {s}: `${s}` has no value to send to the database", .{ w.target, name })),
         .unsendable => unreachable,
@@ -70,7 +75,6 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     var members = std.array_list.Managed(Member).init(env.arena);
     for (between) |st| if (st.node == .join) try members.append(.{ .join = st.node.join });
 
-    const dry = env.explain or opts.explain;
     var staged: usize = 0;
     defer for (members.items[0..staged]) |m| dropStaging(env, info, conn, m.staging);
     for (members.items) |*m| {
@@ -89,7 +93,7 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     else
         try msgfmt.allocPrint(env.arena, "DELETE FROM {s} WHERE {s}", .{ qt, try std.mem.join(env.arena, " AND ", conds.items) });
     if (dry) {
-        env.log.script(try msgfmt.allocPrint(env.arena, "DELETE FROM {s}: would run `{s}`", .{ w.target, stmt }));
+        env.log.script(try msgfmt.allocPrint(env.arena, "DELETE FROM {s}: would run `{s}`{s}", .{ w.target, stmt, untyped(arith) }));
         return;
     }
     const t0 = std.time.milliTimestamp();
@@ -114,7 +118,10 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const w = stages[stages.len - 1].node.write;
     const u = w.update.?;
     const between = stages[1 .. stages.len - 1];
-    if (try analyze.updateProblem(a, w, between, env.connections, env.params_expr, null, false)) |why| return planErr(env.diag, why);
+    const dry = env.explain or opts.explain;
+    const arith = sendsArith(between, u.sets);
+    const schema = if (arith and !dry) try tableSchema(env, w, stages[0]) else no_schema;
+    if (try analyze.updateProblem(a, w, between, env.connections, env.params_expr, schema, false)) |why| return planErr(env.diag, why);
     const conn = env.connections.get(w.connector) orelse {
         if (!folder.isFolder(w.target)) return file_dml.run(env, w, stages[0], between, .update, opts, stats);
         return runUpdateDelta(env, w, between, opts, stats);
@@ -125,17 +132,11 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const sh = (try update_rules.shapeOf(a, u, between, &why)).?;
     const table = analyze.dmlTable(w.target);
     const what = try msgfmt.allocPrint(a, "UPDATE {s}", .{w.target});
-    const built = switch (try update_rules.build(a, u, table, sh, d, env.params_expr, false)) {
-        .sql => |x| x,
-        .unbound => |name| return planErr(env.diag, try msgfmt.allocPrint(a, "{s}: `${s}` has no value to send to the database", .{ what, name })),
-        .unsendable => unreachable,
-    };
-    const dry = env.explain or opts.explain;
+    var built = try updateSql(env, w, sh, d, schema);
     var drops = std.array_list.Managed([]const u8).init(a);
     defer for (drops.items) |t| dropStaging(env, info, conn, t);
 
     var conds = std.array_list.Managed([]const u8).init(a);
-    try conds.appendSlice(built.conds[built.keys.len..]);
     const src: ?[]const u8 = if (sh.from) |j| blk: {
         const staging = try replace.stagingName(a, w.target, std.crypto.random.int(u32));
         if (!dry) {
@@ -147,9 +148,14 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
             for (keys, j.right_keys) |*k, rk| k.* = try update_rules.stagedName(a, rk.last());
             try indexStaging(env, w, staging, keys);
             try checkFromKeys(env, info, conn, what, w.target, j, staging, built.conds[built.keys.len .. built.keys.len + sh.pre.len]);
+            if (schema.fields.len > 0) {
+                const staged = try sql_read.probedSchema(env, .{ .connector = w.connector, .form = .{ .table = .{ .parts = try sql.nameParts(a, staging) } }, .where = "1 = 0" }, &.{});
+                built = try updateSql(env, w, sh, d, .{ .fields = try std.mem.concat(a, types.Schema.Field, &.{ schema.fields, staged.fields }) });
+            }
         }
         break :blk staging;
     } else null;
+    try conds.appendSlice(built.conds[built.keys.len..]);
     for (sh.members) |j| {
         const m = Member{ .join = j, .staging = try replace.stagingName(a, w.target, std.crypto.random.int(u32)) };
         if (!dry) {
@@ -173,7 +179,7 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
         };
     } else try msgfmt.allocPrint(a, "UPDATE {s} SET {s}{s}", .{ qt, sets, where });
     if (dry) {
-        env.log.script(try msgfmt.allocPrint(a, "{s}: would run `{s}`", .{ what, stmt }));
+        env.log.script(try msgfmt.allocPrint(a, "{s}: would run `{s}`{s}", .{ what, stmt, untyped(arith) }));
         return;
     }
     const t0 = std.time.milliTimestamp();
@@ -185,6 +191,49 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
         env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s}", .{ n, if (n == 1) "" else "s", w.target, took }))
     else
         env.log.script(try msgfmt.allocPrint(a, "Updated {s} in {s}", .{ w.target, took }));
+}
+
+const no_schema = types.Schema{ .fields = &.{} };
+
+/// Whether an expression a DML statement sends does arithmetic. One on a date goes
+/// only as the dialect's own count of days (`pushdown/translate`), so the run first
+/// reads which of the table's columns hold dates (`tableSchema`); a statement
+/// without arithmetic spares that round trip.
+fn sendsArith(between: []const ast.Stage, sets: []const ast.Update.Set) bool {
+    for (between) |st| switch (st.node) {
+        .filter => |f| if (translate.sentArith(f)) return true,
+        .join => |j| if (j.residual) |r| if (translate.sentArith(r)) return true,
+        else => {},
+    };
+    for (sets) |s| if (translate.sentArith(s.expr)) return true;
+    return false;
+}
+
+/// The columns of `read`, a DML statement's table, typed from a zero-row read of it;
+/// none when the table is not a database's.
+fn tableSchema(env: *Env, w: ast.Write, read: ast.Stage) !types.Schema {
+    const conn = env.connections.get(w.connector) orelse return no_schema;
+    if (connect.sqlConnInfo(conn) == null or read.node != .read) return no_schema;
+    var probe = read.node.read;
+    probe.where = "1 = 0";
+    probe.cols = &.{};
+    return sql_read.probedSchema(env, probe, read.hints);
+}
+
+/// What an EXPLAIN of a statement sending arithmetic says of it, as it connects to
+/// nothing and so reads no column's type: the run may send it otherwise, or refuse it.
+fn untyped(arith: bool) []const u8 {
+    return if (arith) " (its arithmetic as written: the run reads the table's column types first, and sends arithmetic on dates as the database's count of days, or refuses it)" else "";
+}
+
+/// An UPDATE's SQL in `d`, its columns typed by `schema`; a `$` with no value or an
+/// expression it cannot send as written fails the statement.
+fn updateSql(env: *Env, w: ast.Write, sh: update_rules.Shape, d: sql.Dialect, schema: types.Schema) !update_rules.Sql {
+    return switch (try update_rules.build(env.arena, w.update.?, analyze.dmlTable(w.target), sh, d, schema, env.params_expr, false)) {
+        .sql => |x| x,
+        .unbound => |name| planErr(env.diag, try msgfmt.allocPrint(env.arena, "UPDATE {s}: `${s}` has no value to send to the database", .{ w.target, name })),
+        .unsendable => |x| planErr(env.diag, try analyze.updateUnsent(env.arena, w.target, x, d)),
+    };
 }
 
 /// Refuses an UPDATE whose FROM source, staged as `staging`, holds a key on more than

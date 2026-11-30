@@ -163,6 +163,60 @@ fn arithSymbol(op: ast.BinOp) ?[]const u8 {
     };
 }
 
+/// A date, time or timestamp, whose arithmetic each database reads its own way
+/// (MySQL's `-` subtracts them as YYYYMMDD numbers, SQL Server has none for a DATE).
+fn dated(k: ?types.TypeKind) bool {
+    const kind = k orelse return false;
+    return kind == .date or kind == .timestamp or kind == .time;
+}
+
+/// Whether `e` does arithmetic, which a statement sent as written carries only once
+/// its operands' types are known (`datedArith`).
+pub fn sentArith(e: *const ast.Expr) bool {
+    const S = struct {
+        fn hit(_: void, n: *const ast.Expr) ?bool {
+            return switch (n.*) {
+                .binary => |b| if (arithSymbol(b.op) != null) true else null,
+                .unary => |u| if (u.op == .neg) true else null,
+                else => null,
+            };
+        }
+    };
+    return ast.anyExpr(e, {}, S.hit);
+}
+
+/// Whether `e` does arithmetic on a date, time or timestamp, its operands typed over
+/// `schema`, so a statement sent as written that carries it can say why it is refused.
+pub fn datedArith(arena: std.mem.Allocator, e: *const ast.Expr, schema: types.Schema) error{OutOfMemory}!bool {
+    const S = struct {
+        tx: Tx,
+        oom: bool = false,
+        fn hit(s: *@This(), n: *const ast.Expr) ?bool {
+            var ops: [2]*const ast.Expr = undefined;
+            const len: usize = switch (n.*) {
+                .binary => |b| if (arithSymbol(b.op) != null) blk: {
+                    ops = .{ b.l, b.r };
+                    break :blk 2;
+                } else return null,
+                .unary => |u| if (u.op == .neg) blk: {
+                    ops[0] = u.e;
+                    break :blk 1;
+                } else return null,
+                else => return null,
+            };
+            for (ops[0..len]) |x| if (dated(s.tx.kindOver(x) catch {
+                s.oom = true;
+                return true;
+            })) return true;
+            return null;
+        }
+    };
+    var s = S{ .tx = .{ .arena = arena, .dialect = .postgres, .o = .{ .schema = schema } } };
+    const found = ast.anyExpr(e, &s, S.hit);
+    if (s.oom) return error.OutOfMemory;
+    return found;
+}
+
 /// `e` as a value in `dialect`'s SQL, null when some piece does not translate.
 pub fn translateValue(arena: std.mem.Allocator, e: *const ast.Expr, dialect: Dialect, opts: Opts) error{OutOfMemory}!?[]const u8 {
     const tx = Tx{ .arena = arena, .dialect = dialect, .o = opts };
@@ -452,10 +506,14 @@ const Tx = struct {
             .binary => |b| if (self.o.need == .source) if (arithSymbol(b.op)) |sym| {
                 const l = (try self.value(b.l)) orelse return null;
                 const r = (try self.value(b.r)) orelse return null;
+                const lk = try self.kindOver(b.l);
+                const rk = try self.kindOver(b.r);
+                if (dated(lk) or dated(rk)) return if (b.op == .sub and lk == .date and rk == .date) self.daysBetween(l, r) else null;
                 return try self.fmt("({s} {s} {s})", .{ l, sym, r });
             },
             .unary => |u| if (self.o.need == .source and u.op == .neg) {
                 const v = (try self.value(u.e)) orelse return null;
+                if (dated(try self.kindOver(u.e))) return null;
                 return try self.fmt("(-{s})", .{v});
             },
             else => {},
@@ -464,6 +522,42 @@ const Tx = struct {
             .unary, .binary, .is_null => return if (self.dialect.hasBoolean()) self.pred(e, self.nestedNeed()) else null,
             else => return null,
         }
+    }
+
+    /// The kind the engine types `e` as over the schema at hand, a column spelled in
+    /// another case as that column and one the schema lacks as of no known type; null
+    /// when the kind is not known.
+    fn kindOver(self: Tx, e: *const ast.Expr) Err!?types.TypeKind {
+        var refs = std.array_list.Managed(ast.QualName).init(self.arena);
+        try ast.fieldsOf(e, &refs);
+        var fields = std.array_list.Managed(types.Schema.Field).init(self.arena);
+        try fields.appendSlice(self.o.schema.fields);
+        for (refs.items) |q| {
+            const name = q.parts[q.parts.len - 1];
+            const seen = for (fields.items) |f| {
+                if (std.mem.eql(u8, f.name, name)) break true;
+            } else false;
+            if (seen) continue;
+            const ty = for (self.o.schema.fields) |f| {
+                if (std.ascii.eqlIgnoreCase(f.name, name)) break f.ty;
+            } else types.Type.unknownNull();
+            try fields.append(.{ .name = name, .ty = ty });
+        }
+        var cx = eval.TypeCtx{ .schema = .{ .fields = fields.items }, .arena = self.arena };
+        const t = cx.typeOf(e) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        return if (t.unknown) null else t.kind;
+    }
+
+    /// DATE - DATE as the INT number of days between, in the forms checked against
+    /// each database: PostgreSQL's own difference of dates and MySQL's `DATEDIFF`.
+    /// Null for the others (SQL Server has no DATE - DATE, StarRocks and Doris are
+    /// not checked here), so the statement carrying it is refused.
+    fn daysBetween(self: Tx, l: []const u8, r: []const u8) Err!?[]const u8 {
+        return switch (self.dialect) {
+            .postgres => try self.fmt("({s} - {s})", .{ l, r }),
+            .mysql => try self.fmt("DATEDIFF({s}, {s})", .{ l, r }),
+            .sqlserver, .starrocks, .doris => null,
+        };
     }
 
     /// What a condition nested in a value needs: as written where the database
@@ -1030,6 +1124,52 @@ test "translateExpr: a gap compared with an INTERVAL, as expansion leaves it, de
     };
     try testing.expectEqualStrings("(\"ts\" < CAST('2025-01-02 00:00:00' AS TIMESTAMP))", (try translatePred(a, pred.?, .postgres, .{ .schema = schema })).?);
     try testing.expect((try translatePred(a, pred.?, .postgres, .{ .schema = schema, .need = .exact })) == null);
+}
+
+test "translate: arithmetic on dates sent as written is DATE - DATE as the dialect's day count or nothing, and never descends as a filter" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "d1", .ty = types.Type.init(.date) },
+        .{ .name = "d2", .ty = types.Type.init(.date) },
+        .{ .name = "ts", .ty = types.Type.init(.timestamp) },
+        .{ .name = "t", .ty = types.Type.init(.time) },
+        .{ .name = "n", .ty = types.Type.init(.int) },
+    } };
+    const parser = @import("../../lang/sql_parser.zig");
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const src = struct {
+        fn f(al: std.mem.Allocator, s: []const u8, dg: *parser.Diagnostic) !*const ast.Expr {
+            return parser.parseExprStr(al, s, dg);
+        }
+    }.f;
+    const sent = Opts{ .schema = schema, .need = .source };
+    const days = [_]struct { Dialect, ?[]const u8, ?[]const u8 }{
+        .{ .postgres, "(\"d1\" - \"d2\")", "(((\"D1\" - \"d2\") * 2) > 30)" },
+        .{ .mysql, "DATEDIFF(`d1`, `d2`)", "((DATEDIFF(`D1`, `d2`) * 2) > 30)" },
+        .{ .sqlserver, null, null },
+        .{ .starrocks, null, null },
+        .{ .doris, null, null },
+    };
+    for (days) |c| {
+        errdefer std.debug.print("{s}\n", .{@tagName(c[0])});
+        const v = try translateValue(a, try src(a, "d1 - d2", &diag), c[0], sent);
+        if (c[1]) |want| try testing.expectEqualStrings(want, v.?) else try testing.expect(v == null);
+        const p = try translatePred(a, try src(a, "(D1 - d2) * 2 > 30", &diag), c[0], sent);
+        if (c[2]) |want| try testing.expectEqualStrings(want, p.?) else try testing.expect(p == null);
+        for ([_][]const u8{ "ts - ts", "d1 - 5", "n + d1", "-d1", "t - t", "d1 - ts", "CAST(x AS TIMESTAMP) - d2", "date_add('day', 1, x) - d1" }) |s| {
+            errdefer std.debug.print("{s}\n", .{s});
+            try testing.expect((try translateValue(a, try src(a, s, &diag), c[0], sent)) == null);
+            try testing.expect(try datedArith(a, try src(a, s, &diag), schema));
+        }
+        try testing.expect((try translateValue(a, try src(a, "n - 1", &diag), c[0], sent)) != null);
+        for ([_]Need{ .superset, .subset, .exact }) |need| try testing.expect((try translatePred(a, try src(a, "d1 - d2 > 30", &diag), c[0], .{ .schema = schema, .need = need })) == null);
+    }
+    try testing.expect(!try datedArith(a, try src(a, "n - 1 > 0 AND d1 > d2", &diag), schema));
+    try testing.expect(!sentArith(try src(a, "d1 > d2 AND lower(x) = 'a'", &diag)));
+    try testing.expect(sentArith(try src(a, "lower(x) = 'a' OR -n > 0", &diag)));
+    try testing.expectEqualStrings("([d1] - [d2])", (try translateValue(a, try src(a, "d1 - d2", &diag), .sqlserver, .{ .need = .source })).?);
 }
 
 test "translateExpr: a fraction past the microsecond stays in the engine on every path (D4)" {
