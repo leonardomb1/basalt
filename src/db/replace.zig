@@ -10,6 +10,13 @@
 //! one transaction, and the last to commit holds the target. A run killed before
 //! it could drop its staging table leaves it behind, named for its target.
 //!
+//! A target that is not there when the run starts has no grants, views or readers to
+//! keep, so on MySQL and PostgreSQL the staging table is made by the target's own
+//! DDL and renamed into place once loaded, the rows written once rather than twice;
+//! a failed run leaves no table at all. Should the rename fail, a concurrent run
+//! having created the target meanwhile or the login lacking the right to rename,
+//! the target is created if need be and the rows copied in as into any target.
+//!
 //! An INSERT stages only the columns it loads and lands in one `INSERT … SELECT`;
 //! an UPSERT into SQL Server stages the same way and lands in one `MERGE`.
 //!
@@ -213,6 +220,51 @@ pub fn upsertDupSql(a: std.mem.Allocator, staging: []const u8, keys: []const []c
     return msgfmt.allocPrint(a, "SELECT TOP 1 {s}, COUNT_BIG(*) AS n FROM {s} WHERE {s} GROUP BY {s} HAVING COUNT_BIG(*) > 1", .{ ks.items, try sql.quoteIdent(a, d, staging), nn.items, ks.items });
 }
 
+/// Whether a REPLACE into a table that is not there yet loads a staging table made
+/// by the target's own DDL and renames it into place (`freshSetupSql`, `renameSql`),
+/// rather than creating the target, staging beside it and copying the rows over.
+/// MySQL and PostgreSQL; SQL Server keeps the copy.
+pub fn renamesFresh(d: sql.Dialect) bool {
+    return d == .mysql or d == .postgres;
+}
+
+/// A query that returns a row when `target` exists, as a table or a view, in its
+/// schema or the session's.
+pub fn existsSql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8) ![]const u8 {
+    const parts = try sql.nameParts(a, target);
+    var q = std.Io.Writer.Allocating.init(a);
+    const w = &q.writer;
+    try w.writeAll("SELECT 1 FROM information_schema.tables WHERE table_name = ");
+    try d.writeStrLit(w, parts[parts.len - 1], .catalog_name);
+    try w.writeAll(" AND table_schema = ");
+    if (parts.len > 1)
+        try d.writeStrLit(w, parts[parts.len - 2], .catalog_name)
+    else
+        try w.writeAll(if (d == .postgres) "current_schema()" else "DATABASE()");
+    return q.toOwnedSlice();
+}
+
+/// The staging table of a REPLACE whose target is not there yet: made by the DDL the
+/// load would give the target, as it is renamed into the target's place.
+pub fn freshSetupSql(a: std.mem.Allocator, d: sql.Dialect, staging: []const u8, schema: types.Schema, opts: sql.TableOpts) ![]const []const u8 {
+    const out = try a.alloc([]const u8, 2);
+    out[0] = try dropSql(a, d, staging);
+    out[1] = try sql.createTableSqlWith(a, d, try sql.quoteIdent(a, d, staging), schema, .append, opts);
+    return out;
+}
+
+/// The staging table renamed to the target's name, in the target's schema, where
+/// the staging table is too (`stagingName`). It fails, leaving both tables as they
+/// were, when the target has appeared since or the login may not rename.
+pub fn renameSql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8, staging: []const u8) ![]const u8 {
+    const qs = try sql.quoteIdent(a, d, staging);
+    if (d == .postgres) {
+        const parts = try sql.nameParts(a, target);
+        return msgfmt.allocPrint(a, "ALTER TABLE {s} RENAME TO {s}", .{ qs, try sql.quoteName(a, d, parts[parts.len - 1]) });
+    }
+    return msgfmt.allocPrint(a, "RENAME TABLE {s} TO {s}", .{ qs, try sql.quoteIdent(a, d, target) });
+}
+
 pub fn dropSql(a: std.mem.Allocator, d: sql.Dialect, staging: []const u8) ![]const u8 {
     return msgfmt.allocPrint(a, "DROP TABLE IF EXISTS {s}", .{try sql.quoteIdent(a, d, staging)});
 }
@@ -257,6 +309,30 @@ test "the cutover clears and copies in one transaction, per dialect" {
     const my = try cutoverSql(a, .mysql, "t", "_basalt_stage_t_00000001", schema, .truncate);
     try std.testing.expectEqualStrings("START TRANSACTION", my[0]);
     try std.testing.expectEqualStrings("DELETE FROM `t`", my[1]);
+}
+
+test "a new target's staging table takes its DDL and is renamed into place, per dialect" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = "v", .ty = types.Type.init(.string) } } };
+    try std.testing.expect(renamesFresh(.mysql) and renamesFresh(.postgres));
+    try std.testing.expect(!renamesFresh(.sqlserver) and !renamesFresh(.starrocks) and !renamesFresh(.doris));
+
+    try std.testing.expectEqualStrings("RENAME TABLE `it`.`_basalt_stage_t_00000001` TO `it`.`t`", try renameSql(a, .mysql, "it.t", "it._basalt_stage_t_00000001"));
+    try std.testing.expectEqualStrings("RENAME TABLE `_basalt_stage_t_00000001` TO `t`", try renameSql(a, .mysql, "t", "_basalt_stage_t_00000001"));
+    try std.testing.expectEqualStrings("ALTER TABLE \"public\".\"_basalt_stage_t_00000001\" RENAME TO \"t\"", try renameSql(a, .postgres, "public.t", "public._basalt_stage_t_00000001"));
+    try std.testing.expectEqualStrings("ALTER TABLE \"_basalt_stage_t_00000001\" RENAME TO \"t\"", try renameSql(a, .postgres, "t", "_basalt_stage_t_00000001"));
+
+    try std.testing.expectEqualStrings("SELECT 1 FROM information_schema.tables WHERE table_name = 't' AND table_schema = 'it'", try existsSql(a, .mysql, "it.t"));
+    try std.testing.expectEqualStrings("SELECT 1 FROM information_schema.tables WHERE table_name = 't' AND table_schema = DATABASE()", try existsSql(a, .mysql, "t"));
+    try std.testing.expectEqualStrings("SELECT 1 FROM information_schema.tables WHERE table_name = 't' AND table_schema = current_schema()", try existsSql(a, .postgres, "t"));
+
+    const my = try freshSetupSql(a, .mysql, "it._basalt_stage_t_00000001", schema, .{});
+    try std.testing.expectEqualStrings("DROP TABLE IF EXISTS `it`.`_basalt_stage_t_00000001`", my[0]);
+    try std.testing.expectEqualStrings(try sql.createTableSql(a, .mysql, "`it`.`_basalt_stage_t_00000001`", schema, .append), my[1]);
+    const pg = try freshSetupSql(a, .postgres, "_basalt_stage_t_00000001", schema, .{});
+    try std.testing.expect(std.mem.startsWith(u8, pg[1], "CREATE TABLE IF NOT EXISTS \"_basalt_stage_t_00000001\" ("));
 }
 
 test "an INSERT stages only its columns, typed by the target, and copies them in by name in one transaction" {

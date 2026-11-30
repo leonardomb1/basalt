@@ -352,13 +352,16 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
                 var mode = w.mode;
                 var plan: ?*ReplacePlan = null;
                 if (w.mode == .overwrite) {
-                    const qt = try sql.quoteIdent(env.arena, info.dialect, w.target);
-                    c.sqlConn().exec(try sql.createTableSql(env.arena, info.dialect, qt, schema, .append)) catch |e| {
-                        defer c.close();
-                        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} sink failed ({s}): {s}", .{ conn.connector, @errorName(e), c.wire.last_error }));
-                    };
+                    const fresh = @import("lane_sink.zig").replacesFresh(env, conn, info, w);
+                    if (!fresh) {
+                        const qt = try sql.quoteIdent(env.arena, info.dialect, w.target);
+                        c.sqlConn().exec(try sql.createTableSql(env.arena, info.dialect, qt, schema, .append)) catch |e| {
+                            defer c.close();
+                            return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} sink failed ({s}): {s}", .{ conn.connector, @errorName(e), c.wire.last_error }));
+                        };
+                    }
                     const p = try env.arena.create(ReplacePlan);
-                    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx };
+                    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .fresh = fresh, .logger = env.log };
                     p.prepare(env.arena) catch |e| {
                         c.close();
                         return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} REPLACE staging failed ({s})", .{ conn.connector, @errorName(e) }));

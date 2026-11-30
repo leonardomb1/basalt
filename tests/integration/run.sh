@@ -684,6 +684,42 @@ runs mysql    && probefailrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MY
 runs postgres && probefailrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);" db.it_no_such_table "does not exist"
 runs parquet  && probefailrt parquet "" "'$out/no_such.parquet'" "FileNotFound"
 
+# A REPLACE into a table that is not there yet loads a staging table made by the
+# target's DDL and renames it into place, so its rows are written once: they land,
+# no staging table is left and the log says so. A REPLACE into a table that exists
+# keeps it the same object, a trigger on it included, and copies the rows in.
+freshrt() { # $1 label, $2 declaration, $3 query runner, $4 the staging tables left, $5 the trigger's count, $6 trigger setup
+  local q=$3 bad=0
+  $q "DROP TABLE IF EXISTS it_fresh" >/dev/null 2>&1
+  $B run --log-level info -c "$2 LOAD INTO db.it_fresh REPLACE AS SELECT range AS id, concat('r', range) AS s FROM RANGE(1000);" >"$out/fresh_$1.log" 2>&1 || bad=1
+  grep -q "renamed into place" "$out/fresh_$1.log" || bad=1
+  [ "$($q "SELECT count(*) FROM it_fresh")" = 1000 ] || bad=1
+  [ "$($q "$4")" = 0 ] || bad=1
+  if [ $bad = 0 ]; then report "$1-replace-new-table-renames" ok; else report "$1-replace-new-table-renames" bad; head -5 "$out/fresh_$1.log"; fi
+  bad=0
+  $q "$6" >/dev/null 2>&1
+  $B run --log-level info -c "$2 LOAD INTO db.it_fresh REPLACE AS SELECT range AS id, 'x' AS s FROM RANGE(5);" >"$out/fresh2_$1.log" 2>&1 || bad=1
+  grep -q "renamed into place" "$out/fresh2_$1.log" && bad=1
+  [ "$($q "SELECT count(*) FROM it_fresh")" = 5 ] || bad=1
+  [ "$($q "$5")" = 1 ] || bad=1
+  if [ $bad = 0 ]; then report "$1-replace-existing-table-keeps-trigger" ok; else report "$1-replace-existing-table-keeps-trigger" bad; head -5 "$out/fresh2_$1.log"; fi
+  $q "DROP TABLE IF EXISTS it_fresh" >/dev/null 2>&1
+}
+if runs mysql; then
+  myitq() { docker compose -f tests/integration/compose.yaml exec -T mysql mysql -uroot -pit -N it -e "$1" 2>/dev/null; }
+  freshrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);" myitq \
+    "SELECT count(*) FROM information_schema.tables WHERE table_name LIKE '\\_basalt\\_stage\\_it\\_fresh%'" \
+    "SELECT count(*) FROM information_schema.triggers WHERE event_object_table = 'it_fresh'" \
+    "CREATE TRIGGER it_fresh_t BEFORE INSERT ON it_fresh FOR EACH ROW SET NEW.s = NEW.s"
+fi
+if runs postgres; then
+  pgitq() { docker compose -f tests/integration/compose.yaml exec -T postgres psql -U postgres -d it -t -A -c "$1"; }
+  freshrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);" pgitq \
+    "SELECT count(*) FROM pg_tables WHERE tablename LIKE '\\_basalt\\_stage\\_it\\_fresh%'" \
+    "SELECT count(*) FROM pg_trigger WHERE tgname = 'it_fresh_t'" \
+    "CREATE OR REPLACE FUNCTION it_fresh_f() RETURNS trigger AS \$\$BEGIN RETURN NEW; END\$\$ LANGUAGE plpgsql; CREATE TRIGGER it_fresh_t BEFORE INSERT ON it_fresh FOR EACH ROW EXECUTE FUNCTION it_fresh_f();"
+fi
+
 # A QUERY batch runs to its end: statements before the SELECT and after it both
 # run, a second result set is refused rather than dropped or appended, and an
 # error after the rows fails the read with the server's message.

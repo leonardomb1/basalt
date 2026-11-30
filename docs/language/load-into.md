@@ -73,6 +73,12 @@ AS
   `TRUNCATE` commits on its own. Each run stages into a table of its own, so two
   REPLACEs into one target at once never mix their rows: the last to commit holds
   the target. A run killed before its cleanup leaves its staging table behind.
+  A PostgreSQL or MySQL target that is not there when the run starts has nothing
+  to keep, so its staging table is made by the DDL the load gives the table and
+  renamed into place once loaded (logged at `info`): the rows are written once,
+  not staged and copied, and a failed load leaves no table. Should the rename
+  fail — another run created the table meanwhile, or the login may not rename —
+  the table is created if need be and the rows copied into it as above.
 - A bulk load into SQL Server takes the table lock (`TABLOCK`) where the table is
   a heap with no index and not memory-optimized: every lane then loads at once,
   minimally logged, several times faster than without it. The lock keeps other

@@ -19,6 +19,8 @@ const resolveDbConfig = @import("dbconfig.zig").resolveDbConfig;
 const resolveStreamLoadConfig = @import("sink.zig").resolveStreamLoadConfig;
 const sql = @import("../../db/sql.zig");
 const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
+const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
+const catalogQuery = @import("../plan/estimate.zig").catalogQuery;
 const srOpenErr = @import("../env.zig").srOpenErr;
 const std = @import("std");
 const retry = @import("../../net/retry.zig");
@@ -109,6 +111,10 @@ pub const ReplacePlan = struct {
     /// A SQL Server UPSERT's keys: staged by its own columns, refused when a key is
     /// staged twice, applied by one `MERGE`.
     upsert: ?[]const []const u8 = null,
+    /// A REPLACE whose target was not there when the run began (`replacesFresh`):
+    /// staged in a table made by the target's DDL and renamed into place.
+    fresh: bool = false,
+    logger: ?*obs.Logger = null,
 
     pub fn stagingTarget(self: *const ReplacePlan) []const u8 {
         return self.staging;
@@ -120,7 +126,12 @@ pub const ReplacePlan = struct {
         var aa = std.heap.ArenaAllocator.init(self.gpa);
         defer aa.deinit();
         const a = aa.allocator();
-        const setup = if (self.insert or self.upsert != null) try replace.insertSetupSql(a, self.dialect, self.target, self.staging, self.schema) else try replace.setupSql(a, self.dialect, self.target, self.staging);
+        const setup = if (self.insert or self.upsert != null)
+            try replace.insertSetupSql(a, self.dialect, self.target, self.staging, self.schema)
+        else if (self.fresh)
+            try replace.freshSetupSql(a, self.dialect, self.staging, self.schema, .{})
+        else
+            try replace.setupSql(a, self.dialect, self.target, self.staging);
         try self.run(setup, "staging", true);
     }
 
@@ -128,6 +139,14 @@ pub const ReplacePlan = struct {
         var aa = std.heap.ArenaAllocator.init(self.gpa);
         defer aa.deinit();
         const a = aa.allocator();
+        if (self.fresh) {
+            if (try self.renameIntoPlace(a)) return;
+            const create = try sql.createTableSql(a, self.dialect, try sql.quoteIdent(a, self.dialect, self.target), self.schema, .append);
+            self.run(&.{create}, "cutover", true) catch |e| {
+                self.abort();
+                return e;
+            };
+        }
         if (self.upsert) |keys| self.checkKeysOnce(a, keys) catch |e| {
             self.abort();
             return e;
@@ -143,6 +162,23 @@ pub const ReplacePlan = struct {
             return e;
         };
         self.run(&.{try replace.dropSql(a, self.dialect, self.staging)}, "staging cleanup", true) catch {};
+    }
+
+    /// Renames a fresh REPLACE's staging table to the target's name. False when the
+    /// rename failed, as it does when a concurrent run made the target meanwhile or
+    /// the login may not rename: the target is then made if need be and the rows
+    /// copied in as into any target, so the failure leaves no message of its own.
+    fn renameIntoPlace(self: *ReplacePlan, a: std.mem.Allocator) !bool {
+        const stmt = try replace.renameSql(a, self.dialect, self.target, self.staging);
+        const ec = self.errctx;
+        self.errctx = null;
+        defer self.errctx = ec;
+        self.run(&.{stmt}, "rename", false) catch {
+            obs.logOr(self.logger, .info, "REPLACE into {s}: its staging table could not take the table's name, so the rows are copied into the table", .{self.target});
+            return false;
+        };
+        obs.logOr(self.logger, .info, "REPLACE into {s}: a new table, its staging table renamed into place", .{self.target});
+        return true;
     }
 
     /// Refuses an UPSERT whose rows hold a key more than once, naming it: one `MERGE`
@@ -325,6 +361,22 @@ pub fn stagedUpsert(dialect: sql.Dialect, w: ast.Write) bool {
     return dialect == .sqlserver and w.mode == .upsert and w.mode.upsert.keys.len > 0 and w.insert == null;
 }
 
+/// Whether `w` is a REPLACE into a MySQL or PostgreSQL table that is not there yet,
+/// asked of `information_schema` before anything creates it: its rows then load into
+/// a staging table made by the target's DDL, renamed into place (`ReplacePlan.fresh`).
+/// A question that fails answers no, and the target is made and copied into.
+pub fn replacesFresh(env: *Env, conn: ast.Connection, info: SqlConnInfo, w: ast.Write) bool {
+    if (w.mode != .overwrite or w.insert != null or !replace.renamesFresh(info.dialect)) return false;
+    const q = replace.existsSql(env.arena, info.dialect, w.target) catch return false;
+    var found = false;
+    catalogQuery(env, conn, info, q, &found, struct {
+        fn rows(f: *bool, b: anytype) !void {
+            if (b.len > 0) f.* = true;
+        }
+    }.rows) catch return false;
+    return !found;
+}
+
 /// Whether `w` goes to a target `buildParallelSink` opens one sink per lane for.
 pub fn opensPerLane(env: *Env, w: ast.Write) bool {
     const conn = env.connections.get(w.connector) orelse return false;
@@ -337,8 +389,9 @@ fn buildSqlSinkSpec(env: *Env, w: ast.Write, schema: types.Schema) !?*SqlSinkSpe
     const kind = info.kind;
     const dialect = info.dialect;
     const cfg = try resolveDbConfig(env, conn, info.port);
+    const fresh = replacesFresh(env, conn, info, w);
 
-    if (w.insert == null) {
+    if (w.insert == null and !fresh) {
         const setup_conn = connectSql(env.gpa, kind, cfg) catch |e|
             return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "{s} sink connect failed: {s}", .{ conn.connector, try connectWhy(env.arena, e) }));
         const setup = sql.Sink.open(env.gpa, setup_conn, dialect, w.target, schema, if (w.mode == .overwrite) .append else w.mode, null) catch |e| {
@@ -365,7 +418,7 @@ fn buildSqlSinkSpec(env: *Env, w: ast.Write, schema: types.Schema) !?*SqlSinkSpe
     };
     if (w.mode == .overwrite or w.insert != null or staged) {
         const plan = try env.arena.create(ReplacePlan);
-        plan.* = .{ .gpa = env.gpa, .kind = kind, .cfg = cfg, .dialect = dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .insert = w.insert != null, .upsert = if (staged) w.mode.upsert.keys else null };
+        plan.* = .{ .gpa = env.gpa, .kind = kind, .cfg = cfg, .dialect = dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .insert = w.insert != null, .upsert = if (staged) w.mode.upsert.keys else null, .fresh = fresh, .logger = env.log };
         plan.prepare(env.arena) catch |e| {
             if (w.insert != null) return planErr(env.diag, try @import("sink.zig").insertSetupFailed(env, conn.connector, w.target, e));
             return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} {s} staging failed ({s})", .{ conn.connector, if (staged) "UPSERT" else "REPLACE", @errorName(e) }));
