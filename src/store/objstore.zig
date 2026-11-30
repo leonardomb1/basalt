@@ -82,6 +82,7 @@ pub const jitterPrng = retry_mod.jitterPrng;
 pub const Verdict = retry_mod.Verdict;
 pub const Sleep = retry_mod.Sleep;
 pub const Policy = retry_mod.Policy;
+pub const Retrying = retry_mod.Retrying;
 pub const retry = retry_mod.retry;
 
 pub const Response = struct {

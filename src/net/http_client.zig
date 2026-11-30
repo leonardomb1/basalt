@@ -907,6 +907,11 @@ pub const HttpSource = struct {
         body: []const u8 = &.{},
         err: ?anyerror = null,
         owns_client: bool = false,
+        /// Where the worker logs its retries; `let_go`, set under `log_mu` before a
+        /// waiter abandons the slot, stops it, as the run that owns the logger may end.
+        logger: ?*obs.Logger = null,
+        log_mu: std.Thread.Mutex = .{},
+        let_go: bool = false,
     };
 
     fn freeSlot(slot: *Slot) void {
@@ -1278,6 +1283,7 @@ pub const HttpSource = struct {
         const dl: Deadline = .{ .timeout_ms = self.opts.timeout_ms, .retries = self.opts.retries, .retry_base_ms = self.opts.retry_base_ms };
         const slot = try makeSlot(self.gpa, self.client, .{ .url = req.url, .body = req.body, .method = method, .content_type = content_type }, dl, userAgentOf(self.opts), self.auth_gen);
         errdefer freeSlot(slot);
+        slot.logger = self.logger;
         if (page) try self.snapshotInto(slot);
         try startSlot(slot);
         return slot;
@@ -1321,6 +1327,32 @@ pub const HttpSource = struct {
         return .{ .failed = .{ .code = res.code, .err = error.HttpServerBusy, .retry_after_ms = after, .retriable = true } };
     }
 
+    /// Logs a retry the slot is about to make, `http 503 from <url>: retry 1/3 in
+    /// 612 ms`, the URL without its login or query values: a request's first at
+    /// warn, later ones at info. Nothing once the waiter has let the slot go, nor
+    /// for a request outside a read, which has no run's logger and so no level.
+    fn noteRetry(ctx: *anyopaque, r: objstore.Retrying) void {
+        const slot: *Slot = @ptrCast(@alignCast(ctx));
+        slot.log_mu.lock();
+        defer slot.log_mu.unlock();
+        if (slot.let_go) return;
+        const lg = slot.logger orelse return;
+        var ub: [512]u8 = undefined;
+        const shown = redactUrl(&ub, slot.url);
+        const level: obs.Level = if (r.attempt == 1) .warn else .info;
+        const of = r.max_attempts -| 1;
+        if (r.code != 0)
+            lg.log(level, "http {d} from {s}: retry {d}/{d} in {d} ms", .{ r.code, shown, r.attempt, of, r.wait_ms })
+        else
+            lg.log(level, "http {s} from {s}: retry {d}/{d} in {d} ms", .{ @errorName(r.err), shown, r.attempt, of, r.wait_ms });
+    }
+
+    fn letGo(slot: *Slot) void {
+        slot.log_mu.lock();
+        defer slot.log_mu.unlock();
+        slot.let_go = true;
+    }
+
     /// The retries `retries` and `retry_base_ms` ask for, unbounded in total sleep: the
     /// page deadline bounds them.
     fn workerMain(slot: *Slot) void {
@@ -1331,6 +1363,7 @@ pub const HttpSource = struct {
             .base_ms = @intCast(@max(slot.retry_base_ms, 1)),
             .max_shift = 6,
             .budget_ms = std.math.maxInt(u64),
+            .on_retry = .{ .ctx = slot, .f = noteRetry },
         }, slot, attempt) catch |e| {
             if (slot.code == 0) slot.err = e;
         };
@@ -1364,12 +1397,13 @@ pub const HttpSource = struct {
 
     /// Waits until `deadline`, woken by the worker as it finishes, and at least every
     /// 25 ms to see Ctrl+C. On timeout or abort the slot is abandoned to its worker,
-    /// which frees it.
+    /// which frees it and logs nothing more.
     fn waitSlot(slot: *Slot, deadline: i64) !void {
         while (true) {
             if (slot.state.load(.acquire) == @intFromEnum(SlotState.done)) return;
             const now = std.time.milliTimestamp();
             if (driver.aborting() or now >= deadline) {
+                letGo(slot);
                 if (slot.state.cmpxchgStrong(
                     @intFromEnum(SlotState.running),
                     @intFromEnum(SlotState.abandoned),
@@ -2343,17 +2377,38 @@ test "http source: transient 503 retries in place and succeeds" {
 
     const srv = try TestServer.start(&.{
         "overloaded",
+        "overloaded",
         \\[{"id":1},{"id":2}]
     });
-    srv.statuses = &.{ "503 Service Unavailable", "200 OK" };
+    srv.statuses = &.{ "503 Service Unavailable", "503 Service Unavailable", "200 OK" };
     defer srv.deinit();
     const th = try std.Thread.spawn(.{}, TestServer.run, .{srv});
     defer srv.finish(th);
 
-    const url = try msgfmt.allocPrint(a, "http://127.0.0.1:{d}/items", .{srv.port()});
-    const s = try HttpSource.open(a, std.testing.allocator, url, .{ .retries = 2, .retry_base_ms = 10 });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const lf = try tmp.dir.createFile("log", .{ .read = true });
+    defer lf.close();
+    var lg = obs.Logger{ .file = lf, .json = false, .min = .info, .run_id = 1 };
+
+    const url = try msgfmt.allocPrint(a, "http://user:secret@127.0.0.1:{d}/items?token=abc", .{srv.port()});
+    const s = try HttpSource.open(a, std.testing.allocator, url, .{ .retries = 2, .retry_base_ms = 10, .logger = &lg });
     defer s.close();
     try std.testing.expectEqual(@as(usize, 2), try drain(s, a));
+
+    try lf.seekTo(0);
+    var lb: [1024]u8 = undefined;
+    const logged = lb[0..try lf.readAll(&lb)];
+    try std.testing.expect(std.mem.indexOf(u8, logged, "secret") == null);
+    var lines = std.mem.splitScalar(u8, logged, '\n');
+    for ([_]struct { level: []const u8, n: usize, lo: u64 }{ .{ .level = "warn", .n = 1, .lo = 10 }, .{ .level = "info", .n = 2, .lo = 20 } }) |w| {
+        const line = lines.next().?;
+        const want = try msgfmt.allocPrint(a, "{s}: http 503 from http://127.0.0.1:{d}/items?token=...: retry {d}/2 in ", .{ w.level, srv.port(), w.n });
+        try std.testing.expect(std.mem.startsWith(u8, line, want));
+        try std.testing.expect(std.mem.endsWith(u8, line, " ms"));
+        const ms = try std.fmt.parseInt(u64, line[want.len .. line.len - 3], 10);
+        try std.testing.expect(ms >= w.lo and ms <= w.lo + w.lo / 2);
+    }
 }
 
 test "retry_statuses treats a lying 404 as transient and retries through it" {

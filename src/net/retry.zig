@@ -12,6 +12,8 @@
 //! to any `Retry-After`. The loop stops after `max_attempts`, once `budget_ms` of
 //! sleep is spent, or as soon as the run is aborting; a pause sleeps in 100 ms
 //! slices so Ctrl+C is honoured within one slice. The defaults are objstore's.
+//! A policy's `on_retry` hears of each retry before its pause, for a caller that
+//! logs them.
 
 const std = @import("std");
 const driver = @import("../exec/driver.zig");
@@ -51,6 +53,16 @@ pub const Failure = struct { code: u16, err: anyerror, retry_after_ms: ?u64 = nu
 
 pub const Sleep = *const fn (ns: u64) void;
 
+/// What `on_retry` hears before a pause: the attempt that failed (1 for the first),
+/// the policy's `max_attempts`, the failure's status (0 for an error that has none)
+/// and error, and the wait about to be slept.
+pub const Retrying = struct { attempt: usize, max_attempts: usize, code: u16, err: anyerror, wait_ms: u64 };
+
+pub const OnRetry = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, r: Retrying) void,
+};
+
 pub const Policy = struct {
     rand: std.Random,
     sleep: Sleep = std.Thread.sleep,
@@ -62,6 +74,7 @@ pub const Policy = struct {
     budget_ms: u64 = budget_ms,
     retriable: *const fn (code: u16) bool = retriable,
     transient: *const fn (e: anyerror) bool = transient,
+    on_retry: ?OnRetry = null,
 
     /// `base_ms` doubling per attempt, at most `max_shift` times, capped at `max_ms`,
     /// plus up to `jitter_pct` percent of that as jitter. Saturates instead of overflowing.
@@ -82,17 +95,20 @@ pub const Policy = struct {
 /// Runs `attemptFn(ctx)` until it reports `.done`, giving up on the first failure
 /// that is not retriable, after the policy's attempts, once its sleep budget is
 /// spent, or as soon as the run is aborting; the last failure's error is returned.
+/// The policy's `on_retry` hears of each retry before its pause.
 pub fn retry(policy: Policy, ctx: anytype, comptime attemptFn: anytype) anyerror!void {
     var slept: u64 = 0;
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         var wait = policy.backoffMs(attempt);
+        var code: u16 = 0;
         const err = if (attemptFn(ctx)) |v| switch (v) {
             .done => return,
             .again => continue,
             .failed => |f| blk: {
                 if (!(f.retriable orelse policy.retriable(f.code))) return f.err;
                 wait = @max(wait, f.retry_after_ms orelse 0);
+                code = f.code;
                 break :blk f.err;
             },
         } else |e| blk: {
@@ -101,6 +117,7 @@ pub fn retry(policy: Policy, ctx: anytype, comptime attemptFn: anytype) anyerror
         };
         if (attempt + 1 >= policy.max_attempts or slept >= policy.budget_ms or driver.aborting()) return err;
         wait = @min(wait, policy.budget_ms - slept);
+        if (policy.on_retry) |h| h.f(h.ctx, .{ .attempt = attempt + 1, .max_attempts = policy.max_attempts, .code = code, .err = err, .wait_ms = wait });
         if (!policy.pause(wait)) return err;
         slept += wait;
     }
@@ -379,6 +396,42 @@ test "retry stretches the wait to Retry-After but never sleeps past the budget" 
     var endless = Scripted{ .codes = &.{503} };
     try testing.expectError(error.Scripted, retry(.{ .rand = prng.random(), .sleep = Scripted.noSleep, .max_attempts = 4, .budget_ms = std.math.maxInt(u64), .base_ms = 1, .max_shift = 6 }, &endless, Scripted.attempt));
     try testing.expectEqual(@as(usize, 4), endless.calls);
+}
+
+const Heard = struct {
+    got: [8]Retrying = undefined,
+    n: usize = 0,
+
+    fn f(ctx: *anyopaque, r: Retrying) void {
+        const self: *Heard = @ptrCast(@alignCast(ctx));
+        self.got[self.n] = r;
+        self.n += 1;
+    }
+};
+
+test "on_retry hears each retry before its pause: the failed attempt, its status or error, and the wait slept" {
+    Scripted.reset();
+    var prng = std.Random.DefaultPrng.init(0);
+    var heard = Heard{};
+    const policy = Policy{ .rand = prng.random(), .sleep = Scripted.noSleep, .jitter_pct = 0, .max_attempts = 4, .on_retry = .{ .ctx = &heard, .f = Heard.f } };
+
+    var flaky = Scripted{ .codes = &.{ 503, 1, 0, 200 } };
+    try retry(policy, &flaky, Scripted.attempt);
+    try testing.expectEqual(@as(usize, 2), heard.n);
+    try testing.expectEqual(Retrying{ .attempt = 1, .max_attempts = 4, .code = 503, .err = error.Scripted, .wait_ms = 500 }, heard.got[0]);
+    try testing.expectEqual(Retrying{ .attempt = 2, .max_attempts = 4, .code = 0, .err = error.ConnectionResetByPeer, .wait_ms = 1000 }, heard.got[1]);
+    try testing.expectEqual(@as(u64, 1500), Scripted.slept_ms);
+
+    heard.n = 0;
+    var spent = Scripted{ .codes = &.{503} };
+    try testing.expectError(error.Scripted, retry(policy, &spent, Scripted.attempt));
+    try testing.expectEqual(@as(usize, 3), heard.n);
+    try testing.expectEqual(@as(usize, 3), heard.got[2].attempt);
+
+    heard.n = 0;
+    var denied = Scripted{ .codes = &.{ 403, 200 } };
+    try testing.expectError(error.Scripted, retry(policy, &denied, Scripted.attempt));
+    try testing.expectEqual(@as(usize, 0), heard.n);
 }
 
 test "retry stops as soon as the run is aborting" {
