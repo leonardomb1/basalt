@@ -241,6 +241,20 @@ read opened to learn its columns, then let go as the path chose another form of 
 These count in the operator time, so a plan that spends its run on them shows it. A
 discovery written as a query is its operators, as any other pipeline.
 
+A statement reading two or more database tables asks their catalogs before it is
+planned, side by side ([Asking the catalog](pushdown.md#asking-the-catalog)): one
+`lookup` for every table of a server, and a `schema probe` of all of each table's
+columns, so their times overlap and the wall time is about the slowest of them. In
+the kernel and the REPL, what an earlier run asked shows instead as one node per
+table, asking nothing:
+
+```console
+outside the plan (actuals)
+├─ catalog cache (#1)  sqlserver dbo.SRA010: column facts, row count, columns from the session cache, asked 4.2 s ago
+│     time: 0ns (0.0%)
+│     answers: 3
+```
+
 The work on a store is named for what it does, with what it counted in place of rows:
 
 ```console

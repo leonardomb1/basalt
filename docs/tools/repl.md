@@ -61,7 +61,8 @@ the first 10,000, and the status line says so; `F` is the way past them.
 `basalt repl` executes on a top-level `;` and carries `CREATE CONNECTION` /
 `CREATE FUNCTION` / `PARAM` declarations across entries (re-declaring a name
 replaces it). Meta commands: `\connections` list the session's declarations ·
-`\reset` drop them · `\clear` (or `clear`, `cls`, `^L`) clear the screen ·
+`\reset` drop them and the catalog answers the session keeps (as the
+[kernel](kernel.md) keeps them, for five minutes) · `\clear` (or `clear`, `cls`, `^L`) clear the screen ·
 `\format table|json|csv|tsv` switch result output · `\view` scroll, sort and
 filter the last result · `\help` · `\q`. Short forms: `\c` for
 `\connections`, `\e` for `\edit`, `\f` for `\format`, `\v` for `\view`,

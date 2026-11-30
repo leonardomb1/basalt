@@ -241,3 +241,34 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   the key's type — and `Path: serial; ORDER BY ... LIMIT runs in the source
   (sorts at most 1000 rows), unless a sort key is text, …`, the words
   `EXPLAIN ANALYZE` uses when it does.
+
+## Asking the catalog
+
+These rules are decided on what the source's catalog says of each table: its
+columns' types and collations (the text rules above), its row count (which side
+of a [join](joins.md) to hold), and the columns a zero-row read of it returns
+(`SELECT … WHERE 1 = 0`, which types what the read hands on); a read cut into
+key ranges across lanes also asks for the key to cut by and the table's size. A
+statement that
+reads two or more tables of SQL Server, PostgreSQL or MySQL asks all of it before
+it is planned, side by side: one catalog query per server answers every table's
+column facts and row count, and one zero-row read of all of each table's columns
+answers every narrower read of it, each on its own pooled connection, at most four
+at a time per server. A join of three Protheus tables over SQL Server used to ask
+nine questions one after another, now four at once. A question that fails is asked
+again as the plan needs it, one table at a time, so it fails, or reads, as it did.
+StarRocks and Doris are asked one question at a time, as the plan needs each.
+
+Each answer is asked once per run. The [kernel](../tools/kernel.md) and the
+[REPL](../tools/repl.md) keep them for the session, so a query run again asks the
+catalog nothing; `EXPLAIN ANALYZE` names what it took from there in a `catalog
+cache` node. A session's answer is used for five minutes (`basalt kernel
+--catalog-ttl`), and dropped sooner: by `reset`, and, as a statement ends, for the
+whole database a `LOAD INTO`, `INSERT`, `UPDATE`, `DELETE`, `execute_on` or a
+`conn.query('…')` read of that statement may have changed. A table changed behind the
+session is caught as its read opens: a column of another type than the one kept, or
+one more or fewer under `SELECT *`, fails the statement saying the table changed,
+and the next run asks again; any statement that fails after using what an earlier
+run kept drops its database's answers too. What is kept of a column's collation is
+not checked against the read, so a collation someone else changes takes effect once
+the five minutes are up.

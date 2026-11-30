@@ -14,6 +14,22 @@ to recompute it. The REPL keeps `LET`s the same way. A script whose declarations
 do not check with the session's still runs to report why, but none of them is
 kept, so it cannot fail the scripts after it.
 
+The session also keeps what database catalogs answered its scripts — each SQL
+table's column facts, row count and columns, each zero-row probe's columns, a
+split read's key ([Pushdown](../language/pushdown.md#asking-the-catalog)) — so a
+query run again plans without a catalog round trip, and its `EXPLAIN ANALYZE`
+shows a `catalog cache` node for each table it took from there instead of its
+lookups and schema probes. An answer is kept by the server, database and login it
+came from, then the table, and used while it is younger than `--catalog-ttl`
+seconds (300; `0` keeps nothing past a script). It goes sooner: `reset` forgets
+every one; a script's `LOAD INTO`, `INSERT`, `UPDATE`, `DELETE`, `execute_on` or
+`conn.query('…')` read drops those of its database as that statement ends; a
+statement that fails after using one drops its database's, and so does a read that
+opens on columns other than the ones kept, failing its statement with `table … changed
+after its columns were read to plan this statement`, so running it again asks the
+catalog afresh. An answer made of a failure (a catalog that could not be asked) is
+kept for its script only.
+
 ## Requests
 
 Requests are NDJSON on stdin, one object per line:
@@ -27,7 +43,7 @@ Requests are NDJSON on stdin, one object per line:
 {"op":"hover","id":"c5","script":"SELECT tax(1);","pos":8}
 {"op":"definition","id":"c6","script":"SELECT tax(1);","pos":8}
 {"op":"format","id":"c7","script":"SELECT  a,\n b FROM t ;"}
-{"op":"reset"}                forget every declaration
+{"op":"reset"}                forget every declaration and every catalog answer
 {"op":"close"}                exit 0 (as does EOF)
 ```
 

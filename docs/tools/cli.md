@@ -7,7 +7,7 @@ basalt complete <script>|-|-c "<inline>" [--pos N] [--connect] [--utf16]
 basalt catalog  [--format json]
 basalt fmt      <script>|-|-c "<inline>" [--check] [--known t1,t2]
 basalt repl
-basalt kernel   [--format table|json|csv|tsv|arrow] [-j threads] [--max-rows N]
+basalt kernel   [--format table|json|csv|tsv|arrow] [-j threads] [--max-rows N] [--catalog-ttl SECONDS]
 basalt version
 ```
 
