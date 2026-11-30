@@ -2568,3 +2568,21 @@ test "a CROSS JOIN whose WHERE equates its two sides answers as the JOIN ON it b
     try std.testing.expectEqualStrings("id,nome\n2,Beta\n4,Alfa\n", via_on);
     try std.testing.expectEqualStrings(via_on, via_where);
 }
+
+test "FROM a, b is a CROSS JOIN, its WHERE equality a key; FROM t, UNNEST(...) explodes as CROSS JOIN UNNEST does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = "id,g,tags\n1,a,x;y\n2,b,z\n3,,w\n";
+    const d = "WITH d AS (SELECT 'a' AS g, 'Alfa' AS nome UNION ALL SELECT 'b', 'Beta') ";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = d ++ "SELECT t.id, d.nome FROM '$IN' t, d WHERE d.g = t.g ORDER BY t.id", .want = "id,nome\n1,Alfa\n2,Beta\n" },
+        .{ .q = d ++ "SELECT count(*) AS n FROM '$IN' t, d", .want = "n\n6\n" },
+        .{ .q = "SELECT id, tag FROM '$IN' t, UNNEST(SPLIT(tags, ';')) AS tag ORDER BY id, tag", .want = "id,tag\n1,x\n1,y\n2,z\n3,w\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, input, c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}

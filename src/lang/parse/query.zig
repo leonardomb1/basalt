@@ -1504,7 +1504,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     var key_cols = std.array_list.Managed([]const u8).init(self.arena);
 
     while (true) {
+        const comma = self.at(.comma);
         const jk: ?ast.JoinKind = blk: {
+            if (comma) break :blk .cross;
             if (self.isKw("inner")) break :blk .inner;
             if (self.isKw("left")) break :blk .left;
             if (self.isKw("right")) break :blk .right;
@@ -1518,9 +1520,13 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         if (self.isKw("natural"))
             return self.fail(self.curPos(), "NATURAL JOIN is not supported — name the shared columns: `JOIN t USING (a, b)`", .{});
         var kind = jk orelse break;
-        if (!self.isKw("join")) _ = self.advance();
-        _ = self.eatKw("outer");
-        try self.expectKw("join");
+        if (comma) {
+            _ = self.advance();
+        } else {
+            if (!self.isKw("join")) _ = self.advance();
+            _ = self.eatKw("outer");
+            try self.expectKw("join");
+        }
         const jpos = self.curPos();
         const lateral = self.eatKw("lateral");
         if (lateral and (kind != .cross and kind != .inner and kind != .left))

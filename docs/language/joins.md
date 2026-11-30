@@ -14,7 +14,8 @@ never matches. A `CROSS JOIN` whose `WHERE` equates a column of its side with on
 of a table before it, both written with their tables (`FROM a CROSS JOIN b WHERE
 a.k = b.k`), takes that equality as its key, as `JOIN b ON a.k = b.k` would, since
 SQL reads the two alike; a bare name, or a `RIGHT` or `FULL` join after it, leaves
-the equality in the `WHERE`. `USING (k, d)` joins on the columns of those names on both sides,
+the equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
+WHERE a.k = b.k` is that keyed join too. `USING (k, d)` joins on the columns of those names on both sides,
 and `SELECT *` lists each once, first, as SQL does; under a right or full join
 that column is the first non-null of the two. Each side keeps its own copy too:
 `a.k` and `b.k` are that side's value (null on the rows an outer join adds

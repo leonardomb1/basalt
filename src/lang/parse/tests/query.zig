@@ -490,7 +490,13 @@ test "sql: a WHERE equality between a CROSS JOIN's side and an earlier table, bo
         try testing.expectEqualStrings("x", st[2].node.join.right_keys[0].parts[0]);
         for (st) |s| try testing.expect(s.node != .filter);
     }
+    {
+        const st = try lastStages(a, "SELECT a.id FROM 'a.csv' a, 'b.csv' b, UNNEST(SPLIT(b.tags, ',')) AS tag WHERE b.k = a.k;");
+        try testing.expectEqual(ast.JoinKind.inner, st[1].node.join.kind);
+        try testing.expect(st[2].node == .explode);
+    }
     for ([_][]const u8{
+        "SELECT count(*) AS n FROM 'a.csv' a, 'b.csv' b;",
         "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b WHERE k = b.k;",
         "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b RIGHT JOIN 'c.csv' c ON c.k = b.k WHERE a.k = b.k;",
         "SELECT count(*) AS n FROM 'a.csv' a CROSS JOIN 'b.csv' b WHERE b.k = b.j;",
