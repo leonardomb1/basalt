@@ -143,7 +143,9 @@ const base = [_]Builtin{
     .{ .name = "contains", .type_fn = typing.strPredicate, .eval_fn = S(f.Match(.contains)).eval, .vec_fn = S(f.Match(.contains)).vec },
     .{ .name = "search", .type_fn = fn_search.typeSearch, .eval_fn = fn_search.rowSearch, .vec_fn = fn_search.vecSearch },
     .{ .name = "like", .type_fn = typing.strPredicate, .eval_fn = S(f.Match(.like)).eval, .vec_fn = vectorized.like },
-    .{ .name = "trim", .type_fn = typing.unaryString, .eval_fn = S(f.Trim).eval, .vec_fn = S(f.Trim).vec },
+    auto("trim", f.Trim(.both)),
+    auto("ltrim", f.Trim(.left)),
+    auto("rtrim", f.Trim(.right)),
     .{ .name = "substr", .type_fn = typing.substr, .eval_fn = S(f.Substr).eval, .vec_fn = S(f.Substr).vec },
     .{ .name = "replace", .type_fn = typing.replace, .eval_fn = S(f.Replace).eval, .vec_fn = S(f.Replace).vec },
     .{ .name = "abs", .type_fn = typing.abs, .eval_fn = f.Abs.eval, .vec_fn = f.Abs.vec },
@@ -343,7 +345,9 @@ test "hashing and text builtins: the kernels give the row forms' values, nulls a
         "md5(s)",                                     "sha256(s)",                      "xxhash64(s)",               "md5('')",
         "xxhash64(u)",                                "md5(from_base64(to_base64(s)))", "from_base64(to_base64(s))", "from_base64(' aGk= ')",
         "concat_ws('-', s, u)",                       "concat_ws(s, u, u, s)",          "concat_ws('', s)",          "concat_ws(', ', 'a', s, 'b')",
-        "concat_ws(u, s, from_base64(to_base64(u)))",
+        "concat_ws(u, s, from_base64(to_base64(u)))", "trim(s)",                        "ltrim(u, '0123456789')",    "rtrim(u, '-0123456789')",
+        "trim(s, 'pkæ')",                            "trim(s, s)",                     "ltrim(s, 'aé')",           "rtrim(s, '')",
+        "rtrim(s)",
     }, true);
     try testing_util.expectVecMatchesRows(a, batch, &.{
         "from_base64(u)", "md5(i)", "concat_ws('-', s, null, u)", "concat_ws(null, s)", "xxhash64(d)", "concat_ws('-', i, s, dt)",

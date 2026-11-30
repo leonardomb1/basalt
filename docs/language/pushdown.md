@@ -31,7 +31,8 @@ crosses the wire. The answer never changes, only where the work happens;
   descended; put the expression in a raw `QUERY(...)` to ask for the source's own
   coercion), and the portable string
   functions (`lower upper trim substr replace concat coalesce starts_with
-  ends_with contains`). A `$param`, LET or loop variable descends
+  ends_with contains`; `trim` with its one argument, the set of characters
+  `trim(s, chars)` strips, and `ltrim` and `rtrim`, staying in the engine). A `$param`, LET or loop variable descends
   as its value — `WHERE D2_EMISSAO >= $since` sends `>= '20240105'`, with a
   query LET's value decided first. A part of the predicate that reads no column
   is computed first and descends as its value, and an `AND` / `OR` it makes

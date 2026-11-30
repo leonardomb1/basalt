@@ -454,7 +454,7 @@ const date_parts = [_][2][]const u8{
 };
 
 /// Other names of a builtin, read as it whatever the arguments.
-const renamed = [_][2][]const u8{ .{ "str_split", "string_split" }, .{ "string_to_array", "string_split" } };
+const renamed = [_][2][]const u8{ .{ "str_split", "string_split" }, .{ "string_to_array", "string_split" }, .{ "btrim", "trim" } };
 
 /// Every spelling `sugar` reads, with the builtin it becomes: the aliases a catalog
 /// lists for that builtin.
@@ -469,7 +469,7 @@ pub const spellings = blk: {
 /// `date_part` as `extract`, `substring` as `substr`, `datediff` as `date_diff`
 /// (MySQL's two arguments counting the days from the second to the first), and
 /// DuckDB's `date_add` / `date_sub` of an INTERVAL as `date_add(unit, n, d)`;
-/// `str_split` and `string_to_array` as `string_split`.
+/// `str_split` and `string_to_array` as `string_split`, and `btrim` as `trim`.
 fn sugar(cx: *Ctx, c: ast.Expr.Call, args: []const *ast.Expr) Error!?*ast.Expr {
     for (date_parts) |p| if (args.len == 1 and std.mem.eql(u8, c.name, p[0])) {
         return try call(cx, c, "extract", &.{ try mk(cx, .{ .str_lit = p[1] }), args[0] });

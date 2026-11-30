@@ -1,5 +1,5 @@
-//! UTF-8 string helpers: character counts and offsets, substr, padding, reversal,
-//! case mapping, accent stripping and LIKE matching.
+//! UTF-8 string helpers: character counts and offsets, substr, padding, trimming,
+//! reversal, case mapping, accent stripping and LIKE matching.
 
 const EvalError = @import("../eval.zig").EvalError;
 const failWith = @import("support.zig").failWith;
@@ -79,6 +79,46 @@ fn roundWhole(x: f64) f64 {
 
 fn truncWhole(x: f64) f64 {
     return @trunc(x);
+}
+
+/// Which ends `trimChars` strips.
+pub const Ends = enum { both, left, right };
+
+/// Postgres `btrim`/`ltrim`/`rtrim`: `s` without the characters of `set` (UTF-8
+/// code points, in any order, each standing for itself) at the ends `ends` names;
+/// an empty `set` strips nothing. An ASCII set strips by bytes, which no byte of a
+/// longer character can match.
+pub fn trimChars(s: []const u8, set: []const u8, ends: Ends) []const u8 {
+    if (isAscii(set)) return switch (ends) {
+        .both => std.mem.trim(u8, s, set),
+        .left => std.mem.trimLeft(u8, s, set),
+        .right => std.mem.trimRight(u8, s, set),
+    };
+    var start: usize = 0;
+    if (ends != .right) while (start < s.len) {
+        const w = charWidth(s, start);
+        if (!inSet(set, s[start..][0..w])) break;
+        start += w;
+    };
+    if (ends == .left) return s[start..];
+    var end = start;
+    var i = start;
+    while (i < s.len) {
+        const w = charWidth(s, i);
+        if (!inSet(set, s[i..][0..w])) end = i + w;
+        i += w;
+    }
+    return s[start..end];
+}
+
+fn inSet(set: []const u8, ch: []const u8) bool {
+    var i: usize = 0;
+    while (i < set.len) {
+        const w = charWidth(set, i);
+        if (std.mem.eql(u8, set[i..][0..w], ch)) return true;
+        i += w;
+    }
+    return false;
 }
 
 /// Postgres `lpad`/`rpad`: pads to exactly `n` characters and truncates a longer
@@ -353,6 +393,16 @@ test "Like matches as likeMatch does, on generated strings and patterns, UTF-8 a
         try std.testing.expectEqual(likeMatch(s, p), l.match(s));
         if (l.needle()) |nd| if (l.match(s)) try std.testing.expect(std.mem.indexOf(u8, s, nd) != null);
     }
+}
+
+test "trimChars strips whole characters: one sharing a lead byte with the set stays, and a stray byte is a character of its own" {
+    try std.testing.expectEqualStrings("\u{e8}x\u{e9}", trimChars("\u{e9}\u{e8}x\u{e9}", "\u{e9}", .left));
+    try std.testing.expectEqualStrings("\u{e9}\u{e8}x", trimChars("\u{e9}\u{e8}x\u{e9}", "\u{e9}", .right));
+    try std.testing.expectEqualStrings("\u{e8}x", trimChars("\u{e9}\u{e8}x\u{e9}", "\u{e9}", .both));
+    try std.testing.expectEqualStrings("a", trimChars("\xff\u{e9}a\xff", "\xff\u{e9}", .both));
+    try std.testing.expectEqualStrings("\xc3a", trimChars("\xc3a\xc3", "\xc3\u{e9}", .right));
+    try std.testing.expectEqualStrings("", trimChars("\u{e9}\u{e9}", "\u{e9}", .right));
+    try std.testing.expectEqualStrings("\u{e9}\u{e9}", trimChars("\u{e9}\u{e9}", "", .both));
 }
 
 test "UTF-8 string helpers: substr, like, reverse, pad, case-map" {

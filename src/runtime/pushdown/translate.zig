@@ -1423,7 +1423,10 @@ test "translateCall: excluded builtins fall back to the engine" {
     const greatest_e = try callExpr(a, "greatest", &[_]*ast.Expr{ try fld(a, "a"), try fld(a, "c") });
     const lpad_e = try callExpr(a, "lpad", &[_]*ast.Expr{ try fld(a, "b"), try intLit(a, 4), try strLit(a, "0") });
     const split_e = try callExpr(a, "split_part", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, ","), try intLit(a, 1) });
-    const excluded = [_]*ast.Expr{ round_e, greatest_e, lpad_e, split_e };
+    const trim_set = try callExpr(a, "trim", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, "x") });
+    const ltrim_e = try callExpr(a, "ltrim", &[_]*ast.Expr{try fld(a, "b")});
+    const rtrim_e = try callExpr(a, "rtrim", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, "x") });
+    const excluded = [_]*ast.Expr{ round_e, greatest_e, lpad_e, split_e, trim_set, ltrim_e, rtrim_e };
     for (excluded) |e| {
         try testing.expect((try translateExpr(a, e, .postgres, testSchema(), true)) == null);
         try testing.expect((try translateExpr(a, e, .mysql, testSchema(), true)) == null);

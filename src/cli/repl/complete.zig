@@ -106,7 +106,6 @@ const listed = [_]Builtin{
     .{ .name = "ends_with", .sig = "ends_with(s, suffix)" },
     .{ .name = "contains", .sig = "contains(s, sub)" },
     .{ .name = "like", .sig = "like(s, pattern)" },
-    .{ .name = "trim", .sig = "trim(s)" },
     .{ .name = "substr", .sig = "substr(s, start[, length])" },
     .{ .name = "replace", .sig = "replace(s, from, to)" },
     .{ .name = "abs", .sig = "abs(x)" },

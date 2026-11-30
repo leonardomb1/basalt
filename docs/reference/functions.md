@@ -19,7 +19,8 @@ never fails a load.
 | `length(s)` | the number of characters |
 | `strlen(s)` | the number of bytes |
 | `lower(s)`, `upper(s)` | the text in one case; Latin, Greek and Cyrillic map one character to one (`ß` stays) |
-| `trim(s)` | the text without leading and trailing spaces |
+| `trim(s[, characters])` | the text without leading and trailing spaces, tabs and line breaks, or, given `characters`, without any of those characters (code points, in any order) at either end: `trim('xxhixx', 'x')` is `hi`, `trim('-.12.3.-', '.-')` is `12.3`, and an empty `characters` strips nothing. `btrim` is another name for it |
+| `ltrim(s[, characters])`, `rtrim(s[, characters])` | the same, at the start or at the end only: `ltrim('0001230', '0')` is `1230` |
 | `substr(s, start[, length])` | the characters from `start` (from 1) on, or `length` of them; as in Postgres, a `start` before 1 spends `length` from there, so `substr('hello', 0, 2)` is `h` and `substr('hello', -1, 3)` is `h` |
 | `left(s, n)`, `right(s, n)` | the first or last `n` characters |
 | `lpad(s, length[, fill])`, `rpad(s, length[, fill])` | the text padded on the left or right to `length` with `fill` (a space by default); longer text is cut to `length` |

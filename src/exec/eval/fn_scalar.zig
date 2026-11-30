@@ -45,6 +45,8 @@ const reverseChars = @import("strings.zig").reverseChars;
 const std = @import("std");
 const substrChars = @import("strings.zig").substrChars;
 const trimSpace = @import("support.zig").trim;
+const trimChars = @import("strings.zig").trimChars;
+const Ends = @import("strings.zig").Ends;
 const unaccentCp = @import("strings.zig").unaccentCp;
 
 pub fn CaseMap(comptime up: bool) type {
@@ -60,12 +62,24 @@ pub fn CaseMap(comptime up: bool) type {
     };
 }
 
-pub const Trim = struct {
-    pub const args = .{.str};
-    pub fn apply(_: Cx, s: []const u8) EvalError![]const u8 {
-        return trimSpace(s);
-    }
-};
+/// `trim`, `ltrim` and `rtrim`: with `characters`, the text without those at
+/// both ends, the start or the end (`trimChars`); without, without spaces, tabs
+/// and line breaks there.
+pub fn Trim(comptime ends: Ends) type {
+    return struct {
+        pub const args = .{ .str, .opt_str };
+        pub const signature = "(s[, characters])";
+        pub fn apply(_: Cx, s: []const u8, chars: ?[]const u8) EvalError![]const u8 {
+            if (chars) |set| return trimChars(s, set, ends);
+            return switch (ends) {
+                .both => trimSpace(s),
+                .left => std.mem.trimLeft(u8, s, space),
+                .right => std.mem.trimRight(u8, s, space),
+            };
+        }
+        const space = " \t\r\n";
+    };
+}
 
 /// `length` counts characters, `strlen` bytes (DuckDB's split); a BYTES value is
 /// bytes either way.

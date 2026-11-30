@@ -709,6 +709,28 @@ test "string builtins: padding truncates, ends take negatives, split_part clamps
     try std.testing.expect((try evalLit(a, "reverse(null)")).isNull());
 }
 
+test "trim, ltrim and rtrim strip spaces, or each character of a set, multi-byte ones included, at their ends" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][2][]const u8{
+        .{ "trim(' \tx y\r\n')", "x y" },                .{ "ltrim('  x  ')", "x  " },            .{ "rtrim('  x  ')", "  x" },
+        .{ "trim('xxhixx', 'x')", "hi" },                .{ "ltrim('xxhixx', 'x')", "hixx" },     .{ "rtrim('xxhixx', 'x')", "xxhi" },
+        .{ "trim('-.12.3.-', '.-')", "12.3" },           .{ "trim('ãçhãçç', 'çã')", "h" }, .{ "ltrim('ééeé', 'é')", "eé" },
+        .{ "rtrim('aéé', 'é')", "a" },                .{ "trim('—a—', '—a')", "" },      .{ "trim('abc', '')", "abc" },
+        .{ "rtrim('São Paulo  ', ' o')", "São Paul" }, .{ "ltrim('0001230', '0')", "1230" },    .{ "trim(' x ', ' ')", "x" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try std.testing.expectEqualStrings(c[1], (try evalLit(a, c[0])).string);
+    }
+    for ([_][]const u8{ "trim(NULL, 'x')", "trim('x', NULL)", "ltrim(NULL)", "rtrim('x', NULL)" }) |src|
+        try std.testing.expect((try evalLit(a, src)).isNull());
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    var ctx = TypeCtx{ .schema = .{ .fields = &.{} }, .arena = a };
+    try std.testing.expectError(error.TypeError, ctx.typeOf(try parser.parseExprStr(a, "trim('a', 'b', 'c')", &diag)));
+    try std.testing.expectEqualStrings("`trim` takes (s[, characters])", ctx.msg);
+}
+
 test "text cleanup: translate, initcap, unaccent, ascii, chr" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

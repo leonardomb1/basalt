@@ -2601,6 +2601,19 @@ test "string_split gives the pieces UNNEST(SPLIT(…)) gives, as a list that unn
     try expectRunRefuses(alloc, &tmp, "SELECT string_split(tags, substr(tags, 9)) AS l FROM '$B/tags.csv';", 1, "string_split: the delimiter cannot be empty");
 }
 
+test "trim, btrim, ltrim and rtrim take an optional set of characters to strip; with none they strip whitespace as trim always did" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "codes.csv", .data = "id,code\n1,\"  00120 \"\n2,\"--ação--\"\n3,\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/t.csv' AS SELECT id, trim(code) AS t, ltrim(trim(code), '0') AS l, rtrim(code) AS r,
+        \\  btrim(code, '-') AS b, trim(code, ' 0') AS s FROM '$B/codes.csv' ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "t.csv", "id,t,l,r,b,s\n1,00120,120,  00120,  00120 ,12\n2,--ação--,--ação--,--ação--,ação,--ação--\n3,,,,,\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT ltrim(code, '0', '1') AS x FROM '$B/codes.csv';", "`ltrim` takes (s[, characters])");
+}
+
 test "a filter on a later join's key keeps the earlier join's qualifier when restated for the probe side" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
