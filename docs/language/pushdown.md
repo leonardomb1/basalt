@@ -17,7 +17,11 @@ crosses the wire. The answer never changes, only where the work happens;
 - **Implicit pushdown** — the contiguous `WHERE` (filter) prefix directly after
   a SQL table/query read is translated into that source query's `WHERE`
   automatically, across a join too: a filter naming only columns the probe
-  side already had is moved below the join first, and a filter on a join *key* also
+  side already had is moved below the join first — one written with the FROM
+  table's alias (`FROM erp.pedidos p JOIN erp.itens i ON … WHERE p.criado_em >=
+  '2025-11-01'`) is the probe side's even where no table's columns are known
+  before the run, as between two database tables, while a bare name stays above
+  unless the other side's known columns lack it — and a filter on a join *key* also
   gains a twin on the other side's key — so `FROM fact JOIN dim ON fact.k = dim.k
   WHERE dim.k = '…'` prunes the fact table at the source. Both moves are refused
   where they would change the answer: never below a `RIGHT`/`FULL` join (there the

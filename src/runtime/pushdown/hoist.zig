@@ -9,7 +9,9 @@
 //! LEFT or FULL one, which null-extends it; on the way it may pass any join but a
 //! RIGHT or FULL one. A bare name counts as the left's only when the right side's
 //! names are known (its select list, or a local file's header or footer) and lack
-//! it, or when it was written with the FROM table's alias and that table has it.
+//! it, or when it was written with the FROM table's alias and that table has it or
+//! its names are not known offline (a database table); the right side's names are
+//! looked up only for a bare name.
 //! No expression is volatile and subqueries are joins by now, so a conjunct of
 //! the left's columns gives each row the same answer above the join as below it.
 
@@ -193,7 +195,9 @@ pub fn mayRaise(e: *const ast.Expr) bool {
     return ast.anyExpr(e, {}, S.hit);
 }
 
-const Own = struct { written: []const []const u8 = &.{}, has: []const []const u8 = &.{} };
+/// `known` is false when the FROM table's names are not known offline (a database
+/// table): `has` then holds none of them.
+const Own = struct { written: []const []const u8 = &.{}, has: []const []const u8 = &.{}, known: bool = true };
 
 /// The columns written with the FROM table's alias (`f.x`, stripped to `x`), when only
 /// that table's joins and filters come before, and those of them the table, `stages[0]`,
@@ -212,7 +216,7 @@ fn fromTableCols(
     };
     if (own.items.len == 0) return .{};
     var head = std.array_list.Managed([]const u8).init(arena);
-    if (!try stageNames(bindings, stages[0..1], &head, 0, tables)) return .{};
+    if (!try stageNames(bindings, stages[0..1], &head, 0, tables)) return .{ .written = own.items, .known = false };
     var has = std.array_list.Managed([]const u8).init(arena);
     for (own.items) |n| for (head.items) |h| {
         if (std.mem.eql(u8, n, h)) {
@@ -223,14 +227,37 @@ fn fromTableCols(
     return .{ .written = own.items, .has = has.items };
 }
 
+/// A join's right side's names, looked up the first time a conjunct needs them:
+/// none for a semi or anti join, whose right side passes no column on; null when
+/// they are not known offline (a database table).
+const RightNames = struct {
+    arena: std.mem.Allocator,
+    bindings: *const std.StringHashMap(ast.Pipeline),
+    tables: ?*Tables,
+    j: ast.Join,
+    asked: bool = false,
+    names: ?[]const []const u8 = null,
+
+    fn get(self: *RightNames) !?[]const []const u8 {
+        if (self.j.kind == .semi or self.j.kind == .anti) return &.{};
+        if (!self.asked) {
+            self.asked = true;
+            self.names = try bindingNames(self.arena, self.bindings, self.j.binding, self.tables);
+        }
+        return self.names;
+    }
+};
+
 /// Whether `e` names only the join's left input: a name qualified by another table, a
-/// name the right side lacks, or one written with the FROM table's alias that the
-/// table has (a right column of its name was renamed apart). One the table may lack
-/// stays, for the join to name it as written.
+/// name the right side lacks, or one written with the FROM table's alias (a right
+/// column of its name was renamed apart), which the table has or, its names unknown
+/// offline, must have, as the join refuses it otherwise. One the table is known to
+/// lack stays, for the join to name it as written; a bare name stays when the right
+/// side's names are unknown.
 fn refsOnlyProbe(
     arena: std.mem.Allocator,
     e: *const ast.Expr,
-    right: []const []const u8,
+    right: *RightNames,
     own: Own,
     j: ast.Join,
 ) !bool {
@@ -245,10 +272,11 @@ fn refsOnlyProbe(
             continue;
         }
         if (q.sides.len == 0 and ast.nameIn(own.written, q.last())) {
-            if (ast.nameIn(own.has, q.last())) continue :names;
+            if (!own.known or ast.nameIn(own.has, q.last())) continue :names;
             return false;
         }
-        if (isRightName(q.last(), right)) return false;
+        const names = (try right.get()) orelse return false;
+        if (isRightName(q.last(), names)) return false;
     }
     return true;
 }
@@ -320,10 +348,7 @@ pub fn hoistThroughJoins(
             if (list.items[i - 1].node != .join) continue;
             const j = list.items[i - 1].node.join;
             if (!hoistableKind(j.kind)) continue;
-            const right: []const []const u8 = if (j.kind == .semi or j.kind == .anti)
-                &.{}
-            else
-                (try bindingNames(arena, bindings, j.binding, tables)) orelse continue;
+            var right = RightNames{ .arena = arena, .bindings = bindings, .tables = tables, .j = j };
             const own = try fromTableCols(arena, bindings, list.items[0..i], tables);
             const f = list.items[i];
             var parts = std.array_list.Managed(*ast.Expr).init(arena);
@@ -331,7 +356,7 @@ pub fn hoistThroughJoins(
             var below: ?*ast.Expr = null;
             var above: ?*ast.Expr = null;
             for (parts.items) |c| {
-                if (!ast.hasSearch(c) and !mayRaise(c) and try refsOnlyProbe(arena, c, right, own, j)) {
+                if (!ast.hasSearch(c) and !mayRaise(c) and try refsOnlyProbe(arena, c, &right, own, j)) {
                     below = try andWith(arena, below, c);
                 } else above = try andWith(arena, above, c);
             }
@@ -909,7 +934,7 @@ test "hoist: a filter after a semi or anti join moves below it, whatever the rig
     try std.testing.expect((try hoistThroughJoins(a, a, &inner, &binds, null)) == null);
 }
 
-test "hoist: a name written with the FROM table's alias goes below though the right side has it; a bare one stays" {
+test "hoist: a name written with the FROM table's alias goes below though the right side has it, or the table's names are unknown offline; a bare one stays" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -928,13 +953,41 @@ test "hoist: a name written with the FROM table's alias goes below though the ri
     const lacking = [_]ast.Stage{ fact, j, try eqFilter(a, &.{"zz"}, 1), writeStage() };
     try std.testing.expect((try hoistThroughJoins(a, a, &lacking, &binds, null)) == null);
     const unknown = [_]ast.Stage{ readStage(), j, try eqFilter(a, &.{"name"}, 1), writeStage() };
-    try std.testing.expect((try hoistThroughJoins(a, a, &unknown, &binds, null)) == null);
+    const below = (try hoistThroughJoins(a, a, &unknown, &binds, null)).?;
+    try std.testing.expect(below[1].node == .filter and below[2].node == .join);
 
     var bare_q = try qual(a, &.{"name"});
     bare_q.sides = &.{"r"};
     const bare_e = try mkExpr(a, .{ .field = bare_q });
     const bare = [_]ast.Stage{ fact, j, filterStage(try bin(a, .eq, bare_e, try intLit(a, 1))), writeStage() };
     try std.testing.expect((try hoistThroughJoins(a, a, &bare, &binds, null)) == null);
+}
+
+test "hoist: with neither side's names known offline, a conjunct of names written with the FROM table's alias goes below the join, one with a bare name stays" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var binds = std.StringHashMap(ast.Pipeline).init(a);
+    defer binds.deinit();
+    const rs = try a.alloc(ast.Stage, 1);
+    rs[0] = readStage();
+    try binds.put("i", .{ .stages = rs, .pos = .{ .line = 0, .col = 0 } });
+    var j = try joinStage(a, .inner, "i", "id", "pedido_id");
+    j.node.join.alias = "i";
+    j.node.join.own_cols = &.{try qual(a, &.{ "p", "criado_em" })};
+    var bare_q = try qual(a, &.{"qtd"});
+    bare_q.sides = &.{"i"};
+    const own_c = try bin(a, .ge, try qfld(a, &.{"criado_em"}), try intLit(a, 5));
+    const bare_c = try bin(a, .gt, try mkExpr(a, .{ .field = bare_q }), try intLit(a, 1));
+    const stages = [_]ast.Stage{ readStage(), j, filterStage(try bin(a, .@"and", own_c, bare_c)), writeStage() };
+    const out = (try hoistThroughJoins(a, a, &stages, &binds, null)).?;
+    try std.testing.expectEqual(@as(usize, 5), out.len);
+    try std.testing.expect(out[1].node == .filter and out[1].node.filter == own_c);
+    try std.testing.expect(out[2].node == .join);
+    try std.testing.expect(out[3].node == .filter and out[3].node.filter == bare_c);
+
+    const right = [_]ast.Stage{ readStage(), j, filterStage(try bin(a, .gt, try qfld(a, &.{ "i", "qtd" }), try intLit(a, 1))), writeStage() };
+    try std.testing.expect((try hoistThroughJoins(a, a, &right, &binds, null)) == null);
 }
 
 test "hoist: a right side read from a local file is asked its names" {
