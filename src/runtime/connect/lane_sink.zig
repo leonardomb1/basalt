@@ -367,13 +367,22 @@ pub fn stagedUpsert(dialect: sql.Dialect, w: ast.Write) bool {
     return dialect == .sqlserver and w.mode == .upsert and w.mode.upsert.keys.len > 0 and w.insert == null;
 }
 
+/// The question whether `w`'s table is there, which `replacesFresh` asks of a REPLACE
+/// into MySQL or PostgreSQL (`replace.existsSql`); null for any other load.
+pub fn freshQuery(arena: std.mem.Allocator, dialect: sql.Dialect, w: ast.Write) !?[]const u8 {
+    if (w.mode != .overwrite or w.insert != null or !replace.renamesFresh(dialect)) return null;
+    return try replace.existsSql(arena, dialect, w.target);
+}
+
 /// Whether `w` is a REPLACE into a MySQL or PostgreSQL table that is not there yet,
-/// asked of `information_schema` before anything creates it: its rows then load into
-/// a staging table made by the target's DDL, renamed into place (`ReplacePlan.fresh`).
-/// A question that fails answers no, and the target is made and copied into.
-pub fn replacesFresh(env: *Env, conn: ast.Connection, info: SqlConnInfo, w: ast.Write) bool {
-    if (w.mode != .overwrite or w.insert != null or !replace.renamesFresh(info.dialect)) return false;
-    const q = replace.existsSql(env.arena, info.dialect, w.target) catch return false;
+/// asked of `information_schema` before anything creates it (`freshQuery`): its rows
+/// then load into a staging table made by the target's DDL, renamed into place
+/// (`ReplacePlan.fresh`). `listed` is the answer when the `primary_key` check already
+/// asked it in its own catalog read, so the question is not sent again. A question
+/// that fails answers no, and the target is made and copied into.
+pub fn replacesFresh(env: *Env, conn: ast.Connection, info: SqlConnInfo, w: ast.Write, listed: ?bool) bool {
+    const q = (freshQuery(env.arena, info.dialect, w) catch return false) orelse return false;
+    if (listed) |l| return !l;
     var found = false;
     catalogQuery(env, conn, info, q, &found, struct {
         fn rows(f: *bool, b: anytype) !void {
@@ -395,8 +404,8 @@ fn buildSqlSinkSpec(env: *Env, w: ast.Write, schema: types.Schema) !?*SqlSinkSpe
     const kind = info.kind;
     const dialect = info.dialect;
     const cfg = try resolveDbConfig(env, conn, info.port);
-    try @import("sink.zig").checkPrimaryKeyTarget(env, conn, w, schema);
-    const fresh = replacesFresh(env, conn, info, w);
+    const listed = try @import("sink.zig").checkPrimaryKeyTarget(env, conn, w, schema);
+    const fresh = replacesFresh(env, conn, info, w, listed);
     const table_opts = @import("sink.zig").tableOpts(env);
 
     if (w.insert == null and !fresh) {

@@ -511,35 +511,43 @@ pub fn catalogObjectLit(arena: std.mem.Allocator, dialect: Dialect, parts: []con
 /// an upsert's match needs.
 pub const UniqueKey = struct { cols: []const []const u8, whole: bool };
 
+/// A table's unique keys as `uniqueKeys` reads them, null when no such table exists,
+/// and whether the `listed` query asked beside them found it.
+pub const Keys = struct { keys: ?[]const UniqueKey, listed: bool = false };
+
 /// The unique keys of table `parts`, read on a connection of the prober's own (a
 /// cursor owns the connection it reads); null when no such table exists, or on SQL
 /// Server, whose MERGE matches by the keys it names. A StarRocks or Doris table has
 /// one, the PRIMARY KEY or UNIQUE KEY its upserts merge by, and none in a duplicate
-/// or aggregate model. A column of an expression key part reads as "".
-pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, parts: []const []const u8) !?[]const UniqueKey {
+/// or aggregate model. A column of an expression key part reads as "". `listed`, a
+/// query returning a row when the table is there by a rule of its own (a REPLACE's,
+/// `replace.existsSql`, which on PostgreSQL looks in the session's schema alone where
+/// `to_regclass` searches the whole search path), is answered in the same round trip.
+pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, parts: []const []const u8, listed: ?[]const u8) !Keys {
     const lit = try catalogLit(arena, dialect, parts);
+    const also = if (listed) |q| try msgfmt.allocPrint(arena, "SELECT '' AS i, '' AS c, 2 AS w FROM (SELECT 1) x WHERE EXISTS ({s})\nUNION ALL\n", .{q}) else "";
     const query = switch (dialect) {
         .postgres => try msgfmt.allocPrint(arena,
-            \\SELECT '' AS i, '' AS c, 1 AS w WHERE to_regclass({s}) IS NOT NULL
+            \\{s}SELECT '' AS i, '' AS c, 1 AS w WHERE to_regclass({s}) IS NOT NULL
             \\UNION ALL
             \\SELECT i.indexrelid::text, a.attname,
             \\ CASE WHEN i.indpred IS NULL AND i.indexprs IS NULL AND i.indimmediate THEN 1 ELSE 0 END
             \\FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
             \\WHERE i.indrelid = to_regclass({s}) AND i.indisunique
-        , .{ lit, lit }),
+        , .{ also, lit, lit }),
         .mysql => try msgfmt.allocPrint(arena,
-            \\SELECT '' AS i, '' AS c, 1 AS w FROM information_schema.TABLES k WHERE {s}
+            \\{s}SELECT '' AS i, '' AS c, 1 AS w FROM information_schema.TABLES k WHERE {s}
             \\UNION ALL
             \\SELECT k.INDEX_NAME, COALESCE(k.COLUMN_NAME, ''),
             \\ CASE WHEN k.SUB_PART IS NULL AND k.COLUMN_NAME IS NOT NULL THEN 1 ELSE 0 END
             \\FROM information_schema.STATISTICS k WHERE k.NON_UNIQUE = 0 AND {s}
-        , .{ lit, lit }),
+        , .{ also, lit, lit }),
         .starrocks, .doris => try msgfmt.allocPrint(arena,
-            \\SELECT '' AS i, '' AS c, 1 AS w FROM information_schema.TABLES k WHERE {s}
+            \\{s}SELECT '' AS i, '' AS c, 1 AS w FROM information_schema.TABLES k WHERE {s}
             \\UNION ALL
             \\SELECT 'key', k.COLUMN_NAME, 1 FROM information_schema.COLUMNS k WHERE k.COLUMN_KEY IN ('PRI', 'UNI') AND {s}
-        , .{ lit, lit }),
-        .sqlserver => return null,
+        , .{ also, lit, lit }),
+        .sqlserver => return .{ .keys = null },
     };
     const conn = try prober.open();
     var cur = conn.queryCursor(query) catch |e| {
@@ -548,12 +556,13 @@ pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, pa
     };
     defer cur.close();
     var exists = false;
+    var found = false;
     var names = std.array_list.Managed([]const u8).init(arena);
     var keys = std.array_list.Managed(struct { cols: std.array_list.Managed([]const u8), whole: bool }).init(arena);
     while (try cur.nextBatch(arena)) |b| for (0..b.len) |r| {
         const name = b.columns[0].getValue(r).string;
         if (name.len == 0) {
-            exists = true;
+            if (b.columns[2].getValue(r).int == 2) found = true else exists = true;
             continue;
         }
         const col = try arena.dupe(u8, b.columns[1].getValue(r).string);
@@ -568,10 +577,10 @@ pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, pa
         try keys.items[at].cols.append(col);
         keys.items[at].whole = keys.items[at].whole and whole;
     };
-    if (!exists) return null;
+    if (!exists) return .{ .keys = null, .listed = found };
     const out = try arena.alloc(UniqueKey, keys.items.len);
     for (keys.items, out) |k, *o| o.* = .{ .cols = k.cols.items, .whole = k.whole };
-    return out;
+    return .{ .keys = out, .listed = found };
 }
 
 fn catalogLit(arena: std.mem.Allocator, dialect: Dialect, parts: []const []const u8) ![]const u8 {
@@ -1191,6 +1200,34 @@ test "a page range goes inside the read, beside its own filter, the pushed proje
         "SELECT * FROM (SELECT * FROM t) _split WHERE id >= 5 AND (c > 1)",
         try rangeQuery(a, "SELECT * FROM t", .{}, null, "id >= 5", "c > 1"),
     );
+}
+
+test "uniqueKeys answers a listed query in the same round trip, its row told apart from the table's own and its keys'" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const listed = "SELECT 1 FROM information_schema.tables WHERE table_name = 't' AND table_schema = current_schema()";
+    var f = FakeConn{ .arena = a, .rows = &.{
+        &.{ .{ .string = "" }, .{ .string = "" }, .{ .int = 2 } },
+        &.{ .{ .string = "" }, .{ .string = "" }, .{ .int = 1 } },
+        &.{ .{ .string = "16390" }, .{ .string = "id" }, .{ .int = 1 } },
+    } };
+    const both = try uniqueKeys(a, f.prober(), .postgres, &.{"t"}, listed);
+    try std.testing.expect(both.listed);
+    try std.testing.expectEqual(@as(usize, 1), both.keys.?.len);
+    try std.testing.expectEqualStrings("id", both.keys.?[0].cols[0]);
+    try std.testing.expectEqual(@as(usize, 1), f.queries.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, f.queries.items[0], listed) != null);
+
+    f = FakeConn{ .arena = a, .rows = &.{&.{ .{ .string = "" }, .{ .string = "" }, .{ .int = 1 } }} };
+    const on_path = try uniqueKeys(a, f.prober(), .postgres, &.{"t"}, listed);
+    try std.testing.expect(!on_path.listed);
+    try std.testing.expectEqual(@as(usize, 0), on_path.keys.?.len);
+
+    f = FakeConn{ .arena = a };
+    const none = try uniqueKeys(a, f.prober(), .mysql, &.{"t"}, null);
+    try std.testing.expect(none.keys == null and !none.listed);
+    try std.testing.expect(std.mem.indexOf(u8, f.queries.items[0], "EXISTS") == null);
 }
 
 test "tablePages reads an ordinary table's pages on PostgreSQL 14 or later, null for a view, an older server or no pages" {

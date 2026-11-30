@@ -36,6 +36,7 @@ const redialFor = @import("lane_sink.zig").redialFor;
 const resolveDbConfig = @import("dbconfig.zig").resolveDbConfig;
 const split = @import("split.zig");
 const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
+const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
 const srOpenErr = @import("../env.zig").srOpenErr;
 const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
@@ -282,36 +283,44 @@ pub fn upsertKeyProblem(arena: std.mem.Allocator, dialect: sql.Dialect, table: [
     return null;
 }
 
+/// What the catalog says of `w`'s database table before a row is written, read on a
+/// connection of its own (`split.uniqueKeys`): its unique keys, null when it is not
+/// there, and whether the `listed` query, asked in the same round trip, finds it.
+fn targetKeys(env: *Env, conn: ast.Connection, info: SqlConnInfo, w: ast.Write, listed: ?[]const u8) !split.Keys {
+    var pctx = SplitCtx{ .gpa = env.gpa, .kind = info.kind, .cfg = try resolveDbConfig(env, conn, info.port), .base_sql = "", .report = try readReport(env, conn.connector), .prof = env.profile, .pool = env.conn_pool };
+    return split.uniqueKeys(env.arena, .{ .ctx = &pctx, .openFn = proberOpen }, info.dialect, try sql.nameParts(env.arena, w.target), listed) catch |e|
+        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read the unique keys of `{s}`: {s}", .{ w.target, @errorName(e) }));
+}
+
 /// Refuses an UPSERT whose table, if it exists, would not merge rows by the keys it
-/// names (`upsertKeyProblem`), before a row is written; the catalog is read on a
-/// connection of its own.
+/// names (`upsertKeyProblem`), before a row is written (`targetKeys`).
 fn checkUpsertTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !void {
     if (w.mode != .upsert) return;
     const info = sqlConnInfo(conn) orelse return;
     if (info.dialect == .sqlserver) return;
-    var pctx = SplitCtx{ .gpa = env.gpa, .kind = info.kind, .cfg = try resolveDbConfig(env, conn, info.port), .base_sql = "", .report = try readReport(env, conn.connector), .prof = env.profile, .pool = env.conn_pool };
-    const keys = split.uniqueKeys(env.arena, .{ .ctx = &pctx, .openFn = proberOpen }, info.dialect, try sql.nameParts(env.arena, w.target)) catch |e|
-        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read the unique keys of `{s}`: {s}", .{ w.target, @errorName(e) }));
-    const ks = keys orelse return;
+    const ks = (try targetKeys(env, conn, info, w, null)).keys orelse return;
     if (try upsertKeyProblem(env.arena, info.dialect, w.target, ks, w.mode.upsert.keys, schema)) |msg| return planErr(env.diag, msg);
 }
 
 /// Refuses `primary_key` naming a column the load does not write, or a table already
 /// there without a primary key or unique index on exactly those columns, before a
 /// row is written: the option gives a key only to a table the load creates, so it
-/// would leave one without it, and a later UPSERT ON them would be refused.
-pub fn checkPrimaryKeyTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !void {
-    const pk = env.primary_key orelse return;
-    const info = sqlConnInfo(conn) orelse return;
+/// would leave one without it, and a later UPSERT ON them would be refused. A
+/// REPLACE's question whether its table is new (`lane_sink.freshQuery`) rides the
+/// same catalog read, and its answer is returned for `lane_sink.replacesFresh`; null
+/// when the check asked nothing.
+pub fn checkPrimaryKeyTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !?bool {
+    const pk = env.primary_key orelse return null;
+    const info = sqlConnInfo(conn) orelse return null;
     const ci = info.dialect != .postgres;
     const list = try std.mem.join(env.arena, ", ", pk);
     for (pk) |k| if (!nameOf(schema, k, ci))
         return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`primary_key = '{s}'` names `{s}`, which the LOAD into `{s}` does not write", .{ list, k, w.target }));
-    var pctx = SplitCtx{ .gpa = env.gpa, .kind = info.kind, .cfg = try resolveDbConfig(env, conn, info.port), .base_sql = "", .report = try readReport(env, conn.connector), .prof = env.profile, .pool = env.conn_pool };
-    const keys = split.uniqueKeys(env.arena, .{ .ctx = &pctx, .openFn = proberOpen }, info.dialect, try sql.nameParts(env.arena, w.target)) catch |e|
-        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read the unique keys of `{s}`: {s}", .{ w.target, @errorName(e) }));
-    const ks = keys orelse return;
-    for (ks) |k| if (k.whole and sameNames(k.cols, pk, ci)) return;
+    const asked = try @import("lane_sink.zig").freshQuery(env.arena, info.dialect, w);
+    const got = try targetKeys(env, conn, info, w, asked);
+    const listed: ?bool = if (asked != null) got.listed else null;
+    const ks = got.keys orelse return listed;
+    for (ks) |k| if (k.whole and sameNames(k.cols, pk, ci)) return listed;
     return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`primary_key = '{s}'` gives a key to a table the LOAD creates, but `{s}` is there without a primary key or unique index on exactly ({s}); add one (ALTER TABLE {s} ADD PRIMARY KEY ({s})) or leave the option out", .{ list, w.target, list, w.target, list }));
 }
 
@@ -349,7 +358,7 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
     const conn = env.connections.get(w.connector) orelse
         return planErr(env.diag, try options.unknownConnectionMsg(env.arena, w.connector, "write"));
     try checkUpsertTarget(env, conn, w, schema);
-    try checkPrimaryKeyTarget(env, conn, w, schema);
+    const listed = try checkPrimaryKeyTarget(env, conn, w, schema);
     if (streamload.Flavor.of(conn.connector)) |flavor| {
         var cfg = try resolveStreamLoadConfig(env, conn, flavor);
         if (streamload.unquotableName(flavor, cfg.database, w.target, schema)) |name|
@@ -377,7 +386,7 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
                 var mode = w.mode;
                 var plan: ?*ReplacePlan = null;
                 if (w.mode == .overwrite) {
-                    const fresh = @import("lane_sink.zig").replacesFresh(env, conn, info, w);
+                    const fresh = @import("lane_sink.zig").replacesFresh(env, conn, info, w, listed);
                     if (!fresh) {
                         const qt = try sql.quoteIdent(env.arena, info.dialect, w.target);
                         c.sqlConn().exec(try sql.createTableSqlWith(env.arena, info.dialect, qt, schema, .append, tableOpts(env))) catch |e| {
