@@ -469,6 +469,38 @@ test "a parallel map and join reads from its head file only the columns the stag
     try testing.expectEqualStrings("n,s,t\n549,356400,1650\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
 }
 
+/// The file descriptors this process holds open.
+fn openFds() !usize {
+    var dir = try std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true });
+    defer dir.close();
+    var n: usize = 0;
+    var it = dir.iterate();
+    while (try it.next()) |_| n += 1;
+    return n;
+}
+
+test "a COUNT(*), MIN or MAX a Parquet footer answers closes the file it read, serially and on lanes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "p.parquet" }), 1000, 100);
+
+    const queries = [_][]const u8{ "SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet'", "SELECT COUNT(*) AS n FROM '$B/p.parquet'" };
+    const scripts = try a.alloc([]const u8, queries.len);
+    for (queries, scripts) |q, *s| s.* = try std.mem.replaceOwned(u8, a, try msgfmt.allocPrint(a, "LOAD INTO '$B/out.csv' AS {s};", .{q}), "$B", base);
+    _ = try printedBy(a, tmp.dir, scripts[0], 4, false);
+    const before = try openFds();
+    for (0..5) |_| for (scripts) |s| for ([_]usize{ 1, 4 }) |threads| {
+        _ = try printedBy(a, tmp.dir, s, threads, false);
+    };
+    try testing.expectEqual(before, try openFds());
+    try testing.expectEqualStrings("n\n1000\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
+}
+
 test "the joins held before a turned last join choose their sides by the rule every join takes, and turn their own last join, as EXPLAIN ANALYZE shows" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

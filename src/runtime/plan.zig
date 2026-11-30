@@ -662,6 +662,7 @@ pub fn footerAnswers(env: *Env, stages: []const ast.Stage) !bool {
 fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
     const path = footerPath(stages) orelse return null;
     const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
+    defer rdr.close();
     const fa = (try footerValues(env, rdr, stages[1])) orelse return null;
     const r = fa.r;
     const aggs = r.plan.aggregate.aggs;
