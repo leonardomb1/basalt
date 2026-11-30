@@ -759,7 +759,7 @@ pub fn letRefProblem(arena: std.mem.Allocator, program: ast.Program, l: ast.LetC
                 if (std.mem.eql(u8, other.name, l.name)) break;
                 if (!std.mem.eql(u8, other.name, n)) continue;
                 if (other.expr == null)
-                    return .{ .span = q.span, .msg = try msgfmt.allocPrint(arena, "LET `{s}` reads `${s}`, a query LET: an expression LET is folded before any query runs, so compute it in the query instead", .{ l.name, n }) };
+                    return .{ .span = q.span, .msg = try msgfmt.allocPrint(arena, "LET `{s}` reads `${s}`, a query LET: an expression LET is folded before any query runs, so make it a query LET too, `LET {s} = (SELECT ...)`, which runs after `${s}`", .{ l.name, n, l.name, n }) };
                 declared = true;
             },
             else => {},
