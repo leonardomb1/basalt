@@ -376,8 +376,10 @@ const Chain = struct {
         if (!jr.plan.emit_right) return "the join keeps no column of its side";
         const side = self.sides.items.len;
         const keys = try arena.alloc([2]join.Ref, jr.plan.lks.len);
+        const sized = try arena.alloc(bool, jr.plan.lks.len);
+        @memset(sized, false);
         var checks = std.array_list.Managed([2][]const u8).init(arena);
-        for (jr.plan.lks, jr.plan.rks, keys) |li, ri, *kp| {
+        for (jr.plan.lks, jr.plan.rks, keys, sized) |li, ri, *kp, *sz| {
             const lref = self.refs.items[li];
             const rref = join.Ref{ .side = side, .column = s.cols[ri] };
             const lf = self.facts.items[lref.side];
@@ -385,6 +387,7 @@ const Chain = struct {
             const rkey = join.KeyCol{ .label = try msgfmt.allocPrint(arena, "{s}.{s}", .{ sideLabel(j), side_schema.fields[ri].name }), .ty = side_schema.fields[ri].ty, .facts = if (side_facts) |fs| fs.get(rref.column) else null };
             switch (try join.keyPair(arena, self.dialect, j.kind, lkey, rkey)) {
                 .plain => {},
+                .sized => sz.* = true,
                 .recheck => try checks.append(.{ jr.plan.schema.fields[li].name, jr.plan.schema.fields[self.schema.fields.len + ri].name }),
                 .refuse => |why| return why,
             }
@@ -405,7 +408,7 @@ const Chain = struct {
         try self.sides.append(try sql_read.readSql(env, side_rd));
         try self.tables.append(side_rd.form.table);
         try self.facts.append(side_facts);
-        try self.links.append(.{ .kind = if (j.kind == .left) .left else .inner, .keys = keys, .on = on });
+        try self.links.append(.{ .kind = if (j.kind == .left) .left else .inner, .keys = keys, .sized = sized, .on = on });
         for (s.cols) |c| try self.refs.append(.{ .side = side, .column = c });
         try self.recheck.appendSlice(checks.items);
         try self.post.appendSlice(post.items);

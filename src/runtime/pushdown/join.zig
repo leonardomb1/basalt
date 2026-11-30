@@ -31,7 +31,12 @@
 //!   for byte by the engine (`recheck`), and a left join stays in the engine, since a
 //!   pair matched only by the collation would stand where the engine puts the left
 //!   row extended with NULLs. SQL Server ignores trailing spaces under every
-//!   collation, binary ones too, so its text keys are always checked again or stay.
+//!   collation, binary ones too, so its text keys are checked again or stay, but
+//!   under a binary collation (`_BIN2`, or `_BIN` on `char`/`varchar`) with both
+//!   keys stored as wide (`nchar`/`nvarchar`) or both not, `=` beside equal byte
+//!   lengths is the engine's byte equality (`sized`): the same stored bytes,
+//!   trailing spaces included, decode to the same text, and nothing else is equal
+//!   so. Such a key descends as is in an inner or left join.
 //!
 //! Text never meets another type: MySQL takes `'1x' = 1` as true.
 
@@ -45,9 +50,10 @@ const mssql = @import("sqlserver.zig");
 
 pub const Dialect = sql.Dialect;
 
-/// How a key pair descends: as is, as is with the engine checking each pair again
-/// byte for byte, or not at all, for the reason given.
-pub const Verdict = union(enum) { plain, recheck, refuse: []const u8 };
+/// How a key pair descends: as is, as is with the byte lengths also equal
+/// (`sized`), as is with the engine checking each pair again byte for byte, or not
+/// at all, for the reason given.
+pub const Verdict = union(enum) { plain, sized, recheck, refuse: []const u8 };
 
 /// One key of a pair: its name for a message, its type as the engine reads it, and
 /// what the catalog says of its column.
@@ -180,6 +186,10 @@ fn textPair(arena: std.mem.Allocator, dialect: Dialect, kind: ast.JoinKind, l: K
     if (lf.collation.len == 0 or !std.mem.eql(u8, lf.collation, rf.collation))
         return refuse(arena, "text keys `{s}` ({s}) and `{s}` ({s}) are of two collations", .{ l.label, shown(lf.collation), r.label, shown(rf.collation) });
     if (lf.eq_bytes and !lf.pads and rf.eq_bytes and !rf.pads) return .plain;
+    if (dialect == .sqlserver and lf.byte_order and rf.byte_order) {
+        if (lf.wide == rf.wide) return .sized;
+        if (kind != .inner) return refuse(arena, "text keys `{s}` and `{s}` are one an `nchar`/`nvarchar` and one not, whose byte lengths do not tell their trailing spaces apart, which would match a left row the engine extends with NULLs", .{ l.label, r.label });
+    }
     if (kind == .inner) return .recheck;
     return refuse(arena, "text keys `{s}` and `{s}` compare under a collation that folds case, accents or trailing spaces, which would match a left row the engine extends with NULLs", .{ l.label, r.label });
 }
@@ -244,9 +254,10 @@ pub const Ref = struct { side: usize, column: []const u8 };
 /// An output column: the side column it is, and the name the engine join gives it.
 pub const Col = struct { ref: Ref, name: []const u8 };
 
-/// A side joined to the ones before it: how, on which key pairs (left, right), and
-/// the rest of its ON as SQL over the sides' columns.
-pub const Link = struct { kind: Kind, keys: []const [2]Ref, on: ?[]const u8 = null };
+/// A side joined to the ones before it: how, on which key pairs (left, right), the
+/// pairs whose byte lengths must be equal too (`sized`, by place; none when empty),
+/// and the rest of its ON as SQL over the sides' columns.
+pub const Link = struct { kind: Kind, keys: []const [2]Ref, sized: []const bool = &.{}, on: ?[]const u8 = null };
 
 /// The join kinds that descend.
 pub const Kind = enum { inner, left };
@@ -277,7 +288,10 @@ pub fn render(arena: std.mem.Allocator, dialect: Dialect, sides: []const []const
         try out.writer().print(" {s} ({s}) _j{d} ON ", .{ word, side, i });
         for (l.keys, 0..) |k, n| {
             if (n > 0) try out.appendSlice(" AND ");
-            try out.writer().print("{s} = {s}", .{ try colSql(arena, dialect, k[0]), try colSql(arena, dialect, k[1]) });
+            const a = try colSql(arena, dialect, k[0]);
+            const b = try colSql(arena, dialect, k[1]);
+            try out.writer().print("{s} = {s}", .{ a, b });
+            if (n < l.sized.len and l.sized[n]) try out.writer().print(" AND {s}({s}) = {s}({s})", .{ dialect.byteLengthFn().?, a, dialect.byteLengthFn().?, b });
         }
         if (l.on) |on| try out.writer().print(" AND ({s})", .{on});
     }
@@ -432,7 +446,9 @@ test "render: SQL Server brackets each name, a `]` doubled, each side a derived 
         .{ .{ .side = 0, .column = "RA_CODFUNC" }, .{ .side = 1, .column = "RJ_FUNCAO" } },
     };
     const k2 = [_][2]Ref{.{ .{ .side = 0, .column = "RA_CC" }, .{ .side = 2, .column = "CTT_CUSTO" } }};
-    const links = [_]Link{ .{ .kind = .inner, .keys = &k1 }, .{ .kind = .left, .keys = &k2, .on = "_j2.[CTT_DESC01] <> _j1.[RJ_DESC]" } };
+    const both_sized = [_]bool{ false, true };
+    const one_sized = [_]bool{true};
+    const links = [_]Link{ .{ .kind = .inner, .keys = &k1, .sized = &both_sized }, .{ .kind = .left, .keys = &k2, .sized = &one_sized, .on = "_j2.[CTT_DESC01] <> _j1.[RJ_DESC]" } };
     const cols = [_]Col{
         .{ .ref = .{ .side = 0, .column = "RA_MAT" }, .name = "RA_MAT" },
         .{ .ref = .{ .side = 1, .column = "RJ_DESC" }, .name = "RJ_DESC" },
@@ -442,8 +458,9 @@ test "render: SQL Server brackets each name, a `]` doubled, each side a derived 
         "SELECT _j0.[RA_MAT] AS [RA_MAT], _j1.[RJ_DESC] AS [RJ_DESC], _j2.[CTT_DESC01] AS [x]]y]" ++
             " FROM (SELECT [RA_FILIAL], [RA_MAT], [RA_CODFUNC], [RA_CC] FROM [dbo].[SRA010]) _j0" ++
             " JOIN (SELECT [RJ_FILIAL], [RJ_FUNCAO], [RJ_DESC] FROM [dbo].[SRJ010] WHERE ((NOT ([D_E_L_E_T_] = '*' AND DATALENGTH([D_E_L_E_T_]) = 1)))) _j1" ++
-            " ON _j0.[RA_FILIAL] = _j1.[RJ_FILIAL] AND _j0.[RA_CODFUNC] = _j1.[RJ_FUNCAO]" ++
-            " LEFT JOIN (SELECT [CTT_CUSTO], [CTT_DESC01] FROM [dbo].[CTT010]) _j2 ON _j0.[RA_CC] = _j2.[CTT_CUSTO] AND (_j2.[CTT_DESC01] <> _j1.[RJ_DESC])",
+            " ON _j0.[RA_FILIAL] = _j1.[RJ_FILIAL] AND _j0.[RA_CODFUNC] = _j1.[RJ_FUNCAO] AND DATALENGTH(_j0.[RA_CODFUNC]) = DATALENGTH(_j1.[RJ_FUNCAO])" ++
+            " LEFT JOIN (SELECT [CTT_CUSTO], [CTT_DESC01] FROM [dbo].[CTT010]) _j2 ON _j0.[RA_CC] = _j2.[CTT_CUSTO] AND DATALENGTH(_j0.[RA_CC]) = DATALENGTH(_j2.[CTT_CUSTO])" ++
+            " AND (_j2.[CTT_DESC01] <> _j1.[RJ_DESC])",
         try render(a, .sqlserver, &sides, &links, &cols),
     );
     try testing.expectEqualStrings("_j3.[a]]b]", try colSql(a, .sqlserver, .{ .side = 3, .column = "a]b" }));
@@ -529,9 +546,15 @@ test "keyPair on SQL Server: any two floats, money beside an integer it holds, t
             return .{ .label = "t", .ty = types.Type.init(.string), .facts = f };
         }
     }.of;
-    try testing.expect(try keyPair(a, ms, .inner, t(bin), t(bin)) == .recheck);
+    const bin_v = ColFacts{ .text = true, .byte_order = true, .pads = true, .collation = "Latin1_General_BIN", .declared = "varchar(10,0,0)" };
+    const bin2_n = ColFacts{ .text = true, .byte_order = true, .pads = true, .wide = true, .collation = "Latin1_General_BIN2", .declared = "nchar(8,0,0)" };
+    try testing.expect(try keyPair(a, ms, .inner, t(bin), t(bin)) == .sized);
+    try testing.expect(try keyPair(a, ms, .left, t(bin), t(bin)) == .sized);
+    try testing.expect(try keyPair(a, ms, .left, t(bin), t(bin_v)) == .sized);
+    try testing.expect(try keyPair(a, ms, .left, t(bin2_n), t(bin2_n)) == .sized);
     try testing.expect(try keyPair(a, ms, .inner, t(bin), t(bin_n)) == .recheck);
-    try testing.expect(try keyPair(a, ms, .left, t(bin), t(bin)) == .refuse);
+    try testing.expect(try keyPair(a, ms, .left, t(bin), t(bin_n)) == .refuse);
+    try testing.expect(try keyPair(a, .mysql, .left, t(bin), t(bin)) == .refuse);
     try testing.expect(try keyPair(a, ms, .inner, t(ci), t(ci)) == .recheck);
     try testing.expect(try keyPair(a, ms, .left, t(ci), t(ci)) == .refuse);
     try testing.expect(try keyPair(a, ms, .inner, t(ci), t(bin)) == .refuse);

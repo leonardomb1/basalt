@@ -724,8 +724,8 @@ CALL execute_on('db', \$\$INSERT INTO it_jp_num VALUES (1, 0.1, 0.1, 1, 1, 1, 1,
 CALL execute_on('db', \$\$INSERT INTO it_jp_num2 VALUES (1, 0.1, 0.5, 0, 9007199254740993, 2.5, 3, 2.5), (2, 0.5, 2, 2, 3, 1, 0, 1), (3, 2, 0.1, 1, 0, 0, 1, 0.1), (4, 1e300, 1e30, 2147483647, 1, 922337203685477.5807, 2.5, 999999.9999), (5, 0, 0, 3, 2, 3, NULL, 3), (6, 9007199254740992, NULL, NULL, NULL, NULL, NULL, NULL)\$\$);
 CALL execute_on('db', \$\$CREATE TABLE it_jp_tm (id int, dt datetime, d2 datetime2(7), d6 datetime2(6), d3 datetime2(3), sdt smalldatetime, dto datetimeoffset(6), dd date, tt time(3))\$\$);
 CALL execute_on('db', \$\$INSERT INTO it_jp_tm VALUES (1, '2024-01-01 00:00:00.003', '2024-01-01 00:00:00.0033333', '2024-01-01 00:00:00.003333', '2024-01-01 00:00:00.003', '2024-01-01 00:00', '2024-01-01 00:00:00.003333 +00:00', '2024-01-01', '00:00:00.003'), (2, '2024-01-01 00:00:00.007', '2024-01-01 00:00:00.0066667', '2024-01-01 00:00:00.006667', '2024-01-01 00:00:00.007', '2024-01-01 00:01', '2024-01-01 02:00:00.006667 +02:00', '2024-01-01', '00:00:00.007'), (3, '2024-01-01 00:01:00', '2024-01-01 00:01:00.0000001', '2024-01-01 00:01:00', '2024-01-01 00:01:00', '2024-01-01 00:01', '2024-01-01 00:01:00 +00:00', '2024-01-02', '00:01:00'), (4, '2024-01-01 00:01:00', '2024-01-01 00:01:00', '2024-01-01 00:01:00.000001', '2024-01-01 00:01:00', '2024-01-01 00:02', '2024-01-01 01:01:00 +01:00', NULL, NULL), (5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)\$\$);
-CALL execute_on('db', \$\$CREATE TABLE it_jp_nch (id int, c char(4) COLLATE Latin1_General_BIN, n nchar(4) COLLATE Latin1_General_BIN, v varchar(4), u uniqueidentifier, bt bit)\$\$);
-CALL execute_on('db', \$\$INSERT INTO it_jp_nch VALUES (1, 'ab', N'ab', 'ab', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1), (2, 'AB', N'ab', 'AB', '6F9619FF-8B86-D011-B42D-00C04FC964FE', 0), (3, 'é', N'é', 'é', NULL, NULL), (4, 'x ', N'x', 'x ', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1)\$\$);"; then
+CALL execute_on('db', \$\$CREATE TABLE it_jp_nch (id int, c char(4) COLLATE Latin1_General_BIN, n nchar(4) COLLATE Latin1_General_BIN, v varchar(4), u uniqueidentifier, bt bit, c5 char(5) COLLATE Latin1_General_BIN, vb varchar(5) COLLATE Latin1_General_BIN, n2 nvarchar(5) COLLATE Latin1_General_BIN2)\$\$);
+CALL execute_on('db', \$\$INSERT INTO it_jp_nch VALUES (1, 'ab', N'ab', 'ab', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1, 'ab', 'ab', N'ab'), (2, 'AB', N'ab', 'AB', '6F9619FF-8B86-D011-B42D-00C04FC964FE', 0, 'ab  ', 'ab  ', N'ab  '), (3, 'é', N'é', 'é', NULL, NULL, 'é', 'é', N'é'), (4, 'x ', N'x', 'x ', '6F9619FF-8B86-D011-B42D-00C04FC964FF', 1, 'x', 'x   ', N'x')\$\$);"; then
     report "$d-join-pushdown (SQL Server setup error)" bad
     return
   fi
@@ -775,8 +775,11 @@ right_join|all|same|a RIGHT or FULL join stays in the engine|SELECT a.id, b.id A
 prot_chain|sqlserver|fewer||SELECT r.RA_MAT, r.RA_NOME, j.RJ_DESC, c.CTT_CUSTO, c.CTT_DESC01, r.RA_SALARIO FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE r.D_E_L_E_T_ <> '*' AND j.D_E_L_E_T_ <> '*' AND c.D_E_L_E_T_ <> '*' ORDER BY r.RA_MAT;
 prot_cc_padded|sqlserver|fewer||SELECT r.RA_MAT, r.RA_SALARIO, c.CTT_DESC01 FROM db.it_jp_sra r JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE c.CTT_CUSTO = '99925007 ' AND c.D_E_L_E_T_ <> '*' ORDER BY r.RA_MAT;
 prot_cc_unpadded|sqlserver|fewer||SELECT r.RA_MAT, c.CTT_DESC01 FROM db.it_jp_sra r JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE c.CTT_CUSTO = '99925007' ORDER BY r.RA_MAT;
-prot_left|sqlserver|same|which would match a left row the engine extends with NULLs|SELECT r.RA_MAT, c.CTT_DESC01 FROM db.it_jp_sra r LEFT JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE r.D_E_L_E_T_ <> '*';
-prot_group|sqlserver|>50||SELECT j.RJ_DESC, count(*) AS n, sum(r.RA_SALARIO) AS s FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC WHERE r.D_E_L_E_T_ <> '*' AND j.D_E_L_E_T_ <> '*' GROUP BY j.RJ_DESC;
+prot_left|sqlserver|fewer||SELECT r.RA_MAT, c.CTT_DESC01 FROM db.it_jp_sra r LEFT JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC WHERE r.D_E_L_E_T_ <> '*';
+prot_left_deleted|sqlserver|fewer||SELECT r.RA_MAT, c.CTT_CUSTO, c.CTT_DESC01 FROM db.it_jp_sra r LEFT JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC AND c.D_E_L_E_T_ = ' ' WHERE r.D_E_L_E_T_ = ' ' ORDER BY r.RA_MAT;
+prot_group|sqlserver|=41||SELECT j.RJ_DESC, count(*) AS n, sum(r.R_E_C_N_O_) AS s, max(r.RA_SALARIO) AS m FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC WHERE r.D_E_L_E_T_ = ' ' AND j.D_E_L_E_T_ = ' ' GROUP BY j.RJ_DESC;
+prot_group_chain|sqlserver|=30||SELECT c.CTT_CUSTO, count(*) AS n, max(r.RA_SALARIO) AS m FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC LEFT JOIN db.it_jp_ctt c ON c.CTT_CUSTO = r.RA_CC AND c.D_E_L_E_T_ = ' ' WHERE r.D_E_L_E_T_ = ' ' AND j.D_E_L_E_T_ = ' ' GROUP BY c.CTT_CUSTO;
+prot_top|sqlserver|=10||SELECT r.RA_MAT, j.RJ_DESC, r.RA_SALARIO FROM db.it_jp_sra r JOIN db.it_jp_srj j ON j.RJ_FILIAL = r.RA_FILIAL AND j.RJ_FUNCAO = r.RA_CODFUNC WHERE r.D_E_L_E_T_ = ' ' ORDER BY r.RA_SALARIO DESC, r.R_E_C_N_O_ LIMIT 10;
 float_float|sqlserver|fewer||SELECT x.id, y.id AS yid, x.f FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.f = x.f;
 real_float|sqlserver|fewer||SELECT x.id, y.id AS yid, x.r, y.f FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.f = x.r;
 float_real|sqlserver|fewer||SELECT x.id, y.id AS yid, x.f, y.r FROM db.it_jp_num x LEFT JOIN db.it_jp_num2 y ON y.r = x.f;
@@ -799,6 +802,10 @@ date_time|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dd, x.tt FROM db.it_jp_tm
 nchar_char|sqlserver|fewer||SELECT x.id, y.id AS yid, x.c, y.n FROM db.it_jp_nch x JOIN db.it_jp_nch y ON y.n = x.c;
 nchar_char_left|sqlserver|same|which would match a left row the engine extends with NULLs|SELECT x.id, y.id AS yid FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.n = x.c;
 collations|sqlserver|same|are of two collations|SELECT x.id, y.id AS yid FROM db.it_jp_nch x JOIN db.it_jp_nch y ON y.v = x.c;
+bin_char_varchar|sqlserver|fewer||SELECT x.id, y.id AS yid, x.c, y.vb FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.vb = x.c;
+bin_char_char|sqlserver|fewer||SELECT x.id, y.id AS yid FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.c5 = x.c;
+bin2_nvarchar|sqlserver|fewer||SELECT x.id, y.id AS yid, x.n2 FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.n2 = x.n2;
+bin_count|sqlserver|=1||SELECT count(*) AS n, count(y.id) AS m FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.vb = x.vb;
 guid_bit|sqlserver|fewer||SELECT x.id, y.id AS yid, x.u FROM db.it_jp_nch x LEFT JOIN db.it_jp_nch y ON y.u = x.u AND y.bt = x.bt;
 CASES
   if $B run -q --format csv -c "$decl SELECT a.id FROM db.it_jp_a a JOIN db.it_jp_b b ON b.k = a.id;" >/dev/null 2>"$out/jp_mixed.log" ||
