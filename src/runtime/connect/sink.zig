@@ -294,7 +294,7 @@ fn targetKeys(env: *Env, conn: ast.Connection, info: SqlConnInfo, w: ast.Write, 
 
 /// Refuses an UPSERT whose table, if it exists, would not merge rows by the keys it
 /// names (`upsertKeyProblem`), before a row is written (`targetKeys`).
-fn checkUpsertTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !void {
+pub fn checkUpsertTarget(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !void {
     if (w.mode != .upsert) return;
     const info = sqlConnInfo(conn) orelse return;
     if (info.dialect == .sqlserver) return;

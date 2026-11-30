@@ -558,6 +558,11 @@ upsertkeyrt() { # $1 mysql|postgres|starrocks|doris, $2 CREATE CONNECTION db ...
      ! grep -q "on exactly (k)" "$out/upkey.log"; then
     bad=1; echo "  $1: an upsert into a table not keyed on (k) was not refused"; head -2 "$out/upkey.log"
   fi
+  brun run -c "LOAD INTO '$out/upkey.csv' AS SELECT CAST(5 + range AS INT) AS k, CAST(100 + range AS INT) AS id, 'b' AS v FROM RANGE(200000);" || bad=1
+  if $B run -q -j 4 -c "$decl LOAD INTO db.it_upkey UPSERT ON (k) AS SELECT * FROM '$out/upkey.csv';" >"$out/upkey.log" 2>&1 ||
+     ! grep -q "on exactly (k)" "$out/upkey.log"; then
+    bad=1; echo "  $1: an upsert on lanes into a table not keyed on (k) was not refused"; head -2 "$out/upkey.log"
+  fi
   got=$($B run -q --format csv -c "$decl SELECT count(*) AS n FROM db.it_upkey;" | tail -1)
   [ "$got" = 10 ] || { bad=1; echo "  $1: the refused upsert left $got rows, want 10"; }
   case $1 in
