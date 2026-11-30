@@ -208,8 +208,20 @@ pub const Progress = struct {
     mode: Mode = .line,
     hook: ?EventHook = null,
     last_event_ms: i64 = 0,
+    /// The labels of the moves running now, so the line goes back to one of them
+    /// when the one it names ends first.
+    running: [max_running]Running = @splat(.{}),
+    running_seq: u64 = 0,
 
     pub const Mode = enum { line, json, hook };
+
+    const max_running = 32;
+    const Running = struct { buf: [192]u8 = undefined, len: usize = 0, seq: u64 = 0, used: bool = false };
+
+    /// What `begin` hands out and `end` takes back; `untracked` once every slot of
+    /// `running` is taken.
+    pub const Slot = usize;
+    pub const untracked: Slot = max_running;
 
     pub const Event = struct {
         target: []const u8,
@@ -246,8 +258,9 @@ pub const Progress = struct {
         self.logger.eraseProgress();
     }
 
-    /// Calls nest under a parallel `FOR EACH`; the line names the most recent one.
-    pub fn begin(self: *Progress, label: []const u8) void {
+    /// Calls nest under a parallel `FOR EACH`; the line names the most recent one
+    /// still running.
+    pub fn begin(self: *Progress, label: []const u8) Slot {
         self.logger.mutex.lock();
         defer self.logger.mutex.unlock();
         if (self.active == 0) {
@@ -255,15 +268,37 @@ pub const Progress = struct {
             self.began_ms = std.time.milliTimestamp();
         }
         self.active += 1;
-        self.label_len = @min(label.len, self.label_buf.len);
-        @memcpy(self.label_buf[0..self.label_len], label[0..self.label_len]);
+        self.show(label);
+        for (&self.running, 0..) |*r, i| if (!r.used) {
+            r.len = @min(label.len, r.buf.len);
+            @memcpy(r.buf[0..r.len], label[0..r.len]);
+            self.running_seq += 1;
+            r.seq = self.running_seq;
+            r.used = true;
+            return i;
+        };
+        return untracked;
     }
 
-    pub fn end(self: *Progress) void {
+    /// When moves are still running, the line names the most recent of them; when
+    /// none is, it keeps the last label, which a loop shows between its rows.
+    pub fn end(self: *Progress, slot: Slot) void {
         self.logger.mutex.lock();
         defer self.logger.mutex.unlock();
         if (self.active > 0) self.active -= 1;
+        if (slot < max_running) self.running[slot].used = false;
+        var newest: ?*const Running = null;
+        for (&self.running) |*r| if (r.used and (newest == null or r.seq > newest.?.seq)) {
+            newest = r;
+        };
+        if (newest) |r| self.show(r.buf[0..r.len]);
         if (self.active == 0 and self.loop_depth == 0) self.logger.eraseProgress();
+    }
+
+    /// Caller holds the logger's mutex.
+    fn show(self: *Progress, label: []const u8) void {
+        self.label_len = @min(label.len, self.label_buf.len);
+        @memcpy(self.label_buf[0..self.label_len], label[0..self.label_len]);
     }
 
     /// Only the outermost loop is counted; the result says whether this is it, and
@@ -1027,6 +1062,36 @@ test "progress loops: only the outermost loop counts, and its state survives nes
     try std.testing.expectEqual(@as(usize, 0), p.loop_depth);
 }
 
+test "progress label: when a move ends while others run, the line names the most recent one still running" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile("log", .{ .read = true });
+    defer f.close();
+    var lg = Logger{ .file = f, .json = false, .min = .info, .run_id = 1 };
+    var rows = RowCounter.init(0);
+    var p = Progress{ .logger = &lg, .rows = &rows };
+    const a = p.begin("a → x");
+    const b = p.begin("b → y");
+    try std.testing.expectEqualStrings("b → y", p.label_buf[0..p.label_len]);
+    p.end(b);
+    try std.testing.expectEqualStrings("a → x", p.label_buf[0..p.label_len]);
+    const c = p.begin("c → z");
+    p.end(a);
+    try std.testing.expectEqualStrings("c → z", p.label_buf[0..p.label_len]);
+    p.end(c);
+    try std.testing.expectEqualStrings("c → z", p.label_buf[0..p.label_len]);
+    try std.testing.expectEqual(@as(usize, 0), p.active);
+
+    var slots: [Progress.untracked + 1]Progress.Slot = undefined;
+    for (&slots) |*s| s.* = p.begin("many");
+    try std.testing.expectEqual(Progress.untracked, slots[Progress.untracked]);
+    for (slots) |s| p.end(s);
+    try std.testing.expectEqual(@as(usize, 0), p.active);
+    const again = p.begin("d → w");
+    try std.testing.expect(again != Progress.untracked);
+    p.end(again);
+}
+
 const HookSeen = struct {
     got: std.Thread.ResetEvent = .{},
     ev: Progress.Event = undefined,
@@ -1053,10 +1118,10 @@ test "progress ticker: past the quiet time a hook gets the move's counts, and a 
     var seen = HookSeen{};
     var hp = Progress{ .logger = &lg, .rows = &rows, .mode = .hook, .hook = .{ .ctx = &seen, .f = HookSeen.f } };
     hp.start();
-    hp.begin("a.csv → b.csv");
+    const hs = hp.begin("a.csv → b.csv");
     _ = rows.fetchAdd(500, .monotonic);
     try seen.got.timedWait(10 * std.time.ns_per_s);
-    hp.end();
+    hp.end(hs);
     hp.stop();
     try std.testing.expectEqualStrings("a.csv → b.csv", seen.ev.target);
     try std.testing.expectEqual(@as(u64, 500), seen.ev.rows);
@@ -1066,7 +1131,7 @@ test "progress ticker: past the quiet time a hook gets the move's counts, and a 
     var lp = Progress{ .logger = &lg, .rows = &rows };
     lp.start();
     try std.testing.expect(lp.loopBegin(4));
-    lp.begin("x → y");
+    const ls = lp.begin("x → y");
     var waited: usize = 0;
     while (waited < 200) : (waited += 1) {
         lg.mutex.lock();
@@ -1075,7 +1140,7 @@ test "progress ticker: past the quiet time a hook gets the move's counts, and a 
         if (drawn) break;
         std.Thread.sleep(50 * std.time.ns_per_ms);
     }
-    lp.end();
+    lp.end(ls);
     lp.loopTick(true);
     lp.loopEnd();
     lp.stop();

@@ -148,7 +148,7 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
         _ = env.params_expr.remove(analyze.since_name);
     };
     const moving = env.progress != null and (is_load or env.progress.?.mode == .hook);
-    if (moving) env.progress.?.begin(try moveLabel(arena, stages[0], last.write));
+    const shown_as = if (moving) env.progress.?.begin(try moveLabel(arena, stages[0], last.write)) else obs.Progress.untracked;
     const load_t0 = std.time.milliTimestamp();
     const load_rows0 = stats.rows_out;
     const read0 = env.rows_read.load(.monotonic);
@@ -157,7 +157,7 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     var load_err: ?anyerror = null;
     const branch = env.union_branch;
     defer {
-        if (moving) env.progress.?.end();
+        if (moving) env.progress.?.end(shown_as);
         const lanes = lanes_used.*;
         lanes_used.* = @max(lanes0, lanes);
         if (is_load and !branch) noteLoad(env, out.pos, load_err, .{
