@@ -206,7 +206,8 @@ fn keyColumn(src_schema: types.Schema, parts: []const []const u8) ?usize {
 
 /// Whether every key and aggregate of `ag` is one `planWholeAggWhy` renders,
 /// asked without a schema: bare keys or keys qualified by a join side, and COUNT,
-/// SUM, AVG, MIN or MAX of such a column (COUNT(*) without DISTINCT).
+/// SUM, AVG, MIN or MAX of such a column (COUNT(*) without DISTINCT), or SUM or AVG
+/// of arithmetic over them (`numericArith`).
 pub fn wholeAggShape(ag: ast.Aggregate) bool {
     if (ag.by_rest != null or (ag.by.len == 0 and ag.aggs.len == 0)) return false;
     for (ag.by) |q| if (q.parts.len > 2 or q.dollar) return false;
@@ -219,9 +220,76 @@ pub fn wholeAggShape(ag: ast.Aggregate) bool {
             if (item.func != .count or item.distinct) return false;
             continue;
         };
+        if (arg.* != .field and !item.distinct and (item.func == .sum or item.func == .avg) and numericArith(arg)) continue;
         if (arg.* != .field or arg.field.parts.len > 2 or arg.field.dollar) return false;
     }
     return true;
+}
+
+/// Whether `e` is arithmetic a source computes as the engine does, row by row: `+`,
+/// `-`, `*` and negation over plain columns and integer or decimal literals.
+/// Division is left out: an INT divided by an INT truncates here and on PostgreSQL,
+/// not on MySQL.
+fn numericArith(e: *const ast.Expr) bool {
+    return switch (e.*) {
+        .field => |q| q.parts.len <= 2 and !q.dollar,
+        .int_lit, .dec_lit => true,
+        .unary => |u| u.op == .neg and numericArith(u.e),
+        .binary => |b| (b.op == .add or b.op == .sub or b.op == .mul) and numericArith(b.l) and numericArith(b.r),
+        else => false,
+    };
+}
+
+/// What a `numericArith` expression computes to: its widest kind (an INT, a DECIMAL
+/// of `scale` places, or a FLOAT) and its SQL.
+const Arith = struct { kind: types.TypeKind, scale: u16, sql: []const u8 };
+
+/// `e` as SQL for `dialect` over `src_schema`'s numeric columns; null where the
+/// source could compute another value. INT columns are cast to the dialect's 64-bit
+/// integer first (an `int4 * int4` overflows on PostgreSQL and SQL Server where the
+/// engine's INT does not). DECIMAL arithmetic is rendered only for PostgreSQL, whose
+/// numeric is exact, and MySQL up to its 30 places; SQL Server cuts a product's
+/// scale.
+fn arithSql(arena: std.mem.Allocator, dialect: Dialect, src_schema: types.Schema, e: *const ast.Expr) !?Arith {
+    const out: Arith = switch (e.*) {
+        .field => |q| blk: {
+            const idx = keyColumn(src_schema, q.parts) orelse return null;
+            const ty = src_schema.fields[idx].ty;
+            const col = try sql.quoteName(arena, dialect, src_schema.fields[idx].name);
+            break :blk switch (ty.kind) {
+                .int => .{ .kind = .int, .scale = 0, .sql = try msgfmt.allocPrint(arena, "CAST({s} AS {s})", .{ col, (try dialect.castType(arena, types.Type.init(.int))) orelse return null }) },
+                .float => .{ .kind = .float, .scale = 0, .sql = col },
+                .decimal => if (ty.precision == 0) return null else .{ .kind = .decimal, .scale = ty.scale, .sql = col },
+                else => return null,
+            };
+        },
+        .int_lit => |v| .{ .kind = .int, .scale = 0, .sql = try msgfmt.allocPrint(arena, "{d}", .{v}) },
+        .dec_lit => |d| .{ .kind = .decimal, .scale = d.scale, .sql = try @import("../exec/decimal_ops.zig").formatDecimal(arena, d.unscaled, d.scale) },
+        .unary => |u| blk: {
+            const x = (try arithSql(arena, dialect, src_schema, u.e)) orelse return null;
+            break :blk .{ .kind = x.kind, .scale = x.scale, .sql = try msgfmt.allocPrint(arena, "(-{s})", .{x.sql}) };
+        },
+        .binary => |b| blk: {
+            const l = (try arithSql(arena, dialect, src_schema, b.l)) orelse return null;
+            const r = (try arithSql(arena, dialect, src_schema, b.r)) orelse return null;
+            const kind: types.TypeKind = if (l.kind == .float or r.kind == .float) .float else if (l.kind == .decimal or r.kind == .decimal) .decimal else .int;
+            const scale = if (b.op == .mul) l.scale + r.scale else @max(l.scale, r.scale);
+            const op = switch (b.op) {
+                .add => "+",
+                .sub => "-",
+                .mul => "*",
+                else => return null,
+            };
+            break :blk .{ .kind = kind, .scale = scale, .sql = try msgfmt.allocPrint(arena, "({s} {s} {s})", .{ l.sql, op, r.sql }) };
+        },
+        else => return null,
+    };
+    if (out.kind == .decimal) switch (dialect) {
+        .postgres => {},
+        .mysql => if (out.scale > 30) return null,
+        else => return null,
+    };
+    return out;
 }
 
 fn refuse(why: *[]const u8, reason: []const u8) ?WholeAgg {
@@ -241,7 +309,15 @@ fn aggExpr(arena: std.mem.Allocator, dialect: Dialect, src_schema: types.Schema,
     }
 
     const arg = item.arg orelse return null;
-    if (arg.* != .field) return null;
+    if (arg.* != .field) {
+        if (item.distinct or !numericArith(arg)) return null;
+        const x = (try arithSql(arena, dialect, src_schema, arg)) orelse return null;
+        return switch (item.func) {
+            .sum => if (x.kind == .int) try dialect.intSum(arena, x.sql) else try msgfmt.allocPrint(arena, "SUM({s})", .{x.sql}),
+            .avg => try msgfmt.allocPrint(arena, "AVG(CAST({s} AS {s}))", .{ x.sql, (try dialect.castType(arena, types.Type.init(.float))) orelse return null }),
+            else => null,
+        };
+    }
     const idx = keyColumn(src_schema, arg.field.parts) orelse return null;
     const name = src_schema.fields[idx].name;
     const src_kind = src_schema.fields[idx].ty.kind;
@@ -688,6 +764,37 @@ test "planWholeAgg: grouped multi-aggregate renders with a CAST per dialect" {
     );
 }
 
+test "planWholeAgg: SUM and AVG of +, - and * over numeric columns descend, INT columns cast to 64 bits; DECIMAL arithmetic only where the source computes it exactly, division never" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const parser = @import("../lang/sql_parser.zig");
+    var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const aggs = try a.alloc(ast.AggItem, 2);
+    aggs[0] = .{ .name = "r", .func = .sum, .arg = try parser.parseExprStr(a, "c * m", &pd) };
+    aggs[1] = .{ .name = "x", .func = .avg, .arg = try parser.parseExprStr(a, "-c + 1", &pd) };
+    const ag = ast.Aggregate{ .aggs = aggs, .by = try byList(a, &.{"b"}) };
+    try testing.expect(wholeAggShape(ag));
+    const plan_schema = types.Schema{ .fields = &.{
+        .{ .name = "b", .ty = types.Type.init(.string) },
+        .{ .name = "r", .ty = types.Type.decimal(38, 2).withNull(true) },
+        .{ .name = "x", .ty = types.Type.init(.float).withNull(true) },
+    } };
+    var facts = Facts.init(a);
+    try facts.put("b", .{ .text = true, .eq_bytes = true });
+    var why: []const u8 = "";
+    const pg = (try planWholeAggWhy(a, .postgres, base_t, wholeSchema(), &.{}, ag, plan_schema, &facts, &why)).?;
+    try testing.expect(std.mem.indexOf(u8, pg.sql, "SUM((CAST(\"c\" AS BIGINT) * \"m\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, pg.sql, "AVG(CAST(((-CAST(\"c\" AS BIGINT)) + 1) AS") != null);
+    const my = (try planWholeAggWhy(a, .mysql, base_t, wholeSchema(), &.{}, ag, plan_schema, &facts, &why)).?;
+    try testing.expect(std.mem.indexOf(u8, my.sql, "SUM((CAST(`c` AS SIGNED) * `m`))") != null);
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, wholeSchema(), &.{}, ag, plan_schema, &facts, &why)) == null);
+    const div = try a.dupe(ast.AggItem, &.{.{ .name = "q", .func = .sum, .arg = try parser.parseExprStr(a, "c / 2", &pd) }});
+    try testing.expect(!wholeAggShape(.{ .aggs = div, .by = try byList(a, &.{"b"}) }));
+    const dist = try a.dupe(ast.AggItem, &.{.{ .name = "q", .func = .sum, .arg = try parser.parseExprStr(a, "c * 2", &pd), .distinct = true }});
+    try testing.expect(!wholeAggShape(.{ .aggs = dist, .by = try byList(a, &.{"b"}) }));
+}
+
 test "planWholeAgg: a text group key stays in the engine unless the catalog says its equality is byte equality" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
@@ -965,13 +1072,13 @@ test "planWholeAgg: a text WHERE the collation may decide otherwise keeps the ag
     try testing.expect((try planWholeAgg(a, .sqlserver, base_t, wholeSchema(), &.{f}, .{ .aggs = aggs, .by = &.{} }, ps)) == null);
 }
 
-test "planWholeAgg: a non-bare aggregate argument falls back" {
+test "planWholeAgg: an aggregate argument other than a column or +, - and * over them falls back" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     const two = try ast.mk(a, .{ .int_lit = 2 });
     const aggs = try a.alloc(ast.AggItem, 1);
-    aggs[0] = .{ .name = "s", .func = .sum, .arg = try bin(a, .add, try fld(a, "c"), two) };
+    aggs[0] = .{ .name = "s", .func = .sum, .arg = try bin(a, .div, try fld(a, "c"), two) };
     const plan_schema = types.Schema{ .fields = &.{.{ .name = "s", .ty = types.Type.init(.int).withNull(true) }} };
     try expectWholeAggRefused(a, .postgres, .{ .aggs = aggs, .by = &.{} }, plan_schema, "`s` is not pushed down");
 
