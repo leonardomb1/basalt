@@ -501,6 +501,35 @@ test "a COUNT(*), MIN or MAX a Parquet footer answers closes the file it read, s
     try testing.expectEqualStrings("n\n1000\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
 }
 
+/// The footer reads EXPLAIN ANALYZE counts in `printed`.
+fn footerReads(printed: []const u8) !usize {
+    const at = std.mem.indexOf(u8, printed, "footer (#") orelse return error.TestUnexpectedResult;
+    const mark = "reads: ";
+    const from = (std.mem.indexOfPos(u8, printed, at, mark) orelse return error.TestUnexpectedResult) + mark.len;
+    const end = std.mem.indexOfAnyPos(u8, printed, from, " \n") orelse printed.len;
+    return std.fmt.parseInt(usize, printed[from..end], 10);
+}
+
+test "a MIN and MAX a Parquet footer answers on lanes reads the footer as often as at -j 1: the serial answer takes what the lanes' look found" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "p.parquet" }), 1000, 100);
+
+    const explained = try msgfmt.allocPrint(a, "EXPLAIN ANALYZE SELECT MIN(id) AS lo, MAX(v) AS hi FROM '{s}/p.parquet';", .{base});
+    const serial = try printedBy(a, tmp.dir, explained, 1, true);
+    const lanes = try printedBy(a, tmp.dir, explained, 4, true);
+    errdefer std.debug.print("{s}\n{s}\n", .{ serial, lanes });
+    try testing.expect(std.mem.indexOf(u8, lanes, "Path: serial\n") != null);
+    try testing.expectEqual(try footerReads(serial), try footerReads(lanes));
+
+    _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{0s}/out.csv' AS SELECT MIN(id) AS lo, MAX(v) AS hi, COUNT(*) AS n FROM '{0s}/p.parquet';", .{base}), 4, false);
+    try testing.expectEqualStrings("lo,hi,n\n0,9,1000\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
+}
+
 test "the joins held before a turned last join choose their sides by the rule every join takes, and turn their own last join, as EXPLAIN ANALYZE shows" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

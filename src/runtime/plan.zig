@@ -49,6 +49,7 @@ const Threshold = @import("../exec/value.zig").Threshold;
 const Value = @import("../exec/value.zig").Value;
 
 const Env = @import("env.zig").Env;
+const FooterAnswer = @import("env.zig").FooterAnswer;
 const MemSource = @import("env.zig").MemSource;
 const options = @import("analyze/options.zig");
 const PipeRes = @import("env.zig").PipeRes;
@@ -619,8 +620,6 @@ fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     return path;
 }
 
-const FooterAnswer = struct { r: analyze.Resolved, vals: []const Value };
-
 /// `agg`'s values from `rdr`'s footer: `COUNT(*)` its row count, `MIN(col)` and
 /// `MAX(col)` the column's over every row group's statistics (`fileMinMax`); null as
 /// soon as one aggregate is another, or a row group lacks the column's statistics.
@@ -649,21 +648,37 @@ fn footerValues(env: *Env, rdr: *const pqdecode.Reader, agg: ast.Stage) !?Footer
     return .{ .r = r, .vals = vals };
 }
 
+/// `agg`'s values from the footer of the Parquet file `path`, which is opened and
+/// closed here; null when it cannot be opened or does not answer.
+fn readFooter(env: *Env, path: []const u8, agg: ast.Stage) !?FooterAnswer {
+    const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
+    defer rdr.close();
+    return footerValues(env, rdr, agg);
+}
+
 /// Whether the plan answers `stages` (their write left off) from a Parquet footer
 /// (`metaShortcut`), each MIN and MAX by statistics every row group holds: the lanes
-/// leave such a read to the serial path, which reads no row.
+/// leave such a read to the serial path, which reads no row and takes the answer
+/// kept here (`Pipe.pq_footer`) rather than read the footer again.
 pub fn footerAnswers(env: *Env, stages: []const ast.Stage) !bool {
     const path = footerPath(stages) orelse return false;
-    const rdr = pqdecode.Reader.open(env.arena, path) catch return false;
-    defer rdr.close();
-    return (try footerValues(env, rdr, stages[1])) != null;
+    const fa = (try readFooter(env, path, stages[1])) orelse return false;
+    env.pipe.pq_footer = .{ .path = path, .aggs = stages[1].node.aggregate.aggs, .answer = fa };
+    return true;
+}
+
+/// The answer `footerAnswers` kept for `agg` over `path`, taken so it serves once;
+/// null when it kept none for them.
+fn heldFooter(env: *Env, path: []const u8, agg: ast.Stage) ?FooterAnswer {
+    const h = env.pipe.pq_footer orelse return null;
+    if (h.aggs.ptr != agg.node.aggregate.aggs.ptr or !std.mem.eql(u8, h.path, path)) return null;
+    env.pipe.pq_footer = null;
+    return h.answer;
 }
 
 fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
     const path = footerPath(stages) orelse return null;
-    const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
-    defer rdr.close();
-    const fa = (try footerValues(env, rdr, stages[1])) orelse return null;
+    const fa = heldFooter(env, path, stages[1]) orelse (try readFooter(env, path, stages[1])) orelse return null;
     const r = fa.r;
     const aggs = r.plan.aggregate.aggs;
     const vals = fa.vals;

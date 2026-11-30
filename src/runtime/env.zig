@@ -361,7 +361,16 @@ pub const Pipe = struct {
     /// serially: its bytes, kept open for the serial read, so the size is not asked
     /// again and a body a server sent whole is not downloaded twice.
     pq_held: ?struct { path: []const u8, src: pqdecode.Bytes } = null,
+    /// The answer a local Parquet file's footer gave the ungrouped aggregate `aggs`
+    /// when the lanes asked whether it answers (`plan.footerAnswers`), taken by the
+    /// serial plan that then answers from it (`plan.metaShortcut`), so the footer is
+    /// opened and parsed once.
+    pq_footer: ?struct { path: []const u8, aggs: []const ast.AggItem, answer: FooterAnswer } = null,
 };
+
+/// What a Parquet footer answers of an ungrouped aggregate: the aggregate resolved
+/// over the file's columns, and its values.
+pub const FooterAnswer = struct { r: analyze.Resolved, vals: []const Value };
 
 /// A folder's format and files; for a lake table, the files its log keeps live and
 /// the table they were resolved from.
