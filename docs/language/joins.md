@@ -10,11 +10,13 @@ function, or any source a `FROM` reads — a path (`JOIN 'smb://fs/x.xlsx' x`, i
 `WITH (...)` after the alias) or a connection's table (`JOIN sr.db.t AS t`),
 read as `(SELECT * FROM it)` would be. A key is an `=` between a value of each
 side, `AND`-combined for composite keys, written in either order; a null key
-never matches. A `CROSS JOIN` whose `WHERE` equates a column of its side with one
-of a table before it, both written with their tables (`FROM a CROSS JOIN b WHERE
-a.k = b.k`), takes that equality as its key, as `JOIN b ON a.k = b.k` would, since
-SQL reads the two alike; a bare name, or a `RIGHT` or `FULL` join after it, leaves
-the equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
+never matches. A `CROSS JOIN` whose `WHERE` equates a value of its side with one of the tables
+before it, every column written with its table (`FROM a CROSS JOIN b WHERE a.k =
+b.k AND lower(a.n) = lower(b.n)`), takes each such equality as a key, as `JOIN b ON
+a.k = b.k AND lower(a.n) = lower(b.n)` would, since SQL reads the two alike; two
+values the hash cannot compare, a `DATE` and a `TIMESTAMP`, are tested over each
+pair instead. A bare name, or a `RIGHT` or `FULL` join after it, leaves the
+equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
 WHERE a.k = b.k` is that keyed join too. `USING (k, d)` joins on the columns of those names on both sides,
 and `SELECT *` lists each once, first, as SQL does; under a right or full join
 that column is the first non-null of the two. Each side keeps its own copy too:

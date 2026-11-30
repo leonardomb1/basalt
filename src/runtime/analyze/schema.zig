@@ -620,8 +620,10 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
     if (j.deferred.len == 0) return .{ .join = j };
     var lk = std.array_list.Managed(ast.QualName).init(arena);
     var rk = std.array_list.Managed(ast.QualName).init(arena);
+    var pins = std.array_list.Managed(ast.KeyPin).init(arena);
     try lk.appendSlice(j.left_keys);
     try rk.appendSlice(j.right_keys);
+    for (j.left_keys, 0..) |_, i| try pins.append(if (i < j.pins.len) j.pins[i] else .{});
     var lcomp = std.array_list.Managed(ast.SelectItem).init(arena);
     var rcomp = std.array_list.Managed(ast.SelectItem).init(arena);
     var lfilt = std.array_list.Managed(ast.Stage).init(arena);
@@ -636,17 +638,32 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
         const as_written = fa.left and fb.right;
         const flipped = fb.left and fa.right;
         const eq = try ast.mk(arena, .{ .binary = .{ .op = .eq, .l = d.a, .r = d.b } });
-        if (fa.unknown orelse fb.unknown) |u|
+        if (fa.unknown orelse fb.unknown) |u| {
+            if (d.where != null) return failPos(diag, d.pos, "unknown column `{s}` in the WHERE — neither `{s}` nor the tables before it have it", .{ u, rname });
             return failPos(diag, d.pos, "unknown column `{s}` in the ON of the join with `{s}` — neither side has it", .{ u, rname });
+        }
         if (as_written and flipped)
             return failPos(diag, d.pos, "the ON of the join with `{s}` is ambiguous — the columns of each side of its `=` exist on both sides; qualify them (`{s}.col`)", .{ rname, rname });
         if (as_written or flipped) {
             const le = if (as_written) d.a else d.b;
             const re = if (as_written) d.b else d.a;
+            if (d.where) |w| {
+                if (!hashable(arena, left, right, le, re)) {
+                    residual = if (residual) |r| try ast.mk(arena, .{ .binary = .{ .op = .@"and", .l = r, .r = w } }) else w;
+                    continue;
+                }
+                if (le.* == .field and re.* == .field) {
+                    try lk.append(le.field);
+                    try rk.append(re.field);
+                    try pins.append(.{ .left = true, .right = true });
+                    continue;
+                }
+            }
             try lcomp.append(.{ .computed = .{ .name = d.left_name, .expr = le } });
             try rcomp.append(.{ .computed = .{ .name = d.right_name, .expr = re } });
             try lk.append(try qualOne(arena, d.left_name));
             try rk.append(try qualOne(arena, d.right_name));
+            try pins.append(.{});
         } else if (fa.left and fb.left and j.kind == .inner) {
             try lfilt.append(.{ .node = .{ .filter = eq }, .hints = &.{}, .pos = d.pos });
         } else if (fa.right and fb.right and j.kind != .right and j.kind != .full) {
@@ -669,9 +686,21 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
     var out = j;
     out.left_keys = try lk.toOwnedSlice();
     out.right_keys = try rk.toOwnedSlice();
+    out.pins = try pins.toOwnedSlice();
     out.deferred = &.{};
     out.residual = residual;
     return .{ .join = out, .left = try lfilt.toOwnedSlice(), .right = try rfilt.toOwnedSlice() };
+}
+
+/// Whether a key's two values, typed over their sides, are ones the join's hash
+/// compares: one type, or any two numbers. Unknown types count as comparable, for the
+/// key plan to judge.
+fn hashable(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, le: *const ast.Expr, re: *const ast.Expr) bool {
+    var lc = eval.TypeCtx{ .schema = left, .arena = arena };
+    var rc = eval.TypeCtx{ .schema = right, .arena = arena };
+    const lt = lc.typeOf(le) catch return true;
+    const rt = rc.typeOf(re) catch return true;
+    return types.Type.unify(lt, rt) != null or (isNumeric(lt.kind) and isNumeric(rt.kind));
 }
 
 fn qualOne(arena: std.mem.Allocator, name: []const u8) !ast.QualName {

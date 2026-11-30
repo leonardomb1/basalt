@@ -590,49 +590,86 @@ fn emptyValue(self: *Parser, e: *ast.Expr, aggs: []const ast.AggItem) Error!*ast
 /// outer FROM is known: the conditions that read no correlated value, the LEFT
 /// JOINs of the scalar subqueries, the conditions that read one, then the semi and
 /// anti joins of IN and EXISTS. `hidden` gets the joined columns no `*` may show.
-/// The WHERE left once each equality between a CROSS JOIN's right side and a relation
-/// before it, both written with their table (`WHERE a.k = b.k`), has become that
-/// join's key, as an ON would make it: the pairs are matched by hash instead of every
-/// pair being tested. SQL reads an inner join's ON and the WHERE alike; a RIGHT or
+/// The WHERE left once each equality between a CROSS JOIN's right side and the
+/// relations before it, every column written with its table (`WHERE a.k = b.k`,
+/// `lower(a.k) = lower(b.k)`), has become one of that join's keys, as an ON makes
+/// them: the pairs are matched by hash instead of every pair being tested. SQL reads
+/// an inner join's ON and the WHERE alike. Each becomes a deferred key the plan
+/// places once both sides' types are known (`orientKeys`), so two values the hash
+/// cannot compare, a DATE and a TIMESTAMP, stay a condition over each pair. A RIGHT or
 /// FULL join after it, or a stage other than a join, filter, projection or UNNEST,
 /// keeps the equality in the WHERE, where it holds over rows those may add.
-fn whereJoinKeys(self: *Parser, stages: []ast.Stage, aliases: *const AliasSet, where: ?*ast.Expr) Error!?*ast.Expr {
+fn whereJoinKeys(self: *Parser, stages: []ast.Stage, aliases: *const AliasSet, where: ?*ast.Expr, pos: Pos, key_cols: *std.array_list.Managed([]const u8)) Error!?*ast.Expr {
     const w = where orelse return null;
     var conj = std.array_list.Managed(*ast.Expr).init(self.arena);
     try ast.splitAnd(*ast.Expr, w, &conj);
     var kept = std.array_list.Managed(*ast.Expr).init(self.arena);
     for (conj.items) |c| {
-        if (!try keyIntoCross(self, stages, aliases, c)) try kept.append(c);
+        if (!try keyIntoCross(self, stages, aliases, c, pos, key_cols)) try kept.append(c);
     }
     if (kept.items.len == conj.items.len) return w;
     return self.andAll(kept.items);
 }
 
-/// Whether `c`, an equality of two columns written with their relations, became a
-/// key of the CROSS JOIN that brings in the later of the two.
-fn keyIntoCross(self: *Parser, stages: []ast.Stage, aliases: *const AliasSet, c: *ast.Expr) Error!bool {
-    if (c.* != .binary or c.binary.op != .eq or c.binary.l.* != .field or c.binary.r.* != .field) return false;
-    const a = c.binary.l.field;
-    const b = c.binary.r.field;
-    if (a.dollar or b.dollar or a.parts.len != 2 or b.parts.len != 2) return false;
-    const ia = relationAt(stages, aliases, a.parts[0]) orelse return false;
-    const ib = relationAt(stages, aliases, b.parts[0]) orelse return false;
-    if (ia == ib) return false;
-    const at = @max(ia, ib);
+/// Whether `c`, an equality whose one value reads a join's right side alone and the
+/// other the relations before it alone, became a key of that join: a CROSS JOIN, or
+/// one an earlier equality of this WHERE already keyed.
+fn keyIntoCross(self: *Parser, stages: []ast.Stage, aliases: *const AliasSet, c: *ast.Expr, pos: Pos, key_cols: *std.array_list.Managed([]const u8)) Error!bool {
+    if (c.* != .binary or c.binary.op != .eq or ast.hasSearch(c)) return false;
+    const rl = try relationsOf(self.arena, stages, aliases, c.binary.l) orelse return false;
+    const rr = try relationsOf(self.arena, stages, aliases, c.binary.r) orelse return false;
+    const l_right = rl.lo == rl.hi and rl.hi > rr.hi;
+    const r_right = rr.lo == rr.hi and rr.hi > rl.hi;
+    if (!l_right and !r_right) return false;
+    const at = if (r_right) rr.hi else rl.hi;
     const j = &stages[at].node.join;
-    if (j.kind != .cross or j.left_keys.len > 0 or j.deferred.len > 0) return false;
+    const ours = j.kind == .inner and j.left_keys.len == 0 and j.deferred.len > 0 and for (j.deferred) |d| {
+        if (d.where == null) break false;
+    } else true;
+    if (!(j.kind == .cross and j.left_keys.len == 0 and j.deferred.len == 0) and !ours) return false;
     for (stages[at + 1 ..]) |s| switch (s.node) {
         .join => |later| if (later.kind == .right or later.kind == .full) return false,
         .filter, .select, .explode => {},
         else => return false,
     };
-    const right = if (ib == at) b else a;
-    const left = if (ib == at) a else b;
+    const right = if (r_right) c.binary.r else c.binary.l;
+    const left = if (r_right) c.binary.l else c.binary.r;
+    const ln = try self.freshName("__jk{d}");
+    const rn = try self.freshName("__jk{d}");
+    try key_cols.append(ln);
+    try key_cols.append(rn);
+    const key: ast.DeferredKey = .{
+        .a = try self.stripExpr(left, aliases),
+        .b = try self.stripRightExpr(right, j.alias),
+        .left_name = ln,
+        .right_name = rn,
+        .pos = .{ .line = pos.line, .col = pos.col, .file = pos.file },
+        .a_left = true,
+        .where = try self.stripExpr(c, aliases),
+    };
     j.kind = .inner;
-    j.left_keys = try std.mem.concat(self.arena, ast.QualName, &.{ j.left_keys, &.{stripQual(left, aliases)} });
-    j.right_keys = try std.mem.concat(self.arena, ast.QualName, &.{ j.right_keys, &.{sp.stripPrefix(right, j.alias)} });
-    j.pins = try std.mem.concat(self.arena, ast.KeyPin, &.{ j.pins, &.{.{ .left = true, .right = true }} });
+    j.deferred = try std.mem.concat(self.arena, ast.DeferredKey, &.{ j.deferred, &.{key} });
     return true;
+}
+
+/// The stages that bring in the relations `e` reads, lowest and highest, when every
+/// column of it is written with a relation of this FROM; null for a bare name, an
+/// UNNEST's, a struct's field, or a value that reads no column.
+fn relationsOf(arena: std.mem.Allocator, stages: []const ast.Stage, aliases: *const AliasSet, e: *const ast.Expr) Error!?struct { lo: usize, hi: usize } {
+    var quals = std.array_list.Managed(ast.QualName).init(arena);
+    try ast.fieldsOf(e, &quals);
+    var lo: usize = std.math.maxInt(usize);
+    var hi: usize = 0;
+    var any = false;
+    for (quals.items) |q| {
+        if (q.dollar) continue;
+        if (q.parts.len != 2) return null;
+        const at = relationAt(stages, aliases, q.parts[0]) orelse return null;
+        lo = @min(lo, at);
+        hi = @max(hi, at);
+        any = true;
+    }
+    return if (any) .{ .lo = lo, .hi = hi } else null;
 }
 
 /// The stage that brings relation `name` in: its join's index, 0 for the FROM table,
@@ -655,6 +692,7 @@ pub fn lowerWhere(
     sj_base: usize,
     scalars: []const Parser.CorrScalar,
     hidden: *std.array_list.Managed([]const u8),
+    key_cols: *std.array_list.Managed([]const u8),
 ) Error!void {
     for (scalars) |s| try checkCorrRefs(self, s.corr.refs, aliases);
     for (self.pending_semijoins.items[sj_base..]) |sj| if (sj.corr) |c| try checkCorrRefs(self, c.refs, aliases);
@@ -677,7 +715,7 @@ pub fn lowerWhere(
         pre = try self.andAll(before.items);
         post = try self.andAll(after.items);
     }
-    pre = try whereJoinKeys(self, stages.items, aliases, pre);
+    pre = try whereJoinKeys(self, stages.items, aliases, pre, fpos, key_cols);
     if (pre) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .hints = &.{}, .pos = fpos });
     for (scalars) |s| {
         try self.claimAlias(aliases, s.binding, s.pos, .reserved);

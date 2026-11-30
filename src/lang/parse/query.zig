@@ -1924,7 +1924,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 raw;
         }
         const where_at = stages.items.len;
-        try Correlate.lowerWhere(self, &stages, &aliases, remaining, fpos, sj_base, scope.scalars.items, &corr_hidden);
+        try Correlate.lowerWhere(self, &stages, &aliases, remaining, fpos, sj_base, scope.scalars.items, &corr_hidden, &key_cols);
         try sinkPastUnnests(self, &stages, where_at);
     }
     const where_end = stages.items.len + @intFromBool(key_cols.items.len > 0);

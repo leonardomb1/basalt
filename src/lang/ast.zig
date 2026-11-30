@@ -607,6 +607,10 @@ pub const DeferredKey = struct {
     pos: Pos,
     a_left: bool = false,
     b_left: bool = false,
+    /// The WHERE equality this key came from (`FROM a, b WHERE a.k = b.k`), over both
+    /// sides as written: the condition each pair is tested by when the hash cannot
+    /// compare the two values (a DATE with a TIMESTAMP). Null for an ON's key.
+    where: ?*Expr = null,
 };
 
 /// Whether a key pair's left and right columns were placed by a qualifier (`e.mgr =

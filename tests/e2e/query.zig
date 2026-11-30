@@ -2836,3 +2836,22 @@ test "a derived table's AS v(a, b) and a CTE's v(a, b) rename the query's first 
         try std.testing.expectEqualStrings(c.want, got);
     }
 }
+
+test "WHERE equalities of a comma join answer as the ON they become: every one a key, computed ones too, and a DATE against a TIMESTAMP tested per pair" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = "id,g,k,d\n1,0,K1,2025-01-02\n2,1,K2,2025-01-03\n3,0,K3,2025-01-04\n";
+    const r = "WITH r AS (SELECT 1 AS id, 0 AS g, 'k1' AS k, CAST('2025-01-02 00:00:00' AS TIMESTAMP) AS ts UNION ALL SELECT 2, 1, 'k2', CAST('2025-01-03 10:00:00' AS TIMESTAMP) UNION ALL SELECT 3, 1, 'k3', CAST('2025-01-04 00:00:00' AS TIMESTAMP)) ";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = r ++ "SELECT a.id FROM '$IN' a, r WHERE a.g = r.g AND a.id = r.id ORDER BY a.id", .want = "id\n1\n2\n" },
+        .{ .q = r ++ "SELECT a.id FROM '$IN' a, r WHERE lower(a.k) = r.k AND a.id = r.id ORDER BY a.id", .want = "id\n1\n2\n3\n" },
+        .{ .q = r ++ "SELECT a.id, r.id AS rid FROM '$IN' a, r WHERE CAST(a.d AS DATE) = r.ts ORDER BY a.id", .want = "id,rid\n1,1\n3,3\n" },
+        .{ .q = r ++ "SELECT * FROM '$IN' a, r WHERE a.id = r.id AND a.g = r.g ORDER BY a.id", .want = "id,g,k,d,id_r,g_r,k_r,ts\n1,0,K1,2025-01-02,1,0,k1,2025-01-02 00:00:00\n2,1,K2,2025-01-03,2,1,k2,2025-01-03 10:00:00\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, input, c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}
