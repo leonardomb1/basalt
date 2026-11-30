@@ -335,6 +335,20 @@ pub fn isReservedAfterSource(name: []const u8) bool {
     return isKwIn(name, &reserved_after_source);
 }
 
+/// Words that may follow a whole query somewhere in a script, besides the ones that
+/// end a source.
+const after_query = [_][]const u8{ "into", "returning", "minus", "do", "loop", "nulls", "rows", "by", "all", "distinct", "name" };
+
+/// Whether a token right after a SELECT's last clause can follow no query anywhere:
+/// a literal, a parenthesis, a comma or a word no clause or statement starts with.
+fn strayAfterQuery(t: Token) bool {
+    return switch (t.tag) {
+        .lparen, .string, .int, .float, .qident, .dollar_ident, .comma => true,
+        .ident => !isKwIn(t.text, &reserved_after_source) and !isKwIn(t.text, &after_query),
+        else => false,
+    };
+}
+
 /// Whether a computed path spells an extension after its last `${...}` hole: the
 /// format is sniffed from it when the read opens.
 pub fn hasLiteralExt(tmpl: []const u8) bool {
@@ -515,6 +529,10 @@ pub const Parser = struct {
     col_uses: ?*ColUses = null,
     query_depth: usize = 0,
     stmt_depth: usize = 0,
+    /// The token after a SELECT's last clause while that SELECT is checked: a check
+    /// that fails with a token there no query can be followed by reports the syntax
+    /// error at that token instead, the first mistake in the text.
+    core_end: ?usize = null,
     top_names: OutNames = .nested,
     key_aliases: ?*const AliasSet = null,
     corr: ?*CorrScope = null,
@@ -845,7 +863,26 @@ pub const Parser = struct {
 
     pub fn fail(self: *Parser, pos: Pos, comptime fmt: []const u8, args: anytype) Error {
         @branchHint(.cold);
+        if (self.core_end) |end| {
+            self.core_end = null;
+            if (strayAfterQuery(self.toks[end])) return self.failStray(end);
+        }
         return self.failMsg(pos, msgfmt.allocPrint(self.arena, fmt, args) catch "out of memory formatting diagnostic");
+    }
+
+    /// The syntax error at token `end`, which ends no query: what the enclosing text
+    /// expects there, `)` inside parentheses and `;` outside.
+    fn failStray(self: *Parser, end: usize) Error {
+        @branchHint(.cold);
+        var open: isize = 0;
+        for (self.toks[0..end]) |t| switch (t.tag) {
+            .lparen => open += 1,
+            .rparen => open -= 1,
+            else => {},
+        };
+        self.i = end;
+        const want: Tag = if (open > 0) .rparen else .semi;
+        return self.failMsg(self.curPos(), msgfmt.allocPrint(self.arena, "expected {s}, found {s}", .{ want.describe(), self.curTag().describe() }) catch "out of memory formatting diagnostic");
     }
 
     /// `fail` with its message formatted: the diagnostic, underlining the token at `pos`.

@@ -1995,6 +1995,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     self.win_sink = &win_calls;
     if (qualify == null and self.eatKw("qualify")) qualify = try self.parseExpr();
     self.win_sink = null;
+    const outer_end = self.core_end;
+    self.core_end = self.i;
+    defer self.core_end = outer_end;
     const specs = try self.arena.alloc(Window.Spec, win_calls.items.len);
     for (win_calls.items, specs) |*c, *sp| {
         const r = try self.resolveSpec(c.spec, named.items, 0);

@@ -1006,6 +1006,9 @@ test "sql: GROUP BY, HAVING and ORDER BY refusals name the problem" {
         .{ .q = "SELECT DISTINCT * FROM 'l.csv' l JOIN 'r.csv' r USING (k) ORDER BY r.k;", .msg = "for SELECT DISTINCT, ORDER BY `r.k` must appear in the select list" },
         .{ .q = "SELECT l.k, COUNT(*) FROM 'l.csv' l JOIN 'r.csv' r USING (k) GROUP BY r.k;", .msg = "`l.k` is neither an aggregate nor a grouping key — wrap it in an aggregate, or name it in GROUP BY" },
         .{ .q = "SELECT g FROM 'x.csv' ORDER BY SUM(v) / COUNT(*);", .msg = "an aggregate in ORDER BY must repeat one the SELECT list computes — or give that one an alias and order by it" },
+        .{ .q = "SELECT g, COUNT(*) FROM 'x.csv' WHERE v > 0 garbage GROUP BY g;", .msg = "expected ';', found identifier" },
+        .{ .q = "SELECT * FROM (SELECT g, COUNT(*) AS n FROM 'x.csv' WHERE v > 0 garbage GROUP BY g) s;", .msg = "expected ')', found identifier" },
+        .{ .q = "SELECT g, v, COUNT(*) FROM 'x.csv' GROUP BY g 'x';", .msg = "expected ';', found string" },
     };
     for (cases) |c| {
         var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
