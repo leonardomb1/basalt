@@ -46,6 +46,7 @@
 
 const std = @import("std");
 const filemap = @import("../base/filemap.zig");
+const par = @import("../exec/par.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const types = @import("../lang/types.zig");
 const column = @import("../exec/column.zig");
@@ -570,7 +571,7 @@ pub const MappedCsv = struct {
         return rd.source();
     }
 
-    pub fn open(arena: std.mem.Allocator, path: []const u8, dialect: Dialect) !*MappedCsv {
+    pub fn open(arena: std.mem.Allocator, path: []const u8, dialect: Dialect, threads: usize) !*MappedCsv {
         if (splitCodec(path).codec != .none or splitArchive(path) != null) return error.NotMappable;
         const self = try arena.create(MappedCsv);
         const file = try std.fs.cwd().openFile(path, .{});
@@ -619,7 +620,7 @@ pub const MappedCsv = struct {
             .path = try arena.dupe(u8, path),
             .dialect = dialect,
         };
-        const quotes = scanQuotes(body, dialect);
+        const quotes = try scanQuotes(body, dialect, threads);
         self.quoted_newlines = quotes == .quoted_newlines;
         self.quote_free = quotes == .none;
         return self;
@@ -642,21 +643,37 @@ pub const MappedCsv = struct {
     }
 
     /// Whether the body has a quote, and then whether a quoted field holds a newline.
-    /// A quote-free file costs one `memchr`, which releases the pages behind it as it
-    /// goes, so checking it never holds all of it resident; a file with quotes is
+    /// A quote-free file costs a `memchr` over it, which releases the pages behind it as
+    /// it goes, so checking it never holds all of it resident; a file with quotes is
     /// walked record by record.
     const Quotes = enum { none, quotes, quoted_newlines };
 
-    fn scanQuotes(body: []const u8, d: Dialect) Quotes {
-        var at: usize = 0;
-        const quoted = while (at < body.len) {
-            const end = @min(body.len, at + scan_window);
-            if (std.mem.indexOfScalar(u8, body[at..end], '"') != null) break true;
-            release(body[at..end]);
-            at = end;
-        } else false;
-        if (!quoted) return .none;
+    fn scanQuotes(body: []const u8, d: Dialect, threads: usize) error{Aborted}!Quotes {
+        if (!try hasQuote(body, threads)) return .none;
         return if (d.comment == null) quotedLines(false, body, d) else quotedLines(true, body, d);
+    }
+
+    /// Whether `body` holds a quote, its `scan_window`s searched by up to `threads`
+    /// threads as the lanes will read it, each releasing a window's pages once past it:
+    /// a file not yet in the page cache comes in from the disk as fast as parallel
+    /// reads bring it, where one thread's search read it at one stream's pace before
+    /// any lane started. A window found holding one stops the others at their next.
+    fn hasQuote(body: []const u8, threads: usize) error{Aborted}!bool {
+        var found = std.atomic.Value(bool).init(false);
+        const Search = struct {
+            body: []const u8,
+            found: *std.atomic.Value(bool),
+            fn window(c: @This(), i: usize) void {
+                if (c.found.load(.monotonic)) return;
+                const lo = i * scan_window;
+                const hi = @min(c.body.len, lo + scan_window);
+                if (std.mem.indexOfScalar(u8, c.body[lo..hi], '"') != null) return c.found.store(true, .monotonic);
+                release(c.body[lo..hi]);
+            }
+        };
+        const windows = (body.len + scan_window - 1) / scan_window;
+        try par.each(threads, windows, Search{ .body = body, .found = &found }, Search.window);
+        return found.load(.monotonic);
     }
 
     /// Whether a record of `body` holds a newline inside quotes, each comment a line of
@@ -1725,7 +1742,7 @@ test "serial and mapped readers infer the same schema; mismatch past the sample 
     const ok_path = try std.fs.path.join(a, &.{ base, "ok.csv" });
     const r = try CsvReader.open(a, ok_path, .{});
     defer r.close();
-    const m = try MappedCsv.open(a, ok_path, .{});
+    const m = try MappedCsv.open(a, ok_path, .{}, 4);
     defer m.close();
     try std.testing.expectEqual(types.TypeKind.int, r.schema.fields[0].ty.kind);
     try std.testing.expectEqual(types.TypeKind.int, m.schema.fields[0].ty.kind);
@@ -1745,7 +1762,7 @@ test "serial and mapped readers infer the same schema; mismatch past the sample 
     try std.testing.expect(std.mem.indexOf(u8, why, "bad.csv` line 1036, column `id`: 'oops' is not an INT, the type sniffed from the first 1024 rows") != null);
     try std.testing.expect(std.mem.endsWith(u8, why, "use CAST(id AS STRING) (or the type it holds) everywhere the query reads it, under a `*` as `* REPLACE (CAST(id AS STRING) AS id)`"));
 
-    const mb = try MappedCsv.open(a, bad_path, .{});
+    const mb = try MappedCsv.open(a, bad_path, .{}, 4);
     defer mb.close();
     var sr = mb.reader(0, 1, &mb.schema);
     err = null;
@@ -1777,7 +1794,7 @@ test "serial and mapped readers agree whether the sample read the whole file" {
 
             const r = try CsvReader.open(a, path, .{});
             defer r.close();
-            const m = try MappedCsv.open(a, path, .{});
+            const m = try MappedCsv.open(a, path, .{}, 4);
             defer m.close();
             try std.testing.expectEqual(rows <= SAMPLE_ROWS, r.schema.fields[1].ty.unknown);
             try std.testing.expectEqual(rows <= SAMPLE_ROWS, m.schema.fields[1].ty.unknown);
@@ -1820,7 +1837,7 @@ test "a cell past the sample that only lenient parsers accept is named with its 
         try std.testing.expectEqual(@as(?anyerror, error.TextTypeMismatch), err);
         try std.testing.expect(std.mem.indexOf(u8, eval.takeFailure(error.TextTypeMismatch).?, c.want) != null);
 
-        const m = try MappedCsv.open(a, path, .{});
+        const m = try MappedCsv.open(a, path, .{}, 4);
         defer m.close();
         var sr = m.reader(0, 1, &m.schema);
         err = null;
@@ -1866,7 +1883,7 @@ test "a data cell that is not UTF-8 fails the read naming file, line and column;
             break :blk null;
         }) |b| rows += b.len;
         const why: ?[]const u8 = if (err != null) try a.dupe(u8, eval.takeFailure(error.InvalidUtf8) orelse "") else null;
-        const m = try MappedCsv.open(a, path, .{});
+        const m = try MappedCsv.open(a, path, .{}, 4);
         defer m.close();
         var sr = m.reader(0, 1, &m.schema);
         var merr: ?anyerror = null;
@@ -1932,7 +1949,7 @@ test "a quote left open is refused by the mapped reader as by the streaming one,
     try std.testing.expect(std.mem.indexOf(u8, eval.takeFailure(error.CsvUnterminatedQuote).?, "the quote opened on line 2 is never closed") != null);
 
     const err: ?anyerror = mapped: {
-        const m = MappedCsv.open(a, path, .{}) catch |e| break :mapped e;
+        const m = MappedCsv.open(a, path, .{}, 4) catch |e| break :mapped e;
         defer m.close();
         var sr = m.reader(0, 1, &m.schema);
         while (sr.next(a) catch |e| break :mapped e) |_| {}
@@ -1980,7 +1997,7 @@ test "a quoted header name may hold a newline, in the serial and the mapped read
     const rows = try readAllRows(a, path);
     try std.testing.expectEqualStrings("multi\nline", rows[0]);
     try std.testing.expectEqualStrings("2", rows[3]);
-    const m = try MappedCsv.open(a, path, .{});
+    const m = try MappedCsv.open(a, path, .{}, 4);
     defer m.close();
     try std.testing.expectEqualStrings("multi\nline", m.schema.fields[0].name);
     var sr = m.reader(0, 1, &m.schema);
@@ -1999,7 +2016,7 @@ test "a UTF-8 byte-order mark, as Excel writes it, is not part of the first colu
     const a_path = try tmp.dir.realpathAlloc(a, "a.csv");
     const b_path = try tmp.dir.realpathAlloc(a, "b.csv");
 
-    const m = try MappedCsv.open(a, a_path, .{});
+    const m = try MappedCsv.open(a, a_path, .{}, 4);
     defer m.close();
     try std.testing.expectEqualStrings("id", m.schema.fields[0].name);
     try std.testing.expectEqualStrings("1,x\n", m.body);
@@ -2023,7 +2040,7 @@ test "MappedCsv chunks are newline-aligned, disjoint, and covering" {
     try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,name\n" ++ body });
     const path = try tmp.dir.realpathAlloc(a, "t.csv");
 
-    const m = try MappedCsv.open(a, path, .{});
+    const m = try MappedCsv.open(a, path, .{}, 4);
     defer m.close();
     try std.testing.expectEqual(@as(usize, 2), m.schema.fields.len);
     try std.testing.expectEqualStrings("name", m.schema.fields[1].name);
@@ -2052,7 +2069,7 @@ test "CsvSliceReader over a MappedCsv chunk parses only its rows" {
     defer tmp.cleanup();
     try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id\n1\n2\n3\n4\n" });
     const path = try tmp.dir.realpathAlloc(a, "t.csv");
-    const m = try MappedCsv.open(a, path, .{});
+    const m = try MappedCsv.open(a, path, .{}, 4);
     defer m.close();
 
     const want = [_][]const i64{ &.{ 1, 2, 3 }, &.{4} };
@@ -2121,9 +2138,9 @@ test "csv reader: a zip member reads, and MappedCsv refuses both containers" {
     const b = (try r.next(a)).?;
     try std.testing.expectEqual(@as(usize, 2), b.len);
 
-    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, ref, .{}));
-    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, gpath, .{}));
-    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, zpath, .{}));
+    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, ref, .{}, 4));
+    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, gpath, .{}, 4));
+    try std.testing.expectError(error.NotMappable, MappedCsv.open(a, zpath, .{}, 4));
 }
 
 test "csv reader: a lone zip member's own name picks its codec" {
@@ -2679,9 +2696,9 @@ test "quotesOpen / scanQuotes drive the continuation and split decisions" {
     try std.testing.expect(quotesOpen("end\",\"again", ',', true));
     try std.testing.expect(quotesOpen("a \"\"quoted\"\" word", ',', true));
 
-    try std.testing.expect(MappedCsv.scanQuotes("1,\"a\nb\"\n", .{}) == .quoted_newlines);
-    try std.testing.expect(MappedCsv.scanQuotes("1,\"a b\"\n2,c\n", .{}) == .quotes);
-    try std.testing.expect(MappedCsv.scanQuotes("1,a\n2,b\n", .{}) == .none);
+    try std.testing.expect((try MappedCsv.scanQuotes("1,\"a\nb\"\n", .{}, 1)) == .quoted_newlines);
+    try std.testing.expect((try MappedCsv.scanQuotes("1,\"a b\"\n2,c\n", .{}, 1)) == .quotes);
+    try std.testing.expect((try MappedCsv.scanQuotes("1,a\n2,b\n", .{}, 1)) == .none);
 }
 
 test "CsvReader reads every member of a multi-member .csv.gz, as pigz and an append write it" {
@@ -2790,7 +2807,7 @@ test "header = false numbers the columns and reads the first record as a row; a 
         const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), c.name });
         const r = try CsvReader.open(a, path, c.d);
         defer r.close();
-        const m = try MappedCsv.open(a, path, c.d);
+        const m = try MappedCsv.open(a, path, c.d, 4);
         defer m.close();
         for ([_]driver.Source{ r.source(), try m.lane(a, 0, 1, &m.schema) }, [_]types.Schema{ r.schema, m.schema }) |src, sch| {
             var out = std.array_list.Managed(u8).init(a);
@@ -2803,6 +2820,45 @@ test "header = false numbers the columns and reads the first record as a row; a 
                 std.debug.print("{s}\n", .{c.name});
                 return e;
             };
+        }
+    }
+}
+
+test "a file of several scan windows is found quote-free, quoted or holding a quoted newline whatever window holds the quote and however many threads search it" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const path = try std.fs.path.join(a, &.{ base, "w.csv" });
+    var plain = std.array_list.Managed(u8).init(a);
+    try plain.appendSlice("id,s\n");
+    while (plain.items.len < 3 * MappedCsv.scan_window + 4096) try plain.writer().print("{d},abcdefghij\n", .{plain.items.len});
+    const Case = struct { row: []const u8, first: bool, quote_free: bool, quoted_newlines: bool };
+    for ([_]Case{
+        .{ .row = "", .first = false, .quote_free = true, .quoted_newlines = false },
+        .{ .row = "1,\"x,y\"\n", .first = false, .quote_free = false, .quoted_newlines = false },
+        .{ .row = "1,\"x\ny\"\n", .first = false, .quote_free = false, .quoted_newlines = true },
+        .{ .row = "1,\"x,y\"\n", .first = true, .quote_free = false, .quoted_newlines = false },
+        .{ .row = "1,\"x\ny\"\n", .first = true, .quote_free = false, .quoted_newlines = true },
+    }) |c| {
+        var data = std.array_list.Managed(u8).init(a);
+        if (c.first) {
+            try data.appendSlice("id,s\n");
+            try data.appendSlice(c.row);
+            try data.appendSlice(plain.items["id,s\n".len..]);
+        } else {
+            try data.appendSlice(plain.items);
+            try data.appendSlice(c.row);
+        }
+        try tmp.dir.writeFile(.{ .sub_path = "w.csv", .data = data.items });
+        for ([_]usize{ 1, 4 }) |threads| {
+            const m = try MappedCsv.open(a, path, .{}, threads);
+            defer m.close();
+            try std.testing.expectEqual(c.quote_free, m.quote_free);
+            try std.testing.expectEqual(c.quoted_newlines, m.quoted_newlines);
         }
     }
 }
