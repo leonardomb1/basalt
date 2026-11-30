@@ -100,7 +100,8 @@ pub const Built = union(enum) { sql: Sql, unsendable: Unsent, unbound: []const u
 /// value the analysis holds a NULL in place of.
 pub fn build(arena: std.mem.Allocator, u: ast.Update, table: []const u8, sh: Shape, d: sql.Dialect, schema: types.Schema, params: *const ParamMap, offline: bool) !Built {
     var src = std.array_list.Managed([]const u8).init(arena);
-    var cx = Cx{ .arena = arena, .alias = u.alias, .table = table, .from = u.from, .src = &src, .schema = schema };
+    var typing = translate.Typing.init(arena, schema);
+    var cx = Cx{ .arena = arena, .alias = u.alias, .table = table, .from = u.from, .src = &src, .schema = schema, .typing = &typing };
     var keys = std.array_list.Managed([]const u8).init(arena);
     if (sh.from) |j| for (j.left_keys, j.right_keys) |lk, rk| {
         try cx.use(rk.last());
@@ -146,12 +147,12 @@ fn one(cx: *Cx, e: *const ast.Expr, d: sql.Dialect, params: *const ParamMap, off
     const refs = try analyze.dollarRefs(cx.arena, bound);
     if (refs.len > 0) return if (offline) .skip else .{ .unbound = refs[0].last() };
     const bare = (try cx.rename(bound)) orelse return .{ .unsendable = false };
-    const opts = translate.Opts{ .schema = cx.schema, .need = .source };
+    const opts = translate.Opts{ .schema = cx.schema, .need = .source, .typing = cx.typing };
     const text = switch (as) {
         .pred => try translate.translatePred(cx.arena, bare, d, opts),
         .value => try translate.translateValue(cx.arena, bare, d, opts),
     };
-    return if (text) |t| .{ .text = t } else .{ .unsendable = try translate.datedArith(cx.arena, bare, cx.schema) };
+    return if (text) |t| .{ .text = t } else .{ .unsendable = try translate.datedArith(cx.typing, bare) };
 }
 
 /// Renames an expression's columns for the statement: the table's bare, the FROM
@@ -163,6 +164,8 @@ const Cx = struct {
     from: ?[]const u8,
     src: *std.array_list.Managed([]const u8),
     schema: types.Schema = .{ .fields = &.{} },
+    /// The statement's expressions' types over `schema`, shared by all of them.
+    typing: *translate.Typing,
     bad: bool = false,
 
     fn use(self: *Cx, col: []const u8) !void {

@@ -69,12 +69,16 @@ pub const Opts = struct {
     facts: ?*const Facts = null,
     need: Need = .superset,
     wants_facts: ?*bool = null,
+    /// The types of a statement's expressions over `schema`, shared by its
+    /// translations and `datedArith`; one of the call's own when null.
+    typing: ?*Typing = null,
 };
 
 /// A predicate as SQL for `dialect` that keeps the rows `opts.need` asks for, or
 /// null when no rendering is sure to.
 pub fn translatePred(arena: std.mem.Allocator, e: *const ast.Expr, dialect: Dialect, opts: Opts) error{OutOfMemory}!?[]const u8 {
-    const tx = Tx{ .arena = arena, .dialect = dialect, .o = opts };
+    var own = Typing.init(arena, opts.schema);
+    const tx = Tx{ .arena = arena, .dialect = dialect, .o = opts, .typing = opts.typing orelse &own };
     return tx.pred(try folded(arena, e), opts.need);
 }
 
@@ -185,11 +189,11 @@ pub fn sentArith(e: *const ast.Expr) bool {
     return ast.anyExpr(e, {}, S.hit);
 }
 
-/// Whether `e` does arithmetic on a date, time or timestamp, its operands typed over
-/// `schema`, so a statement sent as written that carries it can say why it is refused.
-pub fn datedArith(arena: std.mem.Allocator, e: *const ast.Expr, schema: types.Schema) error{OutOfMemory}!bool {
+/// Whether `e` does arithmetic on a date, time or timestamp, its operands typed by
+/// `typing`, so a statement sent as written that carries it can say why it is refused.
+pub fn datedArith(typing: *Typing, e: *const ast.Expr) error{OutOfMemory}!bool {
     const S = struct {
-        tx: Tx,
+        typing: *Typing,
         oom: bool = false,
         fn hit(s: *@This(), n: *const ast.Expr) ?bool {
             var ops: [2]*const ast.Expr = undefined;
@@ -204,22 +208,109 @@ pub fn datedArith(arena: std.mem.Allocator, e: *const ast.Expr, schema: types.Sc
                 } else return null,
                 else => return null,
             };
-            for (ops[0..len]) |x| if (dated(s.tx.kindOver(x) catch {
+            for (ops[0..len]) |x| if (dated(s.typing.kindOf(x) catch {
                 s.oom = true;
                 return true;
             })) return true;
             return null;
         }
     };
-    var s = S{ .tx = .{ .arena = arena, .dialect = .postgres, .o = .{ .schema = schema } } };
+    var s = S{ .typing = typing };
     const found = ast.anyExpr(e, &s, S.hit);
     if (s.oom) return error.OutOfMemory;
     return found;
 }
 
+/// The engine's types of expressions sent as written over a table's columns
+/// (`schema`), which say whether arithmetic is on a date (`dated`): a column the
+/// schema lacks is typed as the one it names in another case, else as of no known
+/// type. Each node is typed once and kept, an arithmetic one from its operands'
+/// types by the engine's own rule, and the schema is copied once, so a statement's
+/// `c1 + c2 + ... + c200` over a wide table is typed in one pass.
+pub const Typing = struct {
+    arena: std.mem.Allocator,
+    schema: types.Schema,
+    /// `schema`'s columns and each one an expression typed so far named beside them,
+    /// filled on the first node typed whole.
+    fields: std.ArrayListUnmanaged(types.Schema.Field) = .empty,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    filled: bool = false,
+    /// Each node's type, null where the engine refuses it.
+    seen: std.AutoHashMapUnmanaged(*const ast.Expr, ?types.Type) = .empty,
+
+    pub fn init(arena: std.mem.Allocator, schema: types.Schema) Typing {
+        return .{ .arena = arena, .schema = schema };
+    }
+
+    /// The kind the engine types `e` as; null when the kind is not known.
+    fn kindOf(self: *Typing, e: *const ast.Expr) error{OutOfMemory}!?types.TypeKind {
+        const t = (try self.typeOf(e)) orelse return null;
+        return if (t.unknown) null else t.kind;
+    }
+
+    fn typeOf(self: *Typing, e: *const ast.Expr) error{OutOfMemory}!?types.Type {
+        if (self.seen.get(e)) |t| return t;
+        const t = try self.typeOfNew(e);
+        try self.seen.put(self.arena, e, t);
+        return t;
+    }
+
+    /// An arithmetic node's type over stand-ins of its operands' types, as the
+    /// engine's rule for it reads only those; any other node's over the schema.
+    fn typeOfNew(self: *Typing, e: *const ast.Expr) error{OutOfMemory}!?types.Type {
+        var l: ast.Expr = .{ .field = .{ .parts = &.{"l"} } };
+        var r: ast.Expr = .{ .field = .{ .parts = &.{"r"} } };
+        switch (e.*) {
+            .binary => |b| if (arithSymbol(b.op) != null) {
+                const ops = [_]types.Schema.Field{
+                    .{ .name = "l", .ty = (try self.typeOf(b.l)) orelse return null },
+                    .{ .name = "r", .ty = (try self.typeOf(b.r)) orelse return null },
+                };
+                const node: ast.Expr = .{ .binary = .{ .op = b.op, .l = &l, .r = &r } };
+                return typed(self.arena, .{ .fields = &ops }, &node);
+            },
+            .unary => |u| if (u.op == .neg) {
+                const ops = [_]types.Schema.Field{.{ .name = "l", .ty = (try self.typeOf(u.e)) orelse return null }};
+                const node: ast.Expr = .{ .unary = .{ .op = .neg, .e = &l } };
+                return typed(self.arena, .{ .fields = &ops }, &node);
+            },
+            else => {},
+        }
+        try self.know(e);
+        return typed(self.arena, .{ .fields = self.fields.items }, e);
+    }
+
+    /// Each column `e` names that the schema lacks, added beside it.
+    fn know(self: *Typing, e: *const ast.Expr) error{OutOfMemory}!void {
+        if (!self.filled) {
+            try self.fields.appendSlice(self.arena, self.schema.fields);
+            for (self.schema.fields) |f| try self.names.put(self.arena, f.name, {});
+            self.filled = true;
+        }
+        var refs = std.array_list.Managed(ast.QualName).init(self.arena);
+        try ast.fieldsOf(e, &refs);
+        for (refs.items) |q| {
+            const name = q.last();
+            if (self.names.contains(name)) continue;
+            const ty = for (self.schema.fields) |f| {
+                if (std.ascii.eqlIgnoreCase(f.name, name)) break f.ty;
+            } else types.Type.unknownNull();
+            try self.fields.append(self.arena, .{ .name = name, .ty = ty });
+            try self.names.put(self.arena, name, {});
+        }
+    }
+};
+
+/// `e`'s type over `schema` as the engine gives it; null when the engine refuses it.
+fn typed(arena: std.mem.Allocator, schema: types.Schema, e: *const ast.Expr) error{OutOfMemory}!?types.Type {
+    var cx = eval.TypeCtx{ .schema = schema, .arena = arena };
+    return cx.typeOf(e) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+}
+
 /// `e` as a value in `dialect`'s SQL, null when some piece does not translate.
 pub fn translateValue(arena: std.mem.Allocator, e: *const ast.Expr, dialect: Dialect, opts: Opts) error{OutOfMemory}!?[]const u8 {
-    const tx = Tx{ .arena = arena, .dialect = dialect, .o = opts };
+    var own = Typing.init(arena, opts.schema);
+    const tx = Tx{ .arena = arena, .dialect = dialect, .o = opts, .typing = opts.typing orelse &own };
     return tx.value(try folded(arena, e));
 }
 
@@ -322,6 +413,7 @@ const Tx = struct {
     arena: std.mem.Allocator,
     dialect: Dialect,
     o: Opts,
+    typing: *Typing,
 
     const Err = error{OutOfMemory};
 
@@ -506,14 +598,14 @@ const Tx = struct {
             .binary => |b| if (self.o.need == .source) if (arithSymbol(b.op)) |sym| {
                 const l = (try self.value(b.l)) orelse return null;
                 const r = (try self.value(b.r)) orelse return null;
-                const lk = try self.kindOver(b.l);
-                const rk = try self.kindOver(b.r);
+                const lk = try self.typing.kindOf(b.l);
+                const rk = try self.typing.kindOf(b.r);
                 if (dated(lk) or dated(rk)) return if (b.op == .sub and lk == .date and rk == .date) self.daysBetween(l, r) else null;
                 return try self.fmt("({s} {s} {s})", .{ l, sym, r });
             },
             .unary => |u| if (self.o.need == .source and u.op == .neg) {
                 const v = (try self.value(u.e)) orelse return null;
-                if (dated(try self.kindOver(u.e))) return null;
+                if (dated(try self.typing.kindOf(u.e))) return null;
                 return try self.fmt("(-{s})", .{v});
             },
             else => {},
@@ -522,30 +614,6 @@ const Tx = struct {
             .unary, .binary, .is_null => return if (self.dialect.hasBoolean()) self.pred(e, self.nestedNeed()) else null,
             else => return null,
         }
-    }
-
-    /// The kind the engine types `e` as over the schema at hand, a column spelled in
-    /// another case as that column and one the schema lacks as of no known type; null
-    /// when the kind is not known.
-    fn kindOver(self: Tx, e: *const ast.Expr) Err!?types.TypeKind {
-        var refs = std.array_list.Managed(ast.QualName).init(self.arena);
-        try ast.fieldsOf(e, &refs);
-        var fields = std.array_list.Managed(types.Schema.Field).init(self.arena);
-        try fields.appendSlice(self.o.schema.fields);
-        for (refs.items) |q| {
-            const name = q.parts[q.parts.len - 1];
-            const seen = for (fields.items) |f| {
-                if (std.mem.eql(u8, f.name, name)) break true;
-            } else false;
-            if (seen) continue;
-            const ty = for (self.o.schema.fields) |f| {
-                if (std.ascii.eqlIgnoreCase(f.name, name)) break f.ty;
-            } else types.Type.unknownNull();
-            try fields.append(.{ .name = name, .ty = ty });
-        }
-        var cx = eval.TypeCtx{ .schema = .{ .fields = fields.items }, .arena = self.arena };
-        const t = cx.typeOf(e) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
-        return if (t.unknown) null else t.kind;
     }
 
     /// DATE - DATE as the INT number of days between, in the forms checked against
@@ -1145,6 +1213,7 @@ test "translate: arithmetic on dates sent as written is DATE - DATE as the diale
         }
     }.f;
     const sent = Opts{ .schema = schema, .need = .source };
+    var typing = Typing.init(a, schema);
     const days = [_]struct { Dialect, ?[]const u8, ?[]const u8 }{
         .{ .postgres, "(\"d1\" - \"d2\")", "(((\"D1\" - \"d2\") * 2) > 30)" },
         .{ .mysql, "DATEDIFF(`d1`, `d2`)", "((DATEDIFF(`D1`, `d2`) * 2) > 30)" },
@@ -1161,15 +1230,39 @@ test "translate: arithmetic on dates sent as written is DATE - DATE as the diale
         for ([_][]const u8{ "ts - ts", "d1 - 5", "n + d1", "-d1", "t - t", "d1 - ts", "CAST(x AS TIMESTAMP) - d2", "date_add('day', 1, x) - d1" }) |s| {
             errdefer std.debug.print("{s}\n", .{s});
             try testing.expect((try translateValue(a, try src(a, s, &diag), c[0], sent)) == null);
-            try testing.expect(try datedArith(a, try src(a, s, &diag), schema));
+            try testing.expect(try datedArith(&typing, try src(a, s, &diag)));
         }
         try testing.expect((try translateValue(a, try src(a, "n - 1", &diag), c[0], sent)) != null);
         for ([_]Need{ .superset, .subset, .exact }) |need| try testing.expect((try translatePred(a, try src(a, "d1 - d2 > 30", &diag), c[0], .{ .schema = schema, .need = need })) == null);
     }
-    try testing.expect(!try datedArith(a, try src(a, "n - 1 > 0 AND d1 > d2", &diag), schema));
+    try testing.expect(!try datedArith(&typing, try src(a, "n - 1 > 0 AND d1 > d2", &diag)));
     try testing.expect(!sentArith(try src(a, "d1 > d2 AND lower(x) = 'a'", &diag)));
     try testing.expect(sentArith(try src(a, "lower(x) = 'a' OR -n > 0", &diag)));
     try testing.expectEqualStrings("([d1] - [d2])", (try translateValue(a, try src(a, "d1 - d2", &diag), .sqlserver, .{ .need = .source })).?);
+}
+
+test "translateValue: a chain of 200 sums over a 500-column table types each node once and copies the columns once, the sum sent as written and a date at its end refused" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const fields = try a.alloc(types.Schema.Field, 500);
+    for (fields, 0..) |*f, i| f.* = .{ .name = try std.fmt.allocPrint(a, "c{d}", .{i + 1}), .ty = types.Type.init(if (i == 499) .date else .int) };
+    const schema = types.Schema{ .fields = fields };
+    var e = try fld(a, "c1");
+    var want: []const u8 = "\"c1\"";
+    for (2..201) |i| {
+        e = try bin(a, .add, e, try fld(a, try std.fmt.allocPrint(a, "c{d}", .{i})));
+        want = try std.fmt.allocPrint(a, "({s} + \"c{d}\")", .{ want, i });
+    }
+    const dated_end = try bin(a, .sub, e, try fld(a, "c500"));
+    const before = ar.queryCapacity();
+    var typing = Typing.init(a, schema);
+    const opts = Opts{ .schema = schema, .need = .source, .typing = &typing };
+    try testing.expectEqualStrings(want, (try translateValue(a, e, .postgres, opts)).?);
+    try testing.expect(!try datedArith(&typing, e));
+    try testing.expect((try translateValue(a, dated_end, .mysql, opts)) == null);
+    try testing.expect(try datedArith(&typing, dated_end));
+    try testing.expect(ar.queryCapacity() - before < 4 << 20);
 }
 
 test "translateExpr: a fraction past the microsecond stays in the engine on every path (D4)" {

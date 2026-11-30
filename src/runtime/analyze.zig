@@ -2278,6 +2278,7 @@ pub const DeleteConds = union(enum) { sql: []const []const u8, unsendable: updat
 pub fn deleteConds(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, d: sql.Dialect, schema: types.Schema, params: *const ParamMap, offline: bool) !DeleteConds {
     const table = dmlTable(w.target);
     var out = std.array_list.Managed([]const u8).init(arena);
+    var typing = translate.Typing.init(arena, schema);
     for (stages) |st| if (st.node == .filter) {
         if (offline and try readsRunValue(arena, st.node.filter, params)) continue;
         const bound = try substExpr(arena, st.node.filter, params);
@@ -2286,8 +2287,8 @@ pub fn deleteConds(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.S
             return .{ .unbound = q.last() };
         }
         const own = try stripTableRef(arena, @constCast(bound), w.delete.?.alias, table);
-        const sent = try translate.translatePred(arena, own, d, .{ .schema = schema, .need = .source });
-        try out.append(sent orelse return .{ .unsendable = .{ .e = st.node.filter, .dated = try translate.datedArith(arena, own, schema) } });
+        const sent = try translate.translatePred(arena, own, d, .{ .schema = schema, .need = .source, .typing = &typing });
+        try out.append(sent orelse return .{ .unsendable = .{ .e = st.node.filter, .dated = try translate.datedArith(&typing, own) } });
     };
     return .{ .sql = out.items };
 }
