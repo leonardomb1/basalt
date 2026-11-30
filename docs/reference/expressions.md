@@ -58,6 +58,10 @@ columns it has not seen.
   FLOAT `f` is a FLOAT). Text
   parses as `YYYY-MM-DD[ HH:MM:SS]`, and a day the month does not have
   (`'2023-02-29'`, `'2024-04-31'`) fails rather than rolling into the next month.
+  A quoted literal cast to a `DATE`, `TIME` or `TIMESTAMP` is read when the
+  script is checked, so `CAST('2025-13-45' AS DATE)` is an error from `check`,
+  not from the run (`TRY_CAST` still gives null); so is a `TIME` cast to a
+  `TIMESTAMP`, as a time of day has no date to give it.
   The year is what a date prints as: four to seven digits and `-` before year 0
   (`'-0044-03-15'` is 45 BC, `'12345-01-01'` past 9999), so every date reads
   back from its own text; one past what a `DATE` holds fails. A PostgreSQL sink

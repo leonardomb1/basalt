@@ -1708,6 +1708,18 @@ test "other dialects' spellings: year() and the other parts, date_part, substrin
     try expectFile(&tmp, "u.csv", "y\n42\n");
 }
 
+test "a temporal CAST of a literal that does not read, and a TIME made a TIMESTAMP, fail check as they fail the run" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,tm\n1,10:30:00\n" });
+    try expectRefusedAlike(alloc, &tmp, "SELECT id, CAST('2025-13-45' AS DATE) AS d FROM '$B/t.csv';", "`2025-13-45` is not a valid date literal");
+    try expectRefusedAlike(alloc, &tmp, "SELECT id FROM '$B/t.csv' WHERE CAST('2025-12-17 25:30' AS TIMESTAMP) < now();", "`2025-12-17 25:30` is not a valid timestamp literal");
+    try expectRefusedAlike(alloc, &tmp, "SELECT CAST(CAST(tm AS TIME) AS TIMESTAMP) AS x FROM '$B/t.csv';", "a TIME cannot be CAST to a TIMESTAMP: it has no date");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/out.csv' AS SELECT TRY_CAST('2025-13-45' AS DATE) AS d, TRY_CAST(CAST(tm AS TIME) AS TIMESTAMP) AS x FROM '$B/t.csv';", 1, &.{});
+    try expectFile(&tmp, "out.csv", "d,x\n,\n");
+}
+
 test "a CTE over an aggregating CTE, through a window, is run first at any thread count, and the next statement's CTE of the same name is its own" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

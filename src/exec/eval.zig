@@ -189,6 +189,7 @@ pub const TypeCtx = struct {
                 const s = try self.typeOf(c.e);
                 if (c.ty.isNested() and !s.unknown and s.kind != .string and !s.isNested())
                     return self.err("CAST to {s} takes JSON text or a nested value, got {s}", .{ try c.ty.name(self.arena), try s.name(self.arena) });
+                if (!c.safe) try self.castCanSucceed(c, s);
                 return c.ty.withNull(s.nullable or c.safe);
             },
             .is_null => |n| {
@@ -263,6 +264,26 @@ pub const TypeCtx = struct {
             parseTimestampText(e.str_lit) != null;
         if (!ok) return self.err("`{s}` is not a valid {s} literal", .{ e.str_lit, @tagName(other.kind) });
         return true;
+    }
+
+    /// A CAST that cannot succeed on any row, refused before the run as `temporalLit`
+    /// refuses a bad comparison literal: a quoted literal that does not read as the
+    /// DATE, TIME or TIMESTAMP it is cast to, and a TIME made a TIMESTAMP, as a TIME
+    /// has no date to give it.
+    fn castCanSucceed(self: *TypeCtx, c: ast.Expr.Cast, s: Type) TypeError!void {
+        if (s.kind == .time and !s.unknown and c.ty.kind == .timestamp) {
+            self.span = exprSpan(c.e);
+            return self.err("a TIME cannot be CAST to a TIMESTAMP: it has no date", .{});
+        }
+        if (c.e.* != .str_lit) return;
+        switch (c.ty.kind) {
+            .date, .time, .timestamp => {},
+            else => return,
+        }
+        _ = castValueTyped(self.arena, .{ .string = c.e.str_lit }, c.ty) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.err("`{s}` is not a valid {s} literal", .{ c.e.str_lit, @tagName(c.ty.kind) }),
+        };
     }
 
     /// A number or bool compared against a string literal: the literal must read as
@@ -831,6 +852,29 @@ test "check-time errors: bad strftime directive, sub-day date_add on a date" {
     ctx.msg = "";
     const ok = try parser.parseExprStr(a, "date_add('day', 7, d)", &diag);
     try std.testing.expectEqual(types.TypeKind.date, (try ctx.typeOf(ok)).kind);
+}
+
+test "check-time errors: a temporal CAST of a literal that does not read, a TIME made a TIMESTAMP" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{.{ .name = "tm", .ty = Type.init(.time) }} };
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const bad = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "CAST('2025-13-45' AS DATE)", .msg = "`2025-13-45` is not a valid date literal" },
+        .{ .src = "CAST('2025-12-17 25:00:00' AS TIMESTAMP)", .msg = "`2025-12-17 25:00:00` is not a valid timestamp literal" },
+        .{ .src = "CAST('10:61' AS TIME)", .msg = "`10:61` is not a valid time literal" },
+        .{ .src = "CAST(tm AS TIMESTAMP)", .msg = "a TIME cannot be CAST to a TIMESTAMP: it has no date" },
+    };
+    for (bad) |cs| {
+        var ctx = TypeCtx{ .schema = schema, .arena = a };
+        try std.testing.expectError(error.TypeError, ctx.typeOf(try parser.parseExprStr(a, cs.src, &diag)));
+        try std.testing.expectEqualStrings(cs.msg, ctx.msg);
+    }
+    for ([_][]const u8{ "CAST('2025-12-17' AS DATE)", "CAST('2025-12-17 10:00' AS TIMESTAMP)", "CAST('10:30' AS TIME)", "TRY_CAST('2025-13-45' AS DATE)", "TRY_CAST(tm AS TIMESTAMP)", "CAST(tm AS STRING)" }) |src| {
+        var ctx = TypeCtx{ .schema = schema, .arena = a };
+        _ = try ctx.typeOf(try parser.parseExprStr(a, src, &diag));
+    }
 }
 
 test "numeric semantics: % truncates for every kind; decimals round, negate and cast exactly" {
