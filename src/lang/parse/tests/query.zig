@@ -1053,6 +1053,9 @@ test "sql: GROUP BY, HAVING and ORDER BY refusals name the problem" {
         .{ .q = "SELECT * FROM (SELECT g, COUNT(*) AS n FROM 'x.csv' WHERE v > 0 garbage GROUP BY g) s;", .msg = "expected ')', found identifier" },
         .{ .q = "SELECT g, v, COUNT(*) FROM 'x.csv' GROUP BY g 'x';", .msg = "expected ';', found string" },
         .{ .q = "SELECT 1 AS one FROM 'x.csv' CROSS JOIN UNNEST(SPLIT(g, ',')) AS t(a, b);", .msg = "UNNEST yields one column: name it alone, `AS t(a)`" },
+        .{ .q = "VALUES (1, 2), (3);", .msg = "each VALUES row holds 2 values, and this one holds 1" },
+        .{ .q = "VALUES (count(*));", .msg = "VALUES holds values, not aggregates" },
+        .{ .q = "INSERT INTO 'x.csv' VALUES (1, 2);", .msg = "INSERT ... VALUES names the columns it fills, `INSERT INTO x.csv (a, b) VALUES (...)`: an INSERT matches the rows' columns to the table's by name" },
     };
     for (cases) |c| {
         var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };

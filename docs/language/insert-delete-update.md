@@ -13,12 +13,13 @@ alone and change only its rows.
 INSERT INTO pg.public.orders SELECT * FROM 'orders_today.parquet';
 INSERT INTO pg.public.orders (id, amount) SELECT order_id, total FROM erp.dbo.pedidos WHERE dia = $dia;
 INSERT INTO 's3://lake/orders/' SELECT * FROM 'orders_today.parquet';
+INSERT INTO pg.public.regions (id, name) VALUES (1, 'north'), (2, 'south');
 ```
 
 The query's columns are matched to the table's by name, in any order. A column
 list names them instead, in order: `INSERT INTO t (id, amount) SELECT a, b`
 puts `a` in `id` and `b` in `amount`, and the list and the query must give as many
-columns. A column the rows lack gets the table's default on a database, and NULL on
+columns. `VALUES` rows take a column list, as their columns are only `column1`, …. A column the rows lack gets the table's default on a database, and NULL on
 a Delta table (a NOT NULL one is refused there). A column the table lacks is an
 error, as is a table that does not exist: `INSERT` never creates one (`LOAD INTO`
 does).

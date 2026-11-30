@@ -2605,3 +2605,28 @@ test "UNNEST(SPLIT(expr, d)) and UNNEST(JSON_EACH(expr)) take any value, keeping
         try std.testing.expectEqualStrings(c.want, got);
     }
 }
+
+test "VALUES is a table of written rows, columns column1.. typed as a UNION's: alone, in FROM, in a CTE, after UNION ALL, and under INSERT with a column list" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "VALUES (1, 'a'), (2, 'b')", .want = "column1,column2\n1,a\n2,b\n" },
+        .{ .q = "SELECT column2 FROM (VALUES (1, 'a'), (2.5, NULL)) v ORDER BY column1 DESC", .want = "column2\n\na\n" },
+        .{ .q = "WITH v AS (VALUES (3, CAST('2025-01-02' AS DATE))) SELECT column1 + 1 AS n FROM v", .want = "n\n4\n" },
+        .{ .q = "SELECT 1 AS column1 UNION ALL VALUES (2) ORDER BY 1 DESC", .want = "column1\n2\n1\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, "x\n1\n", c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,name\n1,a\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const ins = try std.fmt.allocPrint(alloc, "INSERT INTO '{s}/t.csv' (id, name) VALUES (2, 'b'), (3, 'c');", .{base});
+    defer alloc.free(ins);
+    const out = try runScript(alloc, &tmp, ins, &.{});
+    defer alloc.free(out);
+    try expectFile(&tmp, "t.csv", "id,name\n1,a\n2,b\n3,c\n");
+}

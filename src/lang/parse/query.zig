@@ -128,6 +128,8 @@ pub fn parseInsertInto(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Er
     }
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);
     self.top_names = .load;
+    if (write.insert.?.columns.len == 0 and self.isKw("values"))
+        return self.fail(self.curPos(), "INSERT ... VALUES names the columns it fills, `INSERT INTO {s} (a, b) VALUES (...)`: an INSERT matches the rows' columns to the table's by name", .{write.target});
     try self.parseQuery(out, &stages);
     try stages.append(.{ .node = .{ .write = write }, .hints = try whints.toOwnedSlice(), .pos = pos });
     try self.endStmt();
@@ -1333,6 +1335,45 @@ pub fn resolveExprAlias(map: []const ExprAlias, synth: []const u8) []const u8 {
     return synth;
 }
 
+/// `VALUES (e1, e2), (e3, e4)`: a table written row by row, its columns `column1`,
+/// `column2`, ... as PostgreSQL names them (`AS v(a, b)` renames them). Each row is a
+/// SELECT with no FROM, the rows a UNION ALL by position, so their values' types meet
+/// as a UNION's do; every row holds as many values.
+fn parseValuesCore(self: *Parser) Error!Core {
+    const pos = self.curPos();
+    try self.expectKw("values");
+    self.top_names = .nested;
+    var rows = std.array_list.Managed(Core).init(self.arena);
+    var names = std.array_list.Managed(ast.QualName).init(self.arena);
+    while (true) {
+        const rpos = self.curPos();
+        _ = try self.expect(.lparen);
+        var items = std.array_list.Managed(ast.SelectItem).init(self.arena);
+        while (true) {
+            const epos = self.curPos();
+            const e = try self.parseExpr();
+            if (containsAgg(e)) return self.fail(epos, "VALUES holds values, not aggregates", .{});
+            const name = try std.fmt.allocPrint(self.arena, "column{d}", .{items.items.len + 1});
+            try items.append(.{ .computed = .{ .name = name, .expr = e } });
+            if (rows.items.len == 0) try names.append(try self.singleName(name));
+            if (!self.eat(.comma)) break;
+        }
+        _ = try self.expect(.rparen);
+        if (items.items.len != names.items.len)
+            return self.fail(rpos, "each VALUES row holds {d} values, and this one holds {d}", .{ names.items.len, items.items.len });
+        const st = try self.arena.dupe(ast.Stage, &.{
+            .{ .node = .{ .read = .{ .connector = "unit", .form = .unit } }, .hints = &.{}, .pos = rpos },
+            .{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = rpos },
+        });
+        try rows.append(.{ .stages = st, .aliases = .{}, .union_branch = null, .out_keys = names.items });
+        if (!self.eat(.comma)) break;
+    }
+    if (rows.items.len == 1) return rows.items[0];
+    var stages = std.array_list.Managed(ast.Stage).init(self.arena);
+    try self.appendUnion(rows.items, false, true, &stages, pos);
+    return .{ .stages = try stages.toOwnedSlice(), .aliases = .{}, .union_branch = null, .out_keys = names.items };
+}
+
 /// `SELECT [DISTINCT [ON (cols)]] items FROM source [joins] [WHERE] [GROUP BY] [HAVING]`.
 /// An ON splits at its ANDs: cross-side equalities are keys, right-only conditions narrow
 /// the right side first, anything else filters the joined rows (inner joins only).
@@ -1341,6 +1382,7 @@ pub fn resolveExprAlias(map: []const ExprAlias, synth: []const u8) []const u8 {
 /// select, which a `star_replace` select right after it, ahead of a DISTINCT, puts
 /// in `c`'s place.
 pub fn parseSelectCore(self: *Parser) Error!Core {
+    if (self.isKw("values") and self.peekTag() == .lparen) return parseValuesCore(self);
     const pos = self.curPos();
     try self.expectKw("select");
     const out_names = self.top_names;

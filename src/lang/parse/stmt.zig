@@ -103,7 +103,7 @@ pub fn parseStatement(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Err
     if (self.isKw("explain")) return self.parseExplainStmt(out);
     if (self.isKw("describe") or self.isKw("desc")) return self.parseDescribe(out);
     if (self.isKw("show")) return self.parseShow(out);
-    if (self.isKw("with") or self.isKw("select")) return self.parseTerminalQuery(out);
+    if (self.isKw("with") or self.isKw("select") or (self.isKw("values") and self.peekTag() == .lparen)) return self.parseTerminalQuery(out);
     return self.fail(self.curPos(), "expected a statement (CREATE / PARAM / LET / PRINT / THROW / EXPLAIN / DESCRIBE / SHOW / LOAD INTO / SELECT / FOR / CASE / CALL), found {s}", .{self.curTag().describe()});
 }
 
