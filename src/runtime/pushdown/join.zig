@@ -41,6 +41,7 @@ const ast = @import("../../lang/ast.zig");
 const types = @import("../../lang/types.zig");
 const sql = @import("../../db/sql.zig");
 const ColFacts = @import("translate.zig").ColFacts;
+const mssql = @import("sqlserver.zig");
 
 pub const Dialect = sql.Dialect;
 
@@ -95,7 +96,7 @@ fn numberPair(arena: std.mem.Allocator, dialect: Dialect, l: KeyCol, r: KeyCol) 
     for ([_][2]KeyCol{ .{ l, r }, .{ r, l } }) |p| {
         if (p[1].ty.kind != .int) continue;
         const cap = moneyDigits(p[0]) orelse continue;
-        const digits: i32 = if (p[1].facts) |f| if (msType(f.declared)) |t| t.precision else 99 else 99;
+        const digits: i32 = if (p[1].facts) |f| if (mssql.msType(f.declared)) |t| t.precision else 99 else 99;
         if (digits > cap) return refuse(arena, "integer key `{s}` meets money key `{s}` converted to money, which SQL Server fails on past money's range", .{ p[1].label, p[0].label });
     }
     return .plain;
@@ -105,7 +106,7 @@ fn numberPair(arena: std.mem.Allocator, dialect: Dialect, l: KeyCol, r: KeyCol) 
 /// where `k` may be money but the catalog does not say; null for no money.
 fn moneyDigits(k: KeyCol) ?i32 {
     if (k.ty.kind != .decimal) return null;
-    if (k.facts) |f| if (msType(f.declared)) |t| {
+    if (k.facts) |f| if (mssql.msType(f.declared)) |t| {
         if (t.len == 8 and t.precision == 19 and t.scale == 4) return 10;
         if (t.len == 4 and t.precision == 10 and t.scale == 4) return 5;
         return null;
@@ -114,28 +115,14 @@ fn moneyDigits(k: KeyCol) ?i32 {
     return null;
 }
 
-/// A SQL Server column's type as its catalog facts spell it:
-/// `name(max_length,precision,scale)`.
-const MsType = struct { name: []const u8, len: i32, precision: i32, scale: i32 };
-
-fn msType(declared: []const u8) ?MsType {
-    if (declared.len == 0 or declared[declared.len - 1] != ')') return null;
-    const open = std.mem.lastIndexOfScalar(u8, declared, '(') orelse return null;
-    var it = std.mem.splitScalar(u8, declared[open + 1 .. declared.len - 1], ',');
-    var n: [3]i32 = undefined;
-    for (&n) |*x| x.* = std.fmt.parseInt(i32, it.next() orelse return null, 10) catch return null;
-    if (it.next() != null) return null;
-    return .{ .name = declared[0..open], .len = n[0], .precision = n[1], .scale = n[2] };
-}
-
 /// Two SQL Server timestamp or time keys, which meet as the engine's only when the
 /// catalog declares them of one type of at most 6 places: SQL Server compares a
 /// `datetime` beside a `datetime2` at the `datetime`'s 1/300 s, which the engine
 /// reads cut to the microsecond, a `datetimeoffset` beside a naive type by its own
 /// rule, and a 7th place the engine does not read.
 fn msTemporal(arena: std.mem.Allocator, l: KeyCol, r: KeyCol) !Verdict {
-    var ts: [2]MsType = undefined;
-    for ([_]KeyCol{ l, r }, &ts) |k, *t| t.* = (if (k.facts) |f| msType(f.declared) else null) orelse
+    var ts: [2]mssql.MsType = undefined;
+    for ([_]KeyCol{ l, r }, &ts) |k, *t| t.* = (if (k.facts) |f| mssql.msType(f.declared) else null) orelse
         return refuse(arena, "the catalog does not declare the type of key `{s}`", .{k.label});
     if (!std.ascii.eqlIgnoreCase(ts[0].name, ts[1].name))
         return refuse(arena, "keys `{s}` ({s}) and `{s}` ({s}) are of two types, which SQL Server converts one to the other to compare", .{ l.label, ts[0].name, r.label, ts[1].name });
@@ -186,9 +173,8 @@ fn textPair(arena: std.mem.Allocator, dialect: Dialect, kind: ast.JoinKind, l: K
     if (isUuid(lf.declared) and isUuid(rf.declared)) return .plain;
     for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| for ([_][]const u8{ "enum(", "set(" }) |p| if (std.ascii.startsWithIgnoreCase(kf[1].declared, p))
         return refuse(arena, "key `{s}` is an {s}, which MySQL may compare by its members' places", .{ kf[0].label, p[0 .. p.len - 1] });
-    if (dialect == .sqlserver) for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| if (msType(kf[1].declared)) |t|
-        for ([_][]const u8{ "text", "ntext" }) |legacy| if (std.ascii.eqlIgnoreCase(t.name, legacy))
-            return refuse(arena, "key `{s}` is a SQL Server {s}, which it cannot compare by =", .{ kf[0].label, legacy });
+    if (dialect == .sqlserver) for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| if (mssql.msType(kf[1].declared)) |t| if (mssql.legacyText(t))
+        return refuse(arena, "key `{s}` is a SQL Server {s}, which it cannot compare by =", .{ kf[0].label, t.name });
     for ([_]struct { KeyCol, ColFacts }{ .{ l, lf }, .{ r, rf } }) |kf| if (!kf[1].text)
         return refuse(arena, "key `{s}` is read as text but is no character type in the source, which compares it its own way", .{kf[0].label});
     if (lf.collation.len == 0 or !std.mem.eql(u8, lf.collation, rf.collation))
@@ -554,19 +540,6 @@ test "keyPair on SQL Server: any two floats, money beside an integer it holds, t
     const vmax = ColFacts{ .text = true, .pads = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "varchar(-1,0,0)" };
     try testing.expect(try keyPair(a, ms, .inner, t(vmax), t(vmax)) == .recheck);
     try testing.expect(try keyPair(a, .mysql, .inner, t(.{ .text = true, .pads = true, .collation = "c", .declared = "text" }), t(.{ .text = true, .pads = true, .collation = "c", .declared = "text" })) == .recheck);
-}
-
-test "msType: a SQL Server type as its catalog facts spell it" {
-    const m = msType("datetime2(8,27,7)").?;
-    try testing.expectEqualStrings("datetime2", m.name);
-    try testing.expectEqual(@as(i32, 8), m.len);
-    try testing.expectEqual(@as(i32, 27), m.precision);
-    try testing.expectEqual(@as(i32, 7), m.scale);
-    try testing.expectEqual(@as(i32, -1), msType("nvarchar(-1,0,0)").?.len);
-    try testing.expect(msType("timestamp(3) without time zone") == null);
-    try testing.expect(msType("money") == null);
-    try testing.expect(msType("") == null);
-    try testing.expect(msType("x(1,2)") == null);
 }
 
 test "sameFamily: a precision in parentheses aside, the declared names must be one" {

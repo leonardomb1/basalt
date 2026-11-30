@@ -786,8 +786,8 @@ money_int|sqlserver|fewer||SELECT x.id, y.id AS yid, x.m FROM db.it_jp_num x JOI
 money_decimal|sqlserver|fewer||SELECT x.id, y.id AS yid, x.m FROM db.it_jp_num x LEFT JOIN db.it_jp_num2 y ON y.dd = x.m;
 money_bigint|sqlserver|same|converted to money|SELECT x.id, y.id AS yid FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.b = x.m;
 smallmoney_int|sqlserver|same|converted to money|SELECT x.id, y.id AS yid FROM db.it_jp_num x JOIN db.it_jp_num2 y ON y.i = x.sm;
-datetime|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dt FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.dt = x.dt WITH (key_pushdown = false);
-datetime_left|sqlserver|fewer||SELECT x.id, y.id AS yid FROM db.it_jp_tm x LEFT JOIN db.it_jp_tm y ON y.dt = x.dt WITH (key_pushdown = false);
+datetime|sqlserver|fewer||SELECT x.id, y.id AS yid, x.dt FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.dt = x.dt;
+datetime_left|sqlserver|fewer||SELECT x.id, y.id AS yid FROM db.it_jp_tm x LEFT JOIN db.it_jp_tm y ON y.dt = x.dt;
 datetime_datetime2|sqlserver|same|are of two types|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d2 = x.dt;
 datetime_datetime2_3|sqlserver|same|are of two types|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d3 = x.dt;
 datetime2_7|sqlserver|same|holds a 7th place of a second|SELECT x.id, y.id AS yid FROM db.it_jp_tm x JOIN db.it_jp_tm y ON y.d2 = x.d2;
@@ -989,6 +989,72 @@ LOAD INTO db.dbo.it_topn REPLACE AS SELECT CAST(id AS INT) AS id, CAST(amt AS DE
     report "sqlserver-binary-collation (setup error)" bad
   fi
 fi
+
+# SQL Server date-time and time columns the engine reads to the microsecond: a
+# datetime's 1/300 s ticks (.003 read as .003333), a 7th place cut, a smalldatetime
+# a string would round to its minute. Each WHERE, its whole aggregate and a join
+# handing a Parquet side's keys to the table must answer what the same query over a
+# Parquet copy does, and the datetime and 7-place comparisons must still descend.
+# Legacy text/ntext columns compare as their (N)VARCHAR(MAX), filter and keys alike.
+mstimert() {
+  local x="CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" tbad=0 w got want c
+  if ! brun run -c "$x CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_mstime; CREATE TABLE it_mstime (id int, dt datetime, sdt smalldatetime, d2 datetime2(7), d6 datetime2(6), dto datetimeoffset(7), t7 time(7), t3 time(3), txt text, ntx ntext); INSERT INTO it_mstime VALUES (1, '2024-01-01 00:00:00.000', '2024-01-01 00:00', '2024-01-01 00:00:00.0000000', '2024-01-01 00:00:00.000000', '2024-01-01 00:00:00.0000000 +00:00', '00:00:00.0000000', '00:00:00.000', 'a', N'a'), (2, '2024-01-01 00:00:00.003', '2024-01-01 00:01', '2024-01-01 00:00:00.0000001', '2024-01-01 00:00:00.000001', '2024-01-01 02:00:00.0000001 +02:00', '00:00:00.0000001', '00:00:00.003', 'b ', N'b'), (3, '2024-01-01 00:00:00.007', '2024-01-01 00:02', '2024-01-01 00:00:00.0000009', '2024-01-01 00:00:00.003333', '2024-01-01 00:00:00.0000009 +00:00', '00:00:00.0000009', '00:00:00.007', 'B', N'B'), (4, '2024-01-01 00:00:00.010', '2024-01-01 23:59', '2024-01-01 00:00:00.0000010', '2024-01-01 00:00:00.006666', '2024-01-01 00:00:00.0000010 +00:00', '00:00:00.0000010', '00:00:00.010', NULL, NULL), (5, '2024-01-01 23:59:59.997', NULL, '2024-01-01 00:00:00.0033333', '2024-01-01 23:59:59.999999', '2024-01-01 01:00:00.0033333 +01:00', '23:59:59.9999999', '23:59:59.997', 'c', N'c'), (6, NULL, '2024-01-02 00:00', NULL, NULL, NULL, NULL, NULL, 'a', N'a')\$\$);
+LOAD INTO '$out/mstime.parquet' AS SELECT id, dt, sdt, d2, d6, dto, t7, t3, txt FROM db.it_mstime;"; then
+    report "sqlserver-datetime-exact (setup error)" bad
+    return
+  fi
+  while IFS= read -r w; do
+    for c in "id FROM %T WHERE $w ORDER BY id" "count(*) AS n FROM %T WHERE $w"; do
+      got=$($B run -q --format csv -c "$x SELECT ${c//%T/db.it_mstime};" 2>&1)
+      want=$($B run -q --format csv -c "SELECT ${c//%T/\'$out/mstime.parquet\'};" 2>&1)
+      [ "$got" = "$want" ] || { tbad=1; echo "  datetime: SELECT $c: got $(echo $got) want $(echo $want)"; }
+    done
+  done <<'PREDS'
+dt = TIMESTAMP '2024-01-01 00:00:00.003333'
+dt <= TIMESTAMP '2024-01-01 00:00:00.003333'
+dt < TIMESTAMP '2024-01-01 00:00:00.003333'
+dt > TIMESTAMP '2024-01-01 00:00:00.003333'
+dt >= TIMESTAMP '2024-01-01 00:00:00.003333'
+dt <> TIMESTAMP '2024-01-01 00:00:00.003333'
+dt = TIMESTAMP '2024-01-01 00:00:00.003'
+dt <= '2024-01-01 00:00:00.003333'
+dt = '2024-01-01 00:00:00.006666'
+dt > '2024-01-01 00:00:00.006666'
+dt BETWEEN '2024-01-01 00:00:00.003333' AND '2024-01-01 00:00:00.01'
+dt IN (TIMESTAMP '2024-01-01 00:00:00.003333', TIMESTAMP '2024-01-01 00:00:00.006666', TIMESTAMP '2024-01-01 00:00:00.007')
+NOT (dt <= TIMESTAMP '2024-01-01 00:00:00.006666')
+dt < DATE '2024-01-02'
+dt <= TIMESTAMP '2024-01-01 23:59:59.996666'
+dt < TIMESTAMP '1700-01-01 00:00:00'
+sdt < '2024-01-01 00:00:20'
+sdt <= '2024-01-01 00:00:40'
+sdt >= '2024-01-01 00:00:20'
+d2 = TIMESTAMP '2024-01-01 00:00:00'
+d2 <= TIMESTAMP '2024-01-01 00:00:00'
+d2 > TIMESTAMP '2024-01-01 00:00:00'
+d2 <> '2024-01-01 00:00:00'
+d6 <= '2024-01-01 00:00:00.003333'
+dto = TIMESTAMP '2024-01-01 00:00:00'
+dto <= '2024-01-01 00:00:00.003333'
+t7 = TIME '00:00:00'
+t7 > TIME '00:00:00'
+t7 <= '23:59:59.999999'
+t3 = '00:00:00.007'
+txt = 'a'
+txt <> 'b '
+PREDS
+  for c in dt sdt d2 d6 dto t7 txt; do
+    got=$($B run -q --format csv -c "$x SELECT k.id, t.id AS tid FROM '$out/mstime.parquet' k JOIN db.it_mstime t ON t.$c = k.$c ORDER BY k.id, tid;" 2>&1)
+    want=$($B run -q --format csv -c "SELECT k.id, t.id AS tid FROM '$out/mstime.parquet' k JOIN '$out/mstime.parquet' t ON t.$c = k.$c ORDER BY k.id, tid;" 2>&1)
+    [ "$got" = "$want" ] || { tbad=1; echo "  datetime: keys of $c: got $(echo $got) want $(echo $want)"; }
+  done
+  $B run --format csv --log-level debug -c "$x SELECT id FROM db.it_mstime WHERE dt <= '2024-01-01 00:00:00.003333' AND d2 <> TIMESTAMP '2024-01-01 00:00:01';" >"$out/mst_log.txt" 2>&1 || true
+  grep -qF "[dt] <= CAST(CAST('2024-01-01 00:00:00.003000' AS DATETIME2) AS DATETIME)" "$out/mst_log.txt" || { tbad=1; echo "  datetime: the datetime bound did not descend as its tick"; }
+  grep -qF "[d2] >= CAST('2024-01-01 00:00:01.000001' AS DATETIME2)" "$out/mst_log.txt" || { tbad=1; echo "  datetime: the 7-place bound did not descend to the next microsecond"; }
+  $B run -q -c "$x CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_mstime\$\$);" >/dev/null 2>&1 || true
+  if [ $tbad = 0 ]; then report sqlserver-datetime-exact ok; else report sqlserver-datetime-exact bad; fi
+}
+runs sqlserver && mstimert
 
 # Split-parallel probe over a shared join index: the key-range lanes must produce
 # exactly what the serial driver does. The split is forced by hint — basalt_it is

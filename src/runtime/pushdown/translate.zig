@@ -13,6 +13,8 @@ const builtins = @import("../../exec/builtins.zig");
 const litAs = @import("../../exec/eval.zig").litAs;
 const eval = @import("../../exec/eval.zig");
 const civil = @import("../../base/civil.zig");
+const mssql = @import("sqlserver.zig");
+const Value = @import("../../exec/value.zig").Value;
 const callExpr = @import("testing_util.zig").callExpr;
 const fld = @import("testing_util.zig").fld;
 const intLit = @import("testing_util.zig").intLit;
@@ -565,7 +567,9 @@ const Tx = struct {
 
     /// TRY_CAST stays engine-side, and so do the casts whose conversion the engine
     /// and the source could make differently (text to a number, a value to text, a
-    /// date from a string) unless the source decides (`.source`).
+    /// date from a string) unless the source decides (`.source`). A SQL Server
+    /// `text` or `ntext` column goes as its `VARCHAR(MAX)` or `NVARCHAR(MAX)`, the
+    /// same text under the same collation, which compares by `=` where it does not.
     fn value(self: Tx, e: *const ast.Expr) Err!?[]const u8 {
         switch (e.*) {
             .bool_lit => |b| return self.dialect.boolLit(b),
@@ -581,7 +585,10 @@ const Tx = struct {
                 if (q.parts.len != 1) return null;
                 if (self.o.check_fields and !inSchema(self.o.schema, q.parts[0])) return null;
                 if (self.o.names) |m| return m.get(q.parts[0]);
-                return try quoteName(self.arena, self.dialect, q.parts[0]);
+                const name = try quoteName(self.arena, self.dialect, q.parts[0]);
+                if (self.dialect == .sqlserver) if (self.factsOf(q.parts[0])) |f| if (mssql.msType(f.declared)) |t| if (mssql.legacyText(t))
+                    return try self.fmt("CAST({s} AS {s}(MAX))", .{ name, if (f.wide) "NVARCHAR" else "VARCHAR" });
+                return name;
             },
             .cast => |c| {
                 if (c.safe) return null;
@@ -777,6 +784,7 @@ const Tx = struct {
             op = mirror(op_in);
         }
         try self.promoteDate(&l, &r);
+        if (self.dialect == .sqlserver and need != .source) if (try self.msStamp(op, l, r, need)) |d| return d.sql;
         const lk = self.kind(l);
         const rk = self.kind(r);
         if (r.* == .str_lit and !isLit(l)) return self.textCompare(op, l, r.str_lit, need);
@@ -790,12 +798,117 @@ const Tx = struct {
         const lf: ?ColFacts = if (lk == .text) lk.text.facts else null;
         const rf: ?ColFacts = if (rk == .text) rk.text.facts else null;
         const eq_ok = foldSafe(op, need);
-        if ((lf == null or rf == null) and !eq_ok) self.want();
+        if ((lf == null or rf == null) and (!eq_ok or self.dialect == .sqlserver)) self.want();
         const bytes = if (lf) |a| (if (rf) |b| a.byte_order and b.byte_order and !a.pads and !b.pads and !(lk == .text and lk.text.fn_) and !(rk == .text and rk.text.fn_) else false) else false;
         if (!bytes and !eq_ok) return null;
         const ls = (try self.value(l)) orelse return null;
         const rs = (try self.value(r)) orelse return null;
         return try self.fmt("({s} {s} {s})", .{ ls, opSql(op), rs });
+    }
+
+    /// What `msStamp` decided for a comparison: its SQL, or null to keep it in the engine.
+    const Decided = struct { sql: ?[]const u8 };
+
+    /// A SQL Server date-time or time column and how it meets the engine's values.
+    const MsCol = struct { clock: mssql.Clock, shape: mssql.Shape };
+
+    /// On SQL Server, a comparison with a date-time or time column, whose values the
+    /// engine reads to the microsecond (`sqlserver.zig`): against a value, sent as the
+    /// column's declared type makes it keep exactly the engine's rows, or a superset
+    /// where the catalog does not tell the type; against another column, only where
+    /// both hold what the engine reads, or both are `datetime`s. A column of a type
+    /// not known, against a date-time value, stays in the engine, and asks for the
+    /// catalog. Null where neither side is such a column.
+    fn msStamp(self: Tx, op: ast.BinOp, l: *const ast.Expr, r: *const ast.Expr, need: Need) Err!?Decided {
+        const lc = self.msColumn(l);
+        const rc = self.msColumn(r);
+        if (lc != null and rc != null) {
+            const alike = lc.?.clock == rc.?.clock and (lc.?.clock == .exact or lc.?.clock == .ticks);
+            return if (alike) null else .{ .sql = null };
+        }
+        const c = lc orelse rc orelse {
+            if (self.untypedStamp(l, r) or self.untypedStamp(r, l)) {
+                self.want();
+                return .{ .sql = null };
+            }
+            return null;
+        };
+        const col = if (lc != null) l else r;
+        const other = if (lc != null) r else l;
+        if (fold.readsColumn(other)) return if (c.clock == .exact) null else .{ .sql = null };
+        const v = (try fold.value(self.arena, other)) orelse return .{ .sql = null };
+        if (v == .null) return null;
+        const us = stampOf(v, c.shape) orelse return .{ .sql = null };
+        if (c.clock == .unknown and need != .superset) return .{ .sql = null };
+        const cs = (try self.value(col)) orelse return .{ .sql = null };
+        return .{ .sql = try mssql.stampSql(self.arena, c.clock, c.shape, if (lc != null) op else mirror(op), cs, us) };
+    }
+
+    /// `e` as a SQL Server date-time or time column: its clock from the catalog's
+    /// facts, else `unknown` where the schema at hand types it so (asking for the
+    /// facts); null for an operand that is no such column.
+    fn msColumn(self: Tx, e: *const ast.Expr) ?MsCol {
+        if (e.* != .field or e.field.dollar or e.field.parts.len != 1) return null;
+        const name = e.field.parts[0];
+        if (self.factsOf(name)) |f| if (mssql.msType(f.declared)) |t| {
+            const c = mssql.clockOf(t) orelse return null;
+            return .{ .clock = c[0], .shape = c[1] };
+        };
+        const i = self.o.schema.indexOf(name) orelse return null;
+        const ty = self.o.schema.fields[i].ty;
+        if (ty.unknown) return null;
+        const shape: mssql.Shape = switch (ty.kind) {
+            .timestamp => .timestamp,
+            .time => .time,
+            else => return null,
+        };
+        self.want();
+        return .{ .clock = .unknown, .shape = shape };
+    }
+
+    /// Whether `col` is a column of a type neither the facts nor the schema tell,
+    /// and `other` a date-time value (or text reading as one) it may be compared as.
+    fn untypedStamp(self: Tx, col: *const ast.Expr, other: *const ast.Expr) bool {
+        if (col.* != .field or col.field.dollar or col.field.parts.len != 1) return false;
+        if (self.factsOf(col.field.parts[0]) != null) return false;
+        if (self.o.schema.indexOf(col.field.parts[0])) |i| if (!self.o.schema.fields[i].ty.unknown) return false;
+        if (fold.readsColumn(other)) return false;
+        return switch (other.*) {
+            .str_lit => |s| eval.parseTimestampText(std.mem.trim(u8, s, " \t\r\n")) != null or eval.parseIsoTime(std.mem.trim(u8, s, " \t\r\n")) != null,
+            .cast => |cst| cst.ty.kind == .timestamp or cst.ty.kind == .date or cst.ty.kind == .time,
+            else => false,
+        };
+    }
+
+    /// Value `v` as the engine's microseconds of a column of `shape`: since the epoch
+    /// for a date-time (a date at its midnight), since midnight for a time; text reads
+    /// as the engine reads it, in years 1 to 9999 and to the microsecond.
+    fn stampOf(v: Value, shape: mssql.Shape) ?i64 {
+        switch (shape) {
+            .timestamp => {
+                const us: i64 = switch (v) {
+                    .timestamp => |t| t,
+                    .date => |d| @as(i64, d) * civil.us_per_day,
+                    .string => |s| blk: {
+                        const t = std.mem.trim(u8, s, " \t\r\n");
+                        if (!everySourceText(t)) return null;
+                        break :blk eval.parseTimestampText(t) orelse return null;
+                    },
+                    else => return null,
+                };
+                if (!everySourceYear(@divFloor(us, civil.us_per_day))) return null;
+                return us;
+            },
+            .time => return switch (v) {
+                .time => |t| t,
+                .string => |s| blk: {
+                    const t = std.mem.trim(u8, s, " \t\r\n");
+                    if (!everySourceText(t)) return null;
+                    break :blk eval.parseIsoTime(t) orelse return null;
+                },
+                else => null,
+            },
+        }
     }
 
     /// A quoted literal against a non-text operand, as sent: the number or bool it
@@ -843,11 +956,19 @@ const Tx = struct {
 
     /// `IS [NOT] DISTINCT FROM` where the source has it (`Dialect.distinctPred`),
     /// else it stays in the engine. Over text, or a type not known and met by no number, only the
-    /// side a folding collation errs toward is sent; against NULL it is exact.
+    /// side a folding collation errs toward is sent; against NULL it is exact. A SQL
+    /// Server date-time or time column (`msStamp`) stays against anything but NULL.
     fn distinctPred(self: Tx, op: ast.BinOp, l_in: *const ast.Expr, r_in: *const ast.Expr, need: Need) Err!?[]const u8 {
         var l = l_in;
         var r = r_in;
         try self.promoteDate(&l, &r);
+        if (self.dialect == .sqlserver and need != .source and l.* != .null_lit and r.* != .null_lit) {
+            if (self.msColumn(l) != null or self.msColumn(r) != null) return null;
+            if (self.untypedStamp(l, r) or self.untypedStamp(r, l)) {
+                self.want();
+                return null;
+            }
+        }
         const lk = self.kind(l);
         const rk = self.kind(r);
         const numeric = (isLit(l) or isLit(r)) and lk != .text and rk != .text;
@@ -872,7 +993,7 @@ const Tx = struct {
         const f = known orelse ColFacts{ .text = true };
         const is_fn = k == .text and k.text.fn_;
         const eq_ok = foldSafe(op, need);
-        if (known == null and !is_fn and !eq_ok) self.want();
+        if (known == null and !is_fn and (!eq_ok or self.dialect == .sqlserver)) self.want();
         const cs = (try self.value(col)) orelse return null;
         const ls = (try self.value(&.{ .str_lit = lit })) orelse return null;
         const plain = try self.fmt("({s} {s} {s})", .{ cs, opSql(op), ls });
@@ -908,10 +1029,12 @@ const Tx = struct {
     }
 
     /// Exact text comparison under a binary, padding collation, via byte length;
-    /// printable ASCII literals with no trailing space only.
+    /// printable ASCII literals with no trailing space only, but for SQL Server's
+    /// `=` and `<>`, where the byte length tells `' '` from `''` and `'a '` from `'a'`
+    /// (Protheus' `D_E_L_E_T_ = ' '`).
     fn padExact(self: Tx, op: ast.BinOp, cs: []const u8, ls: []const u8, lit: []const u8, f: ColFacts) Err!?[]const u8 {
         if (!f.byte_order or f.wide or !asciiPrintable(lit)) return null;
-        if (lit.len > 0 and lit[lit.len - 1] == ' ') return null;
+        if (lit.len > 0 and lit[lit.len - 1] == ' ' and !(self.dialect == .sqlserver and (op == .eq or op == .ne))) return null;
         const len_fn = self.dialect.byteLengthFn() orelse return null;
         const n = lit.len;
         const eq = try self.fmt("({s} = {s} AND {s}({s}) = {d})", .{ cs, ls, len_fn, cs, n });
@@ -1169,13 +1292,81 @@ test "translateExpr: a DATE against a TIMESTAMP is sent as the TIMESTAMP of its 
         .{ .postgres, "d < ts", "(CAST(\"d\" AS TIMESTAMP) < \"ts\")" },
         .{ .postgres, "ts IS NOT DISTINCT FROM d", "(\"ts\" IS NOT DISTINCT FROM CAST(\"d\" AS TIMESTAMP))" },
         .{ .mysql, "ts >= DATE '2025-01-01'", "(`ts` >= CAST(CAST('2025-01-01' AS DATE) AS DATETIME(6)))" },
-        .{ .sqlserver, "ts >= DATE '2025-01-01'", "([ts] >= CAST(CAST('2025-01-01' AS DATE) AS DATETIME2))" },
+        .{ .sqlserver, "ts >= DATE '2025-01-01'", "([ts] >= CAST('2024-12-31 23:59:59.999000' AS DATETIME2))" },
         .{ .postgres, "d >= DATE '2025-01-01'", "(\"d\" >= CAST('2025-01-01' AS DATE))" },
     }) |c| {
         errdefer std.debug.print("{s} on {s}\n", .{ c[1], @tagName(c[0]) });
         const e = try parser.parseExprStr(a, c[1], &diag);
         try testing.expectEqualStrings(c[2], (try translateExpr(a, e, c[0], schema, false)).?);
     }
+}
+
+test "translatePred on SQL Server: a date-time or time column meets a value as its declared type keeps the engine's rows, a legacy text column compares as its VARCHAR(MAX)" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const T = types.Type.init(.timestamp);
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "dt", .ty = T },
+        .{ .name = "sdt", .ty = T },
+        .{ .name = "d2", .ty = T },
+        .{ .name = "d6", .ty = T },
+        .{ .name = "dto", .ty = T },
+        .{ .name = "t7", .ty = types.Type.init(.time) },
+        .{ .name = "u", .ty = T },
+        .{ .name = "txt", .ty = types.Type.init(.string) },
+        .{ .name = "ntx", .ty = types.Type.init(.string) },
+    } };
+    var facts = Facts.init(a);
+    try facts.put("dt", .{ .text = false, .declared = "datetime(8,23,3)" });
+    try facts.put("sdt", .{ .text = false, .declared = "smalldatetime(4,16,0)" });
+    try facts.put("d2", .{ .text = false, .declared = "datetime2(8,27,7)" });
+    try facts.put("d6", .{ .text = false, .declared = "datetime2(8,26,6)" });
+    try facts.put("dto", .{ .text = false, .declared = "datetimeoffset(10,34,7)" });
+    try facts.put("t7", .{ .text = false, .declared = "time(5,16,7)" });
+    try facts.put("txt", .{ .text = true, .byte_order = true, .pads = true, .collation = "Latin1_General_BIN", .declared = "text(16,0,0)" });
+    try facts.put("ntx", .{ .text = true, .pads = true, .wide = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "ntext(16,0,0)" });
+    const tick1 = "CAST(CAST('2024-01-01 00:00:00.003000' AS DATETIME2) AS DATETIME)";
+    const at = "CAST('2024-01-01 00:00:00' AS DATETIME2)";
+    const next = "CAST('2024-01-01 00:00:00.000001' AS DATETIME2)";
+    const parser = @import("../../lang/sql_parser.zig");
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_]struct { []const u8, Need, ?[]const u8 }{
+        .{ "dt <= TIMESTAMP '2024-01-01 00:00:00.003333'", .exact, "([dt] <= " ++ tick1 ++ ")" },
+        .{ "dt <= '2024-01-01 00:00:00.003333'", .exact, "([dt] <= " ++ tick1 ++ ")" },
+        .{ "TIMESTAMP '2024-01-01 00:00:00.003333' >= dt", .exact, "([dt] <= " ++ tick1 ++ ")" },
+        .{ "dt = '2024-01-01 00:00:00.003333'", .superset, "([dt] = " ++ tick1 ++ ")" },
+        .{ "dt >= DATE '2024-01-01'", .exact, "([dt] > CAST(CAST('2023-12-31 23:59:59.997000' AS DATETIME2) AS DATETIME))" },
+        .{ "sdt < '2024-01-01 00:00:20'", .exact, "([sdt] < CAST('2024-01-01 00:00:20' AS DATETIME2))" },
+        .{ "d2 = TIMESTAMP '2024-01-01 00:00:00'", .exact, "([d2] >= " ++ at ++ " AND [d2] < " ++ next ++ ")" },
+        .{ "d2 <= '2024-01-01 00:00:00'", .exact, "([d2] < " ++ next ++ ")" },
+        .{ "dto > TIMESTAMP '2024-01-01 00:00:00'", .exact, "([dto] >= " ++ next ++ ")" },
+        .{ "d6 = TIMESTAMP '2024-01-01 00:00:00'", .exact, "([d6] = " ++ at ++ ")" },
+        .{ "t7 <= TIME '00:00:00'", .exact, "([t7] < CAST('00:00:00.000001' AS TIME))" },
+        .{ "u <= TIMESTAMP '2024-01-01 00:00:00'", .exact, null },
+        .{ "u <= TIMESTAMP '2024-01-01 00:00:00'", .superset, "([u] < CAST('2024-01-01 00:00:00.001000' AS DATETIME2))" },
+        .{ "u <> TIMESTAMP '2024-01-01 00:00:00'", .superset, null },
+        .{ "dt < d2", .superset, null },
+        .{ "dt < u", .superset, null },
+        .{ "sdt < d6", .exact, "([sdt] < [d6])" },
+        .{ "dt IS NOT DISTINCT FROM TIMESTAMP '2024-01-01 00:00:00'", .superset, null },
+        .{ "dt <= '2024-01-01 00:00:00.003333'", .source, "([dt] <= '2024-01-01 00:00:00.003333')" },
+        .{ "txt = 'a'", .superset, "(CAST([txt] AS VARCHAR(MAX)) = 'a')" },
+        .{ "ntx <> 'a'", .subset, "(CAST([ntx] AS NVARCHAR(MAX)) <> 'a')" },
+    }) |c| {
+        errdefer std.debug.print("{s} at {s}\n", .{ c[0], @tagName(c[1]) });
+        const e = try parser.parseExprStr(a, c[0], &diag);
+        const got = try translatePred(a, e, .sqlserver, .{ .schema = schema, .check_fields = true, .facts = &facts, .need = c[1] });
+        if (c[2]) |want| try testing.expectEqualStrings(want, got orelse return error.TestUnexpectedResult) else try testing.expect(got == null);
+    }
+
+    var wanted = false;
+    const untyped = try parser.parseExprStr(a, "x = '2024-01-01 10:00:00'", &diag);
+    try testing.expect((try translatePred(a, untyped, .sqlserver, .{ .need = .superset, .wants_facts = &wanted })) == null);
+    try testing.expect(wanted);
+    const text = try parser.parseExprStr(a, "x = 'abc'", &diag);
+    try testing.expectEqualStrings("([x] = 'abc')", (try translatePred(a, text, .sqlserver, .{ .need = .superset })).?);
+    try testing.expectEqualStrings("(`x` = '2024-01-01 10:00:00')", (try translatePred(a, untyped, .mysql, .{ .need = .superset })).?);
 }
 
 test "translateExpr: a gap compared with an INTERVAL, as expansion leaves it, descends with its constant bound moved, and stays in the engine over two columns" {
@@ -1717,7 +1908,10 @@ test "text comparisons against the column's collation: exact where it compares b
         .{ .src = "NOT (d = 'x')", .need = .superset, .want = "(NOT (([d] = 'x' AND DATALENGTH([d]) = 1)))" },
         .{ .src = "d >= 'a b'", .need = .superset, .want = "([d] >= 'a b' OR [d] LIKE 'a b%')" },
         .{ .src = "d >= '10%'", .need = .superset, .want = "([d] >= '10%' OR [d] LIKE '10[%]%')" },
-        .{ .src = "d = 'x '", .need = .exact, .want = null },
+        .{ .src = "d = 'x '", .need = .exact, .want = "([d] = 'x ' AND DATALENGTH([d]) = 2)" },
+        .{ .src = "d <> ' '", .need = .exact, .want = "(NOT ([d] = ' ' AND DATALENGTH([d]) = 1))" },
+        .{ .src = "d >= 'x '", .need = .exact, .want = null },
+        .{ .src = "d = 'x '", .need = .exact, .want = null, .d = .mysql },
         .{ .src = "ci = 'x'", .need = .superset, .want = "([ci] = 'x')" },
         .{ .src = "ci = 'x'", .need = .exact, .want = null },
         .{ .src = "nullif(ci, 'z') = 'x'", .need = .exact, .want = null },

@@ -60,6 +60,7 @@ const ast = @import("../lang/ast.zig");
 const analyze = @import("analyze.zig");
 const pushdown = @import("pushdown.zig");
 const sql_read = @import("connect/sql_read.zig");
+const sql = @import("../db/sql.zig");
 
 const Env = @import("env.zig").Env;
 const SqlDesc = @import("env.zig").SqlDesc;
@@ -203,7 +204,7 @@ pub fn wholeAggStages(env: *Env, stages: []const ast.Stage, shape: SinkShape, de
         return null;
     };
 
-    const facts = if ((rd.form == .table or rd.shape != null) and textKey(shape.agg.node.aggregate, src_schema))
+    const facts = if ((rd.form == .table or rd.shape != null) and catalogKey(shape.agg.node.aggregate, src_schema, desc.dialect))
         try connect_mod.columnFacts(env, rd)
     else
         try connect_mod.factsIfWanted(env, rd, desc.dialect, shape.prefix, src_schema, true, .exact);
@@ -228,22 +229,24 @@ pub fn wholeAggStages(env: *Env, stages: []const ast.Stage, shape: SinkShape, de
     return out;
 }
 
-/// Whether a group key, or a `COUNT(DISTINCT ...)` argument, is a text or bytes
-/// source column, whose grouping the source's collation decides.
-fn textKey(ag: ast.Aggregate, schema: types.Schema) bool {
-    for (ag.by) |q| if (textCol(schema, q.parts)) return true;
+/// Whether a group key, or a `COUNT(DISTINCT ...)` argument, is a source column
+/// whose grouping the catalog decides: text or bytes, by the source's collation, or
+/// on SQL Server a date-time or time, by its declared type (`pushdown.msGroupsAlike`).
+fn catalogKey(ag: ast.Aggregate, schema: types.Schema, dialect: sql.Dialect) bool {
+    for (ag.by) |q| if (catalogCol(schema, q.parts, dialect)) return true;
     for (ag.aggs) |it| {
         if (it.func != .count or !it.distinct) continue;
         const arg = it.arg orelse continue;
-        if (arg.* == .field and textCol(schema, arg.field.parts)) return true;
+        if (arg.* == .field and catalogCol(schema, arg.field.parts, dialect)) return true;
     }
     return false;
 }
 
-fn textCol(schema: types.Schema, parts: []const []const u8) bool {
+fn catalogCol(schema: types.Schema, parts: []const []const u8, dialect: sql.Dialect) bool {
     const i = schema.resolve(parts) orelse return false;
     return switch (schema.fields[i].ty.kind) {
         .string, .bytes => true,
+        .timestamp, .time => dialect == .sqlserver,
         else => false,
     };
 }

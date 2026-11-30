@@ -51,6 +51,7 @@ const msgfmt = @import("../base/msgfmt.zig");
 const ast = @import("../lang/ast.zig");
 const types = @import("../lang/types.zig");
 const sql = @import("../db/sql.zig");
+const mssql = @import("pushdown/sqlserver.zig");
 pub const Dialect = @import("../db/sql.zig").Dialect;
 const base_t = @import("pushdown/testing_util.zig").base_t;
 const bin = @import("pushdown/testing_util.zig").bin;
@@ -159,6 +160,7 @@ pub fn planWholeAggWhy(
         if (!std.mem.eql(u8, out.name, col)) return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` is renamed by the aggregate", .{col}));
         const kind = src_schema.fields[idx].ty.kind;
         if (out.ty.kind != kind) return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` changes type through the aggregate", .{col}));
+        if (!msGroupsAlike(dialect, src_schema, facts, col)) return refuse(why, try msgfmt.allocPrint(arena, "group key `{s}` is a SQL Server date-time or time whose 7th place, or a type the catalog does not tell, may part values the engine reads as one", .{col}));
         const qc = try sql.quoteName(arena, dialect, col);
         var key = qc;
         var shown = qc;
@@ -195,6 +197,23 @@ pub fn planWholeAggWhy(
 
     const where_sql: ?[]const u8 = if (where.items.len > 0) where.items else null;
     return WholeAgg{ .sql = try q.toOwnedSlice(), .where_sql = where_sql };
+}
+
+/// Whether column `col` groups in `dialect` as the engine groups it: on SQL Server a
+/// date-time or time column only where its catalog declares a type the engine reads
+/// one to one (`pushdown/sqlserver.zig`), not one of 7 places, whose values a
+/// microsecond apart are one to the engine; every other column does.
+pub fn msGroupsAlike(dialect: Dialect, schema: types.Schema, facts: ?*const Facts, col: []const u8) bool {
+    if (dialect != .sqlserver) return true;
+    const i = schema.indexOf(col) orelse return true;
+    switch (schema.fields[i].ty.kind) {
+        .timestamp, .time => {},
+        else => return true,
+    }
+    const f = (facts orelse return false).get(col) orelse return false;
+    const t = mssql.msType(f.declared) orelse return false;
+    const c = mssql.clockOf(t) orelse return true;
+    return c[0] == .exact or c[0] == .ticks;
 }
 
 /// The source column a group key or aggregate argument names: a bare name, or one
@@ -330,6 +349,7 @@ fn aggExpr(arena: std.mem.Allocator, dialect: Dialect, src_schema: types.Schema,
                 const v = if (f != null and f.?.eq_bytes) col else (try byteKey(arena, dialect, col, f, .one)) orelse return null;
                 return try msgfmt.allocPrint(arena, "{s}(DISTINCT {s})", .{ count_fn, v });
             }
+            if (item.distinct and !msGroupsAlike(dialect, src_schema, facts, name)) return null;
             if (item.distinct) return try msgfmt.allocPrint(arena, "{s}(DISTINCT {s})", .{ count_fn, col });
             return try msgfmt.allocPrint(arena, "{s}({s})", .{ count_fn, col });
         },
@@ -813,6 +833,35 @@ test "planWholeAgg: a text group key stays in the engine unless the catalog says
         try testing.expect((try planWholeAggWhy(a, d, base_t, wholeSchema(), &.{}, ag, plan_schema, f, &why)) == null);
         try testing.expect(std.mem.startsWith(u8, why, "text group key `b` has a collation"));
     };
+}
+
+test "planWholeAgg: a SQL Server date-time group key or COUNT DISTINCT stays in the engine unless its declared type is read one to one" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const T = types.Type.init(.timestamp);
+    const I = types.Type.init(.int);
+    const src = types.Schema{ .fields = &.{ .{ .name = "ts", .ty = T }, .{ .name = "k", .ty = I } } };
+    const keyed = try a.alloc(ast.AggItem, 1);
+    keyed[0] = .{ .name = "n", .func = .count, .arg = null };
+    const by_ts = ast.Aggregate{ .aggs = keyed, .by = try byList(a, &.{"ts"}) };
+    const by_ts_out = types.Schema{ .fields = &.{ .{ .name = "ts", .ty = T }, .{ .name = "n", .ty = I } } };
+    const distinct = try a.alloc(ast.AggItem, 1);
+    distinct[0] = .{ .name = "n", .func = .count, .arg = try fld(a, "ts"), .distinct = true };
+    const by_k = ast.Aggregate{ .aggs = distinct, .by = try byList(a, &.{"k"}) };
+    const by_k_out = types.Schema{ .fields = &.{ .{ .name = "k", .ty = I }, .{ .name = "n", .ty = I } } };
+    var cut = Facts.init(a);
+    try cut.put("ts", .{ .text = false, .declared = "datetime2(8,27,7)" });
+    var ticks = Facts.init(a);
+    try ticks.put("ts", .{ .text = false, .declared = "datetime(8,23,3)" });
+    var why: []const u8 = "";
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, src, &.{}, by_ts, by_ts_out, &cut, &why)) == null);
+    try testing.expect(std.mem.indexOf(u8, why, "7th place") != null);
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, src, &.{}, by_ts, by_ts_out, null, &why)) == null);
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, src, &.{}, by_ts, by_ts_out, &ticks, &why)) != null);
+    try testing.expect((try planWholeAggWhy(a, .postgres, base_t, src, &.{}, by_ts, by_ts_out, null, &why)) != null);
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, src, &.{}, by_k, by_k_out, &cut, &why)) == null);
+    try testing.expect((try planWholeAggWhy(a, .sqlserver, base_t, src, &.{}, by_k, by_k_out, &ticks, &why)) != null);
 }
 
 test "planWholeAgg: a text key or COUNT DISTINCT under a folding collation groups by the bytes where the declared type allows" {

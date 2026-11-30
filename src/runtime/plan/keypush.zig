@@ -27,7 +27,9 @@
 //! min/max range and a text
 //! key as nothing, since a collation orders text otherwise than basalt. Text
 //! compared under a case- or trailing-space-insensitive collation keeps more rows
-//! than match, which the join then discards.
+//! than match, which the join then discards. A SQL Server date-time or time key goes
+//! by its declared type (`msKey`), as a DATETIME2 would drop a `datetime` row the
+//! engine matches, and a legacy `text` one as its `VARCHAR(MAX)`, which compares.
 //!
 //! A Parquet file or folder, local or read by range, takes keys the same way and
 //! on the same terms (`ParquetKeys`), but nothing is re-read: its row groups whose
@@ -54,6 +56,8 @@ const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const projectedFrom = @import("../pushdown/hoist.zig").projectedFrom;
 const translate = @import("../pushdown/translate.zig");
+const mssql = @import("../pushdown/sqlserver.zig");
+const civil = @import("../../base/civil.zig");
 const textconv = @import("../../exec/textconv.zig");
 const types = @import("../../lang/types.zig");
 
@@ -210,14 +214,19 @@ fn fieldOf(arena: std.mem.Allocator, name: []const u8) !*ast.Expr {
 }
 
 /// The `WHERE` that keeps every row of a read whose key `exprs[i]` (null: not
-/// traceable) could equal one of `keys[i]`, or null for no narrowing at all.
-pub fn render(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema, exprs: []const ?*ast.Expr, keys: []const op.KeyValues) !?[]const u8 {
+/// traceable) could equal one of `keys[i]`, or null for no narrowing at all;
+/// `facts` the catalog's facts of a SQL Server read's columns (`msKey`).
+pub fn render(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema, facts: ?*const translate.Facts, exprs: []const ?*ast.Expr, keys: []const op.KeyValues) !?[]const u8 {
     var parts = std.array_list.Managed([]const u8).init(arena);
     for (exprs, keys) |maybe, kv| {
         const e = maybe orelse continue;
         if (kv.values.len == 0 and !kv.overflow) return "1 = 0";
-        const opts = translate.Opts{ .schema = schema, .check_fields = true, .need = .superset };
+        const opts = translate.Opts{ .schema = schema, .check_fields = true, .need = .superset, .facts = facts };
         const key_sql = (try translate.translatePred(arena, e, dialect, opts)) orelse continue;
+        if (dialect == .sqlserver) if (try msKey(arena, schema, facts, e, kv, key_sql)) |k| {
+            if (k.len > 0) try parts.append(k);
+            continue;
+        };
         if (!kv.overflow) {
             var list = std.array_list.Managed(u8).init(arena);
             var ok = true;
@@ -251,6 +260,77 @@ pub fn render(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema, 
     }
     if (parts.items.len == 0) return null;
     return try std.mem.join(arena, " AND ", parts.items);
+}
+
+/// A SQL Server date-time or time key `e` as its catalog declares it, whose values
+/// the engine reads to the microsecond (`pushdown/sqlserver.zig`): a `datetime`'s
+/// values as the ticks the engine reads as them, a value no tick reads as dropped
+/// (no row here can match it); a 7th place's or a type not known's as the range of
+/// the values, reaching every row the engine could match. "" for no narrowing, null
+/// for a key the plain values spell exactly.
+fn msKey(arena: std.mem.Allocator, schema: types.Schema, facts: ?*const translate.Facts, e: *const ast.Expr, kv: op.KeyValues, key_sql: []const u8) !?[]const u8 {
+    if (e.* != .field or e.field.parts.len != 1) return null;
+    const name = e.field.parts[0];
+    const i = schema.indexOf(name) orelse return null;
+    const shape: mssql.Shape = switch (schema.fields[i].ty.kind) {
+        .timestamp => .timestamp,
+        .time => .time,
+        else => return null,
+    };
+    const clock: mssql.Clock = blk: {
+        if (facts) |fs| if (fs.get(name)) |f| if (mssql.msType(f.declared)) |t| if (mssql.clockOf(t)) |c| break :blk c[0];
+        break :blk .unknown;
+    };
+    if (clock == .exact) return null;
+    if (clock == .ticks and !kv.overflow) {
+        var list = std.array_list.Managed(u8).init(arena);
+        for (kv.values) |v| {
+            const us = microsOf(v) orelse return "";
+            const lit = (try mssql.tickOf(arena, us)) orelse continue;
+            if (list.items.len > 0) try list.appendSlice(", ");
+            try list.appendSlice(lit);
+        }
+        if (list.items.len == 0) return "1 = 0";
+        return try msgfmt.allocPrint(arena, "{s} IN ({s})", .{ key_sql, list.items });
+    }
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    const bounds: []const Value = if (kv.overflow) &.{ kv.min orelse return "", kv.max orelse return "" } else kv.values;
+    for (bounds) |v| {
+        const us = microsOf(v) orelse return "";
+        lo = @min(lo, us);
+        hi = @max(hi, us);
+    }
+    const a = (try mssql.stampSql(arena, clock, shape, .ge, key_sql, lo)) orelse return "";
+    const b = (try mssql.stampSql(arena, clock, shape, .le, key_sql, hi)) orelse return "";
+    return try msgfmt.allocPrint(arena, "{s} AND {s}", .{ a, b });
+}
+
+/// A key value as the engine's microseconds: since the epoch for a date-time (a date
+/// at its midnight), since midnight for a time.
+fn microsOf(v: Value) ?i64 {
+    return switch (v) {
+        .timestamp, .time => |t| t,
+        .date => |d| @as(i64, d) * civil.us_per_day,
+        else => null,
+    };
+}
+
+/// The catalog's facts `render` needs of SQL Server read `rd` (of `schema`) to take
+/// keys `exprs`: a text key may be a legacy `text`, and a date-time or time key's
+/// type says how its values meet. Null for any other read, or keys of no such type.
+pub fn factsFor(env: *Env, rd: ast.Read, dialect: Dialect, schema: types.Schema, exprs: []const ?*ast.Expr) !?*const translate.Facts {
+    if (dialect != .sqlserver) return null;
+    for (exprs) |maybe| {
+        const e = maybe orelse continue;
+        if (e.* != .field or e.field.parts.len != 1) continue;
+        const i = schema.indexOf(e.field.parts[0]) orelse continue;
+        switch (schema.fields[i].ty.kind) {
+            .string, .timestamp, .time => return connect.columnFacts(env, rd),
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// Per key, the column of the read it is unchanged, or null for a computed key.
@@ -390,7 +470,8 @@ pub const LateSql = struct {
         const b: *Bound = @ptrCast(@alignCast(ctx));
         const self = b.late;
         if (b.exprs.len != keys.len) return;
-        const x = (try render(self.env.arena, self.dialect, self.schema_, b.exprs, keys)) orelse return;
+        const facts = try factsFor(self.env, self.rd, self.dialect, self.schema_, b.exprs);
+        const x = (try render(self.env.arena, self.dialect, self.schema_, facts, b.exprs, keys)) orelse return;
         try self.extras.append(self.env.arena, x);
         self.env.log.log(.debug, "key pushdown into {s}: WHERE {s}", .{ self.rd.connector, clip(x) });
     }
@@ -475,17 +556,64 @@ test "render: IN lists per dialect, a range past the cap, nothing for what canno
 
     const strs = [_]Value{ .{ .string = "A1" }, .{ .string = "it's" } };
     const ints = [_]Value{ .{ .int = 3 }, .{ .int = 9 } };
-    const both = try render(a, .postgres, sch, &.{ code, n }, &.{ .{ .values = &strs }, .{ .values = &ints } });
+    const both = try render(a, .postgres, sch, null, &.{ code, n }, &.{ .{ .values = &strs }, .{ .values = &ints } });
     try testing.expectEqualStrings("\"code\" IN ('A1', 'it''s') AND \"n\" IN (3, 9)", both.?);
 
-    const over = try render(a, .mysql, sch, &.{ code, n }, &.{
+    const over = try render(a, .mysql, sch, null, &.{ code, n }, &.{
         .{ .values = &strs, .overflow = true, .min = strs[0], .max = strs[1] },
         .{ .values = &ints, .overflow = true, .min = ints[0], .max = ints[1] },
     });
     try testing.expectEqualStrings("`n` >= 3 AND `n` <= 9", over.?);
 
-    try testing.expectEqualStrings("1 = 0", (try render(a, .postgres, sch, &.{n}, &.{.{ .values = &.{} }})).?);
-    try testing.expect((try render(a, .postgres, sch, &.{null}, &.{.{ .values = &ints }})) == null);
+    try testing.expectEqualStrings("1 = 0", (try render(a, .postgres, sch, null, &.{n}, &.{.{ .values = &.{} }})).?);
+    try testing.expect((try render(a, .postgres, sch, null, &.{null}, &.{.{ .values = &ints }})) == null);
     const accented = [_]Value{.{ .string = "ação" }};
-    try testing.expect((try render(a, .sqlserver, sch, &.{code}, &.{.{ .values = &accented }})) == null);
+    try testing.expect((try render(a, .sqlserver, sch, null, &.{code}, &.{.{ .values = &accented }})) == null);
+}
+
+test "render on SQL Server: a datetime key as the ticks the engine reads, a 7th place or an unknown type as a range, sent exact where the type holds what the engine reads, a text one as its VARCHAR(MAX)" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const T = types.Type.init(.timestamp);
+    const sch = types.Schema{ .fields = &.{
+        .{ .name = "dt", .ty = T },
+        .{ .name = "d2", .ty = T },
+        .{ .name = "sdt", .ty = T },
+        .{ .name = "u", .ty = T },
+        .{ .name = "txt", .ty = types.Type.init(.string) },
+    } };
+    var facts = translate.Facts.init(a);
+    try facts.put("dt", .{ .text = false, .declared = "datetime(8,23,3)" });
+    try facts.put("d2", .{ .text = false, .declared = "datetime2(8,27,7)" });
+    try facts.put("sdt", .{ .text = false, .declared = "smalldatetime(4,16,0)" });
+    try facts.put("txt", .{ .text = true, .pads = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "text(16,0,0)" });
+    const f = struct {
+        fn of(al: std.mem.Allocator, name: []const u8) !*ast.Expr {
+            const parts = try al.alloc([]const u8, 1);
+            parts[0] = name;
+            return ast.mk(al, .{ .field = .{ .parts = parts } });
+        }
+    }.of;
+    const day = civil.daysFromCivil(2024, 1, 1) * civil.us_per_day;
+    const stamps = [_]Value{ .{ .timestamp = day + 3333 }, .{ .timestamp = day + 5000 }, .{ .timestamp = day + 6666 } };
+    try testing.expectEqualStrings(
+        "[dt] IN (CAST(CAST('2024-01-01 00:00:00.003000' AS DATETIME2) AS DATETIME), CAST(CAST('2024-01-01 00:00:00.007000' AS DATETIME2) AS DATETIME))",
+        (try render(a, .sqlserver, sch, &facts, &.{try f(a, "dt")}, &.{.{ .values = &stamps }})).?,
+    );
+    const no_tick = [_]Value{.{ .timestamp = day + 5000 }};
+    try testing.expectEqualStrings("1 = 0", (try render(a, .sqlserver, sch, &facts, &.{try f(a, "dt")}, &.{.{ .values = &no_tick }})).?);
+    try testing.expectEqualStrings(
+        "([d2] >= CAST('2024-01-01 00:00:00.003333' AS DATETIME2)) AND ([d2] < CAST('2024-01-01 00:00:00.006667' AS DATETIME2))",
+        (try render(a, .sqlserver, sch, &facts, &.{try f(a, "d2")}, &.{.{ .values = &stamps }})).?,
+    );
+    try testing.expectEqualStrings(
+        "([u] >= CAST('2024-01-01 00:00:00.002333' AS DATETIME2)) AND ([u] < CAST('2024-01-01 00:00:00.007666' AS DATETIME2))",
+        (try render(a, .sqlserver, sch, &facts, &.{try f(a, "u")}, &.{.{ .values = &stamps }})).?,
+    );
+    const minute = [_]Value{.{ .timestamp = day + 60_000_000 }};
+    try testing.expectEqualStrings("[sdt] IN (CAST('2024-01-01 00:01:00' AS DATETIME2))", (try render(a, .sqlserver, sch, &facts, &.{try f(a, "sdt")}, &.{.{ .values = &minute }})).?);
+    const strs = [_]Value{.{ .string = "a" }};
+    try testing.expectEqualStrings("CAST([txt] AS VARCHAR(MAX)) IN ('a')", (try render(a, .sqlserver, sch, &facts, &.{try f(a, "txt")}, &.{.{ .values = &strs }})).?);
 }
