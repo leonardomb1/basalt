@@ -87,28 +87,78 @@ pub const Ends = enum { both, left, right };
 /// Postgres `btrim`/`ltrim`/`rtrim`: `s` without the characters of `set` (UTF-8
 /// code points, in any order, each standing for itself) at the ends `ends` names;
 /// an empty `set` strips nothing. An ASCII set strips by bytes, which no byte of a
-/// longer character can match.
+/// longer character can match; another is read into its characters once a call,
+/// and the right end is walked back from the end, so a call costs the characters
+/// it strips, not the whole of `s`.
 pub fn trimChars(s: []const u8, set: []const u8, ends: Ends) []const u8 {
     if (isAscii(set)) return switch (ends) {
         .both => std.mem.trim(u8, s, set),
         .left => std.mem.trimLeft(u8, s, set),
         .right => std.mem.trimRight(u8, s, set),
     };
+    const chars = TrimSet.init(set);
     var start: usize = 0;
     if (ends != .right) while (start < s.len) {
         const w = charWidth(s, start);
-        if (!inSet(set, s[start..][0..w])) break;
+        if (!chars.has(s[start..][0..w])) break;
         start += w;
     };
     if (ends == .left) return s[start..];
-    var end = start;
-    var i = start;
-    while (i < s.len) {
-        const w = charWidth(s, i);
-        if (!inSet(set, s[i..][0..w])) end = i + w;
-        i += w;
+    var end = s.len;
+    while (end > start) {
+        const j = charStartBefore(s, end);
+        if (!chars.has(s[j..end])) break;
+        end = j;
     }
     return s[start..end];
+}
+
+/// The characters of a trim's set, each one's bytes packed into a `u32`, which a
+/// character of one to four bytes fills uniquely as each byte after a lead is a
+/// nonzero continuation byte; a set of more than `cap` is searched in place.
+const TrimSet = struct {
+    const cap = 32;
+    keys: [cap]u32 = undefined,
+    n: usize = 0,
+    set: []const u8,
+
+    fn init(set: []const u8) TrimSet {
+        var t = TrimSet{ .set = set };
+        var i: usize = 0;
+        while (i < set.len) {
+            if (t.n == cap) return .{ .n = cap + 1, .set = set };
+            const w = charWidth(set, i);
+            t.keys[t.n] = packed4(set[i..][0..w]);
+            t.n += 1;
+            i += w;
+        }
+        return t;
+    }
+
+    fn has(self: *const TrimSet, ch: []const u8) bool {
+        if (self.n > cap) return inSet(self.set, ch);
+        const k = packed4(ch);
+        for (self.keys[0..self.n]) |x| {
+            if (x == k) return true;
+        }
+        return false;
+    }
+};
+
+fn packed4(ch: []const u8) u32 {
+    var k: u32 = 0;
+    for (ch, 0..) |b, i| k |= @as(u32, b) << @intCast(8 * i);
+    return k;
+}
+
+/// Where the character of `s` ending at `end` starts, as `charWidth` splits `s`
+/// from its start: at a lead byte up to three bytes back whose valid sequence ends
+/// at `end`, else one byte back, a byte that is not UTF-8 being one of its own.
+fn charStartBefore(s: []const u8, end: usize) usize {
+    var j = end - 1;
+    const lo = end -| 4;
+    while (j > lo and s[j] & 0xC0 == 0x80) j -= 1;
+    return if (j + charWidth(s, j) == end) j else end - 1;
 }
 
 fn inSet(set: []const u8, ch: []const u8) bool {
@@ -403,6 +453,84 @@ test "trimChars strips whole characters: one sharing a lead byte with the set st
     try std.testing.expectEqualStrings("\xc3a", trimChars("\xc3a\xc3", "\xc3\u{e9}", .right));
     try std.testing.expectEqualStrings("", trimChars("\u{e9}\u{e9}", "\u{e9}", .right));
     try std.testing.expectEqualStrings("\u{e9}\u{e9}", trimChars("\u{e9}\u{e9}", "", .both));
+}
+
+test "trimChars walks the right end back a character at a time: multi-byte ends, 3- and 4-byte sets, a string of set characters only, stray bytes and a long string" {
+    const t = std.testing;
+    try t.expectEqualStrings("abc", trimChars("€€abc€", "€", .both));
+    try t.expectEqualStrings("abc€", trimChars("€€abc€", "€", .left));
+    try t.expectEqualStrings("€€abc", trimChars("€€abc€", "€", .right));
+    try t.expectEqualStrings("x😀y", trimChars("😀€x😀y€😀", "€😀", .both));
+    try t.expectEqualStrings("😀€x😀y", trimChars("😀€x😀y€😀", "😀€", .right));
+    for ([_]Ends{ .both, .left, .right }) |e| try t.expectEqualStrings("", trimChars("é€😀é", "😀€é", e));
+    try t.expectEqualStrings("a\u{e9}\xa9", trimChars("a\u{e9}\xa9", "\u{e9}", .right));
+    try t.expectEqualStrings("a", trimChars("a\u{e9}\xa9", "\u{e9}\xa9", .right));
+    try t.expectEqualStrings("ab", trimChars("ab\xe6\x9d", "\xe6\x9d", .right));
+    try t.expectEqualStrings("ab\xe6\x9d", trimChars("ab\xe6\x9d", "\u{6765}", .right));
+    try t.expectEqualStrings("\xf0\x9f\x98", trimChars("\xf0\x9f\x98😀", "😀", .right));
+    try t.expectEqualStrings("x", trimChars("\xa9\xa9x\xa9\xa9", "\xa9é", .both));
+
+    var wide: [64 * 2]u8 = undefined;
+    for (0..64) |k| _ = try std.unicode.utf8Encode(@intCast(0xC0 + k), wide[k * 2 ..][0..2]);
+    try t.expectEqualStrings("x\u{e9}y", trimChars("\u{ff}\u{c0}x\u{e9}y\u{e9}\u{d7}", &wide, .both));
+    try t.expectEqualStrings("\u{ff}\u{c0}x\u{e9}y", trimChars("\u{ff}\u{c0}x\u{e9}y\u{e9}\u{d7}", &wide, .right));
+
+    const long = try t.allocator.alloc(u8, 6 * 200_000 + 4);
+    defer t.allocator.free(long);
+    for (0..200_000) |k| @memcpy(long[k * 6 ..][0..6], "abcd\u{e9}");
+    @memcpy(long[6 * 200_000 ..], "\u{e9}\u{e9}");
+    try t.expectEqual(@as(usize, 6 * 200_000 - 2), trimChars(long, "\u{e9}", .right).len);
+    try t.expectEqual(long.len, trimChars(long, "\u{e9}", .left).len);
+}
+
+test "trimChars answers as stripping by a forward walk did on strings of whole, cut and stray UTF-8" {
+    const Orig = struct {
+        /// `trimChars` before its right end was walked backwards, the oracle the new one must match.
+        fn trim(s: []const u8, set: []const u8, ends: Ends) []const u8 {
+            if (isAscii(set)) return switch (ends) {
+                .both => std.mem.trim(u8, s, set),
+                .left => std.mem.trimLeft(u8, s, set),
+                .right => std.mem.trimRight(u8, s, set),
+            };
+            var start: usize = 0;
+            if (ends != .right) while (start < s.len) {
+                const w = charWidth(s, start);
+                if (!inSet(set, s[start..][0..w])) break;
+                start += w;
+            };
+            if (ends == .left) return s[start..];
+            var end = start;
+            var i = start;
+            while (i < s.len) {
+                const w = charWidth(s, i);
+                if (!inSet(set, s[i..][0..w])) end = i + w;
+                i += w;
+            }
+            return s[start..end];
+        }
+    };
+    const parts = [_][]const u8{ "a", "e", "\u{e9}", "\u{e8}", "\xc3", "\xa9", "€", "\xe2\x82", "😀", "\xf0\x9f\x98", "\x9f", "\xff", "\xed\xa0\x80", "\xc0\xaf" };
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var sb: [64]u8 = undefined;
+    var setb: [32]u8 = undefined;
+    for (0..20_000) |_| {
+        var sl: usize = 0;
+        for (0..r.uintLessThan(usize, 10)) |_| {
+            const p = parts[r.uintLessThan(usize, parts.len)];
+            @memcpy(sb[sl..][0..p.len], p);
+            sl += p.len;
+        }
+        var setl: usize = 0;
+        for (0..1 + r.uintLessThan(usize, 4)) |_| {
+            const p = parts[r.uintLessThan(usize, parts.len)];
+            @memcpy(setb[setl..][0..p.len], p);
+            setl += p.len;
+        }
+        const s = sb[0..sl];
+        const set = setb[0..setl];
+        for ([_]Ends{ .both, .left, .right }) |e| try std.testing.expectEqualStrings(Orig.trim(s, set, e), trimChars(s, set, e));
+    }
 }
 
 test "UTF-8 string helpers: substr, like, reverse, pad, case-map" {
