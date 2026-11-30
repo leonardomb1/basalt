@@ -1651,6 +1651,22 @@ test "join: `b.col` names the right side's column even when the join renamed it 
     }
 }
 
+test "join_pushdown: the join's WITH option and the connection's are checked, and a join of files runs as written under either" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "false", "'off'", "true", "'ON'", "0" }) |v| {
+        const script = try std.fmt.allocPrint(alloc,
+            \\CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', database = 'd', join_pushdown = false);
+            \\CREATE CONNECTION my TYPE mysql OPTIONS (host = '127.0.0.1', database = 'd', join_pushdown = 'true');
+            \\LOAD INTO '$B/o.csv' AS SELECT a.id, b.amt FROM '$B/a.csv' a JOIN '$B/a.csv' b ON b.id = a.id WITH (join_pushdown = {s}) ORDER BY a.id;
+        , .{v});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, 1, &.{});
+        try expectFile(&tmp, "o.csv", "id,amt\n1,10\n2,20\n3,5\n");
+    }
+}
+
 test "a qualified ORDER BY or DISTINCT ON key sorts by that table's column, not a same-named one before it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

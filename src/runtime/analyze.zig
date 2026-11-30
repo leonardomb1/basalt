@@ -1248,11 +1248,20 @@ pub fn hasRunnable(stmts: []const ast.Stmt) bool {
 
 pub const stmtPos = ast.stmtPos;
 
-/// A join's `join_order` hint, which only names 'auto' or 'written', and its
-/// `max_build`, a size unless a loop row renders it.
+/// A join's `join_order` hint, which only names 'auto' or 'written', its
+/// `join_pushdown`, true or false, and its `max_build`, a size unless a loop row
+/// renders it.
 pub fn checkJoinHints(arena: std.mem.Allocator, stages: []const ast.Stage, diag: *Diag) Error!void {
     for (stages) |st| if (st.node == .join) {
         if (joinorder.mode(st.hints) == .invalid) return failPos(diag, st.pos, "{s}", .{joinorder.invalid_msg});
+        for (st.hints) |h| if (std.mem.eql(u8, h.key, "join_pushdown")) {
+            const ok = switch (h.value) {
+                .ident, .str => |v| std.mem.indexOf(u8, v, "${") != null or textconv.boolText(.join_pushdown, v) != null,
+                .int => |v| v == 0 or v == 1,
+                .flag, .later, .expr => true,
+            };
+            if (!ok) return failPos(diag, h.pos, "`join_pushdown` is true or false", .{});
+        };
         for (st.hints) |h| if (std.mem.eql(u8, h.key, "max_build")) {
             const text: []const u8 = switch (h.value) {
                 .str, .ident => |v| v,
@@ -2599,7 +2608,7 @@ pub fn checkSourceForm(arena: std.mem.Allocator, lead: ast.Stage, connector: []c
     }
 }
 
-const join_hint_keys = [_][]const u8{ "max_build", "join_order", "key_pushdown", "runtime_filter" };
+const join_hint_keys = [_][]const u8{ "max_build", "join_order", "key_pushdown", "join_pushdown", "runtime_filter" };
 
 pub const connection_types = "http, postgres, mysql, sqlserver, starrocks, doris, sftp, smb, ftp";
 

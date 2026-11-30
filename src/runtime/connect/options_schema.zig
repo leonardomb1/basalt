@@ -50,6 +50,10 @@ pub const sql = [_]Opt{
     .{ .key = "host" }, .{ .key = "port", .kind = .port }, .{ .key = "database" }, .{ .key = "user" }, .{ .key = "password" }, .{ .key = "tls" },
 } ++ timeouts;
 
+/// PostgreSQL and MySQL take `join_pushdown`: false keeps the joins between their
+/// tables in the engine (`plan/joinpush.zig`).
+pub const joinable = sql ++ [_]Opt{.{ .key = "join_pushdown", .kind = .flag }};
+
 pub const sqlserver = sql ++ [_]Opt{
     .{ .key = "auth" }, .{ .key = "domain" },    .{ .key = "realm" },    .{ .key = "kdc" },
     .{ .key = "spn" },  .{ .key = "client_id" }, .{ .key = "resource" }, .{ .key = "token" },
@@ -105,6 +109,7 @@ fn tableFor(connector: []const u8) ?Table {
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return table(&stream);
     if (conn == .sqlserver) return table(&sqlserver);
+    if (conn == .postgres or conn == .mysql) return table(&joinable);
     return table(&sql);
 }
 
@@ -406,8 +411,8 @@ test "every table lists its keys in the order unknownOptionMsg names them today"
         .{ "sftp", "host, port, user, password, key_file, key_passphrase, known_hosts, host_key, connect_timeout, query_timeout" },
         .{ "smb", "host, port, user, password, domain, share, auth, realm, kdc, spn, connect_timeout, query_timeout" },
         .{ "ftp", "host, port, user, password" },
-        .{ "postgres", "host, port, database, user, password, tls, connect_timeout, query_timeout" },
-        .{ "mysql", "host, port, database, user, password, tls, connect_timeout, query_timeout" },
+        .{ "postgres", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
+        .{ "mysql", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token" },
         .{ "starrocks", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },
         .{ "doris", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },

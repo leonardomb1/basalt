@@ -63,6 +63,10 @@ pub const Words = struct {
     /// turn it off; anything else leaves it on.
     pub const key_pushdown: Words = .{ .yes = &.{}, .no = &.{ .whole("false"), .whole("off") }, .fold = true, .otherwise = true };
 
+    /// The `join_pushdown` hint (plan/joinpush.zig): `true` or `on`, `false` or `off`,
+    /// in any case; `check` refuses anything else.
+    pub const join_pushdown: Words = .{ .yes = &.{ .whole("true"), .whole("on") }, .no = &.{ .whole("false"), .whole("off") }, .fold = true };
+
     /// The `runtime_filter` hint (plan/runtime_filters.zig), read as `key_pushdown` is.
     pub const runtime_filter: Words = .{ .yes = &.{}, .no = &.{ .whole("false"), .whole("off") }, .fold = true, .otherwise = true };
 

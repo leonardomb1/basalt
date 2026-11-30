@@ -33,6 +33,7 @@ pub const bool_cfg_msg = "config value must be a bool";
 pub const literal_cfg_msg = "config value must be a literal or env()/secret()";
 
 const sql_keys = schema.keyNames(&schema.sql);
+const joinable_keys = schema.keyNames(&schema.joinable);
 const sqlserver_keys = schema.keyNames(&schema.sqlserver);
 const stream_keys = schema.keyNames(&schema.stream);
 
@@ -51,6 +52,7 @@ fn connectionKeys(connector: []const u8) ?[]const []const u8 {
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return &stream_keys;
     if (std.mem.eql(u8, connector, "sqlserver")) return &sqlserver_keys;
+    if (conn == .postgres or conn == .mysql) return &joinable_keys;
     return &sql_keys;
 }
 
@@ -150,6 +152,8 @@ pub fn connectionProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]c
         for (c.config) |attr| {
             if (!containsKey(connectionKeys(c.connector).?, attr.key)) return try unknownOptionMsg(arena, c, attr.key);
             if (try timeoutProblem(arena, c, attr)) |why| return why;
+            if (std.mem.eql(u8, attr.key, "join_pushdown") and !schema.scriptBound(attr.value) and schema.cfgBool(attr.value) == .problem)
+                return try msgfmt.allocPrint(arena, "{s} connection `{s}`: `join_pushdown` is true or false", .{ c.connector, c.name });
             if (!std.mem.eql(u8, attr.key, "port") and !std.mem.eql(u8, attr.key, "fe_port")) continue;
             switch (schema.cfgIntIn(u16, attr.value)) {
                 .ok => {},
