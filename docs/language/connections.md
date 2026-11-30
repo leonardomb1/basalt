@@ -21,9 +21,10 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
 - `starrocks` and `doris`: `fe_host`/`host`, `fe_port`/`port`, `user`
   `password`, a required `database`, and for loading `be_url` (also `load_url`)
   `buckets replication_num auto_create label_prefix load_size compression`.
-- `postgres` and `mysql` also take `join_pushdown` (`true`, the default, or
-  `false`): `false` keeps every join between the connection's tables in the
-  engine rather than sending it to the database ([Join pushdown](pushdown.md)).
+- `postgres`, `mysql` and `sqlserver` also take `join_pushdown` (`true`, the
+  default, or `false`): `false` keeps every join between the connection's
+  tables in the engine rather than sending it to the database ([Join
+  pushdown](pushdown.md)).
 - Every database, `sftp` and `smb` connection also takes `connect_timeout`
   (seconds, default 60) and `query_timeout` (seconds, default none); see
   [Timeouts and dead peers](../connectors/databases.md#timeouts-and-dead-peers).

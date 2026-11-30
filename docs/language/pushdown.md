@@ -119,9 +119,9 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   answer), a file's from its header or footer. A column a branch lacks is NULL as
   ever. A `SELECT *` after the union, a union by position and a `UNION DISTINCT`
   read every column.
-- **Join pushdown** — joins between tables of one PostgreSQL or MySQL
-  connection run in that database, as one query whose rows are the ones the
-  engine's joins would make. Each side is a derived table carrying its own
+- **Join pushdown** — joins between tables of one PostgreSQL, MySQL or SQL
+  Server connection run in that database, as one query whose rows are the ones
+  the engine's joins would make. Each side is a derived table carrying its own
   `WHERE` and the columns it reads (`FROM (SELECT … FROM a WHERE …) _j0 [LEFT]
   JOIN (SELECT … FROM b WHERE …) _j1 ON _j0.k = _j1.k`), joined in the order
   written; each column comes back under the name the engine gives it, a clashing
@@ -152,21 +152,30 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
     the joins, stay in the engine as ever (and descend as an advisory superset);
   - each key pair is of one kind the database compares as the engine does:
     numbers (but a float beside a decimal, or two floats of different widths,
-    which the database compares as stored and the engine as read back), dates,
-    timestamps (every session runs in UTC), times of one declared type,
-    PostgreSQL bools and uuids, and text with text of one collation — never text
-    with a number, which MySQL matches (`'1x' = 1`). Under a collation that
-    folds case, accents or trailing spaces (MySQL's default ones, a PostgreSQL
-    `char(n)`), the database matches more pairs than the engine: an inner join
-    then descends and the engine checks each pair again byte for byte, which
-    keeps an aggregate over it in the engine, while a left join stays, as a pair
-    matched only by the collation would stand where the engine puts the left row
-    extended with NULLs.
+    which the database compares as stored and the engine as read back; SQL
+    Server sends a float's stored bits, so there any two `float`s or `real`s
+    meet, Protheus' float numbers included, but a `money` beside an integer
+    wider than it holds stays, as SQL Server converts the integer to money and
+    fails on one past its range), dates, timestamps (every session runs in UTC;
+    on SQL Server two of one declared type to the microsecond, so a `datetime`
+    beside a `datetime2`, which SQL Server compares at the `datetime`'s 1/300 s,
+    a `datetimeoffset` beside a naive type and a `datetime2(7)`, whose seventh
+    place the engine does not read, stay), times of one declared type,
+    PostgreSQL bools and uuids, SQL Server `bit`s and `uniqueidentifier`s, and
+    text with text of one collation — never text with a number, which MySQL
+    matches (`'1x' = 1`). Under a collation that folds case, accents or
+    trailing spaces (MySQL's default ones, a PostgreSQL `char(n)`, every SQL
+    Server one, which ignores trailing spaces even when binary, so a Protheus
+    `char(n)` key too), the database matches more pairs than the engine: an
+    inner join then descends and the engine checks each pair again byte for
+    byte, which keeps an aggregate or a top-N over it in the engine, while a
+    left join stays, as a pair matched only by the collation would stand where
+    the engine puts the left row extended with NULLs.
 
   A chain descends join by join while each passes, the first refused and the
   rest running in the engine over the joined read. The joined query runs as one
-  statement, so `SPLIT BY` does not cut it into key ranges. SQL Server,
-  StarRocks and Doris keep their joins in the engine for now. `WITH
+  statement, so `SPLIT BY` does not cut it into key ranges. StarRocks and
+  Doris keep their joins in the engine for now. `WITH
   (join_pushdown = false)` after a join keeps that join in the engine, and
   `join_pushdown = false` in a connection's `OPTIONS` every join between its
   tables. `EXPLAIN`, which does not connect, shows the joins on the scan's

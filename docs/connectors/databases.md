@@ -58,8 +58,8 @@ kept losing to contention as `LockConflict`, exit 75 like a network failure
 
 ## Joins in the database
 
-A join between tables of one PostgreSQL or MySQL connection runs in that
-database, as one query, wherever its answer is the engine's own ([Join
+A join between tables of one PostgreSQL, MySQL or SQL Server connection runs in
+that database, as one query, wherever its answer is the engine's own ([Join
 pushdown](../language/pushdown.md)): a database usually joins its tables on
 their indexes far faster than their rows cross the wire, and an aggregate or a
 top-N over the join then runs there too. `join_pushdown = false` in the
@@ -70,8 +70,15 @@ connection's `OPTIONS` keeps every join between its tables in the engine, as
 CREATE CONNECTION legado TYPE mysql OPTIONS (host = 'mysql.internal', database = 'erp', join_pushdown = false);
 ```
 
-SQL Server, StarRocks and Doris keep their joins in the engine for now, and
-take no `join_pushdown`.
+On SQL Server, which compares text ignoring trailing spaces under every
+collation (and case under the default one), a join on text keys — a Protheus
+`RA_CC = CTT_CUSTO` between `char(n)` columns — runs there with the engine
+checking each pair again byte for byte, which keeps an aggregate or a top-N over
+it in the engine, and a `LEFT JOIN` on a text key stays in the engine; a join on
+numbers, `float`s included, dates, `datetime`s and the other temporal types of
+one declared type to the microsecond, `bit`s or `uniqueidentifier`s runs there
+as is. StarRocks and Doris keep their joins in the engine for now, and take no
+`join_pushdown`.
 
 ## PostgreSQL and MySQL
 
