@@ -350,6 +350,8 @@ pub const ReadForm = union(enum) {
     path: []const u8,
     builtin: BuiltinRead,
     unit,
+    /// `VALUES (..), (..)`: the rows as written, read through the `unit` connector.
+    values: []const []const *Expr,
 };
 
 pub const BuiltinRead = struct { name: []const u8, args: []const *Expr };

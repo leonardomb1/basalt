@@ -2855,3 +2855,20 @@ test "WHERE equalities of a comma join answer as the ON they become: every one a
         try std.testing.expectEqualStrings(c.want, got);
     }
 }
+
+test "VALUES of values known before the run is one read: twenty thousand rows in batches, a NULL kept NULL" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var q = std.array_list.Managed(u8).init(alloc);
+    defer q.deinit();
+    try q.appendSlice("SELECT count(*) AS n, sum(column1) AS s, count(column2) AS named FROM (VALUES ");
+    for (0..20000) |i| {
+        if (i > 0) try q.appendSlice(", ");
+        try q.writer().print("({d}, {s})", .{ i, if (i % 2 == 0) "'x'" else "NULL" });
+    }
+    try q.appendSlice(") v");
+    const got = try runToString(alloc, &tmp, "x\n1\n", q.items);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("n,s,named\n20000,199990000,10000\n", got);
+}

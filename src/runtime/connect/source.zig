@@ -239,6 +239,7 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
         return observe.source(env.arena, s.source(), req, clock.ns());
     }
     if (std.mem.eql(u8, rd.connector, "unit")) {
+        if (rd.form == .values) return @import("values.zig").open(env, rd.form.values);
         const s = gen.UnitSource.open(env.gpa) catch return error.OutOfMemory;
         return s.source();
     }

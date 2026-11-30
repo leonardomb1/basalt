@@ -1905,6 +1905,7 @@ const Ctx = struct {
                     .path => |p| p,
                     .builtin => |b| table_builtins.of(b).label,
                     .unit => if (std.mem.eql(u8, connector, "stdin")) "stdin" else "unit",
+                    .values => "values",
                 };
                 if (std.mem.eql(u8, connector, "stdin")) if (try formatFromHints(lead.hints, self.diag)) |f| if (stdinProblem(f)) |why|
                     return fail(self.diag, "{s}", .{why});

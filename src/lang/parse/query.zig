@@ -1366,15 +1366,18 @@ pub fn resolveExprAlias(map: []const ExprAlias, synth: []const u8) []const u8 {
 }
 
 /// `VALUES (e1, e2), (e3, e4)`: a table written row by row, its columns `column1`,
-/// `column2`, ... as PostgreSQL names them (`AS v(a, b)` renames them). Each row is a
-/// SELECT with no FROM, the rows a UNION ALL by position, so their values' types meet
-/// as a UNION's do; every row holds as many values.
+/// `column2`, ... as PostgreSQL names them (`AS v(a, b)` renames them), their values'
+/// types meeting as a UNION's do; every row holds as many values. Rows of values
+/// known before the run are one read (`ReadForm.values`); a row holding a subquery
+/// makes each row a SELECT with no FROM and the rows a UNION ALL by position.
 fn parseValuesCore(self: *Parser) Error!Core {
     const pos = self.curPos();
     try self.expectKw("values");
     self.top_names = .nested;
     var rows = std.array_list.Managed(Core).init(self.arena);
+    var exprs = std.array_list.Managed([]const *ast.Expr).init(self.arena);
     var names = std.array_list.Managed(ast.QualName).init(self.arena);
+    const bindings_before = self.pending_bindings.items.len;
     while (true) {
         const rpos = self.curPos();
         _ = try self.expect(.lparen);
@@ -1391,12 +1394,19 @@ fn parseValuesCore(self: *Parser) Error!Core {
         _ = try self.expect(.rparen);
         if (items.items.len != names.items.len)
             return self.fail(rpos, "each VALUES row holds {d} values, and this one holds {d}", .{ names.items.len, items.items.len });
+        const row = try self.arena.alloc(*ast.Expr, items.items.len);
+        for (items.items, row) |it, *e| e.* = it.computed.expr;
+        try exprs.append(row);
         const st = try self.arena.dupe(ast.Stage, &.{
             .{ .node = .{ .read = .{ .connector = "unit", .form = .unit } }, .hints = &.{}, .pos = rpos },
             .{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = rpos },
         });
         try rows.append(.{ .stages = st, .aliases = .{}, .union_branch = null, .out_keys = names.items });
         if (!self.eat(.comma)) break;
+    }
+    if (self.pending_bindings.items.len == bindings_before) {
+        const st = try self.arena.dupe(ast.Stage, &.{.{ .node = .{ .read = .{ .connector = "unit", .form = .{ .values = try exprs.toOwnedSlice() } } }, .hints = &.{}, .pos = pos }});
+        return .{ .stages = st, .aliases = .{}, .union_branch = null, .out_keys = names.items };
     }
     if (rows.items.len == 1) return rows.items[0];
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);

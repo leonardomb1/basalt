@@ -164,6 +164,15 @@ fn renderRead(arena: std.mem.Allocator, rd: ast.Read, lr: LoopRow) !ast.Read {
         .query => |s| .{ .query = try interpAll(arena, s, lr) },
         .path => |s| .{ .path = try interpAll(arena, s, lr) },
         .unit => .unit,
+        .values => |rows| blk: {
+            const out_rows = try arena.alloc([]const *ast.Expr, rows.len);
+            for (rows, out_rows) |row, *dst| {
+                const r = try arena.alloc(*ast.Expr, row.len);
+                for (row, r) |e, *x| x.* = try renderExpr(arena, e, lr);
+                dst.* = r;
+            }
+            break :blk .{ .values = out_rows };
+        },
         .builtin => |b| blk: {
             const args = try arena.alloc(*ast.Expr, b.args.len);
             for (b.args, args) |e, *dst| dst.* = try renderExpr(arena, e, lr);

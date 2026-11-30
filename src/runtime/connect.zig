@@ -306,6 +306,7 @@ pub fn readLabel(env: *Env, rd: ast.Read, hints: []const ast.Hint) ![]const u8 {
         .query => try w.writeAll(" query"),
         .builtin => |b| try w.print(" {s}()", .{b.name}),
         .unit => {},
+        .values => |rows| try w.print(" values ({d} rows)", .{rows.len}),
     }
     return out.written();
 }
@@ -428,4 +429,5 @@ test {
     _ = @import("connect/source.zig");
     _ = @import("connect/sql_read.zig");
     _ = @import("connect/testing_util.zig");
+    _ = @import("connect/values.zig");
 }

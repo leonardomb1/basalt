@@ -617,7 +617,13 @@ fn recordLanes(call: ast.BuiltinRead) bool {
 /// pass or JSON file's (or JSON folder's first file's) sampled rows, as the run reads
 /// them; everything else stays unresolved.
 pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.Hint, tables: ?*lake.Memo) ?types.Schema {
-    if (std.mem.eql(u8, rd.connector, "unit")) return .{ .fields = &.{} };
+    if (std.mem.eql(u8, rd.connector, "unit")) {
+        if (rd.form == .values) return switch (@import("../connect/values.zig").schemaOf(arena, rd.form.values) catch return null) {
+            .schema => |s| s,
+            else => null,
+        };
+        return .{ .fields = &.{} };
+    }
     if (rd.form == .builtin) return .{ .fields = arena.dupe(types.Schema.Field, table_builtins.schemaOf(rd.form.builtin).fields) catch return null };
     if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) {
         if (csv.CsvReader.isUrl(rd.form.path) or ftp.isUrl(rd.form.path)) return null;
