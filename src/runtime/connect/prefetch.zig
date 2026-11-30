@@ -176,8 +176,7 @@ fn surveyRead(env: *Env, rd: ast.Read, hints: []const ast.Hint, out: *std.array_
 
 fn worker(g: *Group) void {
     while (true) {
-        const i = g.next.fetchAdd(1, .monotonic);
-        if (i >= g.jobs.len) return;
+        const i = @import("../parallel.zig").claim(&g.next, g.jobs.len, .monotonic) orelse return;
         switch (g.jobs[i]) {
             .batch => |j| askBatch(g, j.query, j.members),
             .probe => |j| askProbe(g, j.query, j.label, j.claim),
