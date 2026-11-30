@@ -689,6 +689,34 @@ test "limitFalseFilters: a filter FALSE or NULL whatever the row is followed by 
     }
 }
 
+test "limitFalseFilters: a DELETE or UPDATE whose WHERE folds to FALSE or NULL is left as written and checks, on a database or a file" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const limitFalseFilters = @import("../analyze.zig").limitFalseFilters;
+    var params = ParamMap.init(a);
+    try params.put("go", try ast.mk(a, .{ .bool_lit = false }));
+    for ([_][]const u8{
+        "DELETE FROM db.public.t WHERE id = 3 AND $go",
+        "UPDATE db.public.t SET v = 'z' WHERE id = 3 AND $go",
+        "DELETE FROM db.public.t WHERE NULL",
+        "DELETE FROM 'x.csv' WHERE 1 = 0",
+        "UPDATE 'x.csv' SET v = 'z' WHERE false",
+    }) |stmt| {
+        errdefer std.debug.print("{s}\n", .{stmt});
+        const prog = try parse(a, try std.fmt.allocPrint(a, "CREATE CONNECTION db TYPE postgres OPTIONS (host = 'h', database = 'd');\nPARAM go BOOL DEFAULT false;\n{s};", .{stmt}));
+        const stages = prog.stmts[prog.stmts.len - 1].output.stages;
+        try std.testing.expect((try limitFalseFilters(a, stages, &params)).ptr == stages.ptr);
+        if (std.mem.indexOf(u8, stmt, "db.") != null) {
+            var diag = Diag{};
+            _ = analyze(a, prog, &diag) catch |e| {
+                std.debug.print("{s}\n", .{diag.msg});
+                return e;
+            };
+        }
+    }
+}
+
 test "patternTypeProblem: a CASE pattern is read as its subject's own type, a decimal's scale included" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

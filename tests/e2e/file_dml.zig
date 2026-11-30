@@ -79,6 +79,29 @@ test "DELETE and UPDATE of an NDJSON or CSV file read only the columns they use,
     try testing.expect(std.mem.endsWith(u8, got, "1200,a,1.50\n1201,b,9\n"));
 }
 
+test "DELETE and UPDATE of a file whose WHERE folds to FALSE or NULL check, run and change no row" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "x.csv", .data = "id,v\n1,a\n2,b\n3,c\n" });
+    try load(&tmp, "LOAD INTO '$B/x.parquet' AS SELECT * FROM '$B/x.csv';");
+    for ([_][]const u8{ "x.csv", "x.parquet" }) |f| {
+        for ([_][]const u8{
+            "DELETE FROM '$B/{s}' WHERE 1 = 0;",
+            "PARAM go BOOL DEFAULT false; DELETE FROM '$B/{s}' WHERE id = 3 AND $go;",
+            "PARAM go BOOL DEFAULT false; UPDATE '$B/{s}' SET v = 'z' WHERE id = 3 AND $go;",
+            "UPDATE '$B/{s}' SET v = 'z' WHERE NULL;",
+        }) |tmpl| {
+            errdefer std.debug.print("{s}: {s}\n", .{ f, tmpl });
+            try load(&tmp, try std.mem.replaceOwned(u8, a, tmpl, "{s}", f));
+            try testing.expectEqualStrings("id,v\n1,a\n2,b\n3,c\n", try rows(a, &tmp, try std.fmt.allocPrint(a, "SELECT * FROM '$B/{s}' ORDER BY id", .{f})));
+        }
+    }
+    try harness.expectFile(&tmp, "x.csv", "id,v\n1,a\n2,b\n3,c\n");
+}
+
 test "DELETE and UPDATE of a Parquet, Avro, Arrow or JSON-array file write it again whole, rows in their places" {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();

@@ -246,9 +246,15 @@ pub fn bindLimits(arena: std.mem.Allocator, stages: []const ast.Stage, params: *
 /// whose condition, or a term its top-level ANDs join, reads no column, calls nothing
 /// that changes from call to call or reads a file, and folds, its `$name`s bound, to
 /// FALSE or NULL (`WHERE false`, `WHERE 1 = 0 AND id > 3`, `WHERE $p` with `p`
-/// false). A global aggregate past it still gives its one row. Returns `stages`
-/// itself when no filter is such.
+/// false). A global aggregate past it still gives its one row. A `DELETE`'s or an
+/// `UPDATE`'s pipeline is left as written: its statement, or the file's rewrite,
+/// changes no row when its condition passes none, and its stages are a shape the
+/// write takes, which a LIMIT is not. Returns `stages` itself when no filter is such.
 pub fn limitFalseFilters(arena: std.mem.Allocator, stages: []const ast.Stage, params: *const ParamMap) Error![]const ast.Stage {
+    if (stages.len > 0 and stages[stages.len - 1].node == .write) {
+        const w = stages[stages.len - 1].node.write;
+        if (w.delete != null or w.update != null) return stages;
+    }
     var out: ?std.array_list.Managed(ast.Stage) = null;
     for (stages, 0..) |st, i| {
         if (out) |*o| try o.append(st);
