@@ -265,7 +265,7 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
     const conn = env.connections.get(rd.connector) orelse
         return planErr(env.diag, try options.unknownConnectionMsg(env.arena, rd.connector, "read"));
     var rd_eff = rd;
-    if (rd_eff.where.len > 0 and !std.mem.eql(u8, conn.connector, "http"))
+    if (rd_eff.where.len > 0 and !env.probing and !std.mem.eql(u8, conn.connector, "http"))
         if (env.scan) |t| driver.ScanTally.add(&t.sql_filters, 1);
     if (std.mem.eql(u8, conn.connector, "http")) {
         if (rd.form != .path) return planErr(env.diag, "reading an http connection needs a path: conn.GET('/path')");

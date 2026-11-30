@@ -458,6 +458,9 @@ pub const Env = struct {
     report_row: usize = 0,
     last_request: ?*op.Request = null,
     request_purpose: op.Request.Purpose = .read,
+    /// Set while a SQL read is opened only for its schema (`WHERE 1 = 0`), which the
+    /// pushdown tally does not count among the reads that carried a filter.
+    probing: bool = false,
     result: arrow.ResultInfo = .{},
     results_printed: u32 = 0,
     line_base: u32 = 0,

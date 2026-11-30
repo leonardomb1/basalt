@@ -239,7 +239,12 @@ pub fn tableColumnsAmong(env: *Env, rd: ast.Read, hints: []const ast.Hint, names
 pub fn probedSchema(env: *Env, probe: ast.Read, hints: []const ast.Hint) !types.Schema {
     const key = if (probe.form == .table) try msgfmt.allocPrint(env.arena, "{s}\x00{s}", .{ probe.connector, try readSql(env, probe) }) else "";
     if (key.len > 0) for (env.probes.items) |p| if (std.mem.eql(u8, p.key, key)) return p.schema;
-    const src = try openSourceProjected(env, probe, hints, null, &.{});
+    const src = blk: {
+        const was = env.probing;
+        env.probing = true;
+        defer env.probing = was;
+        break :blk try openSourceProjected(env, probe, hints, null, &.{});
+    };
     defer src.close();
     const schema = try dupeSchema(env.arena, src.schema());
     if (key.len > 0) try env.probes.append(env.arena, .{ .key = key, .schema = schema });

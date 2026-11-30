@@ -204,7 +204,9 @@ too closes with a `run_complete` line on stderr (never on stdout, which holds
 the rows). Every `run_complete` carries a `pushdown` object when a source was
 spared anything: parquet `row_groups` considered and `row_groups_skipped` on
 statistics, `columns_read` of `columns_total` (parquet or Arrow), and
-`sql_filtered_reads`, the SQL reads that carried a pushed filter.
+`sql_filtered_reads`, the SQL reads that carried a filter of the query or a
+join's keys to the source (a `WHERE 1 = 0` read made only to learn a table's
+columns is not one).
 
 The progress line is drawn only when stderr is a TTY, never under `-q` or
 `--log-format json`, not for a terminal `SELECT` (whose rows go to the same

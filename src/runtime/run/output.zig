@@ -1552,6 +1552,9 @@ fn runUnionSplit(env: *Env, u: ast.Union, hints: []const ast.Hint, downstream: [
         }
         var probe = s.read;
         probe.where = "1 = 0";
+        const was = env.probing;
+        env.probing = true;
+        defer env.probing = was;
         p.* = try openSource(env, probe, hints);
         opened += 1;
         sch.* = try dupeSchema(arena, p.schema());

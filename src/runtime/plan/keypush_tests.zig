@@ -84,6 +84,37 @@ test "a SQL right side asks for the left side's keys after its WHERE 1 = 0 probe
     try expectLast(try itemQueries(a, srv), "SELECT \"id\", \"name\" FROM \"public\".\"items\" WHERE \"id\" IN (1, 3)");
 }
 
+test "sql_filtered_reads counts the reads a filter or a join's keys narrowed, never a WHERE 1 = 0 schema probe" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = "cr,qty\n1,10\n3,30\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "none.csv", .data = "cr,qty\n" });
+    const srv = try FakePg.start(testing.allocator, &tables);
+    defer srv.finish();
+
+    const Case = struct { q: []const u8, reads: u64 };
+    for ([_]Case{
+        .{ .q = "SELECT id, name FROM pg.public.items ORDER BY id", .reads = 0 },
+        .{ .q = "SELECT id, name FROM pg.public.items WHERE id > 1 ORDER BY id", .reads = 1 },
+        .{ .q = "SELECT s.qty, c.name FROM '$B/s.csv' s JOIN pg.public.items c ON c.id = s.cr", .reads = 1 },
+        .{ .q = "SELECT s.qty, c.name FROM '$B/none.csv' s JOIN pg.public.items c ON c.id = CAST(s.cr AS bigint)", .reads = 1 },
+    }) |c| {
+        const before = (try itemQueries(a, srv)).len;
+        const r = try runPg(a, &tmp, srv.port(), c.q, 1);
+        try testing.expect(r.err == null);
+        const qs = (try itemQueries(a, srv))[before..];
+        try testing.expect(std.mem.endsWith(u8, qs[0], " WHERE 1 = 0"));
+        testing.expectEqual(c.reads, r.summary.pushdown.sql_filtered_reads) catch |e| {
+            std.debug.print("{s}\n", .{c.q});
+            for (qs) |q| std.debug.print("  sent: {s}\n", .{q});
+            return e;
+        };
+    }
+}
+
 test "a computed key narrows the right side's columns to those the key and the output read" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
