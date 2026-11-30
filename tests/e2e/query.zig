@@ -2586,3 +2586,22 @@ test "FROM a, b is a CROSS JOIN, its WHERE equality a key; FROM t, UNNEST(...) e
         try std.testing.expectEqualStrings(c.want, got);
     }
 }
+
+test "UNNEST(SPLIT(expr, d)) and UNNEST(JSON_EACH(expr)) take any value, keeping the columns it reads; AS t(col) names the column, which t.col reads too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = "id,tags\n1,{A1;b}\n2,{a2}\n";
+    const e = "WITH e AS (SELECT id, tags, CASE WHEN id = 1 THEN json_array('P', 'Q') ELSE json_array() END AS js FROM '$IN') ";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = e ++ "SELECT tag, count(*) AS n FROM e CROSS JOIN UNNEST(SPLIT(lower(regexp_replace(tags, '[{}]', '', 'g')), ';')) AS t(tag) GROUP BY tag ORDER BY tag", .want = "tag,n\na1,1\na2,1\nb,1\n" },
+        .{ .q = e ++ "SELECT e.id, t.tag FROM e CROSS JOIN UNNEST(SPLIT(regexp_replace(tags, '[{}]', '', 'g'), ';')) AS t(tag) WHERE t.tag <> 'b' ORDER BY t.tag", .want = "id,tag\n1,A1\n2,a2\n" },
+        .{ .q = e ++ "SELECT id, tags, x FROM e CROSS JOIN UNNEST(JSON_EACH(lower(js))) AS x ORDER BY x", .want = "id,tags,x\n1,{A1;b},p\n1,{A1;b},q\n" },
+        .{ .q = e ++ "SELECT id, unnest FROM e CROSS JOIN UNNEST(JSON_EACH('[1,2]')) WHERE id = 2 ORDER BY unnest", .want = "id,unnest\n2,1\n2,2\n" },
+    };
+    for (cases) |c| {
+        const got = try runToString(alloc, &tmp, input, c.q);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}

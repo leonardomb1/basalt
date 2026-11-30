@@ -240,6 +240,9 @@ pub const AliasSet = struct {
     names: [MAX_ALIASES][]const u8 = undefined,
     kinds: [MAX_ALIASES]Kind = undefined,
     usings: [MAX_ALIASES][]const UsingKey = undefined,
+    /// The one column of an UNNEST's `AS t(col)`, which `t.col` reads; empty for any
+    /// other name.
+    cols: [MAX_ALIASES][]const u8 = undefined,
     n: usize = 0,
     implicit: []const u8 = "",
     sides: []const []const u8 = &.{},
@@ -250,7 +253,21 @@ pub const AliasSet = struct {
         self.names[self.n] = name;
         self.kinds[self.n] = kind;
         self.usings[self.n] = &.{};
+        self.cols[self.n] = "";
         self.n += 1;
+    }
+    /// Records that `name` is an UNNEST's one-column table, its column `col`.
+    pub fn setColumn(self: *AliasSet, name: []const u8, col: []const u8) void {
+        for (self.names[0..self.n], 0..) |a, i| if (std.mem.eql(u8, a, name)) {
+            self.cols[i] = col;
+        };
+    }
+    /// Whether `t.col` names an UNNEST's column through its `AS t(col)`.
+    pub fn isUnnestColumn(self: *const AliasSet, t: []const u8, col: []const u8) bool {
+        for (self.names[0..self.n], self.cols[0..self.n]) |a, c| {
+            if (std.mem.eql(u8, a, t)) return c.len > 0 and std.mem.eql(u8, c, col);
+        }
+        return false;
     }
     /// Records the keys a `JOIN ... USING` side `name` merged.
     pub fn setUsing(self: *AliasSet, name: []const u8, keys: []const UsingKey) void {
@@ -1326,6 +1343,7 @@ pub fn stripQual(q: ast.QualName, aliases: *const AliasSet) ast.QualName {
         return out;
     }
     if (q.parts.len == 2) if (aliases.usingCopy(q.parts[0], q.parts[1])) |copy| return .{ .parts = copy, .span = q.span };
+    if (q.parts.len == 2 and aliases.isUnnestColumn(q.parts[0], q.parts[1])) return stripPrefix(q, q.parts[0]);
     return if (aliases.strips(q.parts[0])) stripPrefix(q, q.parts[0]) else q;
 }
 

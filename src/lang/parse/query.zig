@@ -439,6 +439,28 @@ pub fn parseLoadUsing(self: *Parser, write: *ast.Write, items: *?[]const ast.Sel
 }
 
 /// The column `UNNEST` takes: `col`, or `t.col` qualified by its table's name or alias.
+/// Whether an UNNEST's argument is a column it explodes in place (`tags`, `t.tags`),
+/// as against a value computed into a hidden column first.
+fn unnestsColumn(e: *const ast.Expr) bool {
+    return e.* == .field and !e.field.dollar and e.field.parts.len <= 2;
+}
+
+/// An UNNEST's `AS name`, or SQL's `AS t(name)`, a table alias with its one column:
+/// the name the exploded column takes.
+fn unnestAlias(self: *Parser, aliases: *AliasSet) Error!?[]const u8 {
+    if (!self.eatKw("as")) return null;
+    const first = try self.expectIdent();
+    if (!self.at(.lparen)) return first;
+    const tpos = self.prevPos();
+    _ = self.advance();
+    const col = try self.expectIdent();
+    if (self.at(.comma)) return self.fail(self.curPos(), "UNNEST yields one column: name it alone, `AS {s}({s})`", .{ first, col });
+    _ = try self.expect(.rparen);
+    try self.claimAlias(aliases, first, tpos, .reserved);
+    aliases.setColumn(first, col);
+    return col;
+}
+
 pub fn unnestCol(self: *Parser) Error!ast.QualName {
     const first = try self.expectIdent();
     if (!self.eat(.dot)) return ast.QualName.one(self.arena, first);
@@ -1538,18 +1560,19 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             _ = self.advance();
             _ = try self.expect(.lparen);
             var col: ast.QualName = undefined;
+            var arg: ?*ast.Expr = null;
             var delim: ?[]const u8 = null;
             var json = false;
             if (self.isKw("json_each") and self.peekTag() == .lparen) {
                 _ = self.advance();
                 _ = try self.expect(.lparen);
-                col = try self.unnestCol();
+                arg = try self.parseExpr();
                 _ = try self.expect(.rparen);
                 json = true;
             } else if (self.isKw("split") and self.peekTag() == .lparen) {
                 _ = self.advance();
                 _ = try self.expect(.lparen);
-                col = try self.unnestCol();
+                arg = try self.parseExpr();
                 _ = try self.expect(.comma);
                 const dpos = self.curPos();
                 const dt = try self.expect(.string);
@@ -1557,22 +1580,25 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 delim = dt.text;
                 _ = try self.expect(.rparen);
             } else if (self.at(.ident) and self.peekTag() == .lparen) {
-                const e = try self.stripExpr(try self.parseExpr(), &aliases);
-                const hidden = try std.fmt.allocPrint(self.arena, "\x00unnest{d}", .{stages.items.len});
-                const items = try self.arena.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = hidden, .expr = e } } });
-                try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = jpos });
-                _ = try self.expect(.rparen);
-                const as_name = if (self.eatKw("as")) try self.expectIdent() else "unnest";
-                try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = as_name } }, .hints = &.{}, .pos = jpos });
-                continue;
+                arg = try self.parseExpr();
             } else {
                 col = try self.unnestCol();
             }
+            if (arg) |e| if (!unnestsColumn(e)) {
+                const hidden = try std.fmt.allocPrint(self.arena, "\x00unnest{d}", .{stages.items.len});
+                const items = try self.arena.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = hidden, .expr = try self.stripExpr(e, &aliases) } } });
+                try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = jpos });
+                _ = try self.expect(.rparen);
+                const as_name = try unnestAlias(self, &aliases) orelse "unnest";
+                try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = as_name, .delim = delim, .json = json } }, .hints = &.{}, .pos = jpos });
+                continue;
+            } else {
+                col = e.field;
+            };
             col = stripQual(col, &aliases);
             if (self.col_uses) |u| try u.bareUse(self.arena, col);
             _ = try self.expect(.rparen);
-            var as_name: ?[]const u8 = null;
-            if (self.eatKw("as")) as_name = try self.expectIdent();
+            const as_name = try unnestAlias(self, &aliases);
             try stages.append(.{
                 .node = .{ .explode = .{ .field = col.parts[col.parts.len - 1], .rel = if (col.parts.len > 1) col.parts[col.parts.len - 2] else "", .as_name = as_name, .delim = delim, .json = json } },
                 .hints = &.{},

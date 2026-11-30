@@ -1052,6 +1052,7 @@ test "sql: GROUP BY, HAVING and ORDER BY refusals name the problem" {
         .{ .q = "SELECT g, COUNT(*) FROM 'x.csv' WHERE v > 0 garbage GROUP BY g;", .msg = "expected ';', found identifier" },
         .{ .q = "SELECT * FROM (SELECT g, COUNT(*) AS n FROM 'x.csv' WHERE v > 0 garbage GROUP BY g) s;", .msg = "expected ')', found identifier" },
         .{ .q = "SELECT g, v, COUNT(*) FROM 'x.csv' GROUP BY g 'x';", .msg = "expected ';', found string" },
+        .{ .q = "SELECT 1 AS one FROM 'x.csv' CROSS JOIN UNNEST(SPLIT(g, ',')) AS t(a, b);", .msg = "UNNEST yields one column: name it alone, `AS t(a)`" },
     };
     for (cases) |c| {
         var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
