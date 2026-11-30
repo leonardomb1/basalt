@@ -20,6 +20,7 @@ const celltext = @import("../exec/celltext.zig");
 const textconv = @import("../exec/textconv.zig");
 const driver = @import("../exec/driver.zig");
 const hex = @import("../base/hex.zig");
+const wcwidth = @import("../base/wcwidth.zig");
 
 pub const Grid = struct {
     names: []const []const u8,
@@ -456,36 +457,38 @@ fn aligned(out: *std.Io.Writer, s: []const u8, width: usize, right: bool) !void 
 }
 
 /// Control characters become spaces so a newline in a value cannot break the
-/// grid; overflow is cut with `…`.
+/// grid; overflow is cut with `…` (`cut`).
 pub fn alignedCell(out: *std.Io.Writer, s: []const u8, width: usize, right: bool) !void {
-    const w = displayWidth(s);
-    const shown = @min(w, width);
-    const pad = width - shown;
-    if (right) try out.splatBytesAll(" ", pad);
-    var cols: usize = 0;
-    var i: usize = 0;
-    const limit = if (w > width) width -| 1 else width;
-    while (i < s.len and cols < limit) {
-        var j = i + 1;
-        while (j < s.len and s[j] & 0xC0 == 0x80) j += 1;
-        if (s[i] < 0x20 or s[i] == 0x7f) try out.writeByte(' ') else try out.writeAll(s[i..j]);
-        cols += 1;
-        i = j;
-    }
-    if (w > width and width > 0) try out.writeAll("…");
-    if (!right) try out.splatBytesAll(" ", pad);
+    const c = cut(s, width);
+    if (right) try out.splatBytesAll(" ", c.pad);
+    var it = wcwidth.Iter{ .s = s[0..c.end] };
+    while (it.next()) |ch| try shownChar(out, s[ch.start..ch.end]);
+    if (c.ellipsis) try out.writeAll("…");
+    if (!right) try out.splatBytesAll(" ", c.pad);
 }
 
-/// Width in characters, not bytes: padding by bytes misaligned every non-ASCII
-/// row. Counts UTF-8 lead bytes without validating; East Asian wide characters
-/// still measure one.
-pub fn displayWidth(s: []const u8) usize {
-    var n: usize = 0;
-    for (s) |c| {
-        if (c & 0xC0 != 0x80) n += 1;
-    }
-    return n;
+/// One character of a cell as drawn: a control character as a space.
+pub fn shownChar(out: *std.Io.Writer, ch: []const u8) !void {
+    if (ch[0] < 0x20 or ch[0] == 0x7f) return out.writeByte(' ');
+    return out.writeAll(ch);
 }
+
+/// How `s` fills `width` columns: its first `end` bytes, then `…` when it is cut,
+/// then `pad` spaces. A cut ends on a character, so a wide one that would straddle
+/// the `…` is left out and its column padded instead.
+pub const Cut = struct { end: usize, ellipsis: bool, pad: usize };
+
+pub fn cut(s: []const u8, width: usize) Cut {
+    const w = displayWidth(s);
+    if (w <= width) return .{ .end = s.len, .ellipsis = false, .pad = width - w };
+    if (width == 0) return .{ .end = 0, .ellipsis = false, .pad = 0 };
+    const f = wcwidth.fit(s, width - 1);
+    return .{ .end = f.end, .ellipsis = true, .pad = width - 1 - f.cols };
+}
+
+/// Width in terminal columns, not bytes: padding by bytes misaligned every
+/// non-ASCII row, and by code points every CJK or emoji one.
+pub const displayWidth = wcwidth.width;
 
 fn padded(out: *std.Io.Writer, s: []const u8, width: usize) !void {
     try out.writeAll(s);
@@ -536,6 +539,52 @@ test "renderFitted: types row, right-aligned numbers, NULL, cut cells, elided ro
     _ = it.next();
     _ = it.next();
     try std.testing.expectEqualStrings("  1  ana      a value that is much longer than forty …    10.5", it.next().?);
+}
+
+test "renderFitted measures CJK, emoji, a combining mark, a ZWJ family and a flag by the columns a terminal gives them" {
+    const names = [_][]const u8{ "k", "v" };
+    const tys = [_][]const u8{ "string", "int" };
+    const right = [_]bool{ false, true };
+    const cells = [_]?[]const u8{
+        "東京",                                   "1",
+        "😀",                                     "2",
+        "cafe\u{0301}",                             "3",
+        "👨\u{200D}👩\u{200D}👧\u{200D}👦", "4",
+        "🇧🇷",                                 "5",
+    };
+    const g = Grid{ .names = &names, .types = &tys, .right = &right, .cells = &cells, .total_rows = 5 };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try renderFitted(&w, g, .{ .width = 80 });
+    try std.testing.expectEqualStrings(
+        "k         v\n" ++
+            "string  int\n" ++
+            "------  ---\n" ++
+            "東京      1\n" ++
+            "😀        2\n" ++
+            "cafe\u{0301}      3\n" ++
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦        4\n" ++
+            "🇧🇷        5\n" ++
+            "(5 rows)\n",
+        w.buffered(),
+    );
+}
+
+test "a cut cell ends on a character: a wide one that would straddle the … is left out and its column padded" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "東京都庁", 4, false);
+    try std.testing.expectEqualStrings("東… ", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "東京都庁", 4, true);
+    try std.testing.expectEqualStrings(" 東…", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "東京都庁", 5, false);
+    try std.testing.expectEqualStrings("東京…", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try alignedCell(&w, "naïve\ttext", 7, false);
+    try std.testing.expectEqualStrings("naïve …", w.buffered());
+    try std.testing.expectEqual(@as(usize, 7), displayWidth(w.buffered()));
 }
 
 test "table cells of every kind" {

@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const table = @import("../../format/table.zig");
+const wcwidth = @import("../../base/wcwidth.zig");
 const types = @import("../../lang/types.zig");
 const line = @import("line.zig");
 const search = @import("../../exec/search.zig");
@@ -164,33 +165,26 @@ pub fn markedCell(out: *std.Io.Writer, s: []const u8, width: usize, right: bool,
             from = sp.end;
         }
     }
-    const w = table.displayWidth(s);
-    const pad = width - @min(w, width);
+    const c = table.cut(s, width);
     try out.writeAll(base);
-    if (right) try out.splatBytesAll(" ", pad);
-    const limit = if (w > width) width -| 1 else width;
-    var cols: usize = 0;
-    var i: usize = 0;
+    if (right) try out.splatBytesAll(" ", c.pad);
+    var it = wcwidth.Iter{ .s = s[0..c.end] };
     var in_hit = false;
-    while (i < s.len and cols < limit) {
-        var j = i + 1;
-        while (j < s.len and s[j] & 0xC0 == 0x80) j += 1;
-        const m = i < marks.len and marks[i];
+    while (it.next()) |ch| {
+        const m = ch.start < marks.len and marks[ch.start];
         if (m != in_hit) {
             try out.writeAll(if (m) hit else "\x1b[0m");
             if (!m) try out.writeAll(base);
             in_hit = m;
         }
-        if (s[i] < 0x20 or s[i] == 0x7f) try out.writeByte(' ') else try out.writeAll(s[i..j]);
-        cols += 1;
-        i = j;
+        try table.shownChar(out, s[ch.start..ch.end]);
     }
     if (in_hit) {
         try out.writeAll("\x1b[0m");
         try out.writeAll(base);
     }
-    if (w > width and width > 0) try out.writeAll("…");
-    if (!right) try out.splatBytesAll(" ", pad);
+    if (c.ellipsis) try out.writeAll("…");
+    if (!right) try out.splatBytesAll(" ", c.pad);
 }
 
 pub const ColFilter = struct { col: usize, f: Filter };
@@ -432,15 +426,7 @@ const View = struct {
 };
 
 fn cutTo(out: *std.Io.Writer, s: []const u8, cols: usize) !void {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len and n < cols) {
-        var j = i + 1;
-        while (j < s.len and s[j] & 0xC0 == 0x80) j += 1;
-        try out.writeAll(s[i..j]);
-        n += 1;
-        i = j;
-    }
+    try out.writeAll(s[0..wcwidth.fit(s, cols).end]);
 }
 
 /// Column widths over every kept row, so nothing shifts while scrolling or

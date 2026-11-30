@@ -30,6 +30,7 @@ const scope = @import("../lang/scope.zig");
 const builtin = @import("builtin");
 const driver = @import("driver.zig");
 const msgfmt = @import("../base/msgfmt.zig");
+const wcwidth = @import("../base/wcwidth.zig");
 const jsontext = @import("jsontext.zig");
 const types = @import("../lang/types.zig");
 const Batch = @import("batch.zig").Batch;
@@ -400,31 +401,28 @@ fn termWidth(file: std.fs.File) usize {
     return ws.col;
 }
 
-fn columns(s: []const u8) usize {
-    var n: usize = 0;
-    for (s) |c| {
-        if (c & 0xC0 != 0x80) n += 1;
-    }
-    return n;
-}
+const columns = wcwidth.width;
 
-/// Elides the middle, since a path or a qualified table says most at its ends.
+/// Elides the middle, since a path or a qualified table says most at its ends. Both
+/// ends break between characters, the right one where a character takes columns,
+/// so neither a wide character nor its marks are split.
 fn writeFitted(w: *std.Io.Writer, s: []const u8, room: usize) !void {
-    if (columns(s) <= room) return w.writeAll(s);
+    const total = columns(s);
+    if (total <= room) return w.writeAll(s);
     if (room < 4) return;
     const keep = room - 1;
     const left = keep / 2;
     const right = keep - left;
-    var i: usize = 0;
-    var seen: usize = 0;
-    while (i < s.len and seen < left) : (i += 1) {
-        if (i + 1 >= s.len or s[i + 1] & 0xC0 != 0x80) seen += 1;
-    }
+    const i = wcwidth.fit(s, left).end;
     var j: usize = s.len;
-    seen = 0;
-    while (j > i and seen < right) {
-        j -= 1;
-        if (s[j] & 0xC0 != 0x80) seen += 1;
+    var it = wcwidth.Iter{ .s = s };
+    var before: usize = 0;
+    while (it.next()) |c| {
+        if (c.start >= i and c.cols > 0 and total - before <= right) {
+            j = c.start;
+            break;
+        }
+        before += c.cols;
     }
     try w.writeAll(s[0..i]);
     try w.writeAll("…");
