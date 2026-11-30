@@ -332,6 +332,7 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "to_timestamp(1.2345675)",                              "strftime(t, '%Y-%m-%d %H:%M:%S')",              "strftime(dt, '%y/%m/%d %%')",
         "strftime(t, s)",                                       "try_strptime(u, '%Y-%m-%d')",                   "try_strptime(s, u)",
         "strptime('2020-02-02', '%Y-%m-%d')",                   "greatest(dt, date_add('day', 3, dt))",          "least(t, date_trunc('day', t))",
+        "dt - dt",                                              "dt - CAST('2000-01-01' AS DATE)",               "CAST('2000-01-01' AS DATE) - dt",
     }, true);
     try testing_util.expectVecMatchesRows(a, batch, &.{
         "strptime(u, '%Y-%m-%d')",                                    "make_date(i, z, g)",                                        "make_date(nullif(z, 0), 1 / z, 1)",

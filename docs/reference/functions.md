@@ -195,7 +195,19 @@ those names is its own. A date or timestamp moves by an `INTERVAL` — `d + INTE
 30 DAY`, `d - INTERVAL '1 month'`, `INTERVAL (n) HOUR + ts`, DuckDB's
 `date_add(d, INTERVAL 1 WEEK)` and `date_sub` — which reads as `date_add`, a whole
 number of one of the units above; an interval anywhere else, and a date plus a bare
-number, are errors that say so.
+number, are errors that say so. A gap compared with an `INTERVAL` — `ts - lag(ts)
+OVER (…) > INTERVAL '30' MINUTE`, or `INTERVAL '1' DAY <= b - a` — reads as one side
+moved by it (`ts > lag(ts) OVER (…) + INTERVAL '30' MINUTE`), the same rows for
+`second`, `minute`, `hour`, `day` and `week`; a month or a year has no one length, so
+such a gap in them is refused. `DATE - DATE` is the `INT` number of days between,
+as in PostgreSQL and DuckDB (`date_diff('day', b, a)` for `a - b`); any other
+difference of dates or timestamps is no value of its own: compare it with an
+`INTERVAL` as above, or count it, `date_diff('second', a, b) > 1800`.
+
+```sql
+WITH g AS (SELECT u, ts, lag(ts) OVER (PARTITION BY u ORDER BY ts) AS prev FROM 'events.parquet')
+SELECT u, ts, CASE WHEN ts - prev > INTERVAL '30' MINUTE THEN 1 ELSE 0 END AS new_session FROM g
+```
 
 The format codes are `%Y %m %d %H %M %S %y %%`. `strftime`'s `%Y` is the
 year as a date prints it: at least four digits, more past 9999, and `-` before

@@ -1780,6 +1780,52 @@ test "a TIME gives its hour, minute and second, its seconds since midnight, a di
     try expectRefusedAlike(alloc, &tmp, s ++ "SELECT date_diff('hour', tm, now()) AS d FROM s;", "`date_diff` takes two times or two dates or timestamps, not a time and timestamp");
 }
 
+test "a gap between timestamps compared with an INTERVAL reads as one moved by it, either way round, so sessions split; DATE - DATE counts days; a month's gap and a bare gap are refused where written" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "ev.csv", .data = "u,ts\na,2025-01-01 09:00:00\na,2025-01-01 09:10:00\na,2025-01-01 10:00:00\na,2025-01-01 10:20:00\nb,2025-01-01 09:00:00\nb,2025-01-01 11:00:00\n" });
+    const e = "WITH e AS (SELECT u, CAST(ts AS TIMESTAMP) AS ts FROM '$B/ev.csv') ";
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/sessions.csv' AS " ++ e ++
+        \\, f AS (SELECT u, ts, CASE WHEN ts - lag(ts) OVER (PARTITION BY u ORDER BY ts) > INTERVAL '30' MINUTE THEN 1 ELSE 0 END AS brk FROM e)
+        \\SELECT u, ts, SUM(brk) OVER (PARTITION BY u ORDER BY ts) AS session FROM f ORDER BY u, ts;
+    , 1, &.{});
+    try expectFile(&tmp, "sessions.csv", "u,ts,session\na,2025-01-01 09:00:00,0\na,2025-01-01 09:10:00,0\na,2025-01-01 10:00:00,1\na,2025-01-01 10:20:00,1\nb,2025-01-01 09:00:00,0\nb,2025-01-01 11:00:00,1\n");
+    const g = e ++ ", g AS (SELECT u, ts, lag(ts) OVER (PARTITION BY u ORDER BY ts) AS prev FROM e) ";
+    for ([_][2][]const u8{
+        .{ "INTERVAL '30' MINUTE < ts - prev", "u,ts\na,2025-01-01 10:00:00\nb,2025-01-01 11:00:00\n" },
+        .{ "ts - prev <= INTERVAL '10' MINUTE", "u,ts\na,2025-01-01 09:10:00\n" },
+        .{ "ts - prev >= INTERVAL '1200' SECOND", "u,ts\na,2025-01-01 10:00:00\na,2025-01-01 10:20:00\nb,2025-01-01 11:00:00\n" },
+        .{ "ts - prev = INTERVAL '2' HOUR", "u,ts\nb,2025-01-01 11:00:00\n" },
+        .{ "INTERVAL '1' DAY > ts - TIMESTAMP '2025-01-01 00:00:00' AND ts - prev <> INTERVAL '1' WEEK", "u,ts\na,2025-01-01 09:10:00\na,2025-01-01 10:00:00\na,2025-01-01 10:20:00\nb,2025-01-01 11:00:00\n" },
+    }) |c| {
+        errdefer std.debug.print("WHERE {s}\n", .{c[0]});
+        const q = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/gap.csv' AS {s}SELECT u, ts FROM g WHERE {s} ORDER BY u, ts;", .{ g, c[0] });
+        defer alloc.free(q);
+        try checkAndRun(alloc, &tmp, q, 1, &.{});
+        try expectFile(&tmp, "gap.csv", c[1]);
+    }
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/days.csv' AS SELECT DATE '2025-03-01' - DATE '2025-02-01' AS d, CAST('2024-01-01' AS DATE) - DATE '2024-12-31' AS back;", 1, &.{});
+    try expectFile(&tmp, "days.csv", "d,back\n28,-365\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/ddays.csv' AS " ++ e ++ "SELECT u, CAST(ts AS DATE) - DATE '2024-12-25' AS days FROM e WHERE u = 'b';", 1, &.{});
+    try expectFile(&tmp, "ddays.csv", "u,days\nb,7\nb,7\n");
+    try expectRefusedAlike(alloc, &tmp, g ++ "SELECT u FROM g WHERE ts - prev > INTERVAL '1' MONTH;", "a gap `a - b` compared with an INTERVAL of months is refused, as a month has no one length");
+    try expectRefusedAlike(alloc, &tmp, g ++ "SELECT u FROM g WHERE INTERVAL '1' YEAR <= ts - prev;", "INTERVAL of years is refused");
+    try expectRefusedAlike(alloc, &tmp, g ++ "SELECT ts - prev AS gap FROM g;", "one timestamp less another is no value here (DATE - DATE alone is, a count of days)");
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    for ([_]struct { []const u8, u32 }{ .{ "SELECT u, ts - prev AS gap FROM g;", 11 }, .{ "SELECT u FROM g WHERE ts - prev > INTERVAL '1' MONTH;", 23 } }) |c| {
+        const joined = try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ g, c[0] });
+        defer alloc.free(joined);
+        const script = try std.mem.replaceOwned(u8, alloc, joined, "$B", base);
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        if (exec(alloc, script, .{ .log = .{ .quiet = true } }, &rdiag)) |_| return error.TestUnexpectedResult else |_| {}
+        try std.testing.expectEqual(@as(u32, 2), rdiag.pos.?.line);
+        try std.testing.expectEqual(c[1], rdiag.pos.?.col);
+    }
+}
+
 test "a CTE over an aggregating CTE, through a window, is run first at any thread count, and the next statement's CTE of the same name is its own" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

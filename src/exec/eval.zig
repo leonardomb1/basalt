@@ -222,10 +222,14 @@ pub const TypeCtx = struct {
         switch (b.op) {
             .add, .sub, .mul, .div, .mod => {
                 if (!(numericish(lt) and numericish(rt))) {
+                    if (b.op == .sub and lt.kind == .date and rt.kind == .date)
+                        return Type.init(.int).withNull(nn);
                     const dated = lt.kind == .date or lt.kind == .timestamp or rt.kind == .date or rt.kind == .timestamp;
+                    self.span = joinSpans(exprSpan(b.l), exprSpan(b.r));
+                    if (b.op == .sub and temporalish(lt) and temporalish(rt))
+                        return self.err("one timestamp less another is no value here (DATE - DATE alone is, a count of days): compare them, `b > a + INTERVAL '30' MINUTE` (which `b - a > INTERVAL '30' MINUTE` reads as), or count the seconds between, date_diff('second', a, b) > 1800", .{});
                     if (dated and (b.op == .add or b.op == .sub))
                         return self.err("a date moves by an INTERVAL (`d + INTERVAL 30 DAY`) or date_add('day', 30, d), and two dates part by date_diff('day', a, b)", .{});
-                    self.span = joinSpans(exprSpan(b.l), exprSpan(b.r));
                     return self.err("arithmetic needs numeric operands, got {s} ({s}) and {s} ({s}); `||` joins text", .{
                         try operandText(self.arena, b.l), try lt.name(self.arena), try operandText(self.arena, b.r), try rt.name(self.arena),
                     });

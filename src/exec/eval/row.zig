@@ -171,9 +171,11 @@ pub inline fn intOp(comptime op: ast.BinOp, a: i64, b: i64) error{ DivByZero, In
 
 /// Text is no operand: the checker refuses it, and where a value's type is only
 /// known at run time (a JSON element in a lambda) it fails rather than reading as 0.
-/// A zero divisor is an error for every kind, a float's too, as in PostgreSQL.
+/// A zero divisor is an error for every kind, a float's too, as in PostgreSQL. A
+/// date less a date is the INT number of days between them.
 pub fn arith(op: ast.BinOp, l: Value, r: Value) EvalError!Value {
     if (l == .string or r == .string) return error.TypeMismatch;
+    if (op == .sub and l == .date and r == .date) return .{ .int = @as(i64, l.date) - r.date };
     if (l == .int and r == .int) {
         const a = l.int;
         const b = r.int;

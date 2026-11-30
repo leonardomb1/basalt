@@ -350,6 +350,10 @@ fn binaryVec(arena: std.mem.Allocator, b: ast.Expr.Binary, batch: Batch) VecErro
             const l = try evalVec(arena, b.l, batch);
             const r = try evalVec(arena, b.r, batch);
             if (scalarNull(l) or scalarNull(r)) return .{ .scalar = .null };
+            if (b.op == .sub and temporalKind(l) == .date and temporalKind(r) == .date) {
+                const tp = (try temporalPair(arena, l, r, batch.len)).?;
+                return numOpVec(arena, .sub, tp[0], tp[1], batch.len);
+            }
             if (try decOpVec(arena, b.op, l, r, batch.len)) |v| return v;
             const ln = (try asNum(arena, l, batch.len)) orelse return error.Unsupported;
             const rn = (try asNum(arena, r, batch.len)) orelse return error.Unsupported;

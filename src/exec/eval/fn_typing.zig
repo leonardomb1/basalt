@@ -783,6 +783,7 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
         .{ .src = "extract('hour', tm)", .kind = .int, .nullable = false },
         .{ .src = "extract('seconds', ntm)", .kind = .int, .nullable = true },
         .{ .src = "date_diff('minute', tm, ntm)", .kind = .int, .nullable = true },
+        .{ .src = "d - d", .kind = .int, .nullable = false },
         .{ .src = "to_timestamp(f)", .kind = .timestamp, .nullable = false },
         .{ .src = "strftime(d, ns)", .kind = .string, .nullable = true },
         .{ .src = "strptime(s, '%Y')", .kind = .timestamp, .nullable = false },

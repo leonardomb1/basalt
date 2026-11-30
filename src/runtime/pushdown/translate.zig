@@ -1040,6 +1040,29 @@ test "translateExpr: a DATE against a TIMESTAMP is sent as the TIMESTAMP of its 
     }
 }
 
+test "translateExpr: a gap compared with an INTERVAL, as expansion leaves it, descends with its constant bound moved, and stays in the engine over two columns" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "ts", .ty = types.Type.init(.timestamp) },
+        .{ .name = "prev", .ty = types.Type.init(.timestamp) },
+    } };
+    const parser = @import("../../lang/sql_parser.zig");
+    const expand = @import("../../lang/expand.zig");
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const prog = try parser.parseSource(a, "SELECT ts FROM 'x' WHERE ts - TIMESTAMP '2025-01-01 00:00:00' < INTERVAL '1' DAY AND ts - prev > INTERVAL '30' MINUTE;", &diag);
+    var msg: []const u8 = "";
+    var at: ?ast.Pos = null;
+    const out = try expand.expandProgramAt(a, prog, &.{}, &msg, &at, builtins.isBuiltin);
+    var pred: ?*const ast.Expr = null;
+    for (out.stmts[1].output.stages) |st| if (st.node == .filter) {
+        pred = st.node.filter;
+    };
+    try testing.expectEqualStrings("(\"ts\" < CAST('2025-01-02 00:00:00' AS TIMESTAMP))", (try translatePred(a, pred.?, .postgres, .{ .schema = schema })).?);
+    try testing.expect((try translatePred(a, pred.?, .postgres, .{ .schema = schema, .need = .exact })) == null);
+}
+
 test "translateExpr: a fraction past the microsecond stays in the engine on every path (D4)" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

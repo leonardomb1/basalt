@@ -399,7 +399,11 @@ fn expandExprNode(cx: *Ctx, e: *const ast.Expr, subst: ?*Subst, depth: usize) Er
             return mk(cx, e.*);
         },
         .call => |c| return expandCall(cx, c, subst, depth),
-        .binary => |b| if (b.op == .add or b.op == .sub) return expandShift(cx, b, subst, depth),
+        .binary => |b| switch (b.op) {
+            .add, .sub => return expandShift(cx, b, subst, depth),
+            .eq, .ne, .lt, .le, .gt, .ge => return expandGap(cx, b, subst, depth),
+            else => {},
+        },
         .let_in => |l| return expandLetIn(cx, l, subst, depth),
         else => {},
     }
@@ -516,6 +520,55 @@ fn expandShift(cx: *Ctx, b: ast.Expr.Binary, subst: ?*Subst, depth: usize) Error
     if (intervalOf(r)) |iv| return shifted(cx, iv, l, b.op == .sub);
     if (b.op == .add) if (intervalOf(l)) |iv| return shifted(cx, iv, r, false);
     return mk(cx, .{ .binary = .{ .op = b.op, .l = l, .r = r } });
+}
+
+/// A gap between two dates or timestamps compared with an INTERVAL, `a - b >
+/// INTERVAL '30' MINUTE` or the INTERVAL first, as the comparison of `a` with `b`
+/// moved by the INTERVAL, `a > b + INTERVAL '30' MINUTE`, so the gap needs no type of
+/// its own; the same rows, as a week and every shorter unit has one length. A month
+/// or a year has none, so such a gap is refused rather than given a length.
+fn expandGap(cx: *Ctx, b: ast.Expr.Binary, subst: ?*Subst, depth: usize) Error!*ast.Expr {
+    const l = try expandExpr(cx, b.l, subst, depth);
+    const r = try expandExpr(cx, b.r, subst, depth);
+    if (gapOf(l)) |g| if (intervalOf(r)) |iv| {
+        return mk(cx, .{ .binary = .{ .op = b.op, .l = g.l, .r = try gapShift(cx, g, iv) } });
+    };
+    if (intervalOf(l)) |iv| if (gapOf(r)) |g| {
+        return mk(cx, .{ .binary = .{ .op = b.op, .l = try gapShift(cx, g, iv), .r = g.l } });
+    };
+    return mk(cx, .{ .binary = .{ .op = b.op, .l = l, .r = r } });
+}
+
+const Gap = struct { l: *ast.Expr, r: *ast.Expr };
+
+/// `a - b`, a subtraction with no INTERVAL in it (`expandShift` made one with an
+/// INTERVAL a `date_add`).
+fn gapOf(e: *const ast.Expr) ?Gap {
+    if (e.* != .binary or e.binary.op != .sub) return null;
+    return .{ .l = e.binary.l, .r = e.binary.r };
+}
+
+/// The gap's subtrahend moved by the interval, or the refusal of a month or a year.
+fn gapShift(cx: *Ctx, g: Gap, iv: Interval) Error!*ast.Expr {
+    const unit = if (iv.unit.* == .str_lit) iv.unit.str_lit else "";
+    if (std.mem.eql(u8, unit, "month") or std.mem.eql(u8, unit, "year")) {
+        cx.pin(spanOf(g.l) orelse spanOf(g.r));
+        cx.msg.* = msgfmt.allocPrint(cx.arena, "a gap `a - b` compared with an INTERVAL of {s}s is refused, as a {s} has no one length: move one side instead, `a > b + INTERVAL '1' {s}`, or count the {s}s with date_diff('{s}', b, a)", .{ unit, unit, unit, unit, unit }) catch "a gap compared with an INTERVAL of months or years is refused";
+        return error.ExpandFailed;
+    }
+    return shifted(cx, iv, g.r, false);
+}
+
+/// Where `e` was written, as its first column or call tells.
+fn spanOf(e: *const ast.Expr) ?ast.Span {
+    return switch (e.*) {
+        .field => |q| q.span,
+        .call => |c| c.span,
+        .cast => |c| spanOf(c.e),
+        .unary => |u| spanOf(u.e),
+        .binary => |x| spanOf(x.l) orelse spanOf(x.r),
+        else => null,
+    };
 }
 
 /// Pad a short argument list from trailing `DEFAULT`s, expanded scope-free: a
@@ -664,6 +717,36 @@ test "expandProgram inlines a user fn and drops its declaration" {
     try std.testing.expect(e.call.args[0].* == .field);
     try std.testing.expectEqual(@as(usize, 1), e.call.args[0].field.parts.len);
     try std.testing.expectEqualStrings("id", e.call.args[0].field.parts[0]);
+}
+
+test "expandProgram reads a gap compared with an INTERVAL as one side moved by it, and refuses a month's gap" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag = parser.Diagnostic{ .msg = "", .line = 0, .col = 0 };
+    const prog = try parser.parseSource(a, "SELECT a - b > INTERVAL '30' MINUTE AS x, INTERVAL (2) HOUR <= a - b AS y, a - b AS z FROM 'x';", &diag);
+    var msg: []const u8 = "";
+    const sel = (try expandProgram(a, prog, &msg)).stmts[1].output.stages[1].node.select;
+    const x = sel[0].computed.expr.binary;
+    try std.testing.expectEqual(ast.BinOp.gt, x.op);
+    try std.testing.expectEqualStrings("a", x.l.field.parts[0]);
+    try std.testing.expectEqualStrings("date_add", x.r.call.name);
+    try std.testing.expectEqualStrings("minute", x.r.call.args[0].str_lit);
+    try std.testing.expectEqual(@as(i64, 30), x.r.call.args[1].int_lit);
+    try std.testing.expectEqualStrings("b", x.r.call.args[2].field.parts[0]);
+    const y = sel[1].computed.expr.binary;
+    try std.testing.expectEqual(ast.BinOp.le, y.op);
+    try std.testing.expectEqualStrings("date_add", y.l.call.name);
+    try std.testing.expectEqualStrings("b", y.l.call.args[2].field.parts[0]);
+    try std.testing.expectEqualStrings("a", y.r.field.parts[0]);
+    try std.testing.expectEqual(ast.BinOp.sub, sel[2].computed.expr.binary.op);
+
+    const month = try parser.parseSource(a, "SELECT u FROM 'x'\nWHERE now() - b > INTERVAL '1' MONTH;", &diag);
+    var at: ?ast.Pos = null;
+    try std.testing.expectError(error.ExpandFailed, expandProgramAt(a, month, &.{}, &msg, &at, test_host.isBuiltin));
+    try std.testing.expect(std.mem.startsWith(u8, msg, "a gap `a - b` compared with an INTERVAL of months is refused"));
+    try std.testing.expectEqual(@as(u32, 2), at.?.line);
+    try std.testing.expectEqual(@as(u32, 7), at.?.col);
 }
 
 test "expandProgram rejects recursion and arity mismatch" {
