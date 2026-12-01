@@ -238,7 +238,7 @@ CREATE CONNECTION sr TYPE starrocks OPTIONS (host = 'fe', database = 'erp');
 SELECT s.cr, c.name
 FROM 'centers.xlsx' s
 JOIN sr.erp.cost_centers c ON trim(c.code) = CAST(s.cr AS varchar);
--- the table is read as … WHERE TRIM(`code`) IN ('1005', '1048')
+-- the table is read as … WHERE REGEXP_REPLACE(`code`, '\\A[ \t\r\n]+|[ \t\r\n]+\\z', '') IN ('1005', '1048')
 ```
 
 A SQL right side takes the left side's keys: the left side is read first, into

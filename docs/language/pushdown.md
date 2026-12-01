@@ -36,7 +36,20 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   coercion), and the portable string
   functions (`lower upper trim substr replace concat coalesce starts_with
   ends_with contains`; `trim` with its one argument, the set of characters
-  `trim(s, chars)` strips, and `ltrim` and `rtrim`, staying in the engine). A `$param`, LET or loop variable descends
+  `trim(s, chars)` strips, and `ltrim` and `rtrim`, staying in the engine). `trim`
+  strips spaces, tabs, carriage returns and line feeds, where a database's own
+  `TRIM` strips spaces alone, so `trim(code) = 'a'` sent as `TRIM(code) = 'a'` lost
+  the `'a<TAB>'` and `'<LF>a'` rows basalt keeps. It descends in a form that strips
+  exactly that set: `BTRIM(code, E' \t\r\n')` on PostgreSQL; on MySQL 8.0.17 and
+  later a `REGEXP_REPLACE` of a run of them at either end (not on MariaDB or an
+  older MySQL, which keep it in the engine), and on StarRocks and Doris the same
+  in their regex dialect; on SQL Server 2017 and later (and Azure SQL)
+  `TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM code)`, the column under
+  `Latin1_General_BIN2` unless its collation is binary — a folding collation also
+  strips an `nvarchar`'s ideographic space — and an older SQL Server keeps it in
+  the engine. The server's version comes from the same catalog question as the
+  column's collation. A `DELETE` or `UPDATE` sends the database's own `TRIM`, as
+  it sends every condition as written. A `$param`, LET or loop variable descends
   as its value — `WHERE D2_EMISSAO >= $since` sends `>= '20240105'`, with a
   query LET's value decided first. A part of the predicate that reads no column
   is computed first and descends as its value, and an `AND` / `OR` it makes

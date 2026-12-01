@@ -63,6 +63,10 @@ pub const ColFacts = struct {
     declared: []const u8 = "",
     /// The collation the catalog names for the column; "" when it has none or is unknown.
     collation: []const u8 = "",
+    /// The server holds the form `trim` descends as (`Dialect.trimExpr`): SQL Server
+    /// 2017 on (and Azure SQL), MySQL 8.0.17 on, whose REGEXP_REPLACE keeps the
+    /// subject's character set (never MariaDB).
+    trims: bool = false,
 };
 
 pub const Facts = std.StringHashMap(ColFacts);
@@ -651,8 +655,9 @@ const Tx = struct {
     /// A text function descends over text the source holds as the engine does, a
     /// `from_one` call only from position 1 (a UTF-8 SQL Server varchar counts
     /// bytes), a `byte_order` one only under a byte-order collation (others compare
-    /// case-insensitively); where the source decides (`.source`) none of that
-    /// holds it back, the function being the source's own.
+    /// case-insensitively), a `by_server` one where the facts of the column it reads
+    /// are known; where the source decides (`.source`) none of that holds it back,
+    /// the function being the source's own.
     fn call(self: Tx, c: ast.Expr.Call) Err!?[]const u8 {
         const p = lookupPushable(c.name) orelse return null;
         if (p.like != .none) return self.likePred(c, p.like, .exact);
@@ -663,12 +668,12 @@ const Tx = struct {
         if (p.from_one) {
             if (c.args[1].* != .int_lit or c.args[1].int_lit != 1) return null;
         }
-        if (p.byte_order) {
+        if (p.byte_order or (p.by_server and render.byServer(self.dialect))) {
             const f = self.textFnFacts(c) orelse {
                 self.want();
                 return null;
             };
-            if (!f.byte_order) return null;
+            if (p.byte_order and !f.byte_order) return null;
         }
         return self.callAsWritten(c, p);
     }
@@ -677,7 +682,7 @@ const Tx = struct {
     fn callAsWritten(self: Tx, c: ast.Expr.Call, p: *const Pushable) Err!?[]const u8 {
         const args = try self.arena.alloc([]const u8, c.args.len);
         for (c.args, args) |a, *out| out.* = (try self.value(a)) orelse return null;
-        return p.render(self.arena, p, c, args, self.dialect);
+        return p.render(self.arena, p, c, args, self.dialect, .{ .facts = self.textFnFacts(c), .own = self.o.need == .source });
     }
 
     /// `CASE x WHEN p …` compares by equality, which is exact only off text; the guard
@@ -1105,20 +1110,28 @@ const Like = enum { none, raw, prefix, suffix, infix };
 /// One function the pushdown knows. `sql` is the portable spelling `render` uses;
 /// `descends` false keeps it engine-side; `text` and `like` say how it reads text;
 /// `from_one` pushes only a literal start of 1; `byte_order` needs the collation
-/// facts to show byte order; `total` means it never raises, so it may cross a join.
+/// facts to show byte order; `by_server` needs the facts on the dialects whose
+/// form they decide (`render.byServer`), asking for them; `total` means it never
+/// raises, so it may cross a join.
 const Pushable = struct {
     name: []const u8,
     sql: []const u8 = "",
     min_args: usize = 0,
     max_args: usize = 0,
-    render: *const fn (std.mem.Allocator, *const Pushable, ast.Expr.Call, []const []const u8, Dialect) error{OutOfMemory}!?[]const u8 = render.none,
+    render: *const fn (std.mem.Allocator, *const Pushable, ast.Expr.Call, []const []const u8, Dialect, Site) error{OutOfMemory}!?[]const u8 = render.none,
     descends: bool = true,
     text: Text = .none,
     like: Like = .none,
     from_one: bool = false,
     byte_order: bool = false,
+    by_server: bool = false,
     total: bool = false,
 };
+
+/// What `render` knows of a call beyond its arguments: the catalog's facts of the
+/// column it reads, where known, and whether the source decides (`Need.source`),
+/// which takes the source's own function as written.
+const Site = struct { facts: ?ColFacts = null, own: bool = false };
 
 const variadic = std.math.maxInt(usize);
 
@@ -1126,7 +1139,7 @@ const variadic = std.math.maxInt(usize);
 pub const pushable = [_]Pushable{
     .{ .name = "lower", .sql = "LOWER", .min_args = 1, .max_args = 1, .render = render.plain, .text = .every, .total = true },
     .{ .name = "upper", .sql = "UPPER", .min_args = 1, .max_args = 1, .render = render.plain, .text = .every, .total = true },
-    .{ .name = "trim", .min_args = 1, .max_args = 1, .render = render.trim, .text = .every, .total = true },
+    .{ .name = "trim", .min_args = 1, .max_args = 1, .render = render.trim, .text = .every, .by_server = true, .total = true },
     .{ .name = "substr", .sql = "SUBSTRING", .min_args = 3, .max_args = 3, .render = render.plain, .text = .first, .from_one = true, .total = true },
     .{ .name = "replace", .sql = "REPLACE", .min_args = 3, .max_args = 3, .render = render.plain, .text = .every, .byte_order = true, .total = true },
     .{ .name = "concat", .sql = "CONCAT", .min_args = 2, .max_args = variadic, .render = render.concat, .text = .every, .total = true },
@@ -1169,22 +1182,21 @@ pub fn lookupPushable(name: []const u8) ?*const Pushable {
 }
 
 const render = struct {
-    fn none(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        _ = .{ arena, p, c, args, dialect };
+    fn none(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = .{ arena, p, c, args, dialect, site };
         return null;
     }
 
-    fn plain(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        _ = c;
-        _ = dialect;
+    fn plain(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = .{ c, dialect, site };
         const joined = try std.mem.join(arena, ", ", args);
         return try msgfmt.allocPrint(arena, "{s}({s})", .{ p.sql, joined });
     }
 
     /// NULL when any argument is, as the engine's `concat`: a CASE where the
     /// source's CONCAT skips NULLs.
-    fn concat(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        const call = (try plain(arena, p, c, args, dialect)).?;
+    fn concat(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        const call = (try plain(arena, p, c, args, dialect, site)).?;
         if (dialect.concatNullable()) return call;
         var nulls = std.array_list.Managed(u8).init(arena);
         for (args, 0..) |a, i| {
@@ -1194,28 +1206,47 @@ const render = struct {
         return try msgfmt.allocPrint(arena, "CASE WHEN {s} THEN NULL ELSE {s} END", .{ nulls.items, call });
     }
 
-    fn trim(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        _ = p;
-        _ = c;
-        return try dialect.trimExpr(arena, args[0]);
+    /// Whether a `by_server` function's form on `dialect` waits for the catalog's
+    /// facts of the column it reads: whether the server holds it, and on SQL Server
+    /// what the column's collation strips.
+    fn byServer(dialect: Dialect) bool {
+        return switch (dialect) {
+            .sqlserver, .mysql => true,
+            .postgres, .starrocks, .doris => false,
+        };
     }
 
-    fn ceil(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        _ = p;
-        _ = c;
+    /// The engine's set stripped exactly (`Dialect.trimExpr`), on SQL Server and MySQL
+    /// only where the facts say the server holds the form, and on SQL Server from the
+    /// operand its collation strips no more from (`sqlserver.trimOperand`); where the
+    /// source decides, its own `TRIM` as written.
+    fn trim(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = .{ p, c };
+        if (site.own) return try dialect.ownTrimExpr(arena, args[0]);
+        if (!byServer(dialect)) return try dialect.trimExpr(arena, args[0]);
+        const f = site.facts orelse return null;
+        if (!f.trims) return null;
+        return switch (dialect) {
+            .sqlserver => try dialect.trimExpr(arena, try mssql.trimOperand(arena, args[0], f.byte_order, f.wide)),
+            .mysql, .postgres, .starrocks, .doris => try dialect.trimExpr(arena, args[0]),
+        };
+    }
+
+    fn ceil(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = .{ p, c, site };
         return try msgfmt.allocPrint(arena, "{s}({s})", .{ dialect.ceilFn(), args[0] });
     }
 
     /// Takes the dividend's sign everywhere, matching the engine.
-    fn mod(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
-        _ = p;
-        _ = c;
+    fn mod(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = .{ p, c, site };
         return try dialect.modExpr(arena, args[0], args[1]);
     }
 
     /// Only a literal count >= 0 is pushed: negative counts diverge across dialects.
     /// No `sql` spelling means the dialect's repeat function.
-    fn counted(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect) error{OutOfMemory}!?[]const u8 {
+    fn counted(arena: std.mem.Allocator, p: *const Pushable, c: ast.Expr.Call, args: []const []const u8, dialect: Dialect, site: Site) error{OutOfMemory}!?[]const u8 {
+        _ = site;
         if (c.args[1].* != .int_lit or c.args[1].int_lit < 0) return null;
         const f: []const u8 = if (p.sql.len > 0) p.sql else dialect.repeatFn();
         return try msgfmt.allocPrint(arena, "{s}({s}, {s})", .{ f, args[0], args[1] });
@@ -1783,6 +1814,49 @@ test "translateCall: same-name numeric builtins render identically everywhere" {
     try testing.expect((try translateExpr(a, bad, .mysql, testSchema(), true)) == null);
 }
 
+test "translateCall: trim strips the engine's space, tab, CR and LF on each dialect, where the server and the column's collation let it, else stays" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const e = try bin(a, .eq, try callExpr(a, "trim", &[_]*ast.Expr{try fld(a, "b")}), try strLit(a, "x"));
+    const opts = Opts{ .schema = testSchema(), .check_fields = true };
+    try testing.expectEqualStrings("(BTRIM(\"b\", E' \\t\\r\\n') = 'x')", (try translatePred(a, e, .postgres, opts)).?);
+    for ([_]Dialect{ .starrocks, .doris }) |d| try testing.expectEqualStrings("(REGEXP_REPLACE(`b`, '\\\\A[ \\t\\r\\n]+|[ \\t\\r\\n]+\\\\z', '') = 'x')", (try translatePred(a, e, d, opts)).?);
+
+    for ([_]Dialect{ .mysql, .sqlserver }) |d| {
+        var wants = false;
+        var asked = opts;
+        asked.wants_facts = &wants;
+        try testing.expect((try translatePred(a, e, d, asked)) == null);
+        try testing.expect(wants);
+        var old = Facts.init(a);
+        try old.put("b", .{ .text = true, .collation = "SQL_Latin1_General_CP1_CI_AS" });
+        var with_old = opts;
+        with_old.facts = &old;
+        try testing.expect((try translatePred(a, e, d, with_old)) == null);
+    }
+
+    const cases = [_]struct { d: Dialect, f: ColFacts, want: []const u8 }{
+        .{ .d = .mysql, .f = .{ .text = true, .trims = true }, .want = "(REGEXP_REPLACE(`b`, '\\\\A[ \\t\\r\\n]+|(?<![ \\t\\r\\n])[ \\t\\r\\n]++\\\\z', '') = 'x')" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .byte_order = true, .collation = "Latin1_General_BIN", .trims = true }, .want = "(TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM [b]) = 'x')" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .wide = true, .collation = "Latin1_General_CI_AS", .trims = true }, .want = "(TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM [b] COLLATE Latin1_General_BIN2) = 'x')" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .trims = true }, .want = "(TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM CAST([b] AS NVARCHAR(MAX)) COLLATE Latin1_General_BIN2) = 'x')" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .collation = "Latin1_General_CI_AS", .declared = "text(16,0,0)", .trims = true }, .want = "(TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM CAST(CAST([b] AS VARCHAR(MAX)) AS NVARCHAR(MAX)) COLLATE Latin1_General_BIN2) = 'x')" },
+    };
+    for (cases) |c| {
+        var facts = Facts.init(a);
+        try facts.put("b", c.f);
+        var with = opts;
+        with.facts = &facts;
+        try testing.expectEqualStrings(c.want, (try translatePred(a, e, c.d, with)).?);
+    }
+
+    var sent = opts;
+    sent.need = .source;
+    try testing.expectEqualStrings("(LTRIM(RTRIM([b])) = 'x')", (try translatePred(a, e, .sqlserver, sent)).?);
+    try testing.expectEqualStrings("(TRIM(`b`) = 'x')", (try translatePred(a, e, .mysql, sent)).?);
+}
+
 test "translateCall: ceil is CEILING on sqlserver, CEIL elsewhere" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
@@ -2003,7 +2077,7 @@ test "a text function descends only over arguments the source holds as text, as 
     };
     var diag: sqlp.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
     const ok = try sqlp.parseExprStr(a, "lower(trim(b)) = 'x'", &diag);
-    try testing.expectEqualStrings("(LOWER(TRIM(\"b\")) = 'x')", (try translatePred(a, ok, .postgres, .{ .schema = schema, .check_fields = true, .need = .superset })).?);
+    try testing.expectEqualStrings("(LOWER(BTRIM(\"b\", E' \\t\\r\\n')) = 'x')", (try translatePred(a, ok, .postgres, .{ .schema = schema, .check_fields = true, .need = .superset })).?);
 
     const untyped = try sqlp.parseExprStr(a, "lower(status) = 'ok'", &diag);
     var wants = false;

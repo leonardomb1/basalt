@@ -1,6 +1,7 @@
 //! SQL Server column types as they bear on what a pushdown may send: the type the
 //! catalog declares (`MsType`, from the facts' `name(max_length,precision,scale)`),
-//! and how a date-time or time column meets a value of the engine's (`Clock`).
+//! how a date-time or time column meets a value of the engine's (`Clock`), and what
+//! `trim` strips exactly from under the column's collation (`trimOperand`).
 //!
 //! The engine reads every date-time to the microsecond, but SQL Server compares the
 //! stored value. A `datetime` holds 1/300 s ticks, which the engine reads cut to the
@@ -41,6 +42,19 @@ pub fn msType(declared: []const u8) ?MsType {
 /// Whether `t` is a legacy `text` or `ntext`, which SQL Server compares by no `=`.
 pub fn legacyText(t: MsType) bool {
     return std.ascii.eqlIgnoreCase(t.name, "text") or std.ascii.eqlIgnoreCase(t.name, "ntext");
+}
+
+/// What SQL Server's `TRIM(set FROM …)` strips exactly the engine's set from, `col`
+/// being a text column's SQL: the column as is under a collation that compares
+/// code points (`byte_order`), else under `Latin1_General_BIN2`, an `nchar` or
+/// `nvarchar` as is and any other as its NVARCHAR(MAX), which no code page loses.
+/// A folding collation strips more: under `Latin1_General_CI_AS` an `nvarchar`'s
+/// ideographic space, which width-folds to a space, and under a `_100_` one a
+/// medium mathematical space too.
+pub fn trimOperand(arena: std.mem.Allocator, col: []const u8, byte_order: bool, wide: bool) ![]const u8 {
+    if (byte_order) return col;
+    if (wide) return msgfmt.allocPrint(arena, "{s} COLLATE Latin1_General_BIN2", .{col});
+    return msgfmt.allocPrint(arena, "CAST({s} AS NVARCHAR(MAX)) COLLATE Latin1_General_BIN2", .{col});
 }
 
 /// How a date-time or time column's values meet the engine's (see the file's header).

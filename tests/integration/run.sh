@@ -472,6 +472,47 @@ LOAD INTO '$pq' AS SELECT n, code FROM db.it_coll;"; then
   if [ $bad = 0 ]; then report "$1-collation" ok; else report "$1-collation" bad; fi
 }
 
+# trim() strips space, tab, CR and LF from both ends; a database's own TRIM strips
+# spaces alone (SQL Server's, under a folding collation, an ideographic space too),
+# so sent as TRIM(x) `trim(x) = 'a'` lost 'a<TAB>' and '<LF>a'. Every query must
+# answer what the engine alone answers from a parquet copy, its trim sent in the
+# dialect's exact form ($4), as must a join on a trimmed key. On SQL Server a
+# varchar and a binary char(n) column are asked too.
+trimrt() { # $1 label, $2 CREATE CONNECTION db ..., $3 LOAD target, $4 the form the WHERE holds
+  local decl=$2 pq="$out/trim_$1.parquet" keys="$out/trim_keys.csv" bad=0 q c got want cols=code
+  printf 'k\na\nb\na b\n' >"$keys"
+  if ! brun run -c "$decl
+CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_trim\$\$);
+LOAD INTO $3 REPLACE AS SELECT CAST(n AS INT) AS n, CAST(code AS STRING) AS code FROM (VALUES (1, concat('a', chr(9))), (2, 'a  '), (3, '  a'), (4, concat(chr(10), 'a')), (5, 'b'), (6, concat('a ', chr(11))), (7, concat(chr(13), chr(10), ' a ', chr(9), chr(13), chr(10))), (8, NULL), (9, concat('a', chr(12))), (10, ''), (11, concat('a ', chr(10), 'b')), (12, concat('a', chr(12288))), (13, concat(chr(12288), 'a')), (14, 'a b'), (15, concat(' ', chr(9), ' '))) AS v(n, code);"; then
+    report "$1-trim (setup error)" bad
+    return
+  fi
+  if [ "$1" = sqlserver ]; then
+    cols="code v b"
+    brun run -c "$decl CALL execute_on('db', \$\$ALTER TABLE it_trim ADD v VARCHAR(30), b CHAR(12) COLLATE Latin1_General_BIN\$\$);
+CALL execute_on('db', \$\$UPDATE it_trim SET v = code, b = code\$\$);" || { report "$1-trim (setup error)" bad; return; }
+  fi
+  brun run -c "$decl LOAD INTO '$pq' AS SELECT * FROM db.it_trim;" || { report "$1-trim (setup error)" bad; return; }
+  for c in $cols; do
+    for q in "trim($c) = 'a'" "trim($c) IN ('a', 'b')" "trim($c) IS EMPTY" "upper(trim($c)) = 'A'" "trim($c) = $c" "NOT (trim($c) <> 'a b')"; do
+      $B run --format csv --log-level debug -c "$decl SELECT n FROM db.it_trim WHERE $q ORDER BY n;" >"$out/trim_got.csv" 2>"$out/trim_log.txt" || true
+      $B run --format csv -q -c "SELECT n FROM '$pq' WHERE $q ORDER BY n;" >"$out/trim_want.csv" 2>&1 || true
+      if ! cmp -s "$out/trim_got.csv" "$out/trim_want.csv"; then
+        bad=1; echo "  $1: WHERE $q"; diff "$out/trim_want.csv" "$out/trim_got.csv" | head -4 || true
+      elif ! grep "sql read" "$out/trim_log.txt" | grep -v "1 = 0" | grep -qF "$4"; then
+        bad=1; echo "  $1: WHERE $q did not reach the source as $4"; grep "sql read" "$out/trim_log.txt" | grep -v "1 = 0" | head -1 | cut -c1-240 || true
+      fi
+    done
+    q="SELECT k.k, t.n FROM '$keys' k JOIN @T t ON trim(t.$c) = k.k ORDER BY t.n"
+    got=${q//@T/db.it_trim}; want=${q//@T/\'$pq\'}
+    $B run --format csv -q -c "$decl $got;" >"$out/trim_got.csv" 2>&1 || true
+    $B run --format csv -q -c "$want;" >"$out/trim_want.csv" 2>&1 || true
+    cmp -s "$out/trim_got.csv" "$out/trim_want.csv" || { bad=1; echo "  $1: JOIN ON trim(t.$c) = k.k"; diff "$out/trim_want.csv" "$out/trim_got.csv" | head -4 || true; }
+  done
+  $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_trim\$\$);" >/dev/null 2>&1 || true
+  if [ $bad = 0 ]; then report "$1-trim" ok; else report "$1-trim" bad; fi
+}
+
 # The pushdown contract: each query asks the source for no more rows than its
 # pushdown allows (`max`, against 3000 in the table), answers what the engine alone
 # answers from a parquet copy, never sends the columns `never` matches, and opens no
@@ -619,6 +660,7 @@ LOAD INTO '$pq' AS SELECT n, b FROM db.it_bool;"; then
 }
 
 runs mysql     && collrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_coll
+runs mysql     && trimrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_trim "REGEXP_REPLACE("
 runs mysql     && pushrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_push
 runs mysql     && upsertkeyrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"
 runs mysql     && boolrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_bool lossy
@@ -669,7 +711,9 @@ LOAD INTO db.it_fsp REPLACE AS SELECT CAST(ts AS TIMESTAMP) AS ts, CAST(t AS TIM
   fi
 fi
 runs postgres  && collrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_coll descends  # 16-alpine: musl, byte order
+runs postgres  && trimrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_trim "BTRIM("
 runs sqlserver && collrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_coll
+runs sqlserver && trimrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_trim "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM"
 runs postgres  && pushrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_push
 runs postgres  && upsertkeyrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"
 runs sqlserver && pushrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_push
@@ -1589,6 +1633,7 @@ LOAD INTO sr.it_replace_nc REPLACE AS SELECT 7 AS range;"; then
   topnrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_topn"
   paramrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');"
   collrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_coll"
+  trimrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_trim" "REGEXP_REPLACE("
   pushrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_push"
   upsertkeyrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');"
   olapdmlrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "PRIMARY KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 2"
@@ -1852,6 +1897,7 @@ LOAD INTO '$out/dr_up_out.csv' AS SELECT k, v FROM dr.it_upsert ORDER BY k;"; th
   topnrt doris "$DB" "db.it_topn"
   paramrt doris "$DB"
   collrt doris "$DB" "db.it_coll"
+  trimrt doris "$DB" "db.it_trim" "REGEXP_REPLACE("
   pushrt doris "$DB" "db.it_push"
   upsertkeyrt doris "$DB"
   olapdmlrt doris "$DB" "UNIQUE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 2 PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true')"

@@ -448,7 +448,28 @@ pub const Dialect = enum {
         };
     }
 
+    /// `trim(arg)` as the engine strips it, space, tab, CR and LF off both ends:
+    /// PostgreSQL's BTRIM of that set; the MySQL family's REGEXP_REPLACE of a run of
+    /// them at either end, `\A` and `\z` reaching the regex through the backslash
+    /// escapes every session keeps (`$` also stops before a final vertical tab or form
+    /// feed), on MySQL's backtracking ICU the trailing run tried only after a character
+    /// outside it and taken whole, as one tried from every start times out on a long
+    /// run (StarRocks' and Doris' RE2 takes neither form, and needs neither); SQL
+    /// Server's TRIM of that set. Their own `TRIM` strips spaces alone. Which servers
+    /// and columns take it, and SQL Server's operand, the catalog's facts decide
+    /// (`pushdown/translate.zig`).
     pub fn trimExpr(self: Dialect, arena: std.mem.Allocator, arg: []const u8) ![]const u8 {
+        return switch (self) {
+            .postgres => msgfmt.allocPrint(arena, "BTRIM({s}, E' \\t\\r\\n')", .{arg}),
+            .mysql => msgfmt.allocPrint(arena, "REGEXP_REPLACE({s}, '\\\\A[ \\t\\r\\n]+|(?<![ \\t\\r\\n])[ \\t\\r\\n]++\\\\z', '')", .{arg}),
+            .starrocks, .doris => msgfmt.allocPrint(arena, "REGEXP_REPLACE({s}, '\\\\A[ \\t\\r\\n]+|[ \\t\\r\\n]+\\\\z', '')", .{arg}),
+            .sqlserver => msgfmt.allocPrint(arena, "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM {s})", .{arg}),
+        };
+    }
+
+    /// The source's own `TRIM` of `arg`, spaces alone, for a statement it runs as
+    /// written (a DELETE's or UPDATE's conditions).
+    pub fn ownTrimExpr(self: Dialect, arena: std.mem.Allocator, arg: []const u8) ![]const u8 {
         return switch (self) {
             .sqlserver => msgfmt.allocPrint(arena, "LTRIM(RTRIM({s}))", .{arg}),
             .postgres, .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "TRIM({s})", .{arg}),
