@@ -171,7 +171,7 @@ pub fn parseExprStr(arena: std.mem.Allocator, src: []const u8, diag: *Diagnostic
     return e;
 }
 
-pub fn eqlNoCase(a: []const u8, b: []const u8) bool {
+pub noinline fn eqlNoCase(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
@@ -767,15 +767,15 @@ pub const Parser = struct {
         }
         return false;
     }
-    pub fn isKw(self: *Parser, kw: []const u8) bool {
+    pub noinline fn isKw(self: *Parser, kw: []const u8) bool {
         const t = self.cur();
         return t.tag == .ident and eqlNoCase(t.text, kw);
     }
-    pub fn peekKw(self: *Parser, kw: []const u8) bool {
+    pub noinline fn peekKw(self: *Parser, kw: []const u8) bool {
         const t = self.peekTok();
         return t.tag == .ident and eqlNoCase(t.text, kw);
     }
-    pub fn eatKw(self: *Parser, kw: []const u8) bool {
+    pub noinline fn eatKw(self: *Parser, kw: []const u8) bool {
         if (self.isKw(kw)) {
             _ = self.advance();
             return true;
@@ -836,7 +836,7 @@ pub const Parser = struct {
     pub fn atName(self: *Parser) bool {
         return self.at(.ident) or self.at(.qident);
     }
-    pub fn expectKw(self: *Parser, kw: []const u8) Error!void {
+    pub noinline fn expectKw(self: *Parser, kw: []const u8) Error!void {
         if (self.eatKw(kw)) return;
         return self.fail(self.curPos(), "expected `{s}`, found {s}", .{ kw, self.curTag().describe() });
     }

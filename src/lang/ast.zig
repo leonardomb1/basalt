@@ -225,7 +225,7 @@ pub fn sameShape(comptime T: type, a: T, b: T) bool {
     }
 }
 
-pub fn mk(arena: std.mem.Allocator, e: Expr) error{OutOfMemory}!*Expr {
+pub noinline fn mk(arena: std.mem.Allocator, e: Expr) error{OutOfMemory}!*Expr {
     const p = try arena.create(Expr);
     p.* = e;
     return p;
