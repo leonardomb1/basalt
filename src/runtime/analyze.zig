@@ -998,7 +998,9 @@ pub fn laterHints(arena: std.mem.Allocator, hints: []const ast.Hint) ![]const as
     return out orelse hints;
 }
 
-pub const KnownTable = struct { name: []const u8, schema: ?types.Schema = null };
+/// A table the script reads by name that no statement of it binds: a session's
+/// (`check`'s `tables`), or a table LET, whose `rows` are known once it is held.
+pub const KnownTable = struct { name: []const u8, schema: ?types.Schema = null, rows: ?u64 = null, table_let: bool = false };
 
 pub const Issue = struct { msg: []const u8, pos: ?ast.Pos = null, end: ?ast.Pos = null };
 
@@ -1012,6 +1014,9 @@ pub const Options = struct {
     tables: ?*lake.Memo = null,
     /// The lanes the run takes (`-j`), which EXPLAIN names the path for.
     lanes: usize = 2,
+    /// The table LETs a session holds, each read as held rather than its query typed
+    /// again: a held table keeps the columns it was given.
+    held_tables: []const KnownTable = &.{},
 };
 
 pub fn analyzeOpts(arena: std.mem.Allocator, raw_program: ast.Program, opts: Options, diag: *Diag) error{ AnalyzeFailed, OutOfMemory }!Plan {
@@ -1055,8 +1060,9 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     var params_map = ParamMap.init(arena);
     var known_names = std.array_list.Managed([]const u8).init(arena);
     var known_values = std.array_list.Managed(Value).init(arena);
-    for (cli) |o| for (program.stmts) |s| if (s == .let_const and std.mem.eql(u8, s.let_const.name, o.name))
+    for (cli) |o| for (program.stmts) |s| if ((s == .let_const and std.mem.eql(u8, s.let_const.name, o.name)) or (s == .let_table and std.mem.eql(u8, s.let_table.name, o.name)))
         return fail(diag, "`{s}` is a LET, not a PARAM — it cannot be bound externally", .{o.name});
+    try tableLetClash(program.stmts, diag);
     for (program.stmts) |s| if (s == .param) {
         const p = s.param;
         if (params_map.contains(p.name)) {
@@ -1151,7 +1157,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     for (program.stmts) |s| if (s == .param and s.param.is_json) try json_params.append(s.param.name);
     var known_params = ParamMap.init(arena);
     for (known_names.items) |n| if (params_map.get(n)) |e| try known_params.put(n, e);
-    var ctx = Ctx{ .arena = arena, .bindings = &bindings, .connections = &connections, .params = &params_map, .lets = &params_map, .known_params = &known_params, .diag = diag, .known = opts.known_tables, .issues = opts.issues, .written = written.items, .changed = changed.items, .json_params = json_params.items, .tables = opts.tables, .lanes = opts.lanes };
+    var ctx = Ctx{ .arena = arena, .bindings = &bindings, .connections = &connections, .params = &params_map, .lets = &params_map, .known_params = &known_params, .diag = diag, .known = opts.known_tables, .issues = opts.issues, .written = written.items, .changed = changed.items, .json_params = json_params.items, .tables = opts.tables, .lanes = opts.lanes, .session_held = opts.held_tables };
 
     var out_plans = std.array_list.Managed(Output).init(arena);
     try ctx.checkStmts(program.stmts[1..], &out_plans, true);
@@ -1165,6 +1171,52 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     };
 
     return .{ .outputs = try out_plans.toOwnedSlice() };
+}
+
+/// Whether binding `b` is the one a run gives a table LET's name, reading its held
+/// rows (`ast.heldName`): EXPLAIN names the table LET, not the binding.
+fn readsHeld(b: ast.Pipeline) bool {
+    return b.stages.len == 1 and b.stages[0].node == .ref and std.mem.startsWith(u8, b.stages[0].node.ref, ast.held_prefix);
+}
+
+/// The table LET `name` among `held`, if there.
+pub fn heldTable(held: []const KnownTable, name: []const u8) ?KnownTable {
+    for (held) |k| if (std.mem.eql(u8, k.name, name)) return k;
+    return null;
+}
+
+/// How EXPLAIN names a read of table LET `k`: held, with its rows, once the run holds it.
+pub fn heldDetail(arena: std.mem.Allocator, k: KnownTable) error{OutOfMemory}![]const u8 {
+    const rows = k.rows orelse return msgfmt.allocPrint(arena, "table LET {s}", .{k.name});
+    return msgfmt.allocPrint(arena, "table LET {s} (held, {d} row{s})", .{ k.name, rows, if (rows == 1) "" else "s" });
+}
+
+/// A table LET named as a PARAM or LET is: one name space holds them all, whichever
+/// comes first, so the later declaration is refused.
+fn tableLetClash(stmts: []const ast.Stmt, diag: *Diag) Error!void {
+    for (stmts, 0..) |s, i| {
+        const name = declaredName(s) orelse continue;
+        for (stmts[0..i]) |o| {
+            const first = declaredName(o) orelse continue;
+            if (!std.mem.eql(u8, first, name) or (s != .let_table and o != .let_table)) continue;
+            const e = if (s == .param or o == .param)
+                fail(diag, "`{s}` is declared twice: LET and PARAM share one name space", .{name})
+            else
+                fail(diag, "duplicate LET `{s}`", .{name});
+            diag.pos = stmtPos(s);
+            return e;
+        }
+    }
+}
+
+/// The name a PARAM, LET or table LET declares.
+fn declaredName(s: ast.Stmt) ?[]const u8 {
+    return switch (s) {
+        .let_table => |l| l.name,
+        .let_const => |l| l.name,
+        .param => |p| p.name,
+        else => null,
+    };
 }
 
 /// Does a stage name a column through `IDENTIFIER(<expr>)`, which the parser lowers to
@@ -1307,6 +1359,7 @@ fn writtenFile(p: ast.Pipeline, out: *std.array_list.Managed([]const u8), change
 
 /// One pipeline against declarations already in scope, for the executor's
 /// `EXPLAIN <query>;`, which holds these maps (params folded) and hands them over.
+/// `held` are the table LETs the run holds by then.
 pub fn analyzeOne(
     arena: std.mem.Allocator,
     pipe: ast.Pipeline,
@@ -1316,8 +1369,10 @@ pub fn analyzeOne(
     diag: *Diag,
     tables: ?*lake.Memo,
     lanes: usize,
+    held: []const KnownTable,
 ) Error!Plan {
     var ctx = Ctx{ .arena = arena, .bindings = bindings, .connections = connections, .params = params, .diag = diag, .tables = tables, .lanes = lanes };
+    try ctx.table_lets.appendSlice(arena, held);
     const outs = try arena.alloc(Output, 1);
     outs[0] = try ctx.analyzeOutput(pipe);
     return .{ .outputs = outs };
@@ -1364,6 +1419,11 @@ const Ctx = struct {
     /// The loop variables and statement-function parameters of the body being
     /// checked, innermost first.
     body_vars: []const BodyVar = &.{},
+    /// The table LETs declared so far, each a table of its query's columns. A binding
+    /// of the same name (a CTE) answers to it instead until its statement ends.
+    table_lets: std.ArrayListUnmanaged(KnownTable) = .empty,
+    /// The table LETs a session holds (`Options.held_tables`).
+    session_held: []const KnownTable = &.{},
 
     /// A table function's body, typed where it is declared with each parameter a null
     /// of its declared type, so one nothing calls is checked too. A problem a call
@@ -1454,14 +1514,53 @@ const Ctx = struct {
     }
 
     fn knownTable(self: *Ctx, name: []const u8) ?KnownTable {
+        const own = if (std.mem.startsWith(u8, name, ast.held_prefix)) name[ast.held_prefix.len..] else name;
+        for (self.table_lets.items) |k| if (std.mem.eql(u8, k.name, own)) return k;
         for (self.known) |k| if (std.mem.eql(u8, k.name, name)) return k;
         return null;
+    }
+
+    /// `LET t = TABLE (...)`: its query checked where it stands, as the run queries it
+    /// there, and `t` from here on a table of the columns it gives, unknown where the
+    /// query's are; one the session holds keeps the columns it was given. A binding
+    /// of the name left by an earlier statement no longer answers to it.
+    fn checkTableLet(self: *Ctx, l: ast.LetTable) Error!void {
+        defer _ = self.bindings.remove(l.name);
+        var k = KnownTable{ .name = l.name, .table_let = true };
+        if (heldTable(self.session_held, l.name)) |h| {
+            k.schema = h.schema;
+            k.rows = h.rows;
+        } else if (l.pipeline.stages.len > 0) {
+            const stages = try self.arena.alloc(ast.Stage, l.pipeline.stages.len + 1);
+            @memcpy(stages[0..l.pipeline.stages.len], l.pipeline.stages);
+            stages[l.pipeline.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = l.pipeline.pos };
+            if (try self.attempt(self.analyzeOutput(.{ .stages = stages, .pos = l.pipeline.pos }))) |o|
+                k.schema = if (o.stages.len > 0) o.stages[o.stages.len - 1].out_schema else o.source.schema;
+        }
+        for (self.table_lets.items) |*t| if (std.mem.eql(u8, t.name, l.name)) {
+            t.* = k;
+            return;
+        };
+        try self.table_lets.append(self.arena, k);
+    }
+
+    /// A statement has ended: a binding (a CTE) it made of a table LET's name goes, so
+    /// the name is the table LET's again, as the run has it.
+    fn unshadow(self: *Ctx) void {
+        for (self.table_lets.items) |t| _ = self.bindings.remove(t.name);
     }
 
     /// The statements in run order: a `WITH` is visible to what follows, a body's `WITH`
     /// is scoped to it, and `runForStmt`'s per-row rule is applied once, with a position.
     fn checkStmts(self: *Ctx, stmts: []const ast.Stmt, outs: *std.array_list.Managed(Output), top: bool) Error!void {
-        for (stmts) |s| switch (s) {
+        for (stmts) |s| {
+            try self.checkStmt(s, outs, top);
+            if (s != .binding and !(s == .let_const and isScalarSubquery(s.let_const))) self.unshadow();
+        }
+    }
+
+    fn checkStmt(self: *Ctx, s: ast.Stmt, outs: *std.array_list.Managed(Output), top: bool) Error!void {
+        switch (s) {
             .binding => |b| {
                 try self.bindings.put(b.name, try self.limitsBound(b.pipeline));
                 try self.checkBindingLiterals(b.pipeline);
@@ -1488,9 +1587,13 @@ const Ctx = struct {
                 try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name}))
             else
                 try self.checkQueryLet(l),
+            .let_table => |l| if (!top)
+                try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name}))
+            else
+                try self.checkTableLet(l),
             .param => |pd| if (!top) try self.note(self.failNear(pd.pos, "PARAM `{s}` must be declared at the top level of the script", .{pd.name})),
             .kind, .connection, .call, .throw, .print => {},
-        };
+        }
     }
 
     fn checkBody(self: *Ctx, stmts: []const ast.Stmt, outs: *std.array_list.Managed(Output)) Error!void {
@@ -1535,6 +1638,7 @@ const Ctx = struct {
                 try self.checkQueryLet(l)
             else
                 try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name})),
+            .let_table => |l| try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name})),
             .param, .kind, .connection, .func => try self.note(self.failNear(stmtPos(s).?, "{s}", .{body_stmt_rule})),
         };
     }
@@ -1975,10 +2079,14 @@ const Ctx = struct {
             .ref => |name| {
                 try checkSourceForm(self.arena, lead, "", &.{}, self.diag);
                 const b = self.bindings.get(name) orelse {
-                    if (self.knownTable(name)) |k|
+                    if (self.knownTable(name)) |k| {
+                        if (k.table_let) return .{ .connector = "memory", .detail = try heldDetail(self.arena, k), .schema = k.schema };
                         return .{ .connector = "session", .detail = try msgfmt.allocPrint(self.arena, "session table {s}", .{name}), .schema = k.schema };
+                    }
                     return fail(self.diag, "unknown binding `{s}`", .{name});
                 };
+                if (readsHeld(b))
+                    return self.resolveSource(b.stages[0]);
                 var src = try self.resolveSource(b.stages[0]);
                 src.schema = try self.bindingSchema(b);
                 src.detail = try msgfmt.allocPrint(self.arena, "{s} (via binding {s})", .{ src.detail, name });
@@ -2117,10 +2225,18 @@ const Ctx = struct {
             return fail(self.diag, "unknown binding `{s}` in join", .{j.binding});
         const d = try msgfmt.allocPrint(self.arena, "{s} {s}", .{ @tagName(j.kind), j.binding });
         var st = Stage{ .kind = "join", .detail = d, .breaker = true };
-        const b = self.bindings.get(j.binding) orelse return st;
+        const b = self.bindings.get(j.binding) orelse {
+            if (self.knownTable(j.binding)) |k| if (k.table_let) {
+                st.right_scan = try msgfmt.allocPrint(self.arena, "memory {s}", .{try heldDetail(self.arena, k)});
+            };
+            return st;
+        };
         if (b.stages.len == 0) return st;
         const head = try self.inlineHead(try j.rightStages(self.arena, b.stages));
         const stages = (pushdown.hoistFilters(self.arena, self.arena, head.stages, self.bindings, self.tables) catch null) orelse head.stages;
+        if (stages[0].node == .ref) if (self.knownTable(stages[0].node.ref)) |k| if (k.table_let) {
+            st.right_scan = try msgfmt.allocPrint(self.arena, "memory {s}", .{try heldDetail(self.arena, k)});
+        };
         if (stages[0].node != .read) return st;
         var src = self.resolveSource(stages[0]) catch return st;
         st.right_scan = try msgfmt.allocPrint(self.arena, "{s} {s} (via binding {s})", .{ sinkKind(src), src.detail, head.via orelse j.binding });
@@ -2207,7 +2323,7 @@ const Ctx = struct {
             if (for (b.stages) |st| {
                 if (st.node == .window) break true;
             } else false) break;
-            via = if (via) |v| try msgfmt.allocPrint(self.arena, "{s}, {s}", .{ v, head[0].node.ref }) else head[0].node.ref;
+            if (!readsHeld(b)) via = if (via) |v| try msgfmt.allocPrint(self.arena, "{s}, {s}", .{ v, head[0].node.ref }) else head[0].node.ref;
             const joined = try self.arena.alloc(ast.Stage, b.stages.len + head.len - 1);
             @memcpy(joined[0..b.stages.len], b.stages);
             @memcpy(joined[b.stages.len..], head[1..]);

@@ -112,6 +112,8 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
         } else if (self.isLet(head)) {
             node = .{ .ref = head };
             own = head;
+        } else if (self.laterTableLet(head, self.i)) |at| {
+            return self.fail(pos, "unknown source `{s}`: table LET `{s}` is declared later, at line {d}, column {d}, and only the statements after it read it", .{ head, head, at.line, at.col });
         } else {
             return self.fail(pos, "unknown source `{s}`: not a CTE, connection, or path", .{head});
         }

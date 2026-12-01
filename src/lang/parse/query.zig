@@ -742,8 +742,10 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
             try self.expectKw("as");
             _ = try self.expect(.lparen);
             var cte_stages = std.array_list.Managed(ast.Stage).init(self.arena);
+            const made = out.items.len;
             try self.parseQuery(out, &cte_stages);
             _ = try self.expect(.rparen);
+            if (self.isTableLet(name)) try readHeld(self, name, out.items[made..], cte_stages.items);
             if (cols) |cl| try renameColumns(self, &cte_stages, name, cl, lpos);
             try self.let_names.append(name);
             try out.append(.{ .binding = .{
@@ -973,6 +975,44 @@ pub fn renameColumns(self: *Parser, stages: *std.array_list.Managed(ast.Stage), 
     try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = pos });
 }
 
+/// A CTE named as table LET `name` is: inside its own body `name` is still the table
+/// LET, as SQL scoping has it, so the body's reads of it (its stages, and the bindings
+/// and scalar subqueries it made, `made`) read the held rows by their own name
+/// (`ast.heldName`), which the CTE's binding does not replace.
+fn readHeld(self: *Parser, name: []const u8, made: []ast.Stmt, stages: []ast.Stage) Error!void {
+    const held = try ast.heldName(self.arena, name);
+    for (made) |*s| switch (s.*) {
+        .binding => |*b| b.pipeline.stages = try heldReads(self, b.pipeline.stages, name, held),
+        .let_const => |*l| if (l.query) |*q| {
+            q.stages = try heldReads(self, q.stages, name, held);
+        },
+        else => {},
+    };
+    const own = try heldReads(self, stages, name, held);
+    @memcpy(stages, own);
+}
+
+fn heldReads(self: *Parser, stages: []const ast.Stage, name: []const u8, held: []const u8) Error![]const ast.Stage {
+    const out = try self.arena.dupe(ast.Stage, stages);
+    for (out) |*st| switch (st.node) {
+        .ref => |r| if (std.mem.eql(u8, r, name)) {
+            st.node = .{ .ref = held };
+        },
+        .join => |*j| if (std.mem.eql(u8, j.binding, name)) {
+            j.binding = held;
+        },
+        .union_ => |*u| {
+            const branches = try self.arena.dupe(ast.UnionBranch, u.branches);
+            for (branches) |*br| if (br.pipeline) |*p| {
+                p.stages = try heldReads(self, p.stages, name, held);
+            };
+            u.branches = branches;
+        },
+        else => {},
+    };
+    return out;
+}
+
 /// Whether a bare ORDER BY `name` is an output column, which SQL reads first: every
 /// one under `*` (`out_keys` null), whose clashing names the join already set
 /// apart, else one the SELECT list names; only an input column past those can be
@@ -1181,6 +1221,7 @@ fn nameRepeats(
         };
         if (field and p.field and (qualified or p.qualified)) continue;
         if (mode == .load) return self.fail(pos, "LOAD INTO writes each column under its own name, and two SELECT items are named `{s}` — give one a different alias", .{name});
+        if (mode == .table) return self.fail(pos, "a table LET holds each column under its own name, and two SELECT items are named `{s}` — give one a different alias", .{name});
         const same = std.mem.eql(u8, p.key, key.items);
         for (dups.items) |*d| {
             if (std.mem.eql(u8, d.name, name)) {

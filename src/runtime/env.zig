@@ -36,6 +36,8 @@ const obs = @import("../exec/obs.zig");
 const Value = @import("../exec/value.zig").Value;
 const arrow = @import("../format/arrow/write.zig");
 const Space = @import("../exec/space.zig").Space;
+const spill = @import("../exec/spill.zig");
+pub const TableStore = @import("held.zig").TableStore;
 const Profile = @import("../exec/profile.zig").Profile;
 
 pub const Diag = struct {
@@ -182,6 +184,9 @@ pub const RunOptions = struct {
     /// A session's catalog answers, kept across its runs (the kernel's, the REPL's);
     /// null gives the run one of its own.
     catalog_cache: ?*CatalogCache = null,
+    /// A session's table LETs, kept across its runs: one it holds is read as held, and
+    /// one the run declares is held there. Null gives the run a store of its own.
+    table_store: ?*TableStore = null,
 
     /// The lanes a query may fan out on: the `-j` given, or one per physical core.
     pub fn lanes(self: RunOptions) usize {
@@ -400,6 +405,11 @@ pub const Env = struct {
     stop: ?*std.atomic.Value(bool) = null,
     on_let: ?LetHook = null,
     held: []const HeldLet = &.{},
+    /// The run's table LETs (`held.zig`): the session's, or the run's own.
+    held_tables: ?*TableStore = null,
+    /// The bindings a table LET reads by name, `t` reading `__held_t`, each put back
+    /// as a statement ends after a CTE of the name stood in for it.
+    table_lets: std.StringArrayHashMapUnmanaged(ast.Pipeline) = .empty,
     space: ?Space = null,
     op_memory: usize = 2 << 30,
     stdin_free: bool = false,
@@ -466,6 +476,12 @@ pub const MemSink = struct {
     /// Whether its columns keep the join sides they came from, so that the rest of a
     /// pipeline split there still reads `o.o_orderkey` (`flipLaterJoin`).
     keep_rels: bool = false,
+    /// The bytes it may hold before the rest of the rows go to a spill file in `space`
+    /// (`spilled`), after those it holds: a table LET's rows past the run's memory.
+    spill_at: ?u64 = null,
+    space: ?Space = null,
+    bytes: u64 = 0,
+    spilled: ?spill.Writer = null,
 
     pub fn sink(self: *MemSink) driver.Sink {
         return .{ .ptr = self, .vtable = &vtable };
@@ -477,6 +493,14 @@ pub const MemSink = struct {
                 const self: *MemSink = @ptrCast(@alignCast(p));
                 self.rows += b.len;
                 if (self.cap_rows) |cap| if (self.rows > cap) return error.PastMemCap;
+                if (self.spill_at) |cap| if (self.space) |sp| {
+                    const n = b.heapBytes();
+                    if (self.spilled != null or self.bytes + n > cap) {
+                        if (self.spilled == null) self.spilled = try spill.Writer.init(sp, self.arena, &self.schema, "table");
+                        return self.spilled.?.write(b);
+                    }
+                    self.bytes += n;
+                };
                 try self.batches.append(try b.deepCopy(self.arena));
             }
         }.f,

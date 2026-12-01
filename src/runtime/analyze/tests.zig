@@ -2,6 +2,7 @@
 //! checking the plan, the schemas it resolves, or the error a construct gives.
 
 const analyze = @import("../analyze.zig").analyze;
+const analyze_mod = @import("../analyze.zig");
 const analyzeWith = @import("../analyze.zig").analyzeWith;
 const ParamOverride = @import("../analyze.zig").ParamOverride;
 const analyzeCsv = @import("testing_util.zig").analyzeCsv;
@@ -774,6 +775,72 @@ test "analyze: a query LET is checked where it stands and `$name` takes its colu
     var bdiag = Diag{};
     try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, bad), &bdiag));
     try std.testing.expect(std.mem.indexOf(u8, bdiag.msg, "unknown field `nope`") != null);
+}
+
+test "analyze: a table LET is checked where it stands, a table of its query's columns after it, which a CTE of its name stands in for through its own statement" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = "id,amount\n1,100\n" });
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const in = try std.fs.path.join(a, &.{ base, "in.csv" });
+
+    const ok = try msgfmt.allocPrint(a,
+        \\LET t = TABLE (SELECT id, CAST(amount AS INT) AS amt FROM '{s}');
+        \\LOAD INTO '/tmp/x.csv' AS WITH t AS (SELECT 'x' AS s) SELECT s FROM t;
+        \\LOAD INTO '/tmp/y.csv' AS SELECT t.amt + 1 AS a FROM '{s}' i JOIN t ON i.id = t.id;
+    , .{ in, in });
+    var diag = Diag{};
+    const plan = try analyze(a, try parse(a, ok), &diag);
+    try std.testing.expectEqual(@as(usize, 2), plan.outputs.len);
+    const out = plan.outputs[1].stages[plan.outputs[1].stages.len - 1].out_schema.?;
+    try std.testing.expectEqual(types.TypeKind.int, out.fields[0].ty.kind);
+    try std.testing.expect(std.mem.indexOf(u8, plan.outputs[1].stages[0].right_scan.?, "memory table LET t") != null);
+
+    const cases = [_][2][]const u8{
+        .{ "LET t = TABLE (SELECT id FROM '$IN');\nLOAD INTO '/tmp/x.csv' AS SELECT amount FROM t;", "unknown field `amount`" },
+        .{ "LET t = TABLE (SELECT id FROM '$IN');\nLOAD INTO '/tmp/x.csv' AS WITH t AS (SELECT 'x' AS s) SELECT s FROM t;\nLOAD INTO '/tmp/y.csv' AS SELECT s FROM t;", "unknown field `s`" },
+        .{ "LET t = 1;\nLET t = TABLE (SELECT id FROM '$IN');\nLOAD INTO '/tmp/x.csv' AS SELECT * FROM t;", "duplicate LET `t`" },
+        .{ "PARAM t INT DEFAULT 1;\nLET t = TABLE (SELECT id FROM '$IN');\nLOAD INTO '/tmp/x.csv' AS SELECT * FROM t;", "`t` is declared twice: LET and PARAM share one name space" },
+        .{ "FOR EACH ROW OF (SELECT id FROM '$IN') AS (i)\n  LET t = TABLE (SELECT id FROM '$IN');\n  LOAD INTO '/tmp/x.csv' AS SELECT * FROM t;\nEND FOR;", "LET `t` must be declared at the top level of the script" },
+    };
+    for (cases) |c| {
+        const src = try std.mem.replaceOwned(u8, a, c[0], "$IN", in);
+        var d = Diag{};
+        try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, src), &d));
+        if (std.mem.indexOf(u8, d.msg, c[1]) == null) {
+            std.debug.print("expected `{s}`, got `{s}`\n", .{ c[1], d.msg });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "analyze: a table LET over a database is a table of unknown columns offline, and one a session holds keeps its columns and rows" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const src =
+        \\CREATE CONNECTION pg TYPE postgres OPTIONS (host = 'h', database = 'd');
+        \\LET t = TABLE (SELECT * FROM pg.orders);
+        \\LOAD INTO '/tmp/x.csv' AS SELECT k, v FROM t;
+    ;
+    var diag = Diag{};
+    const plan = try analyze(a, try parse(a, src), &diag);
+    try std.testing.expectEqualStrings("table LET t", plan.outputs[0].source.detail);
+    try std.testing.expect(plan.outputs[0].source.schema == null);
+
+    const fields = [_]types.Schema.Field{.{ .name = "k", .ty = types.Type.init(.int).asNullable() }};
+    const held = [_]analyze_mod.KnownTable{.{ .name = "t", .schema = .{ .fields = &fields }, .rows = 5, .table_let = true }};
+    var hdiag = Diag{};
+    try std.testing.expectError(error.AnalyzeFailed, analyze_mod.analyzeOpts(a, try parse(a, src), .{ .held_tables = &held }, &hdiag));
+    try std.testing.expect(std.mem.indexOf(u8, hdiag.msg, "unknown field `v`") != null);
+    const k_only = try std.mem.replaceOwned(u8, a, src, "k, v", "k");
+    var gdiag = Diag{};
+    const good = try analyze_mod.analyzeOpts(a, try parse(a, k_only), .{ .held_tables = &held }, &gdiag);
+    try std.testing.expectEqualStrings("table LET t (held, 5 rows)", good.outputs[0].source.detail);
+    try std.testing.expectEqualStrings("k", good.outputs[0].source.schema.?.fields[0].name);
 }
 
 test "a FLOAT PARAM takes what parseFloat took, less `_` and hex; an INT one is strict" {

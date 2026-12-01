@@ -385,7 +385,7 @@ fn stmtWord(st: ast.Stmt) []const u8 {
         .kind => "kind declaration",
         .param => "PARAM",
         .connection => "CREATE CONNECTION",
-        .binding, .let_const => "LET",
+        .binding, .let_const, .let_table => "LET",
         .output => "LOAD INTO or SELECT",
         .for_each => "FOR EACH",
         .match => "CASE",

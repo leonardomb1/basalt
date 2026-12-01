@@ -151,7 +151,8 @@ fn named(t: Token) bool {
 /// The names file `file`'s tokens declare at the top level: `CREATE [OR REPLACE]
 /// CONNECTION | FUNCTION n`, `EXPORT [OR REPLACE] CONNECTION | FUNCTION | PARAM | LET n`,
 /// and `PARAM n` / `LET n = ...` opening a statement; and, apart, the names its blocks
-/// keep local (FOR EACH ... AS (a, b), a function's parameters).
+/// keep local (FOR EACH ... AS (a, b), a function's parameters). A table LET
+/// (`LET t = TABLE (...)`) names a table, not a variable of the file, and is left out.
 pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{OutOfMemory}!struct { names: []const Name, locals: []const []const u8 } {
     var out = std.array_list.Managed(Name).init(arena);
     var locals = std.array_list.Managed([]const u8).init(arena);
@@ -165,6 +166,7 @@ pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{O
             if (j + 1 < toks.len and kw(toks[j], "or") and kw(toks[j + 1], "replace")) j += 2;
             if (j + 1 >= toks.len or !named(toks[j + 1])) continue;
             const what = toks[j];
+            if (kw(what, "let") and opensTable(toks, j + 2)) continue;
             const kind: ?Kind = if (kw(what, "function")) .func else if (kw(what, "connection")) .conn else if (exported and (kw(what, "param") or kw(what, "let"))) .variable else null;
             const k = kind orelse continue;
             const name = toks[j + 1].text;
@@ -174,6 +176,7 @@ pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{O
         }
         if (starts and (kw(t, "param") or kw(t, "let")) and i + 1 < toks.len and named(toks[i + 1])) {
             if (kw(t, "let") and !(i + 2 < toks.len and toks[i + 2].tag == .assign)) continue;
+            if (kw(t, "let") and opensTable(toks, i + 2)) continue;
             const name = toks[i + 1].text;
             try out.append(.{ .kind = .variable, .name = name, .internal = try internalName(arena, file, .variable, name), .param = kw(t, "param"), .query = kw(t, "let") and opensQuery(toks, i + 2), .file = file });
             continue;
@@ -190,6 +193,11 @@ pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{O
         }
     }
     return .{ .names = out.items, .locals = locals.items };
+}
+
+/// Whether the LET whose `=` is at `toks[at]` holds a table: `= TABLE (`.
+fn opensTable(toks: []const Token, at: usize) bool {
+    return at + 2 < toks.len and toks[at].tag == .assign and kw(toks[at + 1], "table") and toks[at + 2].tag == .lparen;
 }
 
 /// Whether the LET whose `=` is at `toks[at]` takes a query: `= (SELECT` or `= (WITH`.

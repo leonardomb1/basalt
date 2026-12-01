@@ -112,6 +112,8 @@ pub fn paramProblem(arena: std.mem.Allocator, prog: ast.Program, name: []const u
         .param => |p| if (std.mem.eql(u8, p.name, name)) return null,
         .let_const => |l| if (std.mem.eql(u8, l.name, name))
             return try msgfmt.allocPrint(arena, "`{s}` is a LET, not a PARAM — it cannot be bound externally", .{name}),
+        .let_table => |l| if (std.mem.eql(u8, l.name, name))
+            return try msgfmt.allocPrint(arena, "`{s}` is a LET, not a PARAM — it cannot be bound externally", .{name}),
         else => {},
     };
     return switch (via) {

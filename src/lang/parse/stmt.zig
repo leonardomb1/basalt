@@ -23,6 +23,7 @@ pub fn parseProgram(self: *Parser) Error!ast.Program {
     self.table_fns = std.array_list.Managed(ast.FnDecl).init(self.arena);
     try self.table_fns.appendSlice(self.known_fns);
     self.let_names = std.array_list.Managed([]const u8).init(self.arena);
+    self.table_lets = std.array_list.Managed([]const u8).init(self.arena);
     self.pending_bindings = std.array_list.Managed(ast.Stmt).init(self.arena);
     self.pending_semijoins = std.array_list.Managed(PendingSemiJoin).init(self.arena);
 
@@ -78,6 +79,7 @@ pub fn parseStatement(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Err
     defer self.stmt_depth -= 1;
     if (self.isKw("create") or self.isKw("export")) return self.parseCreate(out);
     if (self.isKw("param")) return out.append(.{ .param = try self.parseParam() });
+    if (self.letTableAt(self.i)) return self.parseLetTable(out);
     if (self.isKw("let")) {
         const l = try self.parseLetStmt();
         if (self.pending_bindings.items.len > 0) {
@@ -255,6 +257,28 @@ pub fn parseLetStmt(self: *Parser) Error!ast.LetConst {
     return .{ .name = name, .expr = expr, .pos = pos };
 }
 
+/// `LET t = TABLE (<query>);`: the query's bindings, then the table LET, whose name
+/// later statements read as a table (`FROM t`, `JOIN t`) and never as `$t`.
+pub fn parseLetTable(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!void {
+    const pos = self.curPos();
+    try self.expectKw("let");
+    const name = try self.expectIdent();
+    _ = try self.expect(.assign);
+    try self.expectKw("table");
+    _ = try self.expect(.lparen);
+    const qpos = self.curPos();
+    if (!self.isKw("select") and !self.isKw("with") and !(self.isKw("values") and self.peekTag() == .lparen))
+        return self.fail(qpos, "`LET {s} = TABLE (...)` holds a query's rows: expected SELECT, WITH or VALUES, found {s}", .{ name, self.curTag().describe() });
+    var stages = std.array_list.Managed(ast.Stage).init(self.arena);
+    self.top_names = .table;
+    try self.parseQuery(out, &stages);
+    _ = try self.expect(.rparen);
+    try self.endStmt();
+    try self.let_names.append(name);
+    try self.table_lets.append(name);
+    try out.append(.{ .let_table = .{ .name = name, .pipeline = .{ .stages = try stages.toOwnedSlice(), .pos = qpos }, .pos = pos } });
+}
+
 pub fn parsePrintStmt(self: *Parser) Error!ast.Print {
     const pos = self.curPos();
     try self.expectKw("print");
@@ -274,6 +298,10 @@ pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
         var p = try self.parseParam();
         p.exported = true;
         return out.append(.{ .param = p });
+    }
+    if (exported and self.letTableAt(self.i)) {
+        const name = self.peekTok().text;
+        return self.fail(pos, "a table LET is not exported: its rows are held for the script that declares it; share the query instead, as `EXPORT FUNCTION {s}() RETURNS TABLE AS SELECT ...`, and read it `FROM {s}()`", .{ name, name });
     }
     if (exported and self.isKw("let")) {
         var l = try self.parseLetStmt();

@@ -40,6 +40,11 @@
 //! EXPLAIN `run/explain.zig`, and PARAM/LET binding `run/params.zig`. Each run
 //! spills into a `Scratch` of its own (`scratch.zig`), handed to operators as
 //! `env.space` with `env.op_memory`, and removed when the run ends.
+//!
+//! A table LET runs where it stands and is held until the run ends (`held.zig`),
+//! or in a session's store until the session lets it go; `t` is then a binding that
+//! reads the held rows, which a CTE of the name replaces for its statement alone:
+//! as each statement ends, the table LETs' bindings are put back.
 
 const std = @import("std");
 const scope = @import("../lang/scope.zig");
@@ -113,6 +118,8 @@ const runThrow = @import("script.zig").runThrow;
 const runEarlyThrows = @import("script.zig").runEarlyThrows;
 
 const Scratch = @import("scratch.zig").Scratch;
+const TableStore = @import("held.zig").TableStore;
+const HeldTable = @import("held.zig").HeldTable;
 
 /// `gpa` must be thread-safe: the pipelined writer, lanes and parallel operators
 /// allocate from it alongside the reading thread, so an `ArenaAllocator` will not do.
@@ -144,9 +151,13 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
         opts.params = bound;
     }
 
+    var own_tables = TableStore.forRun(gpa, scratch.space());
+    defer own_tables.deinit();
+    const table_store = opts.table_store orelse &own_tables;
+
     var tables = lake.Memo.init(gpa);
     defer tables.deinit();
-    try checkFirst(gpa, raw_program, opts, &tables, diag);
+    try checkFirst(gpa, raw_program, opts, &tables, table_store, diag);
     tables.running = true;
 
     var expand_msg: []const u8 = "";
@@ -202,7 +213,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
         .func => |fd| try fns.put(fd.name, fd),
         .print, .binding => {},
         .output, .for_each, .match, .call, .explain => runnable += 1,
-        .param, .kind, .let_const, .throw => {},
+        .param, .kind, .let_const, .let_table, .throw => {},
     };
 
     const run_id: u64 = @intCast(std.time.milliTimestamp());
@@ -242,6 +253,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     defer batch_arena.deinit();
 
     env.tables = &tables;
+    env.held_tables = table_store;
     env.space = scratch.space();
     env.op_memory = opts.op_memory;
     env.stdin_free = opts.stdin_free;
@@ -306,6 +318,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
                 if (!of_explain and opts.lanes() > 1) try shareWithNext(&env, l, program.stmts[after..], opts, &lanes_used, &batch_arena, &let_held);
                 try runScalarLet(&env, l, of_explain, opts, &lanes_used, &batch_arena);
             },
+            .let_table => |l| try runTableLet(&env, l, opts, &lanes_used, &batch_arena),
             else => {},
         }
         env.endStatement(env.wrote_sink);
@@ -313,6 +326,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
             for (let_held.items) |name| _ = env.materialized.remove(name);
             let_held.clearRetainingCapacity();
         }
+        try endsStatement(&env, s);
     }
 
     stats.rows_read = rows_read.load(.monotonic);
@@ -341,14 +355,14 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
 /// arena, freed on return, its refusal copied into `diag`; only the local lake
 /// tables it resolves outlive it, in `tables`, for the statement reading each to
 /// read the snapshot `check` typed rather than replay the log again.
-fn checkFirst(gpa: std.mem.Allocator, program: ast.Program, opts: RunOptions, tables: *lake.Memo, diag: *Diag) !void {
+fn checkFirst(gpa: std.mem.Allocator, program: ast.Program, opts: RunOptions, tables: *lake.Memo, held: *TableStore, diag: *Diag) !void {
     var analysis_arena = std.heap.ArenaAllocator.init(gpa);
     defer analysis_arena.deinit();
     const arena = analysis_arena.allocator();
     const overrides = try arena.alloc(analyze.ParamOverride, opts.params.len);
     for (opts.params, overrides) |kv, *o| o.* = .{ .name = kv.key, .value = kv.val };
     var adiag = analyze.Diag{};
-    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables }, &adiag) catch |e| switch (e) {
+    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables, .held_tables = try held.facts(arena) }, &adiag) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.AnalyzeFailed => {
             const err = planErr(diag, adiag.msg);
@@ -418,7 +432,10 @@ fn runStmtMatch(env: *Env, m: ast.StmtMatch, opts_in: RunOptions, stats: *Stats,
     const opts = explainedBy(env, m.explain, opts_in);
     const sc = try (LoopRow{ .names = &.{}, .cells = &.{} }).scope(env.arena, env.params);
     const idx = (try matchArmIndex(env, m, sc.names, sc.values, "CASE")) orelse return;
-    for (m.arms[idx].body) |*st| try runStmt(env, st, opts, stats, lanes_used, batch_arena);
+    for (m.arms[idx].body) |*st| {
+        try runStmt(env, st, opts, stats, lanes_used, batch_arena);
+        try endsStatement(env, st.*);
+    }
 }
 
 /// A statement of a top-level CASE arm. `checkFirst` refused a LET, PARAM or function
@@ -449,8 +466,17 @@ fn runStmt(env: *Env, s: *const ast.Stmt, opts: RunOptions, stats: *Stats, lanes
             try registerFtp(env, c);
         },
         .let_const => |l| try runScalarLet(env, l, false, opts, lanes_used, batch_arena),
-        .param, .func, .kind => unreachable,
+        .let_table, .param, .func, .kind => unreachable,
     }
+}
+
+/// After statement `s`: unless it is a binding or a scalar subquery lifted ahead of
+/// the statement that reads it, a CTE named as a table LET is gone with its statement,
+/// and the name reads the held table again.
+fn endsStatement(env: *Env, s: ast.Stmt) !void {
+    if (s == .binding or (s == .let_const and analyze.isScalarSubquery(s.let_const))) return;
+    var it = env.table_lets.iterator();
+    while (it.next()) |kv| try env.bindings.put(kv.key_ptr.*, kv.value_ptr.*);
 }
 
 /// The bindings a query LET reads that the query right after it reads too, each run
@@ -505,6 +531,47 @@ fn runScalarLet(env: *Env, l: ast.LetConst, of_explain: bool, opts: RunOptions, 
     try env.params_expr.put(l.name, try mkLit(env.arena, v));
     if (!std.mem.startsWith(u8, l.name, "__scalar")) if (env.on_let) |h| h.f(h.ctx, l.name, v);
     env.log.log(.debug, "LET {s} = scalar query result ({s})", .{ l.name, @tagName(std.meta.activeTag(v)) });
+}
+
+/// `LET t = TABLE (SELECT ...);`: run the query now into a table of its own and hold
+/// its rows (`held.zig`), and from here on `t` is a binding that reads them, as a CTE
+/// run into memory first is read. A table a session holds is read as it is, its query
+/// not run again, as a LET keeps the value it was given.
+fn runTableLet(env: *Env, l: ast.LetTable, opts: RunOptions, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) !void {
+    defer env.endStatement(false);
+    const store = env.held_tables.?;
+    const t = store.find(l.name) orelse try buildTableLet(env, store, l, opts, lanes_used, batch_arena);
+    const held = try ast.heldName(env.arena, l.name);
+    try env.materialized.put(env.arena, held, .{ .schema = t.schema, .batches = t.batches });
+    const one = try env.arena.alloc(ast.Stage, 1);
+    one[0] = .{ .node = .{ .ref = held }, .hints = &.{}, .pos = l.pos };
+    const reads = ast.Pipeline{ .stages = one, .pos = l.pos };
+    try env.table_lets.put(env.arena, l.name, reads);
+    try env.bindings.put(l.name, reads);
+}
+
+/// Table LET `l`'s query, rendered in the script's scope as every statement's is, run
+/// into a table `store` then holds: in memory while the store's tables fit in
+/// `--op-memory`, the rest spilled to its scratch space.
+fn buildTableLet(env: *Env, store: *TableStore, l: ast.LetTable, opts: RunOptions, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) !*HeldTable {
+    const what = try msgfmt.allocPrint(env.arena, "table LET {s}", .{l.name});
+    const step = try explainStep.openStep(env, env.explain, what);
+    defer explainStep.closeStep(env, step);
+    const stages = (try renderScriptScope(env, l.pipeline)).stages;
+    if (step) |p| try explainStep.noteStep(env, p, stages);
+    const t = try HeldTable.create(env.gpa, l.name);
+    errdefer t.destroy(env.gpa);
+    const a = t.arena.allocator();
+    var ms = env_mod.MemSink{ .arena = a, .batches = std.array_list.Managed(@import("../exec/batch.zig").Batch).init(a), .spill_at = opts.op_memory -| store.memBytes(), .space = try store.space() };
+    errdefer if (ms.spilled) |*w| w.abort();
+    try runInto(env, opts, stages, what, lanes_used, batch_arena, &ms);
+    try t.finish(ms.schema, ms.batches.items, if (ms.spilled) |*w| w else null);
+    try store.put(t);
+    if (t.spilled > 0)
+        env.log.log(.info, "LET {s} = TABLE: {d} rows held, {d} bytes in memory and {d} past --op-memory in a spill file", .{ l.name, t.rows, t.bytes, t.spilled })
+    else
+        env.log.log(.debug, "LET {s} = TABLE: {d} rows held, {d} bytes in memory", .{ l.name, t.rows, t.bytes });
+    return t;
 }
 
 /// The single cell query LET `l`'s rendered `stages` give.
@@ -572,6 +639,7 @@ fn partOfExplain(l: ast.LetConst, rest: []const ast.Stmt) bool {
 const explainStep = @import("run/explain.zig");
 pub const runOutput = @import("run/output.zig").runOutput;
 const runToMemory = @import("run/output.zig").runToMemory;
+const runInto = @import("run/output.zig").runInto;
 const materializeNamed = @import("run/output.zig").materializeNamed;
 pub const runExplain = @import("run/explain.zig").runExplain;
 pub const defaultLanes = @import("parallel.zig").defaultLanes;
@@ -756,6 +824,7 @@ pub fn runForBody(env: *Env, body: []const ast.Stmt, lr: LoopRow, opts: RunOptio
     for (body) |*st| {
         if (st.* != .let_const) {
             try runForStmt(env, st, row, opts, stats, lanes_used, batch_arena);
+            try endsStatement(env, st.*);
             continue;
         }
         const l = st.let_const;
@@ -787,7 +856,7 @@ fn runForStmt(env: *Env, s: *const ast.Stmt, lr: LoopRow, opts: RunOptions, stat
         .throw => |t| try runThrow(env, t, lr),
         .binding => |b| try env.bindings.put(b.name, try renderBound(env, b.pipeline, lr)),
         .for_each => |fe| try runForEach(env, try renderForSource(env.arena, fe, lr), opts, stats, lanes_used, batch_arena, runForBody, &lr),
-        .let_const, .param, .kind, .connection, .func => unreachable,
+        .let_const, .let_table, .param, .kind, .connection, .func => unreachable,
     }
 }
 
@@ -856,7 +925,9 @@ test "checkFirst frees its analysis; the local Delta table it resolved is kept f
     var diag: Diag = .{};
     var tables = lake.Memo.init(std.testing.allocator);
     defer tables.deinit();
-    try checkFirst(std.testing.allocator, prog, .{}, &tables, &diag);
+    var held = TableStore.forSession(std.testing.allocator, null, 1 << 20);
+    defer held.deinit();
+    try checkFirst(std.testing.allocator, prog, .{}, &tables, &held, &diag);
     const root = try msgfmt.allocPrint(a, "{s}/t/", .{base});
     try std.testing.expect(tables.find(root, null, .{}) != null);
     tables.endStatement(true);

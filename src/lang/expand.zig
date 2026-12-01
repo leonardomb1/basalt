@@ -169,6 +169,7 @@ fn expandStmt(cx: *Ctx, s: ast.Stmt) Error!ast.Stmt {
             .query = if (l.query) |q| try expandPipeline(cx, q) else null,
             .pos = l.pos,
         } },
+        .let_table => |l| .{ .let_table = .{ .name = l.name, .pipeline = try expandPipeline(cx, l.pipeline), .pos = l.pos } },
         .print => |p| .{ .print = .{ .expr = try expandExpr(cx, p.expr, null, 0), .pos = p.pos } },
         .call => |c| try expandCallStmt(cx, c),
         .throw => |t| .{ .throw = .{

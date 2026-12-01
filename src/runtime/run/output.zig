@@ -486,14 +486,21 @@ pub fn runToMemory(env: *Env, opts: RunOptions, stages: []const ast.Stage, what:
 
 /// `runToMemory` failing with `error.PastMemCap` past `cap` rows.
 fn runToMemoryCapped(env: *Env, opts: RunOptions, stages: []const ast.Stage, what: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, cap: ?u64) anyerror!env_mod.MemSink {
+    var ms = env_mod.MemSink{ .arena = env.arena, .batches = std.array_list.Managed(Batch).init(env.arena), .cap_rows = cap };
+    try runInto(env, opts, stages, what, lanes_used, batch_arena, &ms);
+    return ms;
+}
+
+/// `runToMemory` into `ms`, which the caller made: a table LET's, which holds its rows
+/// in an arena of its own and spills past its budget.
+pub fn runInto(env: *Env, opts: RunOptions, stages: []const ast.Stage, what: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, ms: *env_mod.MemSink) anyerror!void {
     const inner = try env.arena.alloc(ast.Stage, stages.len + 1);
     @memcpy(inner[0..stages.len], stages);
     inner[stages.len] = .{ .node = .{ .write = .{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite } }, .hints = &.{}, .pos = stages[0].pos };
-    var ms = env_mod.MemSink{ .arena = env.arena, .batches = std.array_list.Managed(Batch).init(env.arena), .cap_rows = cap };
     const outer_sink = env.mem_sink;
     const outer_name = env.sink_name;
     const outer_free = env.out_order_free;
-    env.mem_sink = &ms;
+    env.mem_sink = ms;
     defer env.mem_sink = outer_sink;
     defer env.sink_name = outer_name;
     env.out_order_free = false;
@@ -502,7 +509,6 @@ fn runToMemoryCapped(env: *Env, opts: RunOptions, stages: []const ast.Stage, wha
     const outer_scope = enterScope(env, what);
     defer leaveScope(env, outer_scope);
     try runOutputBody(env, opts, inner, inner[stages.len].node, &scratch, lanes_used, batch_arena);
-    return ms;
 }
 
 /// Binding `name` run on lanes into memory when it aggregates a file or table and is

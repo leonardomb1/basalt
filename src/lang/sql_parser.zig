@@ -535,6 +535,12 @@ pub const Parser = struct {
     conn_names: std.array_list.Managed([]const u8) = undefined,
     conn_types: std.array_list.Managed([]const u8) = undefined,
     let_names: std.array_list.Managed([]const u8) = undefined,
+    /// The table LETs declared so far (`LET t = TABLE (...)`), whose names are
+    /// tables (in `let_names` too) and never `$` values.
+    table_lets: std.array_list.Managed([]const u8) = undefined,
+    /// The names local to a block anywhere in the script (FOR EACH variables, function
+    /// parameters), found once when first asked (`blockLocal`).
+    block_locals: ?[]const []const u8 = null,
     pending_bindings: std.array_list.Managed(ast.Stmt) = undefined,
     derived_n: usize = 0,
     hidden_keys: std.ArrayList([2][]const u8) = .empty,
@@ -1027,7 +1033,10 @@ pub const Parser = struct {
     /// A variable reference `$name...` (its parts) as file `file`'s scope makes it:
     /// the first part a module variable's program name, or `$alias.x` one its library
     /// exports; a block's own name (a loop variable, a parameter) and `$since` as is.
+    /// A table LET's name is refused: its rows are read `FROM t`, never as a value.
     pub fn scopedVar(self: *Parser, parts: []const []const u8, pos: Pos) Error![]const []const u8 {
+        if (parts.len > 0 and self.isTableLet(parts[0]) and !try self.blockLocal(parts[0], pos))
+            return self.fail(pos, "`${s}` names table LET `{s}`, which holds rows, not a value: read it as a table, `FROM {s}`", .{ parts[0], parts[0], parts[0] });
         if (self.scopes.len == 0 or parts.len == 0) return parts;
         const sc = self.scopeOf(pos.file) orelse return parts;
         const first = parts[0];
@@ -1148,6 +1157,41 @@ pub const Parser = struct {
         return false;
     }
 
+    pub fn isTableLet(self: *Parser, name: []const u8) bool {
+        for (self.table_lets.items) |c| if (std.mem.eql(u8, c, name)) return true;
+        return false;
+    }
+
+    /// Whether the tokens from `i` open a table LET: `LET name = TABLE (`.
+    pub fn letTableAt(self: *const Parser, i: usize) bool {
+        if (i + 4 >= self.toks.len) return false;
+        const t = self.toks[i..];
+        return t[0].tag == .ident and eqlNoCase(t[0].text, "let") and (t[1].tag == .ident or t[1].tag == .qident) and
+            t[2].tag == .assign and t[3].tag == .ident and eqlNoCase(t[3].text, "table") and t[4].tag == .lparen;
+    }
+
+    /// Where a table LET named `name` is declared after the token at `from`, for the
+    /// refusal of a read that comes before it.
+    pub fn laterTableLet(self: *const Parser, name: []const u8, from: usize) ?Pos {
+        var i = from;
+        while (i < self.toks.len) : (i += 1) {
+            if (!self.letTableAt(i) or !std.mem.eql(u8, self.toks[i + 1].text, name)) continue;
+            const t = self.toks[i];
+            return .{ .line = t.line, .col = t.col, .file = t.file };
+        }
+        return null;
+    }
+
+    /// Whether `name` is a block's own somewhere in the file at `pos` (a FOR EACH
+    /// variable, a function's parameter), or the running table function's parameter:
+    /// a `$name` there may be that, not a table LET.
+    fn blockLocal(self: *Parser, name: []const u8, pos: Pos) Error!bool {
+        if (self.tvf) |f| if (f.arg(name) != null) return true;
+        if (self.scopeOf(pos.file)) |sc| return local(sc, name);
+        if (self.block_locals == null) self.block_locals = (try scope.prescan(self.arena, self.toks, 0)).locals;
+        return ast.nameIn(self.block_locals.?, name);
+    }
+
     pub const parseProgram = @import("parse/stmt.zig").parseProgram;
     pub const opensBlock = @import("parse/stmt.zig").opensBlock;
     pub const parseStatement = @import("parse/stmt.zig").parseStatement;
@@ -1156,6 +1200,7 @@ pub const Parser = struct {
     pub const connType = @import("parse/stmt.zig").connType;
     pub const parseExplainStmt = @import("parse/stmt.zig").parseExplainStmt;
     pub const parseLetStmt = @import("parse/stmt.zig").parseLetStmt;
+    pub const parseLetTable = @import("parse/stmt.zig").parseLetTable;
     pub const parsePrintStmt = @import("parse/stmt.zig").parsePrintStmt;
     pub const parseCreate = @import("parse/stmt.zig").parseCreate;
     pub const parseNameSegment = @import("parse/stmt.zig").parseNameSegment;
@@ -1214,8 +1259,9 @@ pub const Parser = struct {
 
     /// Where a query's own SELECT list ends up: a result shown, which may repeat a
     /// name as SQL allows; a LOAD target, which needs each column named apart; or
-    /// another query (a CTE, a derived table, a subquery), which reads them by name.
-    pub const OutNames = enum { nested, load, show };
+    /// another query (a CTE, a derived table, a subquery), which reads them by name;
+    /// or a table LET, which holds each column under its own name as a LOAD writes it.
+    pub const OutNames = enum { nested, load, show, table };
 
     pub const parseSelectCore = @import("parse/query.zig").parseSelectCore;
     pub const parseUsing = @import("parse/query.zig").parseUsing;

@@ -1638,6 +1638,185 @@ test "a LET and a PARAM may not share a name" {
     try std.testing.expect(std.mem.indexOf(u8, rdiag.msg, "declared twice") != null);
 }
 
+/// Rows of `id,grp,amt` for the table LET tests: `n` of them, `grp` cycling over
+/// `groups` names.
+fn tableLetCsv(alloc: std.mem.Allocator, n: usize, groups: usize) ![]u8 {
+    var csv = std.array_list.Managed(u8).init(alloc);
+    errdefer csv.deinit();
+    try csv.appendSlice("id,grp,amt\n");
+    for (0..n) |i| try csv.writer().print("{d},g{d},{d}.5\n", .{ i, i % groups, i * 3 });
+    return csv.toOwnedSlice();
+}
+
+test "LET t = TABLE runs its query once: a LOAD and a SELECT reading it read the source once, serial and on lanes, and check passes it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv = try tableLetCsv(alloc, 2000, 7);
+    defer alloc.free(csv);
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+
+    const script = try std.fmt.allocPrint(alloc,
+        \\LET t = TABLE (SELECT id, grp, amt, amt > 3000 AS big FROM '{s}/in.csv' WHERE id % 4 <> 0);
+        \\LOAD INTO '{s}/train.parquet' AS SELECT * FROM t;
+        \\LOAD INTO '{s}/out.csv' AS SELECT count(*) AS n, count(*) FILTER (WHERE big) AS b, sum(amt) AS s FROM t;
+    , .{ base, base, base });
+    defer alloc.free(script);
+    try checkAndRun(alloc, &tmp, script, 1, &.{});
+    for ([_]usize{ 1, 4 }) |threads| {
+        var rdiag: Diag = .{};
+        const st = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true } }, &rdiag);
+        try std.testing.expectEqual(@as(u64, 2000), st.rows_read);
+        try expectFile(&tmp, "out.csv", "n,b,s\n1500,750,4500750\n");
+        const back = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/back.csv' AS SELECT count(*) AS n, min(id) AS lo, max(id) AS hi, count(*) FILTER (WHERE big) AS b FROM '{s}/train.parquet';", .{ base, base });
+        defer alloc.free(back);
+        var bdiag: Diag = .{};
+        _ = try exec(alloc, back, .{ .log = .{ .quiet = true } }, &bdiag);
+        try expectFile(&tmp, "back.csv", "n,lo,hi,b\n1500,1,1999,750\n");
+    }
+}
+
+test "a table LET joins a file and itself, reads through a subquery, IN, EXISTS and UNION, and a CTE of its name stands in for it through its own statement alone" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv = try tableLetCsv(alloc, 300, 3);
+    defer alloc.free(csv);
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv });
+    try tmp.dir.writeFile(.{ .sub_path = "names.csv", .data = "grp,name\ng0,zero\ng1,one\ng2,two\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+
+    const cases = [_][2][]const u8{
+        .{ "SELECT n.name, t.c FROM '$B/names.csv' n JOIN t ON n.grp = t.grp ORDER BY n.name", "name,c\none,100\ntwo,100\nzero,100\n" },
+        .{ "SELECT a.grp, b.c FROM t a JOIN t b ON a.grp = b.grp WHERE a.grp <> 'g1' ORDER BY a.grp", "grp,c\ng0,100\ng2,100\n" },
+        .{ "SELECT grp FROM (SELECT grp, c FROM t) d WHERE grp IN (SELECT grp FROM t WHERE c = 100) AND EXISTS (SELECT 1 FROM t x WHERE x.grp = d.grp) ORDER BY grp", "grp\ng0\ng1\ng2\n" },
+        .{ "SELECT grp FROM t WHERE grp = 'g0' UNION ALL SELECT name FROM '$B/names.csv' WHERE grp = 'g0' ORDER BY 1", "grp\ng0\nzero\n" },
+        .{ "WITH t AS (SELECT 'cte' AS grp, 0 AS c) SELECT * FROM t", "grp,c\ncte,0\n" },
+        .{ "WITH t AS (SELECT grp, c * 2 AS c FROM t WHERE grp = 'g2') SELECT * FROM t", "grp,c\ng2,200\n" },
+        .{ "SELECT count(*) AS n FROM t", "n\n3\n" },
+    };
+    for ([_]usize{ 1, 4 }) |threads| for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, alloc, c[0], "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc,
+            \\LET t = TABLE (SELECT grp, count(*) AS c FROM '{s}/in.csv' GROUP BY grp);
+            \\LOAD INTO '{s}/before.csv' AS WITH t AS (SELECT 1 AS x) SELECT * FROM t;
+            \\LOAD INTO '{s}/out.csv' AS {s};
+        , .{ base, base, base, q });
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        _ = exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true } }, &rdiag) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ c[0], rdiag.msg });
+            return e;
+        };
+        try expectFile(&tmp, "out.csv", c[1]);
+        try expectFile(&tmp, "before.csv", "x\n1\n");
+    };
+}
+
+test "a table LET past --op-memory spills its rows to the run's scratch space, gives the rows held in memory give, and its file goes with the run" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv = try tableLetCsv(alloc, 20000, 37);
+    defer alloc.free(csv);
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const spill_dir = try std.fs.path.join(alloc, &.{ base, "spill" });
+    defer alloc.free(spill_dir);
+
+    const script = try std.fmt.allocPrint(alloc,
+        \\LET t = TABLE (SELECT id, grp, amt FROM '{s}/in.csv' WHERE id % 3 <> 1);
+        \\LOAD INTO '{s}/rows.csv' AS SELECT * FROM t ORDER BY id DESC;
+        \\LOAD INTO '{s}/out.csv' AS SELECT t.grp, count(*) AS n, sum(u.amt) AS s FROM t JOIN t u ON t.id = u.id GROUP BY t.grp ORDER BY t.grp;
+    , .{ base, base, base });
+    defer alloc.free(script);
+    var mdiag: Diag = .{};
+    _ = try exec(alloc, script, .{ .threads = 1, .log = .{ .quiet = true } }, &mdiag);
+    const want_rows = try tmp.dir.readFileAlloc(alloc, "rows.csv", 1 << 24);
+    defer alloc.free(want_rows);
+    const want = try tmp.dir.readFileAlloc(alloc, "out.csv", 1 << 20);
+    defer alloc.free(want);
+    try std.testing.expectEqual(@as(usize, 13334), std.mem.count(u8, want_rows, "\n"));
+
+    for ([_]usize{ 1, 4 }) |threads| {
+        var sdiag: Diag = .{};
+        _ = try exec(alloc, script, .{ .threads = threads, .op_memory = 16 << 10, .spill_dir = spill_dir, .log = .{ .quiet = true } }, &sdiag);
+        const got_rows = try tmp.dir.readFileAlloc(alloc, "rows.csv", 1 << 24);
+        defer alloc.free(got_rows);
+        try std.testing.expectEqualStrings(want_rows, got_rows);
+        try expectFile(&tmp, "out.csv", want);
+        var dir = try tmp.dir.openDir("spill", .{ .iterate = true });
+        defer dir.close();
+        var it = dir.iterate();
+        try std.testing.expect((try it.next()) == null);
+    }
+    var cdiag: Diag = .{};
+    try std.testing.expectError(error.SpillCapExceeded, exec(alloc, script, .{ .threads = 1, .op_memory = 16 << 10, .spill_dir = spill_dir, .spill_cap = 4 << 10, .log = .{ .quiet = true } }, &cdiag));
+}
+
+test "a FOR EACH reads a table LET in its discovery and its body, PARALLEL on lanes too, and a CTE of its name in the body stands in for its own statement" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv = try tableLetCsv(alloc, 90, 3);
+    defer alloc.free(csv);
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+
+    for ([_][]const u8{ "PARALLEL", "" }) |mode| {
+        const script = try std.fmt.allocPrint(alloc,
+            \\LET t = TABLE (SELECT grp, count(*) AS c, sum(amt) AS s FROM '{s}/in.csv' GROUP BY grp);
+            \\FOR EACH ROW OF (SELECT grp FROM t ORDER BY grp) AS (g) {s}
+            \\  LOAD INTO '{s}/part_${{g}}.csv' AS WITH t AS (SELECT $g AS grp, 0 AS c) SELECT * FROM t;
+            \\  LOAD INTO '{s}/row_${{g}}.csv' AS SELECT grp, c FROM t WHERE grp = $g;
+            \\END FOR;
+        , .{ base, mode, base, base });
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        _ = exec(alloc, script, .{ .threads = 4, .log = .{ .quiet = true } }, &rdiag) catch |e| {
+            std.debug.print("{s}\n", .{rdiag.msg});
+            return e;
+        };
+        try expectFile(&tmp, "part_g1.csv", "grp,c\ng1,0\n");
+        try expectFile(&tmp, "row_g0.csv", "grp,c\ng0,30\n");
+        try expectFile(&tmp, "row_g2.csv", "grp,c\ng2,30\n");
+    }
+}
+
+test "EXPLAIN shows a read of a table LET as held, with its rows, and EXPLAIN ANALYZE as the scan of the held rows, reading nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const csv = try tableLetCsv(alloc, 40, 4);
+    defer alloc.free(csv);
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+
+    const script = try std.fmt.allocPrint(alloc,
+        \\LET t = TABLE (SELECT id, grp FROM '{s}/in.csv' WHERE id < 30);
+        \\EXPLAIN SELECT grp, count(*) AS n FROM t GROUP BY grp;
+        \\EXPLAIN ANALYZE SELECT t.grp FROM t JOIN '{s}/in.csv' i ON t.id = i.id;
+    , .{ base, base });
+    defer alloc.free(script);
+    var rdiag: Diag = .{};
+    var cap = try StderrCapture.begin(tmp.dir);
+    const res = exec(alloc, script, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+    const plan = try cap.end(alloc);
+    defer alloc.free(plan);
+    const st = try res;
+    try std.testing.expect(std.mem.indexOf(u8, plan, "scan (#2)  memory table LET t (held, 30 rows)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "scan (#") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "  table LET t (held, 30 rows)\n") != null);
+    try std.testing.expectEqual(@as(u64, 80), st.rows_read);
+}
+
 test "CALL renders a statement function per call (defaults fill the omitted arg)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

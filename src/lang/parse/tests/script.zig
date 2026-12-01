@@ -697,6 +697,62 @@ test "known tables: a name the session holds reads as a binding reference, FROM 
     try testing.expectEqual(@as(usize, 2), refs);
 }
 
+test "sql: LET t = TABLE (<query>) follows its query's bindings and makes `t` a table later statements read, FROM and JOIN, never `$t`" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const prog = try parseTest(a,
+        \\LET t = TABLE (WITH w AS (SELECT id FROM 'in.csv') SELECT id FROM w WHERE id IN (SELECT id FROM 'k.csv'));
+        \\SELECT a.id FROM 'in.csv' a JOIN t ON a.id = t.id;
+        \\SELECT * FROM t;
+    );
+    var at: usize = 0;
+    for (prog.stmts, 0..) |s, i| if (s == .let_table) {
+        at = i;
+    };
+    try testing.expect(at >= 3);
+    const lt = prog.stmts[at].let_table;
+    try testing.expectEqualStrings("t", lt.name);
+    try testing.expectEqualStrings("w", lt.pipeline.stages[0].node.ref);
+    for (prog.stmts[1..at]) |s| try testing.expect(s == .binding);
+    const joined = prog.stmts[at + 1].output.stages;
+    const j = for (joined) |st| {
+        if (st.node == .join) break st.node.join;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("t", j.binding);
+    try testing.expectEqualStrings("t", prog.stmts[at + 2].output.stages[0].node.ref);
+
+    const looped = try parseTest(a,
+        \\LET t = TABLE (SELECT 1 AS a);
+        \\FOR EACH ROW OF (SELECT a FROM t) AS (t)
+        \\  LOAD INTO 'x${t}.csv' AS SELECT $t AS v;
+        \\END FOR;
+    );
+    try testing.expect(looped.stmts[2] == .for_each);
+
+    const shadowed = try parseTest(a,
+        \\LET t = TABLE (SELECT 1 AS a);
+        \\WITH t AS (SELECT a * 10 AS a FROM t) SELECT * FROM t;
+    );
+    try testing.expectEqualStrings("t", shadowed.stmts[2].binding.name);
+    try testing.expectEqualStrings("__held_t", shadowed.stmts[2].binding.pipeline.stages[0].node.ref);
+    try testing.expectEqualStrings("t", shadowed.stmts[3].output.stages[0].node.ref);
+
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const refused = [_][2][]const u8{
+        .{ "LET t = TABLE (SELECT 1 AS a);\nSELECT $t AS x;", "`$t` names table LET `t`, which holds rows, not a value: read it as a table, `FROM t`" },
+        .{ "SELECT * FROM t;\nLET t = TABLE (SELECT 1 AS a);", "unknown source `t`: table LET `t` is declared later, at line 2, column 1, and only the statements after it read it" },
+        .{ "EXPORT LET t = TABLE (SELECT 1 AS a);\nSELECT 1 AS x;", "a table LET is not exported: its rows are held for the script that declares it; share the query instead, as `EXPORT FUNCTION t() RETURNS TABLE AS SELECT ...`, and read it `FROM t()`" },
+        .{ "LET t = TABLE (SELECT 1 AS a, 2 AS a);", "a table LET holds each column under its own name, and two SELECT items are named `a` — give one a different alias" },
+        .{ "LET t = TABLE ('in.csv');", "`LET t = TABLE (...)` holds a query's rows: expected SELECT, WITH or VALUES, found string" },
+    };
+    for (refused) |c| {
+        try testing.expectError(error.ParseFailed, parseSource(a, c[0], &diag));
+        try testing.expectEqualStrings(c[1], diag.msg);
+    }
+}
+
 test "sql: a refused correlated subquery fails its statement alone; the statements around it still decorrelate" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

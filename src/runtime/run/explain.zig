@@ -51,7 +51,7 @@ pub fn runExplain(env: *Env, e: ast.ExplainStmt, opts: RunOptions, stats: *Stats
     }
 
     var adiag = analyze.Diag{};
-    const plan = analyze.analyzeOne(env.arena, e.pipeline, env.bindings, env.connections, env.params_expr, &adiag, env.tables, opts.lanes()) catch |err| return aErr(env, &adiag, err);
+    const plan = analyze.analyzeOne(env.arena, e.pipeline, env.bindings, env.connections, env.params_expr, &adiag, env.tables, opts.lanes(), try heldInScope(env)) catch |err| return aErr(env, &adiag, err);
 
     var aw = std.Io.Writer.Allocating.init(env.gpa);
     defer aw.deinit();
@@ -151,7 +151,9 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
         const at = profile.keyOf(st.pos);
         switch (st.node) {
             .read => |rd| try prof.describe(at, .scan, try readText(env, rd, st.hints)),
-            .ref => |name| if (env.bindings.get(name)) |b| try noteStages(env, prof, b.stages, depth + 1),
+            .ref => |name| if (env.bindings.get(name)) |b| {
+                try noteStages(env, prof, b.stages, depth + 1);
+            } else if (try heldText(env, name)) |text| try prof.describe(at, .scan, text),
             .sort => |s| {
                 try prof.describe(at, .sort, try profile.stageText(env.arena, st));
                 if (i + 1 < stages.len and stages[i + 1].node == .limit)
@@ -164,6 +166,29 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
             },
         }
     }
+}
+
+/// The table LETs the run holds that their names read here: each one no CTE of its
+/// name stands in for, as the statement EXPLAIN explains reads it.
+fn heldInScope(env: *Env) ![]const analyze.KnownTable {
+    const store = env.held_tables orelse return &.{};
+    var out = std.array_list.Managed(analyze.KnownTable).init(env.arena);
+    var it = env.table_lets.iterator();
+    while (it.next()) |kv| {
+        const b = env.bindings.get(kv.key_ptr.*) orelse continue;
+        if (b.stages.ptr != kv.value_ptr.stages.ptr) continue;
+        const t = store.find(kv.key_ptr.*) orelse continue;
+        try out.append(try t.fact(env.arena));
+    }
+    return out.items;
+}
+
+/// A scan of a held table LET's rows (`ast.heldName`), as the tree names it.
+fn heldText(env: *Env, name: []const u8) !?[]const u8 {
+    if (!std.mem.startsWith(u8, name, ast.held_prefix)) return null;
+    const store = env.held_tables orelse return null;
+    const t = store.find(name[ast.held_prefix.len..]) orelse return null;
+    return try analyze.heldDetail(env.arena, try t.fact(env.arena));
 }
 
 /// A read as the tree names it: the connector and what it reads; its `sent:` line says

@@ -961,6 +961,20 @@ pub const Let = struct { name: []const u8, pipeline: Pipeline, pos: Pos };
 
 pub const LetConst = struct { name: []const u8, expr: ?*Expr, query: ?Pipeline = null, pos: Pos, exported: bool = false };
 
+/// `LET t = TABLE (<query>);`: the query run once, where the script reaches it, and
+/// its rows held for the statements after it to read as the table `t`
+/// (`runtime/held.zig`). Its name is a table's, as a CTE's is, never a `$` value.
+pub const LetTable = struct { name: []const u8, pipeline: Pipeline, pos: Pos };
+
+/// How the run holds table LET `t`'s rows: under `__held_t`, which a binding named `t`
+/// reads, so a CTE `t` replaces that binding for its statement and never the rows. A
+/// CTE's own body reads the table LET by this name (`heldName`).
+pub const held_prefix = "__held_";
+
+pub fn heldName(arena: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]const u8 {
+    return std.mem.concat(arena, u8, &.{ held_prefix, name });
+}
+
 pub const Print = struct { expr: *Expr, pos: Pos };
 
 pub const FnParam = struct {
@@ -1047,6 +1061,7 @@ pub const Stmt = union(enum) {
     match: StmtMatch,
     func: FnDecl,
     let_const: LetConst,
+    let_table: LetTable,
     print: Print,
     call: CallStmt,
     throw: Throw,
@@ -1064,6 +1079,7 @@ pub fn stmtPos(s: Stmt) ?Pos {
         .match => |m| m.pos,
         .func => |fd| fd.pos,
         .let_const => |l| l.pos,
+        .let_table => |l| l.pos,
         .print => |p| p.pos,
         .call => |c| c.pos,
         .throw => |t| t.pos,
