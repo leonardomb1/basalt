@@ -40,24 +40,48 @@ pub fn each(threads: usize, count: usize, ctx: anytype, comptime f: fn (@TypeOf(
         }
         return;
     }
-    var next = std.atomic.Value(usize).init(0);
-    const W = struct {
-        fn work(c: @TypeOf(ctx), nx: *std.atomic.Value(usize), n: usize) void {
+    var s = Started(@TypeOf(ctx), f){ .ctx = ctx, .count = count };
+    s.start(threads);
+    return s.finish();
+}
+
+/// `each` with the caller free in between: `start` spawns all the workers but one,
+/// and `finish` makes the caller the last, taking the items left, then waits for the
+/// rest, or answers `error.Aborted` as `each` does. The workers share its counter, so
+/// it stays in place from `start` to `finish`, and `finish` follows every `start`.
+pub fn Started(comptime Ctx: type, comptime f: fn (Ctx, usize) void) type {
+    return struct {
+        ctx: Ctx,
+        count: usize,
+        next: std.atomic.Value(usize) = .init(0),
+        handles: [max_workers]?std.Thread = @splat(null),
+        workers: usize = 0,
+
+        const Self = @This();
+
+        pub fn start(self: *Self, threads: usize) void {
+            self.workers = @min(@min(threads, self.count), max_workers);
+            if (self.workers < 2) return;
+            for (self.handles[1..self.workers]) |*h| h.* = std.Thread.spawn(.{}, work, .{self}) catch null;
+        }
+
+        pub fn finish(self: *Self) error{Aborted}!void {
+            work(self);
+            if (self.workers >= 2) for (self.handles[1..self.workers]) |h| if (h) |t| t.join();
+            if (self.next.load(.monotonic) < self.count) return error.Aborted;
+        }
+
+        fn work(self: *Self) void {
             while (true) {
                 if (driver.aborting()) return;
-                const i = nx.fetchAdd(1, .monotonic);
-                if (i >= n) return;
-                const span = trace.begin(comptime trace.short(@TypeOf(c)), i);
+                const i = self.next.fetchAdd(1, .monotonic);
+                if (i >= self.count) return;
+                const span = trace.begin(comptime trace.short(Ctx), i);
                 defer span.end();
-                f(c, i);
+                f(self.ctx, i);
             }
         }
     };
-    var handles: [max_workers]?std.Thread = @splat(null);
-    for (handles[1..workers]) |*h| h.* = std.Thread.spawn(.{}, W.work, .{ ctx, &next, count }) catch null;
-    W.work(ctx, &next, count);
-    for (handles[1..workers]) |h| if (h) |t| t.join();
-    if (next.load(.monotonic) < count) return error.Aborted;
 }
 
 test "each hands every item out once; chunks are cut at multiples of 64" {
@@ -91,5 +115,26 @@ test "each takes no item once the run is aborted, and says so" {
         driver.resetAbort();
         try std.testing.expectError(error.Aborted, each(threads, 1000, &Ctx{ .hits = &hits }, Ctx.f));
         try std.testing.expect(hits.load(.monotonic) < 1000);
+    }
+}
+
+test "a started pass runs while its caller is busy, and finish takes the items left and waits for the rest" {
+    var seen = [_]u8{0} ** 500;
+    const Ctx = struct {
+        seen: []u8,
+        fn f(c: *const @This(), i: usize) void {
+            c.seen[i] += 1;
+        }
+    };
+    const ctx = Ctx{ .seen = &seen };
+    for ([_]usize{ 1, 4 }) |threads| {
+        @memset(&seen, 0);
+        var s = Started(*const Ctx, Ctx.f){ .ctx = &ctx, .count = seen.len };
+        s.start(threads);
+        var busy: usize = 0;
+        for (0..10_000) |i| busy +%= i;
+        std.mem.doNotOptimizeAway(busy);
+        try s.finish();
+        for (seen) |x| try std.testing.expectEqual(@as(u8, 1), x);
     }
 }

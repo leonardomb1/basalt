@@ -195,9 +195,11 @@ two (`BETWEEN` is two), an inequality between two values of one side, and `ASOF
 RIGHT` or `ASOF FULL`.
 
 The right side is read into memory and indexed by its keys as a hash join's,
-each key's rows sorted by their time once, and each left row's match is found by
-one binary search among its key's rows; the left side streams, its rows taken in
-rounds of up to 131,072 and joined on up to `-j` threads at once. The join
+each key's rows gathered together and sorted by their time once, on up to `-j`
+threads, and each left row's match is found by one binary search among its key's
+rows; the left side streams, its rows taken in rounds of up to 262,144, each cut
+into pieces of up to 16,384 rows joined on up to `-j` threads while the next round
+is read. The join
 itself stays in the engine — it never descends into a database — never spills,
 and the pipeline around it runs serially, not in parallel lanes. Its right side
 must fit in memory, up to the join's `WITH (max_build = '…')` or 4 GiB, past which
