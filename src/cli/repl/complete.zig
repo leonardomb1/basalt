@@ -85,6 +85,7 @@ const listed = [_]Builtin{
     .{ .name = "search", .sig = "search(cols, text[, unaccent])" },
     .{ .name = "regexp_matches", .sig = "regexp_matches(s, pattern)" },
     .{ .name = "regexp_extract", .sig = "regexp_extract(s, pattern[, group])" },
+    .{ .name = "regexp_extract_all", .sig = "regexp_extract_all(s, pattern[, group])" },
     .{ .name = "md5", .sig = "md5(s)" },
     .{ .name = "sha256", .sig = "sha256(s)" },
     .{ .name = "xxhash64", .sig = "xxhash64(s)" },

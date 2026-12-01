@@ -72,17 +72,24 @@ pub const typing = struct {
     }
 
     pub fn regexpExtract(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
-        if (c.args.len != 2 and c.args.len != 3) return self.err("`regexp_extract` takes (string, pattern[, group])", .{});
+        try regexpGroup(self, c);
+        return Type.init(.string).withNull(true);
+    }
+
+    /// What `regexp_extract` and `regexp_extract_all` ask of their arguments: a
+    /// text, a pattern (compiled when literal) and perhaps a literal number of a
+    /// group the pattern holds.
+    pub fn regexpGroup(self: *TypeCtx, c: ast.Expr.Call) TypeError!void {
+        if (c.args.len != 2 and c.args.len != 3) return self.err("`{s}` takes (string, pattern[, group])", .{c.name});
         const groups = try literalPattern(self, c);
         _ = try self.wantText(c, 0);
         _ = try self.wantText(c, 1);
         if (c.args.len == 3) {
-            if (c.args[2].* != .int_lit) return self.err("`regexp_extract` needs a literal group number", .{});
+            if (c.args[2].* != .int_lit) return self.err("`{s}` needs a literal group number", .{c.name});
             const g = c.args[2].int_lit;
             if (g < 0 or g >= regex.max_groups or (groups != null and g >= groups.?))
-                return self.err("`regexp_extract` group {d} is not in the pattern", .{g});
+                return self.err("`{s}` group {d} is not in the pattern", .{ c.name, g });
         }
-        return Type.init(.string).withNull(true);
     }
 
     pub fn digest(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
@@ -598,6 +605,11 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "regexp_extract(s, 'a', -1)", .msg = "`regexp_extract` needs a literal group number" },
         .{ .src = "regexp_extract(s, ns, 10)", .msg = "`regexp_extract` group 10 is not in the pattern" },
         .{ .src = "regexp_extract(s, '(a)', 2)", .msg = "`regexp_extract` group 2 is not in the pattern" },
+        .{ .src = "regexp_extract_all(s)", .msg = "`regexp_extract_all` takes (string, pattern[, group])" },
+        .{ .src = "regexp_extract_all(s, 'a', i)", .msg = "`regexp_extract_all` needs a literal group number" },
+        .{ .src = "regexp_extract_all(s, '(a)(b)', 3)", .msg = "`regexp_extract_all` group 3 is not in the pattern" },
+        .{ .src = "regexp_extract_all(arr, 'a')", .msg = "`regexp_extract_all` argument 1 must be text, got array" },
+        .{ .src = "regexp_extract_all(s, 'a(?=b)')", .msg = "regular expression `a(?=b)`: lookahead `(?=` at position 2 is not supported" },
         .{ .src = "md5(s, s)", .msg = "`md5` takes one argument" },
         .{ .src = "xxhash64(arr)", .msg = "`xxhash64` argument 1 must be text, got array" },
         .{ .src = "json_object('a')", .msg = "`json_object` takes key, value pairs" },
@@ -733,6 +745,8 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
         .{ .src = "regexp_matches(s, ns)", .kind = .bool, .nullable = true },
         .{ .src = "regexp_matches(s, 'a')", .kind = .bool, .nullable = false },
         .{ .src = "regexp_extract(s, '(a)', 1)", .kind = .string, .nullable = true },
+        .{ .src = "regexp_extract_all(s, '(a)', 1)", .kind = .array, .nullable = false },
+        .{ .src = "regexp_extract_all(ns, 'a')", .kind = .array, .nullable = true },
         .{ .src = "xxhash64(s)", .kind = .int, .nullable = false },
         .{ .src = "sha256(ns)", .kind = .string, .nullable = true },
         .{ .src = "json_object('k', ns)", .kind = .string, .nullable = false },

@@ -1139,6 +1139,7 @@ test {
     _ = @import("eval/fn_chunks.zig");
     _ = @import("eval/fn_split.zig");
     _ = @import("eval/fn_fuzzy.zig");
+    _ = @import("eval/fn_extract_all.zig");
     _ = @import("eval/format.zig");
     _ = @import("eval/functions.zig");
     _ = @import("eval/row.zig");

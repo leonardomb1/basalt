@@ -1,7 +1,7 @@
 # Regular expressions
 
-The regex engine behind `regexp_matches`, `regexp_extract` and
-`regexp_replace` is a subset, sized for the patterns
+The regex engine behind `regexp_matches`, `regexp_extract`,
+`regexp_extract_all` and `regexp_replace` is a subset, sized for the patterns
 SQL actually carries rather than for a dependency. It supports `^ $ . |`,
 character classes with ranges and negation, capturing and non-capturing
 groups, the escapes `\d \w \s` (and their negations), the word boundaries
@@ -24,8 +24,9 @@ is true and `regexp_extract('ação', '[ç]')` returns `ç`; a byte that starts 
 valid UTF-8 sequence counts as one character. So `\xe9` is `é`, as in RE2 and
 PCRE, not the byte `0xE9`: match bytes with the record functions over `BYTES`
 (`hex(b) LIKE …`, `u8_at`). `\d \w \s` cover ASCII only, and so does `\b`, as
-in DuckDB: `regexp_replace('ação', '\b', '|', 'g')` is `|a|çã|o|`. `i` folds
-ASCII letters.
+in DuckDB: `regexp_replace('ação', '\b', '|', 'g')` is `|a|çã|o|`. A boundary
+is only ever between two characters, where DuckDB's also finds a `\B` between
+the two bytes of `ç`. `i` folds ASCII letters.
 
 The matcher backtracks, so a pattern that backtracks without end — a nested
 quantifier like `(a+)+` against text it fails on — stops with an error rather

@@ -4,7 +4,8 @@
 //! and `''` is `['']`, one empty piece (PostgreSQL's `string_to_array('', ',')` is
 //! an empty array). The delimiter is matched as bytes, whole; an empty one fails,
 //! as SPLIT's does. A NULL text or delimiter gives NULL; text of another kind is
-//! split as it prints, as the text functions read it.
+//! split as it prints, as the text functions read it. The list's builder
+//! (`TextList`) and both forms (`TextsOf`) serve `regexp_extract_all` too.
 
 const std = @import("std");
 const ast = @import("../../lang/ast.zig");
@@ -36,44 +37,57 @@ pub fn typing(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
     return list_type.withNull(t.nullable or d.nullable or t.unknown or d.unknown);
 }
 
-/// The pieces of every row, built as one list column.
-const Out = struct {
+/// The texts of every row, built as one LIST(STRING) column, a row's texts pushed
+/// before its `endRow`; `regexp_extract_all` builds its matches with it too, a
+/// group that took no part a NULL text.
+pub const TextList = struct {
     pieces: column.BytesAppender,
     offsets: std.array_list.Managed(i32),
+    nulls: std.array_list.Managed(usize),
     n: usize = 0,
 
-    fn init(arena: std.mem.Allocator, rows: usize) !Out {
+    pub fn init(arena: std.mem.Allocator, rows: usize) !TextList {
         var offsets = std.array_list.Managed(i32).init(arena);
         try offsets.ensureTotalCapacity(rows + 1);
         offsets.appendAssumeCapacity(0);
-        return .{ .pieces = try column.BytesAppender.init(arena, 0), .offsets = offsets };
+        return .{ .pieces = try column.BytesAppender.init(arena, 0), .offsets = offsets, .nulls = .init(arena) };
     }
 
-    fn endRow(self: *Out) !void {
+    pub fn push(self: *TextList, piece: []const u8) !void {
+        try self.pieces.push(piece);
+        self.n += 1;
+    }
+
+    pub fn pushNull(self: *TextList) !void {
+        try self.nulls.append(self.n);
+        try self.pieces.pushNull();
+        self.n += 1;
+    }
+
+    pub fn endRow(self: *TextList) !void {
         try self.offsets.append(@intCast(try column.checkSpan(self.n)));
     }
 
-    fn finish(self: *Out, arena: std.mem.Allocator, bm: Bitmap) !Column {
-        const full = try Bitmap.initFull(arena, self.n);
+    /// The column, of type `ty` (a list of `ty.elem`), its rows valid where `bm` says.
+    pub fn finish(self: *TextList, arena: std.mem.Allocator, bm: Bitmap, ty: Type) !Column {
+        var valid = try Bitmap.initFull(arena, self.n);
+        for (self.nulls.items) |i| valid.setValid(i, false);
         const offsets = try self.offsets.toOwnedSlice();
         const list = try arena.create(column.Nested);
-        list.* = .{ .ty = list_type, .body = .{ .list = .{ .offsets = offsets, .child = Column.derived(piece_type, self.n, full, .{ .bytes = try self.pieces.finish() }) } } };
-        return Column.derived(list_type, offsets.len - 1, bm, .{ .nested = list });
+        list.* = .{ .ty = ty, .body = .{ .list = .{ .offsets = offsets, .child = Column.derived(ty.elem.?.*, self.n, valid, .{ .bytes = try self.pieces.finish() }) } } };
+        return Column.derived(ty, offsets.len - 1, bm, .{ .nested = list });
     }
 };
 
 /// `text`'s pieces appended to `out`.
-fn split(out: *Out, text: []const u8, delim: []const u8) EvalError!void {
+fn split(out: *TextList, text: []const u8, delim: []const u8) EvalError!void {
     if (delim.len == 0) return failWith(error.CastFailed, "string_split: the delimiter cannot be empty", .{});
     var it = std.mem.splitSequence(u8, text, delim);
-    while (it.next()) |piece| {
-        try out.pieces.push(piece);
-        out.n += 1;
-    }
+    while (it.next()) |piece| try out.push(piece);
 }
 
-/// An argument as the text it is split as, null for NULL.
-fn textOf(arena: std.mem.Allocator, v: Value) EvalError!?[]const u8 {
+/// An argument as the text a text function reads, null for NULL.
+pub fn textOf(arena: std.mem.Allocator, v: Value) EvalError!?[]const u8 {
     return switch (v) {
         .null => null,
         .string, .bytes => |s| s,
@@ -81,31 +95,50 @@ fn textOf(arena: std.mem.Allocator, v: Value) EvalError!?[]const u8 {
     };
 }
 
-pub fn rowFn(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize) EvalError!Value {
-    const t = (try textOf(arena, try evalRow(arena, c.args[0], batch, row))) orelse return .null;
-    const d = (try textOf(arena, try evalRow(arena, c.args[1], batch, row))) orelse return .null;
-    var out = try Out.init(arena, 1);
-    try split(&out, t, d);
-    try out.endRow();
-    const col = try out.finish(arena, try Bitmap.initFull(arena, 1));
-    return .{ .nested = .{ .node = col.data.nested, .row = 0 } };
+fn splitInto(out: *TextList, text: []const u8, delim: []const u8, _: ast.Expr.Call) EvalError!void {
+    return split(out, text, delim);
 }
 
-pub fn vecFn(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
-    const texts = try vec.strArg(arena, c.args[0], batch);
-    const delims = try vec.strArg(arena, c.args[1], batch);
-    const n = batch.len;
-    var out = try Out.init(arena, n);
-    var bm = try Bitmap.initFull(arena, n);
-    for (0..n) |row| {
-        const t = vec.strAt(texts, row);
-        const d = vec.strAt(delims, row);
-        if (t != null and d != null) {
-            try split(&out, t.?, d.?);
-        } else bm.setValid(row, false);
-        try out.endRow();
-    }
-    return .{ .col = try out.finish(arena, bm) };
+fn splitType(_: ast.Expr.Call) Type {
+    return list_type;
+}
+
+const Split = TextsOf(splitInto, splitType);
+pub const rowFn = Split.rowFn;
+pub const vecFn = Split.vecFn;
+
+/// The row form and the kernel of a function of two texts that gives a LIST(STRING),
+/// NULL when either text is: `fill(out, a, b, call)` pushes one row's texts and
+/// `typeOf(call)` is the list's type.
+pub fn TextsOf(comptime fill: fn (*TextList, []const u8, []const u8, ast.Expr.Call) EvalError!void, comptime typeOf: fn (ast.Expr.Call) Type) type {
+    return struct {
+        pub fn rowFn(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize) EvalError!Value {
+            const a = (try textOf(arena, try evalRow(arena, c.args[0], batch, row))) orelse return .null;
+            const b = (try textOf(arena, try evalRow(arena, c.args[1], batch, row))) orelse return .null;
+            var out = try TextList.init(arena, 1);
+            try fill(&out, a, b, c);
+            try out.endRow();
+            const col = try out.finish(arena, try Bitmap.initFull(arena, 1), typeOf(c));
+            return .{ .nested = .{ .node = col.data.nested, .row = 0 } };
+        }
+
+        pub fn vecFn(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
+            const as = try vec.strArg(arena, c.args[0], batch);
+            const bs = try vec.strArg(arena, c.args[1], batch);
+            const n = batch.len;
+            var out = try TextList.init(arena, n);
+            var bm = try Bitmap.initFull(arena, n);
+            for (0..n) |row| {
+                const a = vec.strAt(as, row);
+                const b = vec.strAt(bs, row);
+                if (a != null and b != null) {
+                    try fill(&out, a.?, b.?, c);
+                } else bm.setValid(row, false);
+                try out.endRow();
+            }
+            return .{ .col = try out.finish(arena, bm, typeOf(c)) };
+        }
+    };
 }
 
 test "string_split: the pieces between delimiters, an empty one between two, one empty piece of an empty text, NULL of a NULL" {

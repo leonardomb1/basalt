@@ -18,6 +18,7 @@ const fn_list = @import("fn_list.zig");
 const fn_similarity = @import("fn_similarity.zig");
 const fn_chunks = @import("fn_chunks.zig");
 const fn_split = @import("fn_split.zig");
+const fn_extract_all = @import("fn_extract_all.zig");
 const std = @import("std");
 const typing = @import("fn_typing.zig").typing;
 const vectorized = @import("fn_vec.zig").vectorized;
@@ -127,6 +128,7 @@ const base = [_]Builtin{
     .{ .name = "regexp_replace", .type_fn = typing.regexpReplace, .eval_fn = per_row.regexpReplace, .vec_fn = S(f.RegexpReplace).vec },
     .{ .name = "regexp_matches", .type_fn = typing.regexpMatches, .eval_fn = S(f.RegexpMatches).eval, .vec_fn = S(f.RegexpMatches).vec },
     .{ .name = "regexp_extract", .type_fn = typing.regexpExtract, .eval_fn = S(f.RegexpExtract).eval, .vec_fn = S(f.RegexpExtract).vec },
+    .{ .name = "regexp_extract_all", .type_fn = fn_extract_all.typing, .eval_fn = fn_extract_all.rowFn, .vec_fn = fn_extract_all.vecFn },
     .{ .name = "md5", .type_fn = typing.digest, .eval_fn = S(f.Digest(std.crypto.hash.Md5)).eval, .vec_fn = S(f.Digest(std.crypto.hash.Md5)).vec },
     .{ .name = "sha256", .type_fn = typing.digest, .eval_fn = S(f.Digest(std.crypto.hash.sha2.Sha256)).eval, .vec_fn = S(f.Digest(std.crypto.hash.sha2.Sha256)).vec },
     .{ .name = "xxhash64", .type_fn = typing.digest, .eval_fn = S(f.XxHash64).eval, .vec_fn = S(f.XxHash64).vec },

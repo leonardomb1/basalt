@@ -151,6 +151,7 @@ class; any other letter or digit escape; and more than nine capturing groups
 |---|---|
 | `regexp_matches(s, pattern)` | whether the pattern matches anywhere; anchor with `^…$` for the whole string |
 | `regexp_extract(s, pattern[, group])` | the match, or the numbered group; null where nothing matches |
+| `regexp_extract_all(s, pattern[, group])` | every match, left to right and none overlapping, or the numbered group of each, as a `LIST(STRING)`: `regexp_extract_all('0,30 X 2,75M = 3,13M', '\d+,\d+')` is `['0,30', '2,75', '3,13']`. A group that took no part in a match is null in the list; no match is an empty list. A match of nothing is kept and the search goes on a character past it, so `x*` over `abc` gives four `''`, as in DuckDB. The list unnests, counts and indexes as any list does: `CROSS JOIN UNNEST(regexp_extract_all(descr, '\d+,\d+')) AS t(m)`, `cardinality(regexp_extract_all(s, '\d'))` |
 | `regexp_replace(s, pattern, replacement[, flags])` | the text with the first match replaced; `\1`…`\9` in the replacement expand to captured groups and `\0` to the whole match. `flags` is any of `g` (replace every match) and `i` (ignore the case of ASCII letters): `regexp_replace(s, '\s+', ' ', 'g')` |
 
 ## Hashes and encodings

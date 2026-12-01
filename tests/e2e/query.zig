@@ -2801,6 +2801,25 @@ test "a pattern takes \\b and \\B as word boundaries; one the engine cannot read
     try expectRunRefuses(alloc, &tmp, "SELECT regexp_matches(descr, pat) AS n FROM '$B/d.csv';", 1, "regular expression `(?<=M)\\d`: lookbehind `(?<=` at position 1 is not supported");
 }
 
+test "regexp_extract_all pulls every dimension out of a description as a list that unnests, counts and indexes, a group's text of each, an empty list for none" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "dims.csv", .data = "id,descr\n1,\"ANDAIME 0,30 X 2,75M = 3,13M\"\n2,\"TUBO 1,50M\"\n3,PORCA M8\n4,\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/rows.csv' AS SELECT d.id, t.m FROM '$B/dims.csv' d
+        \\CROSS JOIN UNNEST(regexp_extract_all(d.descr, '\d+,\d+')) AS t(m) ORDER BY d.id, t.m;
+    , 1, &.{});
+    try expectFile(&tmp, "rows.csv", "id,m\n1,\"0,30\"\n1,\"2,75\"\n1,\"3,13\"\n2,\"1,50\"\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/lists.csv' AS SELECT id, cardinality(regexp_extract_all(descr, '\d+,\d+')) AS n,
+        \\  regexp_extract_all(descr, '(\d+),(\d+)', 2)[1] AS cents, regexp_extract_all(descr, '\b[A-Z]+\b') AS words
+        \\FROM '$B/dims.csv' ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "lists.csv", "id,n,cents,words\n1,3,30,\"[\"\"ANDAIME\"\",\"\"X\"\"]\"\n2,1,50,\"[\"\"TUBO\"\"]\"\n3,0,,\"[\"\"PORCA\"\"]\"\n4,,,\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT regexp_extract_all(descr, '(\\d+)', 2) AS l FROM '$B/dims.csv';", "`regexp_extract_all` group 2 is not in the pattern");
+}
+
 test "a supplier spelt eight ways meets its name by trigram_similarity after unaccent, and two other suppliers do not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
