@@ -137,9 +137,13 @@ const Ctx = struct {
         return r;
     }
 
-    fn fail(self: *Ctx, label: []const u8, line: u32, col: u32, comptime fmt: []const u8, args: anytype) Error {
+    inline fn fail(self: *Ctx, label: []const u8, line: u32, col: u32, comptime fmt: []const u8, args: anytype) Error {
+        return self.failArgs(label, line, col, fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn failArgs(self: *Ctx, label: []const u8, line: u32, col: u32, fmt: []const u8, args: msgfmt.Args) Error {
         @branchHint(.cold);
-        const msg: []const u8 = msgfmt.allocPrint(self.arena, fmt, args) catch "include error";
+        const msg: []const u8 = msgfmt.allocRender(self.arena, fmt, args) catch "include error";
         self.diag.* = .{ .parse = .{ .msg = msg, .line = line, .col = col }, .label = label };
         return error.ParseFailed;
     }

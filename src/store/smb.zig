@@ -74,7 +74,7 @@ pub const Config = struct {
 
 pub const Auth = enum { ntlm, kerberos };
 
-fn fail(e: Error, comptime fmt: []const u8, args: anytype) Error {
+inline fn fail(e: Error, comptime fmt: []const u8, args: anytype) Error {
     netconn.explainf(e, fmt, args);
     return e;
 }

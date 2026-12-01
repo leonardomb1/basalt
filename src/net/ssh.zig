@@ -427,9 +427,16 @@ pub const Session = struct {
         return self.why.items;
     }
 
-    fn fail(self: *Session, e: Error, comptime fmt: []const u8, args: anytype) Error {
+    inline fn fail(self: *Session, e: Error, comptime fmt: []const u8, args: anytype) Error {
+        return self.failArgs(e, fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn failArgs(self: *Session, e: Error, fmt: []const u8, args: msgfmt.Args) Error {
         self.why.clearRetainingCapacity();
-        self.why.writer().print(fmt, args) catch {};
+        if (msgfmt.allocRender(self.why.allocator, fmt, args)) |text| {
+            defer self.why.allocator.free(text);
+            self.why.appendSlice(text) catch {};
+        } else |_| {}
         netconn.explain(e, self.why.items);
         return e;
     }

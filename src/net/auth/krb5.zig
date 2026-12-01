@@ -62,7 +62,7 @@ pub fn credential(user_in: []const u8, password: []const u8, realm_in: []const u
     return .{ .user = user, .password = password, .realm = std.ascii.upperString(buf[0..realm.len], realm), .kdc = kdc };
 }
 
-fn fail(e: Error, comptime fmt: []const u8, args: anytype) Error {
+inline fn fail(e: Error, comptime fmt: []const u8, args: anytype) Error {
     conn.explainf(e, fmt, args);
     return e;
 }

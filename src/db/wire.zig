@@ -145,9 +145,13 @@ pub const Conn = struct {
     }
 
     /// `putError` with a formatted message.
-    pub fn printError(self: *Conn, comptime fmt: []const u8, args: anytype) !void {
+    pub inline fn printError(self: *Conn, comptime fmt: []const u8, args: anytype) !void {
+        return self.printErrorArgs(fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn printErrorArgs(self: *Conn, fmt: []const u8, args: msgfmt.Args) !void {
         @branchHint(.cold);
-        self.putError(try msgfmt.allocPrint(self.gpa, fmt, args));
+        self.putError(try msgfmt.allocRender(self.gpa, fmt, args));
     }
 };
 

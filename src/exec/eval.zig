@@ -399,9 +399,13 @@ pub const TypeCtx = struct {
         return std.ascii.allocUpperString(self.arena, n) catch return error.OutOfMemory;
     }
 
-    pub fn err(self: *TypeCtx, comptime fmt: []const u8, args: anytype) TypeError {
+    pub inline fn err(self: *TypeCtx, comptime fmt: []const u8, args: anytype) TypeError {
+        return self.errArgs(fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn errArgs(self: *TypeCtx, fmt: []const u8, args: msgfmt.Args) TypeError {
         @branchHint(.cold);
-        self.msg = msgfmt.allocPrint(self.arena, fmt, args) catch "out of memory";
+        self.msg = msgfmt.allocRender(self.arena, fmt, args) catch "out of memory";
         return error.TypeError;
     }
 

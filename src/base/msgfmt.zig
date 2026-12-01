@@ -5,7 +5,88 @@
 const std = @import("std");
 const Writer = std.Io.Writer;
 
-const Arg = union(enum) { s: []const u8, u: usize, i: isize };
+pub const Arg = union(enum) {
+    s: []const u8,
+    u: usize,
+    i: isize,
+    f: struct { v: *const anyopaque, print: *const fn (*const anyopaque, *Writer) Writer.Error!void },
+};
+
+pub const Args = []const Arg;
+
+fn Printer(comptime spec: []const u8, comptime T: type) type {
+    return struct {
+        fn print(v: *const anyopaque, w: *Writer) Writer.Error!void {
+            return w.print("{" ++ spec ++ "}", .{@as(*const T, @ptrCast(@alignCast(v))).*});
+        }
+    };
+}
+
+fn Static(comptime T: type, comptime x: T) type {
+    return struct {
+        const c: T = x;
+    };
+}
+
+fn positional(comptime fmt: []const u8) bool {
+    @setEvalBranchQuota(fmt.len * 40 + 1000);
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, fmt, i, '{')) |k| : (i = k + 2) {
+        if (k + 1 < fmt.len and (fmt[k + 1] == '[' or std.ascii.isDigit(fmt[k + 1]))) return true;
+    }
+    return false;
+}
+
+fn specsOf(comptime fmt: []const u8, comptime n: usize) [n][]const u8 {
+    @setEvalBranchQuota(fmt.len * 40 + 1000);
+    var out: [n][]const u8 = undefined;
+    var next: usize = 0;
+    var i: usize = 0;
+    while (i < fmt.len) : (i += 1) {
+        if (fmt[i] != '{' and fmt[i] != '}') continue;
+        if (i + 1 < fmt.len and fmt[i + 1] == fmt[i]) {
+            i += 1;
+            continue;
+        }
+        if (fmt[i] == '}') @compileError("unmatched } in " ++ fmt);
+        const close = std.mem.indexOfScalarPos(u8, fmt, i, '}') orelse @compileError("unclosed { in " ++ fmt);
+        const spec = fmt[i + 1 .. close];
+        if (std.mem.indexOfAny(u8, spec, "{[") != null or (spec.len > 0 and std.ascii.isDigit(spec[0])))
+            @compileError("positional or named placeholder in " ++ fmt);
+        if (next >= n) @compileError("too few arguments for " ++ fmt);
+        out[next] = spec;
+        next += 1;
+        i = close;
+    }
+    if (next != n) @compileError("too many arguments for " ++ fmt);
+    return out;
+}
+
+/// `args.*` as `render` takes them, so a helper formats every message in one
+/// non-generic function: `{s}` over text and `{d}` over an integer render
+/// directly, any other placeholder through `std.fmt` from a pointer into `args`.
+pub inline fn list(comptime fmt: []const u8, args: anytype) [@typeInfo(@TypeOf(args.*)).@"struct".fields.len]Arg {
+    const fields = @typeInfo(@TypeOf(args.*)).@"struct".fields;
+    const specs = comptime specsOf(fmt, fields.len);
+    var out: [fields.len]Arg = undefined;
+    inline for (fields, specs, 0..) |f, spec, k| {
+        const v = if (f.is_comptime) &Static(f.type, @field(args, f.name)).c else &@field(args, f.name);
+        out[k] = switch (comptime direct(spec, f.type)) {
+            .s => .{ .s = v.* },
+            .u => .{ .u = v.* },
+            .i => .{ .i = v.* },
+            .f => .{ .f = .{ .v = @ptrCast(v), .print = Printer(spec, f.type).print } },
+        };
+    }
+    return out;
+}
+
+fn direct(comptime spec: []const u8, comptime T: type) std.meta.Tag(Arg) {
+    const kind = argKind(T) orelse return .f;
+    if (std.mem.eql(u8, spec, "s")) return if (kind == .s) .s else .f;
+    if (std.mem.eql(u8, spec, "d")) return if (kind == .s) .f else kind;
+    return .f;
+}
 
 fn argKind(comptime T: type) ?std.meta.Tag(Arg) {
     return switch (@typeInfo(T)) {
@@ -23,39 +104,6 @@ fn argKind(comptime T: type) ?std.meta.Tag(Arg) {
     };
 }
 
-/// Whether `fmt` over `Args` is literal text, `{{`, `}}`, and `{s}` / `{d}` placeholders
-/// each taking the next argument, of text or of an integer.
-fn plain(comptime fmt: []const u8, comptime Args: type) bool {
-    @setEvalBranchQuota(fmt.len * 20 + 1000);
-    const fields = @typeInfo(Args).@"struct".fields;
-    var next: usize = 0;
-    var i: usize = 0;
-    while (i < fmt.len) : (i += 1) {
-        if (fmt[i] != '{' and fmt[i] != '}') continue;
-        if (i + 1 < fmt.len and fmt[i + 1] == fmt[i]) {
-            i += 1;
-            continue;
-        }
-        if (fmt[i] == '}' or i + 2 >= fmt.len or fmt[i + 2] != '}' or next >= fields.len) return false;
-        const kind = argKind(fields[next].type) orelse return false;
-        const spec = fmt[i + 1];
-        if ((spec != 's' and spec != 'd') or (spec == 's') != (kind == .s)) return false;
-        next += 1;
-        i += 2;
-    }
-    return next == fields.len;
-}
-
-inline fn pack(args: anytype) [@typeInfo(@TypeOf(args)).@"struct".fields.len]Arg {
-    var out: [@typeInfo(@TypeOf(args)).@"struct".fields.len]Arg = undefined;
-    inline for (args, 0..) |v, k| out[k] = switch (comptime argKind(@TypeOf(v)).?) {
-        .s => .{ .s = v },
-        .u => .{ .u = v },
-        .i => .{ .i = v },
-    };
-    return out;
-}
-
 fn render(w: *Writer, fmt: []const u8, args: []const Arg) Writer.Error!void {
     var rest = fmt;
     var next: usize = 0;
@@ -70,20 +118,25 @@ fn render(w: *Writer, fmt: []const u8, args: []const Arg) Writer.Error!void {
             .s => |s| try w.writeAll(s),
             .u => |u| try w.printInt(u, 10, .lower, .{}),
             .i => |v| try w.printInt(v, 10, .lower, .{}),
+            .f => |f| try f.print(f.v, w),
         }
         next += 1;
-        rest = rest[k + 3 ..];
+        rest = rest[std.mem.indexOfScalarPos(u8, rest, k, '}').? + 1 ..];
     }
     try w.writeAll(rest);
 }
 
-fn bufRender(buf: []u8, fmt: []const u8, args: []const Arg) error{NoSpaceLeft}![]u8 {
+pub fn bufRender(buf: []u8, fmt: []const u8, args: []const Arg) error{NoSpaceLeft}![]u8 {
     var w: Writer = .fixed(buf);
     render(&w, fmt, args) catch return error.NoSpaceLeft;
     return w.buffered();
 }
 
-fn allocRender(gpa: std.mem.Allocator, fmt: []const u8, args: []const Arg) error{OutOfMemory}![]u8 {
+pub fn clipRender(buf: []u8, fmt: []const u8, args: []const Arg) []u8 {
+    return bufRender(buf, fmt, args) catch clip(buf);
+}
+
+pub fn allocRender(gpa: std.mem.Allocator, fmt: []const u8, args: []const Arg) error{OutOfMemory}![]u8 {
     var aw = try Writer.Allocating.initCapacity(gpa, fmt.len);
     defer aw.deinit();
     render(&aw.writer, fmt, args) catch return error.OutOfMemory;
@@ -92,25 +145,23 @@ fn allocRender(gpa: std.mem.Allocator, fmt: []const u8, args: []const Arg) error
 
 /// `std.fmt.bufPrint`.
 pub inline fn bufPrint(buf: []u8, comptime fmt: []const u8, args: anytype) error{NoSpaceLeft}![]u8 {
-    if (comptime !plain(fmt, @TypeOf(args))) return std.fmt.bufPrint(buf, fmt, args);
-    return bufRender(buf, fmt, &pack(args));
+    return bufRender(buf, fmt, &list(fmt, &args));
 }
 
 /// `std.fmt.allocPrint`.
 pub inline fn allocPrint(gpa: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{OutOfMemory}![]u8 {
-    if (comptime !plain(fmt, @TypeOf(args))) return std.fmt.allocPrint(gpa, fmt, args);
-    return allocRender(gpa, fmt, &pack(args));
+    if (comptime positional(fmt)) return std.fmt.allocPrint(gpa, fmt, args);
+    return allocRender(gpa, fmt, &list(fmt, &args));
 }
 
 /// `Writer.print`.
 pub inline fn print(w: *Writer, comptime fmt: []const u8, args: anytype) Writer.Error!void {
-    if (comptime !plain(fmt, @TypeOf(args))) return w.print(fmt, args);
-    return render(w, fmt, &pack(args));
+    return render(w, fmt, &list(fmt, &args));
 }
 
 /// `bufPrint` filling `buf`, ending in `...` when the message does not fit.
 pub inline fn clipPrint(buf: []u8, comptime fmt: []const u8, args: anytype) []u8 {
-    return bufPrint(buf, fmt, args) catch clip(buf);
+    return clipRender(buf, fmt, &list(fmt, &args));
 }
 
 fn clip(buf: []u8) []u8 {
@@ -119,7 +170,6 @@ fn clip(buf: []u8) []u8 {
 }
 
 fn expectSame(comptime fmt: []const u8, args: anytype) !void {
-    comptime std.debug.assert(plain(fmt, @TypeOf(args)));
     var a: [64]u8 = undefined;
     var b: [64]u8 = undefined;
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&a, fmt, args), try bufPrint(&b, fmt, args));
@@ -132,13 +182,35 @@ test "runtime rendering prints what std.fmt prints" {
     try expectSame("plain", .{});
     try expectSame("{s} and {d}, {d}{{}}{s}", .{ s, n, m, "lit" });
     try expectSame("{{{d}}} {d}", .{ 7, @as(usize, 0) });
-    try std.testing.expect(comptime !plain("{x}", @TypeOf(.{n})));
-    try std.testing.expect(comptime !plain("{d}", @TypeOf(.{@as(f64, 1)})));
-    try std.testing.expect(comptime !plain("{s}", @TypeOf(.{n})));
 }
 
 test "clipPrint ends a message too long for its buffer in ..." {
     var buf: [8]u8 = undefined;
     try std.testing.expectEqualStrings("abcde...", clipPrint(&buf, "abc{s}", .{"defghij"}));
     try std.testing.expectEqualStrings("ab1", clipPrint(&buf, "ab{d}", .{1}));
+}
+
+fn expectList(comptime fmt: []const u8, args: anytype) !void {
+    var a: [128]u8 = undefined;
+    var b: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&a, fmt, args), try bufRender(&b, fmt, &list(fmt, &args)));
+}
+
+test "list renders every spec as std.fmt does" {
+    const s: []const u8 = "x";
+    const o: ?[]const u8 = null;
+    const z: [:0]const u8 = "zz";
+    const n: u32 = 0xbeef;
+    const m: i64 = -42;
+    const f: f64 = 1.5;
+    const big: u128 = 1 << 100;
+    const E = enum { alpha };
+    try expectList("plain", .{});
+    try expectList("{s} and {d}, {d}{{}}{s} {s}", .{ s, n, m, "lit", z });
+    try expectList("{{{d}}} {d}", .{ 7, @as(usize, 0) });
+    try expectList("{x:0>8}|{X}|{x:0>2}|{c}", .{ n, n, @as(u8, 7), @as(u8, 'q') });
+    try expectList("{d} {d:.2} {e} {d}", .{ f, f, f, big });
+    try expectList("{?s} {any} {s: <6}| {t} {d}", .{ o, E.alpha, s, E.alpha, 12 });
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("abcde...", clipRender(&buf, "abc{s}", &list("abc{s}", &.{"defghij"})));
 }

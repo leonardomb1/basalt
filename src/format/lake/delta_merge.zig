@@ -224,9 +224,13 @@ pub const Merge = struct {
         return .{ .ctx = &self.bounds, .may = Bounds.mayHoldAdd };
     }
 
-    fn fail(self: *Merge, e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+    inline fn fail(self: *Merge, e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+        return self.failArgs(e, fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn failArgs(self: *Merge, e: anyerror, fmt: []const u8, args: msgfmt.Args) anyerror {
         @branchHint(.cold);
-        return eval.explain(e, try msgfmt.allocPrint(self.mem.allocator(), fmt, args));
+        return eval.explain(e, try msgfmt.allocRender(self.mem.allocator(), fmt, args));
     }
 
     /// Spools one batch of incoming rows: a NULL key is refused, a value put as

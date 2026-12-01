@@ -127,12 +127,16 @@ pub const ErrCtx = struct {
     msg: []const u8 = "",
     mutex: std.Thread.Mutex = .{},
 
-    pub fn set(self: *ErrCtx, comptime fmt: []const u8, args: anytype) void {
+    pub inline fn set(self: *ErrCtx, comptime fmt: []const u8, args: anytype) void {
+        self.setArgs(fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn setArgs(self: *ErrCtx, fmt: []const u8, args: msgfmt.Args) void {
         @branchHint(.cold);
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.msg.len > 0) return;
-        self.msg = msgfmt.clipPrint(&self.buf, fmt, args);
+        self.msg = msgfmt.clipRender(&self.buf, fmt, args);
     }
 };
 

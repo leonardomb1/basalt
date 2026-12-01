@@ -223,9 +223,13 @@ pub const Resolver = struct {
         std.fs.cwd().writeFile(.{ .sub_path = p, .data = text }) catch {};
     }
 
-    fn fail(self: *Resolver, comptime fmt: []const u8, args: anytype) error{ RemoteInclude, OutOfMemory } {
+    inline fn fail(self: *Resolver, comptime fmt: []const u8, args: anytype) error{ RemoteInclude, OutOfMemory } {
+        return self.failArgs(fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn failArgs(self: *Resolver, fmt: []const u8, args: msgfmt.Args) error{ RemoteInclude, OutOfMemory } {
         @branchHint(.cold);
-        self.msg = try msgfmt.allocPrint(self.arena, fmt, args);
+        self.msg = try msgfmt.allocRender(self.arena, fmt, args);
         return error.RemoteInclude;
     }
 };

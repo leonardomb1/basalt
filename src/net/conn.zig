@@ -164,10 +164,14 @@ pub fn explain(e: anyerror, text: []const u8) void {
 }
 
 /// `explain` with the words formatted, `args` free to quote the note itself.
-pub fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) void {
+pub inline fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) void {
+    explainArgs(e, fmt, &msgfmt.list(fmt, &args));
+}
+
+fn explainArgs(e: anyerror, fmt: []const u8, args: msgfmt.Args) void {
     @branchHint(.cold);
     var words: ThreadNote(700) = .{};
-    words.print(fmt, args);
+    words.len = (msgfmt.bufRender(&words.buf, fmt, args) catch words.buf[0..]).len;
     explain(e, words.get());
 }
 

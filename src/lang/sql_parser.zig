@@ -887,13 +887,17 @@ pub const Parser = struct {
         return self.fail(pos, "invalid token `{s}`", .{try shownText(self.arena, t.text)});
     }
 
-    pub fn fail(self: *Parser, pos: Pos, comptime fmt: []const u8, args: anytype) Error {
+    pub inline fn fail(self: *Parser, pos: Pos, comptime fmt: []const u8, args: anytype) Error {
+        return self.failArgs(pos, fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn failArgs(self: *Parser, pos: Pos, fmt: []const u8, args: msgfmt.Args) Error {
         @branchHint(.cold);
         if (self.core_end) |end| {
             self.core_end = null;
             if (strayAfterQuery(self.toks[end])) return self.failStray(end);
         }
-        return self.failMsg(pos, msgfmt.allocPrint(self.arena, fmt, args) catch "out of memory formatting diagnostic");
+        return self.failMsg(pos, msgfmt.allocRender(self.arena, fmt, args) catch "out of memory formatting diagnostic");
     }
 
     /// The syntax error at token `end`, which ends no query: what the enclosing text

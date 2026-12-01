@@ -165,11 +165,15 @@ pub const Logger = struct {
     /// Lines over the 16 KiB buffer are cut, not dropped.
     /// Under the test runner a log to the process's stderr is dropped: the failures a
     /// test provokes on purpose are not output, and a test that checks logs writes to a file.
-    pub fn log(self: *Logger, level: Level, comptime fmt: []const u8, args: anytype) void {
+    pub inline fn log(self: *Logger, level: Level, comptime fmt: []const u8, args: anytype) void {
         if (!self.enabled(level)) return;
+        self.logArgs(level, fmt, &msgfmt.list(fmt, &args));
+    }
+
+    fn logArgs(self: *Logger, level: Level, fmt: []const u8, args: msgfmt.Args) void {
         if (builtin.is_test and self.file.handle == std.posix.STDERR_FILENO) return;
         var buf: [16384]u8 = undefined;
-        self.emit(level, msgfmt.bufPrint(&buf, fmt, args) catch buf[0..]);
+        self.emit(level, msgfmt.bufRender(&buf, fmt, args) catch buf[0..]);
     }
 
     noinline fn emit(self: *Logger, level: Level, msg: []const u8) void {

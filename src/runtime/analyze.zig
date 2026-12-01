@@ -95,17 +95,18 @@ pub const Diag = struct {
 
 pub const Error = error{ AnalyzeFailed, OutOfMemory };
 
-pub fn fail(diag: *Diag, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
-    @branchHint(.cold);
-    return failSpan(diag, null, null, msgfmt.bufPrint(&diag.buf, fmt, args) catch "analysis error");
+pub inline fn fail(diag: *Diag, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
+    return failArgs(diag, null, null, fmt, &msgfmt.list(fmt, &args));
 }
 
 /// `fail`, underlining `span` when the offending text has one.
-pub fn failAt(diag: *Diag, span: ?ast.Span, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
+pub inline fn failAt(diag: *Diag, span: ?ast.Span, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
+    return failArgs(diag, if (span) |s| s.start else null, if (span) |s| s.end else null, fmt, &msgfmt.list(fmt, &args));
+}
+
+fn failArgs(diag: *Diag, pos: ?ast.Pos, end: ?ast.Pos, fmt: []const u8, args: msgfmt.Args) error{AnalyzeFailed} {
     @branchHint(.cold);
-    const msg = msgfmt.bufPrint(&diag.buf, fmt, args) catch "analysis error";
-    const s = span orelse return failSpan(diag, null, null, msg);
-    return failSpan(diag, s.start, s.end, msg);
+    return failSpan(diag, pos, end, msgfmt.bufRender(&diag.buf, fmt, args) catch "analysis error");
 }
 
 fn failSpan(diag: *Diag, pos: ?ast.Pos, end: ?ast.Pos, msg: []const u8) error{AnalyzeFailed} {
@@ -679,9 +680,8 @@ fn checkScriptStmt(arena: std.mem.Allocator, s: ast.Stmt, program: ast.Program, 
     }
 }
 
-pub fn failPos(diag: *Diag, pos: ?ast.Pos, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
-    @branchHint(.cold);
-    return failSpan(diag, pos, null, msgfmt.bufPrint(&diag.buf, fmt, args) catch "analysis error");
+pub inline fn failPos(diag: *Diag, pos: ?ast.Pos, comptime fmt: []const u8, args: anytype) error{AnalyzeFailed} {
+    return failArgs(diag, pos, null, fmt, &msgfmt.list(fmt, &args));
 }
 
 /// A statement `CASE` arm's string-literal pattern that cannot read as its typed

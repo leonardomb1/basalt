@@ -301,10 +301,14 @@ pub const Stream = struct {
 
 /// `eval.explain` with a formatted message, cut to fit with `...`, for a reader
 /// failing mid-stream.
-pub fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+pub inline fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+    return explainArgs(e, fmt, &msgfmt.list(fmt, &args));
+}
+
+fn explainArgs(e: anyerror, fmt: []const u8, args: msgfmt.Args) anyerror {
     @branchHint(.cold);
     var buf: [1024]u8 = undefined;
-    return eval.explain(e, msgfmt.clipPrint(&buf, fmt, args));
+    return eval.explain(e, msgfmt.clipRender(&buf, fmt, args));
 }
 
 test "a query or fragment is cut from an HTTP URL alone; elsewhere `#` and `?` are part of a name" {

@@ -573,10 +573,14 @@ pub fn writeText(w: *std.Io.Writer, s: []const u8, row: u32) !void {
     try w.writeAll("</t></is></c>");
 }
 
-pub fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+pub inline fn explainf(e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+    return explainArgs(e, fmt, &msgfmt.list(fmt, &args));
+}
+
+fn explainArgs(e: anyerror, fmt: []const u8, args: msgfmt.Args) anyerror {
     @branchHint(.cold);
     var buf: [480]u8 = undefined;
-    return eval.explain(e, msgfmt.bufPrint(&buf, fmt, args) catch fmt);
+    return eval.explain(e, msgfmt.bufRender(&buf, fmt, args) catch fmt);
 }
 
 fn tooLong(row: u32, ref: []const u8) anyerror {

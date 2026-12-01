@@ -130,10 +130,14 @@ pub fn explain(e: anyerror, msg: []const u8) anyerror {
     return e;
 }
 
-pub fn failWith(e: EvalError, comptime fmt: []const u8, args: anytype) EvalError {
+pub inline fn failWith(e: EvalError, comptime fmt: []const u8, args: anytype) EvalError {
+    return failArgs(e, fmt, &msgfmt.list(fmt, &args));
+}
+
+fn failArgs(e: EvalError, fmt: []const u8, args: msgfmt.Args) EvalError {
     @branchHint(.cold);
     const n = &fail_note;
-    n.len = msgfmt.clipPrint(&n.buf, fmt, args).len;
+    n.len = msgfmt.clipRender(&n.buf, fmt, args).len;
     n.err = e;
     return e;
 }
