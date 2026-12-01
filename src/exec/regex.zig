@@ -1,15 +1,17 @@
 //! A small backtracking regular-expression matcher, enough for the pattern
-//! vocabulary SQL queries actually use: anchors, `.`, character classes,
-//! capturing and non-capturing groups, alternation, and quantifiers (`*`, `+`,
-//! `?`, counted `{n}`/`{n,}`/`{n,m}`), each greedy or lazy, and a character
-//! by its code point (`\xHH`, `\x{H…}`). Deliberately a
-//! subset, with no lookaround and no backreferences inside the pattern, so it
-//! stays a few hundred lines instead of pulling in a regex dependency. What is
-//! out of scope fails with `BadPattern` rather than matching literally: `(?=`
-//! and friends, a backreference or other unknown letter escape (`\1`, `\b`), a
-//! malformed `{...}` count (`\{` is the literal brace), a quantifier with nothing
-//! to repeat, a third quantifier character. Quietly misreading a pattern would
-//! return wrong rows.
+//! vocabulary SQL queries actually use: anchors, word boundaries (`\b`, `\B`,
+//! between a `\w` character and another), `.`, character classes, capturing and
+//! non-capturing groups, alternation, and quantifiers (`*`, `+`, `?`, counted
+//! `{n}`/`{n,}`/`{n,m}`), each greedy or lazy, and a character by its code point
+//! (`\xHH`, `\x{H…}`). Deliberately a subset, with no lookaround and no
+//! backreferences inside the pattern, so it stays a few hundred lines instead of
+//! pulling in a regex dependency. What is out of scope fails with `BadPattern`
+//! rather than matching literally: `(?=` and friends, a backreference or other
+//! unknown letter escape (`\1`, `\A`), a POSIX class (`[:alpha:]`), a malformed
+//! `{...}` count (`\{` is the literal brace), a quantifier with nothing to repeat,
+//! a third quantifier character. Quietly misreading a pattern would return wrong
+//! rows. `compileWhy` also says what it refused and where (`Why`), and `explain`
+//! words that for an error message.
 //!
 //! Compilation takes an allocator so callers can hand it a
 //! `FixedBufferAllocator` over stack memory. Matching is continuation-passing
@@ -97,8 +99,142 @@ const Atom = union(enum) {
     class: Class,
     bol,
     eol,
+    /// `\b` (true) or `\B` (false): whether the place is between a word character
+    /// and another, as `wordEdge` reads it.
+    boundary: bool,
     group: Group,
 };
+
+/// Whether `pos` lies between a `\w` character and one that is not, the start and
+/// end of the subject counting as not. `\w` is ASCII, so the bytes either side tell.
+fn wordEdge(s: []const u8, pos: usize) bool {
+    const before = pos > 0 and isWordByte(s[pos - 1]);
+    const after = pos < s.len and isWordByte(s[pos]);
+    return before != after;
+}
+
+fn isWordByte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_';
+}
+
+/// What a refused pattern holds: an unsupported construct, or a malformed one.
+pub const What = enum {
+    lookahead,
+    negative_lookahead,
+    lookbehind,
+    negative_lookbehind,
+    named_group,
+    atomic_group,
+    inline_flags,
+    comment,
+    group_syntax,
+    backreference,
+    anchor,
+    unicode_class,
+    quoting,
+    escape,
+    class_escape,
+    posix_class,
+    possessive,
+    nothing_to_repeat,
+    repeated_quantifier,
+    unclosed_group,
+    stray_paren,
+    unclosed_class,
+    bad_count,
+    reversed_count,
+    count_too_large,
+    bad_hex,
+    trailing_backslash,
+    too_many_groups,
+};
+
+/// Why `compileWhy` refused a pattern: what, and the bytes of the pattern it is.
+pub const Why = struct {
+    what: What = .group_syntax,
+    at: usize = 0,
+    len: usize = 0,
+};
+
+/// The message for a refused pattern, written into `buf` (cut short if it does not
+/// fit): the pattern, past 60 characters the 24 either side of the place, the construct, and
+/// its position counted in characters from 1, e.g. regular expression `(?<=x)a`:
+/// lookbehind `(?<=` at position 1 is not supported.
+pub fn explain(buf: []u8, pattern: []const u8, why: Why) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    describe(&w, pattern, why) catch {};
+    return w.buffered();
+}
+
+fn describe(w: *std.Io.Writer, pattern: []const u8, why: Why) !void {
+    const at = @min(why.at, pattern.len);
+    const end = @min(at + why.len, pattern.len);
+    const part = pattern[at..end];
+    const pos = charsIn(pattern[0..at]) + 1;
+    try w.writeAll("regular expression `");
+    const short = charAhead(pattern, 0, 60) == pattern.len;
+    const lo = if (short) 0 else charBack(pattern, at, 24);
+    const hi = if (short) pattern.len else charAhead(pattern, end, 24);
+    if (lo > 0) try w.writeAll("…");
+    try w.writeAll(pattern[lo..hi]);
+    if (hi < pattern.len) try w.writeAll("…");
+    try w.writeAll("`: ");
+    const no = "{s} `{s}` at position {d} is not supported";
+    return switch (why.what) {
+        .lookahead => w.print(no, .{ "lookahead", part, pos }),
+        .negative_lookahead => w.print(no, .{ "negative lookahead", part, pos }),
+        .lookbehind => w.print(no, .{ "lookbehind", part, pos }),
+        .negative_lookbehind => w.print(no, .{ "negative lookbehind", part, pos }),
+        .named_group => w.print(no, .{ "named group", part, pos }),
+        .atomic_group => w.print(no, .{ "atomic group", part, pos }),
+        .inline_flags => w.print(no, .{ "inline flag group", part, pos }),
+        .comment => w.print(no, .{ "comment group", part, pos }),
+        .group_syntax => w.print(no, .{ "group", part, pos }),
+        .backreference => w.print(no, .{ "backreference", part, pos }),
+        .anchor => w.print(no, .{ "anchor", part, pos }),
+        .unicode_class => w.print(no, .{ "Unicode class", part, pos }),
+        .quoting => w.print(no, .{ "quoting", part, pos }),
+        .escape => w.print(no, .{ "escape", part, pos }),
+        .posix_class => w.print(no, .{ "POSIX class", part, pos }),
+        .possessive => w.print(no, .{ "possessive quantifier", part, pos }),
+        .class_escape => w.print("`{s}` at position {d} is not supported inside a class", .{ part, pos }),
+        .nothing_to_repeat => w.print("quantifier `{s}` at position {d} has nothing to repeat", .{ part, pos }),
+        .repeated_quantifier => w.print("quantifier `{s}` at position {d} follows another", .{ part, pos }),
+        .unclosed_group => w.print("group `(` at position {d} is not closed", .{pos}),
+        .stray_paren => w.print("`)` at position {d} closes no group", .{pos}),
+        .unclosed_class => w.print("class `[` at position {d} is not closed", .{pos}),
+        .bad_count => w.print("count `{s}` at position {d} is not `{{n}}`, `{{n,}}` or `{{n,m}}` (`\\{{` is a brace)", .{ part, pos }),
+        .reversed_count => w.print("count `{s}` at position {d} has its least past its most", .{ part, pos }),
+        .count_too_large => w.print("count `{s}` at position {d} passes {d}", .{ part, pos, std.math.maxInt(u32) }),
+        .bad_hex => w.print("`{s}` at position {d} is not `\\xHH` or `\\x{{H…}}` of a character", .{ part, pos }),
+        .trailing_backslash => w.print("`\\` at position {d} ends the pattern", .{pos}),
+        .too_many_groups => w.print("capturing group `(` at position {d} is past the {d} a pattern may hold (write `(?:…)` for a group not extracted)", .{ pos, max_groups - 1 }),
+    };
+}
+
+/// The characters in `s`, each unit one.
+fn charsIn(s: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) : (n += 1) i += unitAt(s, i).len;
+    return n;
+}
+
+/// The start of the `n`-th unit before `p`, or 0.
+fn charBack(s: []const u8, p: usize, n: usize) usize {
+    var q = p;
+    var k: usize = 0;
+    while (q > 0 and k < n) : (k += 1) q = unitBefore(s, 0, q);
+    return q;
+}
+
+/// The end of the `n`-th unit from `p`, or the end of `s`.
+fn charAhead(s: []const u8, p: usize, n: usize) usize {
+    var q = p;
+    var k: usize = 0;
+    while (q < s.len and k < n) : (k += 1) q += unitAt(s, q).len;
+    return q;
+}
 
 const Group = struct { alt: []const []const Item, cap: ?u8 };
 
@@ -169,9 +305,17 @@ pub const Regex = struct {
     }
 
     pub fn compileOpts(gpa: std.mem.Allocator, pattern: []const u8, opts: Options) Error!Regex {
+        return compileWhy(gpa, pattern, opts, null);
+    }
+
+    /// `compileOpts`, with what a refused pattern holds and where set in `why`.
+    pub fn compileWhy(gpa: std.mem.Allocator, pattern: []const u8, opts: Options, why: ?*Why) Error!Regex {
         var p = Parser{ .src = pattern, .gpa = gpa, .icase = opts.icase };
+        errdefer if (why) |out| {
+            out.* = p.why;
+        };
         const alt = try p.parseAlt();
-        if (p.i != pattern.len) return Error.BadPattern;
+        if (p.i != pattern.len) return p.refuse(.stray_paren, p.i, 1);
         var re = Regex{ .alt = alt, .ngroups = p.ngroup, .lead_any = leadsWithAny(alt) };
         re.anchored = for (alt) |branch| {
             if (branch.len == 0 or branch[0].atom != .bol or branch[0].min == 0) break false;
@@ -437,6 +581,7 @@ const Machine = struct {
         return switch (x.items[x.i].atom) {
             .bol => if (x.pos == 0) .{ .resume_ = .{ .cont = k, .pos = x.pos } } else .fail,
             .eol => if (x.pos == m.s.len) .{ .resume_ = .{ .cont = k, .pos = x.pos } } else .fail,
+            .boundary => |edge| if (wordEdge(m.s, x.pos) == edge) .{ .resume_ = .{ .cont = k, .pos = x.pos } } else .fail,
             .group => m.branch(x.items, x.i, 0, x.pos, k),
             else => unreachable,
         };
@@ -506,10 +651,17 @@ const Parser = struct {
     ngroup: u8 = 1,
     icase: bool = false,
     depth: usize = 0,
+    why: Why = .{},
 
     /// How deep groups may nest: the parse, and the match after it, recurse per
     /// level, so a pattern from data nested deeper fails rather than overflow the stack.
     const max_depth = 128;
+
+    /// `BadPattern`, with what is refused and the `len` bytes from `at` it is noted.
+    fn refuse(self: *Parser, what: What, at: usize, len: usize) Error {
+        self.why = .{ .what = what, .at = at, .len = @min(len, self.src.len -| at) };
+        return Error.BadPattern;
+    }
 
     fn parseAlt(self: *Parser) Error![]const []const Item {
         var branches = std.array_list.Managed([]const Item).init(self.gpa);
@@ -525,6 +677,7 @@ const Parser = struct {
         var items = std.array_list.Managed(Item).init(self.gpa);
         while (self.i < self.src.len and self.src[self.i] != '|' and self.src[self.i] != ')') {
             var it = Item{ .atom = try self.parseAtom() };
+            const quant = self.i;
             var quantified = false;
             if (self.i < self.src.len) switch (self.src[self.i]) {
                 '*' => {
@@ -554,7 +707,10 @@ const Parser = struct {
             if (quantified and self.i < self.src.len and self.src[self.i] == '?') {
                 it.lazy = true;
                 self.i += 1;
-                if (self.i < self.src.len and self.src[self.i] == '?') return Error.BadPattern;
+            }
+            if (quantified and self.i < self.src.len and std.mem.indexOfScalar(u8, "*+?{", self.src[self.i]) != null) {
+                if (self.src[self.i] == '+' and !it.lazy) return self.refuse(.possessive, quant, self.i + 1 - quant);
+                return self.refuse(.repeated_quantifier, self.i, 1);
             }
             try items.append(it);
         }
@@ -562,27 +718,28 @@ const Parser = struct {
     }
 
     fn parseCount(self: *Parser, it: *Item) Error!void {
+        const open = self.i;
         self.i += 1;
-        const min = (try self.parseCountNum()) orelse return Error.BadPattern;
+        const min = (try self.parseCountNum(open)) orelse return self.refuse(.bad_count, open, self.i + 1 - open);
         var max = min;
         if (self.i < self.src.len and self.src[self.i] == ',') {
             self.i += 1;
-            max = (try self.parseCountNum()) orelse std.math.maxInt(u32);
+            max = (try self.parseCountNum(open)) orelse std.math.maxInt(u32);
         }
-        if (self.i >= self.src.len or self.src[self.i] != '}') return Error.BadPattern;
+        if (self.i >= self.src.len or self.src[self.i] != '}') return self.refuse(.bad_count, open, self.i + 1 - open);
         self.i += 1;
-        if (min > max) return Error.BadPattern;
+        if (min > max) return self.refuse(.reversed_count, open, self.i - open);
         it.min = min;
         it.max = max;
     }
 
-    fn parseCountNum(self: *Parser) Error!?u32 {
+    fn parseCountNum(self: *Parser, open: usize) Error!?u32 {
         const start = self.i;
         var n: u64 = 0;
         while (self.i < self.src.len and self.src[self.i] >= '0' and self.src[self.i] <= '9') : (self.i += 1) {
             const d: u64 = self.src[self.i] - '0';
             n = n * 10 + d;
-            if (n > std.math.maxInt(u32)) return Error.BadPattern;
+            if (n > std.math.maxInt(u32)) return self.refuse(.count_too_large, open, self.i + 1 - open);
         }
         if (self.i == start) return null;
         const v: u32 = @intCast(n);
@@ -597,13 +754,14 @@ const Parser = struct {
             '$' => return .eol,
             '.' => return .any,
             '(' => {
+                const open = self.i - 1;
                 var cap: ?u8 = null;
                 if (self.i + 1 < self.src.len and self.src[self.i] == '?' and self.src[self.i + 1] == ':') {
                     self.i += 2;
                 } else if (self.i < self.src.len and self.src[self.i] == '?') {
-                    return Error.BadPattern;
+                    return self.refuseGroup(open);
                 } else {
-                    if (self.ngroup >= max_groups) return Error.BadPattern;
+                    if (self.ngroup >= max_groups) return self.refuse(.too_many_groups, open, 1);
                     cap = self.ngroup;
                     self.ngroup += 1;
                 }
@@ -611,19 +769,19 @@ const Parser = struct {
                 self.depth += 1;
                 const alt = try self.parseAlt();
                 self.depth -= 1;
-                if (self.i >= self.src.len or self.src[self.i] != ')') return Error.BadPattern;
+                if (self.i >= self.src.len or self.src[self.i] != ')') return self.refuse(.unclosed_group, open, 1);
                 self.i += 1;
                 return .{ .group = .{ .alt = alt, .cap = cap } };
             },
             '[' => return .{ .class = try self.parseClass() },
-            '{', '*', '+', '?' => return Error.BadPattern,
+            '{', '*', '+', '?' => return self.refuse(.nothing_to_repeat, self.i - 1, 1),
             '\\' => {
-                if (self.i >= self.src.len) return Error.BadPattern;
+                if (self.i >= self.src.len) return self.refuse(.trailing_backslash, self.i - 1, 1);
                 const e = self.src[self.i];
                 if (e >= 0x80) return .{ .lit = self.unit() };
                 self.i += 1;
-                if (e == 'x') return self.literal(try self.hexEscape());
-                return try escapeAtom(e);
+                if (e == 'x') return self.literal(try self.hexEscape(self.i - 2));
+                return escapeAtom(e) orelse return self.refuseEscape(self.i - 2);
             },
             else => {
                 if (c >= 0x80) {
@@ -644,20 +802,54 @@ const Parser = struct {
         return .{ .class = cl };
     }
 
-    /// The character a `\x` escape names, its `x` consumed: `\xHH`, two hex digits,
-    /// or `\x{H…}`, one to six, a code point as RE2 and PCRE read them, not a byte.
-    fn hexEscape(self: *Parser) Error!u21 {
+    /// The character a `\x` escape names, its `x` consumed, its backslash at `at`:
+    /// `\xHH`, two hex digits, or `\x{H…}`, one to six, a code point as RE2 and PCRE
+    /// read them, not a byte.
+    fn hexEscape(self: *Parser, at: usize) Error!u21 {
         const braced = self.i < self.src.len and self.src[self.i] == '{';
         const lo = self.i + @intFromBool(braced);
         var hi = lo;
         while (hi < self.src.len and hi - lo < 6 and hex.digit(self.src[hi]) != null) hi += 1;
         if (braced) {
-            if (hi == lo or hi >= self.src.len or self.src[hi] != '}') return Error.BadPattern;
-        } else if (hi - lo < 2) return Error.BadPattern else hi = lo + 2;
-        const cp = hex.int(u21, self.src[lo..hi]) orelse return Error.BadPattern;
-        if (cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return Error.BadPattern;
+            if (hi == lo or hi >= self.src.len or self.src[hi] != '}') return self.refuse(.bad_hex, at, hi + 1 - at);
+        } else if (hi - lo < 2) return self.refuse(.bad_hex, at, hi + 1 - at) else hi = lo + 2;
+        const span = hi + @intFromBool(braced) - at;
+        const cp = hex.int(u21, self.src[lo..hi]) orelse return self.refuse(.bad_hex, at, span);
+        if (cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return self.refuse(.bad_hex, at, span);
         self.i = hi + @intFromBool(braced);
         return cp;
+    }
+
+    /// The group opening `(?` at `open` names, other than `(?:`, refused.
+    fn refuseGroup(self: *Parser, open: usize) Error {
+        const rest = self.src[open + 2 ..];
+        const Lead = struct { []const u8, What };
+        for ([_]Lead{
+            .{ "=", .lookahead },    .{ "!", .negative_lookahead }, .{ "<=", .lookbehind },    .{ "<!", .negative_lookbehind },
+            .{ ">", .atomic_group }, .{ "#", .comment },            .{ "P=", .backreference },
+        }) |l| {
+            if (std.mem.startsWith(u8, rest, l[0])) return self.refuse(l[1], open, 2 + l[0].len);
+        }
+        if (std.mem.startsWith(u8, rest, "<") or std.mem.startsWith(u8, rest, "P<") or std.mem.startsWith(u8, rest, "'")) {
+            const close = std.mem.indexOfAny(u8, rest, ">'") orelse 0;
+            return self.refuse(.named_group, open, 3 + close);
+        }
+        var k: usize = 0;
+        while (k < rest.len and (std.ascii.isAlphabetic(rest[k]) or rest[k] == '-')) k += 1;
+        if (k > 0 and k < rest.len and (rest[k] == ')' or rest[k] == ':')) return self.refuse(.inline_flags, open, 3 + k);
+        return self.refuse(.group_syntax, open, 3);
+    }
+
+    /// The letter or digit escape at `at` that `escapeAtom` does not read, refused.
+    fn refuseEscape(self: *Parser, at: usize) Error {
+        const e = self.src[at + 1];
+        return switch (e) {
+            '1'...'9', 'k' => self.refuse(.backreference, at, 2),
+            'A', 'z', 'Z', 'G' => self.refuse(.anchor, at, 2),
+            'p', 'P' => self.refuse(.unicode_class, at, if (at + 2 < self.src.len and self.src[at + 2] == '{') (std.mem.indexOfScalarPos(u8, self.src, at, '}') orelse self.src.len) + 1 - at else 3),
+            'Q', 'E' => self.refuse(.quoting, at, 2),
+            else => self.refuse(.escape, at, 2),
+        };
     }
 
     /// The pattern's unit at `i`, consumed.
@@ -668,6 +860,7 @@ const Parser = struct {
     }
 
     fn parseClass(self: *Parser) Error!Class {
+        const open = self.i - 1;
         var cl = Class{};
         var ranges = std.array_list.Managed([2]u21).init(self.gpa);
         if (self.i < self.src.len and self.src[self.i] == '^') {
@@ -678,12 +871,15 @@ const Parser = struct {
         while (self.i < self.src.len and (self.src[self.i] != ']' or first)) {
             first = false;
             var lo: u21 = undefined;
+            if (self.src[self.i] == '[' and self.i + 1 < self.src.len and self.src[self.i + 1] == ':') {
+                if (std.mem.indexOfPos(u8, self.src, self.i + 2, ":]")) |end| return self.refuse(.posix_class, self.i, end + 2 - self.i);
+            }
             if (self.src[self.i] == '\\' and self.i + 1 < self.src.len and self.src[self.i + 1] < 0x80) {
                 const e = self.src[self.i + 1];
                 self.i += 2;
                 if (e == 'x') {
-                    lo = try self.hexEscape();
-                } else switch (try escapeAtom(e)) {
+                    lo = try self.hexEscape(self.i - 2);
+                } else switch (escapeAtom(e) orelse return self.refuseEscape(self.i - 2)) {
                     .class => |sub| {
                         for (0..256) |b| {
                             if (sub.has(@intCast(b))) cl.set(@intCast(b));
@@ -692,12 +888,12 @@ const Parser = struct {
                         continue;
                     },
                     .lit => |l| lo = l,
-                    else => return Error.BadPattern,
+                    .any, .bol, .eol, .boundary, .group => return self.refuse(.class_escape, self.i - 2, 2),
                 }
             } else {
                 if (self.src[self.i] == '\\') {
                     self.i += 1;
-                    if (self.i >= self.src.len) return Error.BadPattern;
+                    if (self.i >= self.src.len) return self.refuse(.trailing_backslash, self.i - 1, 1);
                 }
                 lo = self.unit();
             }
@@ -710,7 +906,7 @@ const Parser = struct {
             while (b <= hi and b < 256) : (b += 1) cl.set(@intCast(b));
             if (hi >= 256 and hi >= lo) try ranges.append(.{ @max(lo, 256), hi });
         }
-        if (self.i >= self.src.len) return Error.BadPattern;
+        if (self.i >= self.src.len) return self.refuse(.unclosed_class, open, 1);
         self.i += 1;
         cl.ranges = try ranges.toOwnedSlice();
         if (self.icase) for ('a'..'z' + 1) |lc| {
@@ -726,11 +922,14 @@ const Parser = struct {
     }
 };
 
-/// A letter or digit escape outside the supported set is refused rather than read as
-/// the character: `\1` would otherwise match a literal `1` and `\b` a `b`.
-fn escapeAtom(e: u8) Error!Atom {
+/// The atom an escape names; null for a letter or digit outside the supported set,
+/// which is refused rather than read as the character: `\1` would otherwise match
+/// a literal `1` and `\A` an `A`.
+fn escapeAtom(e: u8) ?Atom {
     var cl = Class{};
     switch (e) {
+        'b' => return .{ .boundary = true },
+        'B' => return .{ .boundary = false },
         'd', 'D' => {
             for ('0'..'9' + 1) |b| cl.set(@intCast(b));
             cl.neg = e == 'D';
@@ -750,7 +949,7 @@ fn escapeAtom(e: u8) Error!Atom {
         't' => return .{ .lit = '\t' },
         'r' => return .{ .lit = '\r' },
         else => {
-            if (std.ascii.isAlphanumeric(e)) return Error.BadPattern;
+            if (std.ascii.isAlphanumeric(e)) return null;
             return .{ .lit = e };
         },
     }
@@ -912,7 +1111,7 @@ test "regex: a backreference or an unknown letter escape is refused, a punctuati
     var buf: [16 * 1024]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     const a = fba.allocator();
-    for ([_][]const u8{ "(a)\\1", "\\bx", "x\\B", "\\Aa", "a\\z", "[\\b]" }) |pat| {
+    for ([_][]const u8{ "(a)\\1", "\\Aa", "a\\z", "[\\b]", "[\\B]" }) |pat| {
         try std.testing.expectError(Error.BadPattern, Regex.compile(a, pat));
     }
     var caps: Captures = undefined;
@@ -1142,4 +1341,86 @@ test "regex: a pattern of literals alone, perhaps anchored, is matched as bytes;
     try std.testing.expect((try Regex.compile(a, "^a\\.b$")).whole.?.eol);
     for ([_][]const u8{ "(ab)", "a+", "a|b", "a.b", "^a*" }) |pat| try std.testing.expect((try Regex.compile(a, pat)).whole == null);
     try std.testing.expect((try Regex.compileOpts(a, "ab", .{ .icase = true })).whole == null);
+}
+
+test "regex: \\b and \\B stand between a \\w character and another, the ends of the subject counting as neither, an accented letter as no word character" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var caps: Captures = undefined;
+    const Case = struct { []const u8, []const u8, usize, ?[2]usize };
+    for ([_]Case{
+        .{ "\\bbar\\b", "foo bar", 0, .{ 4, 7 } },
+        .{ "\\bbar", "foobar", 0, null },
+        .{ "bar\\b", "bars", 0, null },
+        .{ "\\Bbar", "foobar", 0, .{ 3, 6 } },
+        .{ "\\b", "", 0, null },
+        .{ "\\B", "", 0, .{ 0, 0 } },
+        .{ "\\b", "  ab", 0, .{ 2, 2 } },
+        .{ "\\b", "ab", 1, .{ 2, 2 } },
+        .{ "\\B", "a b", 0, null },
+        .{ "\\B", "ab", 0, .{ 1, 1 } },
+        .{ "\\b\\w+\\b", "ação", 0, .{ 0, 1 } },
+        .{ "\\b\\w+\\b", "ação", 1, .{ 5, 6 } },
+        .{ "\\bM\\d+\\b", "PARAFUSO M8X1", 0, null },
+        .{ "\\bM\\d+\\b", "PARAFUSO M8 X1", 0, .{ 9, 11 } },
+        .{ "\\b_x", "a _x", 0, .{ 2, 4 } },
+        .{ "(?:\\b[a-z])+", "ab", 0, .{ 0, 1 } },
+        .{ "x\\b*y", "xy", 0, .{ 0, 2 } },
+    }) |cs| {
+        errdefer std.debug.print("`{s}` in `{s}` from {d}\n", .{ cs[0], cs[1], cs[2] });
+        try std.testing.expectEqual(cs[3], try (try Regex.compile(a, cs[0])).find(cs[1], cs[2], &caps));
+    }
+    try std.testing.expectEqualStrings("[x] [y]", try replaceAllRe(a, try Regex.compile(a, "\\b(\\w)\\b"), "x y", "[\\1]"));
+    try std.testing.expectEqualStrings("|ab| |c|", try replaceAllRe(a, try Regex.compile(a, "\\b"), "ab c", "|"));
+    try std.testing.expect((try (try Regex.compileOpts(a, "\\bFOO\\b", .{ .icase = true })).find("a foo", 0, &caps)) != null);
+}
+
+test "regex: a refused pattern names what it holds and where, in characters from 1, clipped around the place when long" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][2][]const u8{
+        .{ "ab(?<=x)c", "regular expression `ab(?<=x)c`: lookbehind `(?<=` at position 3 is not supported" },
+        .{ "(?<!x)", "regular expression `(?<!x)`: negative lookbehind `(?<!` at position 1 is not supported" },
+        .{ "a(?=b)", "regular expression `a(?=b)`: lookahead `(?=` at position 2 is not supported" },
+        .{ "a(?!b)", "regular expression `a(?!b)`: negative lookahead `(?!` at position 2 is not supported" },
+        .{ "(?<year>\\d{4})", "regular expression `(?<year>\\d{4})`: named group `(?<year>` at position 1 is not supported" },
+        .{ "(?P<y>a)", "regular expression `(?P<y>a)`: named group `(?P<y>` at position 1 is not supported" },
+        .{ "(?i)abc", "regular expression `(?i)abc`: inline flag group `(?i)` at position 1 is not supported" },
+        .{ "(?>a)", "regular expression `(?>a)`: atomic group `(?>` at position 1 is not supported" },
+        .{ "(?#x)", "regular expression `(?#x)`: comment group `(?#` at position 1 is not supported" },
+        .{ "(?", "regular expression `(?`: group `(?` at position 1 is not supported" },
+        .{ "(a)\\1", "regular expression `(a)\\1`: backreference `\\1` at position 4 is not supported" },
+        .{ "\\Aab", "regular expression `\\Aab`: anchor `\\A` at position 1 is not supported" },
+        .{ "\\p{L}+", "regular expression `\\p{L}+`: Unicode class `\\p{L}` at position 1 is not supported" },
+        .{ "\\Qa.b\\E", "regular expression `\\Qa.b\\E`: quoting `\\Q` at position 1 is not supported" },
+        .{ "ç\\q", "regular expression `ç\\q`: escape `\\q` at position 2 is not supported" },
+        .{ "[\\b]", "regular expression `[\\b]`: `\\b` at position 2 is not supported inside a class" },
+        .{ "[[:alpha:]]+", "regular expression `[[:alpha:]]+`: POSIX class `[:alpha:]` at position 2 is not supported" },
+        .{ "a*+", "regular expression `a*+`: possessive quantifier `*+` at position 2 is not supported" },
+        .{ "a{2}+", "regular expression `a{2}+`: possessive quantifier `{2}+` at position 2 is not supported" },
+        .{ "*a", "regular expression `*a`: quantifier `*` at position 1 has nothing to repeat" },
+        .{ "a|?", "regular expression `a|?`: quantifier `?` at position 3 has nothing to repeat" },
+        .{ "a**", "regular expression `a**`: quantifier `*` at position 3 follows another" },
+        .{ "a*??", "regular expression `a*??`: quantifier `?` at position 4 follows another" },
+        .{ "(ab", "regular expression `(ab`: group `(` at position 1 is not closed" },
+        .{ "ab)", "regular expression `ab)`: `)` at position 3 closes no group" },
+        .{ "a[bc", "regular expression `a[bc`: class `[` at position 2 is not closed" },
+        .{ "a{2", "regular expression `a{2`: count `{2` at position 2 is not `{n}`, `{n,}` or `{n,m}` (`\\{` is a brace)" },
+        .{ "a{x}", "regular expression `a{x}`: count `{x` at position 2 is not `{n}`, `{n,}` or `{n,m}` (`\\{` is a brace)" },
+        .{ "a{3,1}", "regular expression `a{3,1}`: count `{3,1}` at position 2 has its least past its most" },
+        .{ "a{99999999999}", "regular expression `a{99999999999}`: count `{9999999999` at position 2 passes 4294967295" },
+        .{ "\\x4", "regular expression `\\x4`: `\\x4` at position 1 is not `\\xHH` or `\\x{H…}` of a character" },
+        .{ "\\x{d800}", "regular expression `\\x{d800}`: `\\x{d800}` at position 1 is not `\\xHH` or `\\x{H…}` of a character" },
+        .{ "ab\\", "regular expression `ab\\`: `\\` at position 3 ends the pattern" },
+        .{ "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", "regular expression `(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)`: capturing group `(` at position 28 is past the 9 a pattern may hold (write `(?:…)` for a group not extracted)" },
+        .{ "abcdefghijklmnopqrstuvwxyz0123456789(?=x)abcdefghijklmnopqrstuvwxyz", "regular expression `…mnopqrstuvwxyz0123456789(?=x)abcdefghijklmnopqrstuv…`: lookahead `(?=` at position 37 is not supported" },
+    }) |cs| {
+        errdefer std.debug.print("`{s}`\n", .{cs[0]});
+        var why: Why = .{};
+        try std.testing.expectError(Error.BadPattern, Regex.compileWhy(a, cs[0], .{}, &why));
+        var buf: [512]u8 = undefined;
+        try std.testing.expectEqualStrings(cs[1], explain(&buf, cs[0], why));
+    }
 }

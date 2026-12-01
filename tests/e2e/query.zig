@@ -2786,6 +2786,21 @@ test "a catalog's misspelt items pair up by jaro_winkler_similarity over a self 
     try expectFile(&tmp, "nulls.csv", "code,lev,j,sx\n9,12,0,T612\n11,,,\n");
 }
 
+test "a pattern takes \\b and \\B as word boundaries; one the engine cannot read is refused naming the construct and its position, at check when literal and at run when read from a column" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "d.csv", .data = "id,descr,pat\n1,PARAFUSO M8 X 30,M\\d+\n2,PORCA M8X1,(?<=M)\\d\n3,ARRUELA M10,\\bM\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/b.csv' AS SELECT id, regexp_extract(descr, '\bM\d+\b') AS m, regexp_matches(descr, 'M\d+\B') AS glued,
+        \\  regexp_replace(descr, '\b', '|', 'g') AS marks FROM '$B/d.csv' ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "b.csv", "id,m,glued,marks\n1,M8,false,|PARAFUSO| |M8| |X| |30|\n2,,true,|PORCA| |M8X1|\n3,M10,true,|ARRUELA| |M10|\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT regexp_extract(descr, '(?<=M)\\d+') AS n FROM '$B/d.csv';", "regular expression `(?<=M)\\d+`: lookbehind `(?<=` at position 1 is not supported");
+    try expectRefusedAlike(alloc, &tmp, "SELECT regexp_matches(descr, '[[:digit:]]') AS n FROM '$B/d.csv';", "regular expression `[[:digit:]]`: POSIX class `[:digit:]` at position 2 is not supported");
+    try expectRunRefuses(alloc, &tmp, "SELECT regexp_matches(descr, pat) AS n FROM '$B/d.csv';", 1, "regular expression `(?<=M)\\d`: lookbehind `(?<=` at position 1 is not supported");
+}
+
 test "a supplier spelt eight ways meets its name by trigram_similarity after unaccent, and two other suppliers do not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

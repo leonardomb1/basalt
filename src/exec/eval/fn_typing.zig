@@ -47,12 +47,19 @@ pub const typing = struct {
         return Type.init(.string).withNull(a.nullable);
     }
 
+    /// A literal pattern compiled, its group count; a refused one fails check with
+    /// what it holds and where (`regex.explain`).
     pub fn literalPattern(self: *TypeCtx, c: ast.Expr.Call) TypeError!?u8 {
         if (c.args[1].* != .str_lit) return null;
+        const p = c.args[1].str_lit;
         var pbuf: [16 * 1024]u8 = undefined;
         var pfba = std.heap.FixedBufferAllocator.init(&pbuf);
-        const re = regex.Regex.compile(pfba.allocator(), c.args[1].str_lit) catch
-            return self.err("invalid regular expression `{s}`", .{c.args[1].str_lit});
+        var why: regex.Why = .{};
+        const re = regex.Regex.compileWhy(pfba.allocator(), p, .{}, &why) catch |e| {
+            if (e != error.BadPattern) return self.err("invalid regular expression `{s}`", .{p});
+            var buf: [512]u8 = undefined;
+            return self.err("{s}", .{regex.explain(&buf, p, why)});
+        };
         return re.ngroups;
     }
 
@@ -581,7 +588,9 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "today(1)", .msg = "`today` takes no arguments" },
         .{ .src = "regexp_replace(s, 'a')", .msg = "`regexp_replace` takes (string, pattern, replacement[, flags])" },
         .{ .src = "regexp_replace(s, 'a', 'b', 'x')", .msg = "`regexp_replace` flags are `g` (every match) and `i` (ignore case), not `x`" },
-        .{ .src = "regexp_replace(s, '(', 'b')", .msg = "invalid regular expression `(`" },
+        .{ .src = "regexp_replace(s, '(', 'b')", .msg = "regular expression `(`: group `(` at position 1 is not closed" },
+        .{ .src = "regexp_matches(s, '(?<=R\\$ )\\d+')", .msg = "regular expression `(?<=R\\$ )\\d+`: lookbehind `(?<=` at position 1 is not supported" },
+        .{ .src = "regexp_extract(s, '[[:digit:]]+')", .msg = "regular expression `[[:digit:]]+`: POSIX class `[:digit:]` at position 2 is not supported" },
         .{ .src = "regexp_replace(arr, 'a', 'b')", .msg = "`regexp_replace` argument 1 must be text, got array" },
         .{ .src = "regexp_matches(s)", .msg = "`regexp_matches` takes (string, pattern)" },
         .{ .src = "regexp_extract(s)", .msg = "`regexp_extract` takes (string, pattern[, group])" },

@@ -195,6 +195,8 @@ pub fn regexErr(e: regex.Error) EvalError {
 
 /// The entry is invalidated before compiling, so a failed compile never leaves the
 /// old pattern under the new key, and `src` is copied into the entry's own buffer.
+/// A refused pattern leaves its account (`regex.explain`) as the note of the
+/// CastFailed `regexErr` makes of it.
 pub fn cachedRegex(pattern: []const u8) regex.Error!regex.Regex {
     return cachedRegexOpts(pattern, .{});
 }
@@ -205,7 +207,14 @@ pub fn cachedRegexOpts(pattern: []const u8, opts: regex.Options) regex.Error!reg
     var fba = std.heap.FixedBufferAllocator.init(&c.buf);
     c.valid = false;
     c.icase = opts.icase;
-    c.re = try regex.Regex.compileOpts(fba.allocator(), pattern, opts);
+    var why: regex.Why = .{};
+    c.re = regex.Regex.compileWhy(fba.allocator(), pattern, opts, &why) catch |e| {
+        if (e == error.BadPattern) {
+            fail_note.len = regex.explain(&fail_note.buf, pattern, why).len;
+            fail_note.err = error.CastFailed;
+        }
+        return e;
+    };
     c.src = fba.allocator().dupe(u8, pattern) catch return error.OutOfMemory;
     c.valid = true;
     return c.re;
@@ -404,6 +413,9 @@ test "regexp_replace: the compiled-pattern cache keys on bytes, not on identity"
     try std.testing.expectEqualStrings("b-a", (try evalLit(a, "regexp_replace('a-b', '(a)-(b)', '\\2-\\1')")).string);
 
     try std.testing.expectError(error.CastFailed, evalLit(a, "regexp_replace('abc', '(', 'X')"));
+    try std.testing.expectEqualStrings("regular expression `(`: group `(` at position 1 is not closed", takeFailure(error.CastFailed).?);
+    try std.testing.expectError(error.CastFailed, evalLit(a, "regexp_matches('abc', concat('a(?', '<=b)'))"));
+    try std.testing.expectEqualStrings("regular expression `a(?<=b)`: lookbehind `(?<=` at position 2 is not supported", takeFailure(error.CastFailed).?);
     try std.testing.expectEqualStrings("Xbc", (try evalLit(a, "regexp_replace('abc', '^a', 'X')")).string);
 
     try std.testing.expectEqualStrings("abc", (try evalLit(a, "regexp_replace('abc', 'zzz', 'X')")).string);

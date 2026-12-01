@@ -129,7 +129,23 @@ naming the columns (`search((a, b), …)`) is faster than `*` on a wide table.
 ## Regular expressions
 
 The pattern syntax is on [Regular expressions](regex.md). A literal pattern is
-compiled at plan time, so a malformed one fails `check`.
+compiled at plan time, so a malformed one fails `check`; a pattern read from a
+column fails the statement at the first row that holds it. Either way the error
+names what the pattern holds and where, in characters from 1:
+
+```sql error
+SELECT regexp_extract('R$ 12,50', '(?<=R\$ )\d+') AS reais;
+-- regular expression `(?<=R\$ )\d+`: lookbehind `(?<=` at position 1 is not supported
+```
+
+The engine is its own, and does not support: lookahead and lookbehind (`(?=`,
+`(?!`, `(?<=`, `(?<!`); named groups (`(?<name>…)`, `(?P<name>…)`); inline flags
+(`(?i)`; `regexp_replace` takes `i` as a flag); atomic groups (`(?>…)`) and
+comments (`(?#…)`); backreferences (`\1`, `\k<name>`); the anchors `\A \z \Z \G`
+(write `^` and `$`); Unicode classes (`\p{L}`); quoting (`\Q…\E`); POSIX classes
+(`[[:alpha:]]`; write `[A-Za-z]`); possessive quantifiers (`a*+`); `\b` inside a
+class; any other letter or digit escape; and more than nine capturing groups
+(write the others `(?:…)`).
 
 | function | returns |
 |---|---|
