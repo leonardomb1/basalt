@@ -59,8 +59,11 @@ the first 10,000, and the status line says so; `F` is the way past them.
 ## Commands
 
 `basalt repl` executes on a top-level `;` and carries `CREATE CONNECTION` /
-`CREATE FUNCTION` / `PARAM` declarations across entries (re-declaring a name
-replaces it). Meta commands: `\connections` list the session's declarations ·
+`CREATE FUNCTION` / `PARAM` / `LET` declarations across entries (re-declaring a
+name replaces it). A table LET (`LET t = TABLE (SELECT ...)`) holds its rows for
+the entries after it, which read `FROM t` without running its query again, until
+it is declared anew or `\reset`; entering one says how many rows it holds (`ok:
+let t (table, 1500 rows held)`), and Tab offers `t` and its columns. Meta commands: `\connections` list the session's declarations ·
 `\reset` drop them and the catalog answers the session keeps (as the
 [kernel](kernel.md) keeps them, for five minutes) · `\clear` (or `clear`, `cls`, `^L`) clear the screen ·
 `\format table|json|csv|tsv` switch result output · `\view` scroll, sort and

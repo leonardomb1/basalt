@@ -14,6 +14,19 @@ to recompute it. The REPL keeps `LET`s the same way. A script whose declarations
 do not check with the session's still runs to report why, but none of them is
 kept, so it cannot fail the scripts after it.
 
+A table LET, `LET t = TABLE (<query>)` ([Parameters and
+LET](../language/parameters.md#table-let)), holds its query's rows the same way:
+the script that declares it runs the query, and every later script reads `FROM t`
+from the rows held, its query not run again (its `rows_read` counts none of
+them). It is a `LET` like any other: declaring `t` again — a table LET or a value
+LET, either replacing the other — runs the new declaration and lets the old rows
+go, and so do `reset` and the end of the session. The session's table LETs share
+one operator memory (2 GiB): a table whose rows would take more than is left keeps
+the rest in a spill file under `$TMPDIR`, read back through the page cache, until
+it is let go. `declared` marks one `"table": true` with the `rows` it holds;
+`check` types a read of it by the columns held, `complete` offers `t` as a
+`table` and its columns as a source's, and `hover` shows its columns and rows.
+
 The session also keeps what database catalogs answered its scripts — each SQL
 table's column facts, row count and columns, each zero-row probe's columns, a
 split read's key ([Pushdown](../language/pushdown.md#asking-the-catalog)) — so a
@@ -86,7 +99,9 @@ return type and doc. A declared function shows its signature as written, with
 a `PARAM` its `type`, its `default` and the `value` the request's `params` bind
 it to; a `LET` the `value` it holds, as JSON, and its `type`, once a script has
 given it one — the script hovered too, when it declares that LET as the session
-ran it; a connection its `TYPE` as `type`, and in `signature` the
+ran it; a table LET, under the cursor where the script reads it (`FROM t`) or
+declares it, `type` `table` with the `columns` and `rows` the session holds for it;
+a connection its `TYPE` as `type`, and in `signature` the
 `OPTIONS` whose values are literals — never a password, a token, an `env()` or
 `secret()` value, or a URL's user and password; a `conn.schema.table` its
 `columns`, asked as `complete` asks; a column its `type`, where the file or
@@ -200,7 +215,8 @@ A result's `line`/`col` count in the script as sent, as its Arrow metadata
 does; `truncated` says a row cap cut it, and the status's `truncated` says any
 result was. `declared` lists what the script added to the session — a script's
 declarations join the session once it parses, whether or not it then runs
-cleanly. An error's `line`/`col` count in the script as sent; `file` is
+cleanly; a table LET's entry adds `"table": true` and the `rows` it holds once the
+script has run its query (`{"kind":"let","name":"t","table":true,"rows":1500}`). An error's `line`/`col` count in the script as sent; `file` is
 `script`, an `@include`d file's path, or `session` when the fault lies in a
 declaration an earlier script made. `end_line`/`end_col`, when present, end
 the offending name, as under `--log-format json`. `transient` is the exit-`75`

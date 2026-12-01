@@ -61,3 +61,48 @@ query cannot call `env()` itself: read it into a LET and use `$name`.
 the statement is reached (so it may read anything the script can) — see
 [Subqueries](subqueries.md). An expression LET cannot reference a query
 LET: expression LETs fold before any query runs.
+
+## Table LET
+
+**`LET t = TABLE (<query>);`** holds a query's rows: the query runs once, when the
+statement is reached, and the statements after it read `t` as a table — `FROM t`,
+`JOIN t`, in a subquery, a `UNION`, a CTE's body or a `LOAD`'s query — without
+querying its source again. A training set computed once can be saved and returned:
+
+```sql
+LET train = TABLE (
+  SELECT id, amount, amount > 1000 AS large
+  FROM 'transactions.csv'
+  WHERE amount > 0
+);
+LOAD INTO 'train.parquet' AS SELECT * FROM train;
+SELECT large, count(*) AS n FROM train GROUP BY large;
+```
+
+`transactions.csv` is read once: the run's `rows_read` counts its rows one time.
+
+- **Rows.** They are typed by the query's columns, each under its own name (two
+  SELECT items named alike are refused, as for a `LOAD`), and held in memory while
+  the run's table LETs fit in its operator memory (`--op-memory`, 2 GiB by default,
+  which they share); the rest of a table's rows go to a spill file in the run's
+  scratch space (`--spill-dir`, within `--spill-cap`) and are read back from there,
+  through the page cache. A run lets them go, files included, when it ends.
+- **Names.** `t` is a table's name, read where a CTE's is: `$t` is refused (write
+  `FROM t`), and so is a read of `t` before the statement that declares it. A
+  `WITH t AS (...)` in a later statement stands in for it through that statement
+  alone — inside the CTE's own body `t` is still the table LET, as SQL scopes it —
+  and the statements after it read the table LET again. A file path, a
+  connection's table (`conn.t`) and a table function's call (`t()`) are read as
+  before.
+- **Declarations.** PARAMs, LETs and table LETs share one name space: a script
+  declares a name once. A table LET is declared at the top level of a script (not
+  in a `FOR EACH`, `CASE` or function body), and the file that declares it reads
+  it: `EXPORT LET t = TABLE (...)` is refused — share the query as a table
+  function (`EXPORT FUNCTION t() RETURNS TABLE AS SELECT ...`) instead.
+- **check and EXPLAIN.** `check` types `t` by its query's columns where they are
+  known offline (a file's), and knows it as a table of unknown columns where they
+  are not (a database's). `EXPLAIN` shows a read of it as `scan … memory table LET
+  t`, followed by `(held, N rows)` once the run holds it.
+
+In the [kernel](../tools/kernel.md) and the [REPL](../tools/repl.md) a table LET is
+held across the session's scripts until it is declared anew or the session resets.

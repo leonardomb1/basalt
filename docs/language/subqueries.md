@@ -33,7 +33,9 @@ a plain column. The literal-list form `IN (1, 2, 3)` is unchanged.
 
 A scalar query — inline or as `LET x = (SELECT ...);` — must produce exactly one
 column; one row is the value, zero rows read as `NULL` (standard SQL), and more
-than one row is an error.
+than one row is an error. To keep a query's rows for several statements, run it
+once as a table: `LET t = TABLE (SELECT ...);`, read `FROM t`
+([Parameters and LET](parameters.md#table-let)).
 
 **`NOT IN` is standard three-valued `NOT IN`.** A single NULL from the subquery
 makes `x NOT IN (...)` unknown for every row, so no row survives; a NULL `x`

@@ -8,6 +8,7 @@ A script is a sequence of `;`-terminated statements:
 @include 'github.com/org/repo/sql/kit.sql@v1.2.0' AS kit;  -- remote, pinned in basalt.sum
 PARAM ...;                        -- CLI inputs (EXPORT PARAM: shared with includers)
 LET name = <expr>;                -- a variable, evaluated when it runs
+LET t = TABLE (<query>);          -- a query's rows, held for later statements to read FROM t
 THROW 'msg' WHEN <condition>;     -- fail the plan on the script's own invariant
 CREATE CONNECTION ...;            -- named data endpoints
 CREATE FUNCTION f(a) AS <expr>;   -- scalar functions (inlined at plan time)
@@ -70,7 +71,7 @@ INTO` runs once however many paths reach it, and each includer still sees what
 `@include 'lib/stats.sql' AS st;` includes a **library**: it may only declare —
 functions (scalar, statement and table), connections, PARAMs and LETs of a value
 — and a statement that would run (a `LOAD INTO`, `SELECT`, `CALL`, `FOR EACH`, a
-`LET` of a query) is an error naming it, so including a library never runs
+`LET` of a query or a table) is an error naming it, so including a library never runs
 anything. One that exports nothing is an error at its `@include`. Its exports
 are used through the alias: `st.median(x)`, `CALL st.refresh(...)`, `FROM
 st.orders($since)`, `st.dw.public.t`, `$st.region`, `${st.median(x)}` in a
