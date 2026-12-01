@@ -238,8 +238,8 @@ on a time are errors from `check`.
 
 | function | returns |
 |---|---|
-| `now()` | the current timestamp |
-| `today()` | the current date |
+| `now()`, `current_timestamp` | the current timestamp, in UTC, one instant for the whole statement |
+| `today()`, `current_date` | the current date, that instant's |
 | `date_trunc(unit, ts)` | the time cut to the start of its unit; `date_trunc('week', …)` is that Monday at 00:00 |
 | `extract(unit FROM ts)` | the unit's number; `extract(unit, ts)` is accepted too |
 | `date_add(unit, n, ts)` | the time moved by `n` units; month and year arithmetic clamps the day of the month (`2026-01-31` plus a month is `2026-02-28`) |
@@ -253,6 +253,13 @@ on a time are errors from `check`.
 | `strftime(ts, format)` | the time as text |
 | `strptime(text, format)` | the timestamp read out of text: `strptime(dt, '%d/%m/%Y')` |
 | `try_strptime(text, format)` | the same, but null where the text does not fit |
+
+SQL's `current_date` and `current_timestamp`, written without parentheses, are
+`today()` and `now()`, and `current_time` is `CAST(now() AS TIME)`: every one
+of them in a statement reads the same instant, and a SQL source is sent its
+value, as it is sent `now()`'s. As in PostgreSQL they are keywords, not columns:
+a column of one of those names is read quoted, `"current_date"`, or after its
+table, `t.current_date`.
 
 Other dialects' spellings read as these: `year(d)`, `quarter`, `month`, `week`,
 `day` (`dayofmonth`), `hour`, `minute` and `second` as `extract`, and so

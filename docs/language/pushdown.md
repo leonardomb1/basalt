@@ -55,8 +55,9 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   is computed first and descends as its value, and an `AND` / `OR` it makes
   TRUE or FALSE reduces, so `WHERE $since IS NULL OR at >= date_add('minute',
   -10, $since)` descends as `at >= '<since less 10 minutes>'` once `$since` is
-  bound (and as no filter while it is NULL); `now()` and `today()` are computed
-  at the statement's instant, `random()` and the like never. Untranslatable
+  bound (and as no filter while it is NULL); `now()` and `today()`, and
+  `current_timestamp`, `current_date` and `current_time`, are computed at the
+  statement's instant, `random()` and the like never. Untranslatable
   pieces that read a column (arithmetic on one, user funcs) stay in the engine —
   the filter is always kept, so results never change, only how much crosses the
   wire. `EXPLAIN`

@@ -1810,6 +1810,24 @@ test "extract's dow, isodow, doy, quarter and isoyear and their spellings, and s
     try expectRefusedAlike(alloc, &tmp, "SELECT date_trunc('quarter', CAST(d AS DATE)) AS q FROM '$B/d.csv';", "unknown time unit `quarter`");
 }
 
+test "current_date, current_timestamp and current_time are today(), now() and its time of day, one instant a statement; a column so named is read quoted or qualified" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = "id,current_date\n1,2020-01-01\n2,2999-01-01\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/c.csv' AS SELECT id, "current_date" AS col, x.current_date AS qual, current_date = today() AS d,
+        \\  current_timestamp = now() AS ts, current_time = CAST(now() AS TIME) AS t, CAST(current_timestamp AS DATE) = CURRENT_DATE AS same_day,
+        \\  CAST("current_date" AS DATE) < current_date AS past
+        \\FROM '$B/in.csv' x ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "c.csv", "id,col,qual,d,ts,t,same_day,past\n1,2020-01-01,2020-01-01,true,true,true,true,true\n2,2999-01-01,2999-01-01,true,true,true,true,false\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/n.csv' AS SELECT current_date, current_timestamp > TIMESTAMP '2026-01-01 00:00:00' AS later;", 1, &.{});
+    const got = try tmp.dir.readFileAlloc(alloc, "n.csv", 1 << 16);
+    defer alloc.free(got);
+    try std.testing.expect(std.mem.startsWith(u8, got, "current_date,later\n") and std.mem.endsWith(u8, got, ",true\n"));
+}
+
 test "width_bucket: PostgreSQL's buckets over INTs, DECIMALs and FLOATs, counted down when low is above high, and its refusals" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

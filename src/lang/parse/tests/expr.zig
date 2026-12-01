@@ -37,6 +37,27 @@ test "sql expr: LIKE, IN and BETWEEN bind tighter than comparisons, NOT looser, 
     try testing.expectEqual(ast.BinOp.eq, nt.unary.e.binary.op);
 }
 
+test "sql expr: current_date, current_timestamp and current_time are today(), now() and now() as a TIME, a column of the name quoted or qualified" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_][2][]const u8{ .{ "current_date", "today" }, .{ "CURRENT_DATE", "today" }, .{ "current_timestamp", "now" }, .{ "Current_Timestamp", "now" } }) |c| {
+        const e = try parseExprStr(a, c[0], &diag);
+        try testing.expectEqualStrings(c[1], e.call.name);
+        try testing.expectEqual(@as(usize, 0), e.call.args.len);
+    }
+    const tm = try parseExprStr(a, "current_time", &diag);
+    try testing.expect(tm.cast.ty.kind == .time);
+    try testing.expectEqualStrings("now", tm.cast.e.call.name);
+    const cmp = try parseExprStr(a, "d >= current_date - INTERVAL 1 DAY", &diag);
+    try testing.expectEqual(ast.BinOp.ge, cmp.binary.op);
+    try testing.expectEqualStrings("current_date", (try parseExprStr(a, "\"current_date\"", &diag)).field.parts[0]);
+    const q = (try parseExprStr(a, "t.current_date", &diag)).field;
+    try testing.expectEqualStrings("current_date", q.parts[1]);
+    try testing.expectEqualStrings("current_date", (try parseExprStr(a, "current_date()", &diag)).call.name);
+}
+
 test "sql expr: bitwise precedence slots between comparisons and additive" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

@@ -15,6 +15,7 @@ const max_paren_depth = Parser.max_paren_depth;
 const std = @import("std");
 const scope = @import("../scope.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
+const clock_words = @import("../expand.zig").clock_words;
 
 /// One call argument: an expression, or a lambda `x -> body` / `(acc, x) -> body`,
 /// which only the JSON array functions accept.
@@ -515,6 +516,10 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                 _ = self.advance();
                 return self.mk(.{ .bool_lit = false });
             }
+            if (self.peekTag() != .dot and self.peekTag() != .lparen) if (try clockWord(self, t.text)) |e| {
+                _ = self.advance();
+                return e;
+            };
             if (eqlNoCase(t.text, "case")) return self.parseCaseExpr();
             if (eqlNoCase(t.text, "exists") and self.peekTag() == .lparen and self.i + 2 < self.toks.len and
                 self.toks[self.i + 2].tag == .ident and (eqlNoCase(self.toks[self.i + 2].text, "select") or eqlNoCase(self.toks[self.i + 2].text, "with")))
@@ -660,6 +665,17 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
         },
         else => return self.fail(self.curPos(), "expected an expression, found {s}", .{t.tag.describe()}),
     }
+}
+
+/// SQL's clock keywords as PostgreSQL reads them, reserved words and never a
+/// column: `current_date` and `current_timestamp` as the builtins `clock_words`
+/// names, `current_time` as `CAST(now() AS TIME)`. Null for any other word; a
+/// column so named is written quoted (`"current_date"`) or after its table.
+fn clockWord(self: *Parser, word: []const u8) Error!?*ast.Expr {
+    for (clock_words) |w| if (eqlNoCase(word, w[0])) return try self.mk(.{ .call = .{ .name = w[1], .args = &.{} } });
+    if (!eqlNoCase(word, "current_time")) return null;
+    const now = try self.mk(.{ .call = .{ .name = "now", .args = &.{} } });
+    return try self.mk(.{ .cast = .{ .e = now, .ty = .init(.time) } });
 }
 
 /// A column reference in an expression: `a`, `t.col`, `a.b.c` (with `?.`).

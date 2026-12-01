@@ -464,12 +464,16 @@ const date_parts = [_][2][]const u8{
 /// Other names of a builtin, read as it whatever the arguments.
 const renamed = [_][2][]const u8{ .{ "str_split", "string_split" }, .{ "string_to_array", "string_split" }, .{ "btrim", "trim" } };
 
-/// Every spelling `sugar` reads, with the builtin it becomes: the aliases a catalog
-/// lists for that builtin.
+/// SQL's clock keywords the parser reads, written without parentheses, and the
+/// builtin each is: stamped with the statement's instant as that builtin is.
+pub const clock_words = [_][2][]const u8{ .{ "current_date", "today" }, .{ "current_timestamp", "now" } };
+
+/// Every spelling `sugar` and the parser's clock keywords read, with the builtin it
+/// becomes: the aliases a catalog lists for that builtin.
 pub const spellings = blk: {
     var out: []const [2][]const u8 = &.{};
     for (date_parts) |p| out = out ++ [_][2][]const u8{.{ p[0], "extract" }};
-    break :blk out ++ renamed ++ [_][2][]const u8{ .{ "date_part", "extract" }, .{ "substring", "substr" }, .{ "datediff", "date_diff" }, .{ "date_sub", "date_add" } };
+    break :blk out ++ renamed ++ clock_words ++ [_][2][]const u8{ .{ "date_part", "extract" }, .{ "substring", "substr" }, .{ "datediff", "date_diff" }, .{ "date_sub", "date_add" } };
 };
 
 /// Other dialects' spellings of builtins, written as the builtin, unless the script
