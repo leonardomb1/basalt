@@ -212,6 +212,7 @@ fn fromTableCols(
     for (stages[1..]) |st| switch (st.node) {
         .join => |jj| for (jj.own_cols) |q| try own.append(q.last()),
         .filter => {},
+        .select => |items| if (!addsHidden(items)) return .{},
         else => return .{},
     };
     if (own.items.len == 0) return .{};
@@ -225,6 +226,17 @@ fn fromTableCols(
         }
     };
     return .{ .written = own.items, .has = has.items };
+}
+
+/// Whether a projection passes every column on and only adds hidden ones (`*, trim(k)
+/// AS __jk2`, the column a join's computed key is read from), so the FROM table's own
+/// columns still reach the join under their names.
+fn addsHidden(items: []const ast.SelectItem) bool {
+    if (items.len == 0 or items[0] != .star) return false;
+    for (items[1..]) |it| {
+        if (it != .computed or !std.mem.startsWith(u8, it.computed.name, "__")) return false;
+    }
+    return true;
 }
 
 /// A join's right side's names, looked up the first time a conjunct needs them:
@@ -988,6 +1000,31 @@ test "hoist: with neither side's names known offline, a conjunct of names writte
 
     const right = [_]ast.Stage{ readStage(), j, filterStage(try bin(a, .gt, try qfld(a, &.{ "i", "qtd" }), try intLit(a, 1))), writeStage() };
     try std.testing.expect((try hoistThroughJoins(a, a, &right, &binds, null)) == null);
+}
+
+test "hoist: a projection that only adds a computed join key's hidden column is passed, so a filter written with the FROM table's alias still goes below the join and then below that projection" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var binds = std.StringHashMap(ast.Pipeline).init(a);
+    defer binds.deinit();
+    const rs = try a.alloc(ast.Stage, 1);
+    rs[0] = readStage();
+    try binds.put("pr", .{ .stages = rs, .pos = .{ .line = 0, .col = 0 } });
+    var j = try joinStage(a, .inner, "pr", "__jk2", "__jk3");
+    j.node.join.alias = "pr";
+    j.node.join.own_cols = &.{try qual(a, &.{ "i", "pedido_id" })};
+    const key = try a.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = "__jk2", .expr = try qfld(a, &.{"produto_id"}) } } });
+    const own_c = try bin(a, .lt, try qfld(a, &.{"pedido_id"}), try intLit(a, 1000));
+    const stages = [_]ast.Stage{ readStage(), .{ .node = .{ .select = key }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
+    const out = (try hoistFilters(a, a, &stages, &binds, null)).?;
+    try std.testing.expect(out[1].node == .filter);
+    try std.testing.expect(out[2].node == .select);
+    try std.testing.expect(out[3].node == .join);
+
+    const named = try a.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = "pedido_id", .expr = try qfld(a, &.{"produto_id"}) } } });
+    const shadowing = [_]ast.Stage{ readStage(), .{ .node = .{ .select = named }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
+    try std.testing.expect((try hoistThroughJoins(a, a, &shadowing, &binds, null)) == null);
 }
 
 test "hoist: a right side read from a local file is asked its names" {
