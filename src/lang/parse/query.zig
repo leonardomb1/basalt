@@ -1462,6 +1462,12 @@ fn parseValuesCore(self: *Parser) Error!Core {
 /// `* [EXCEPT (..)] REPLACE (e AS c)` computes each `e` as a hidden column of the
 /// select, which a `star_replace` select right after it, ahead of a DISTINCT, puts
 /// in `c`'s place.
+/// The words that open a join after a read, `JOIN` alone an inner one.
+const join_words = std.StaticStringMapWithEql(ast.JoinKind, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{ "inner", .inner }, .{ "left", .left },   .{ "right", .right }, .{ "full", .full },  .{ "semi", .semi },
+    .{ "anti", .anti },   .{ "cross", .cross }, .{ "asof", .asof },   .{ "join", .inner },
+});
+
 pub fn parseSelectCore(self: *Parser) Error!Core {
     if (self.isKw("values") and self.peekTag() == .lparen) return parseValuesCore(self);
     const pos = self.curPos();
@@ -1650,19 +1656,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
 
     while (true) {
         const comma = self.at(.comma);
-        const jk: ?ast.JoinKind = blk: {
-            if (comma) break :blk .cross;
-            if (self.isKw("inner")) break :blk .inner;
-            if (self.isKw("left")) break :blk .left;
-            if (self.isKw("right")) break :blk .right;
-            if (self.isKw("full")) break :blk .full;
-            if (self.isKw("semi")) break :blk .semi;
-            if (self.isKw("anti")) break :blk .anti;
-            if (self.isKw("cross")) break :blk .cross;
-            if (self.isKw("asof")) break :blk .asof;
-            if (self.isKw("join")) break :blk .inner;
-            break :blk null;
-        };
+        const jk: ?ast.JoinKind = if (comma) .cross else if (self.cur().tag == .ident) join_words.get(self.cur().text) else null;
         if (self.isKw("natural"))
             return self.fail(self.curPos(), "NATURAL JOIN is not supported — name the shared columns: `JOIN t USING (a, b)`", .{});
         var kind = jk orelse break;
