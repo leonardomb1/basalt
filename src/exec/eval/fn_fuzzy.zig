@@ -54,8 +54,8 @@ const Edits = struct {
     }
 
     /// The common prefix and suffix cost nothing and are dropped first; a shorter
-    /// text of up to 64 ASCII characters is then one machine word (`myers`), any
-    /// other a row of the table.
+    /// text of up to 64 characters is then one machine word (`myers`), a longer one
+    /// a row of the table.
     pub fn run(comptime T: type, a0: []const T, b0: []const T, al: std.mem.Allocator) !i64 {
         var a, var b = longerFirst(T, a0, b0);
         const head = std.mem.indexOfDiff(T, a, b) orelse return 0;
@@ -66,9 +66,7 @@ const Edits = struct {
         a = a[0 .. a.len - tail];
         b = b[0 .. b.len - tail];
         if (b.len == 0) return @intCast(a.len);
-        if (T == u8) {
-            if (b.len <= 64) return myers(a, b);
-        }
+        if (b.len <= 64) return myers(T, a, b);
         const row = try al.alloc(u32, b.len + 1);
         for (row, 0..) |*r, j| r.* = @intCast(j);
         for (a, 1..) |ca, i| {
@@ -87,17 +85,34 @@ const Edits = struct {
 /// The edit distance by bit-parallel columns (Myers, as Hyyrö gives it for whole
 /// texts): bit `i` of `pv`/`mv` says the distance to `p[0..i+1]` rose or fell by one
 /// from the row above, so a column of `t` costs a dozen word operations. `p` is
-/// 1 to 64 ASCII characters; bits past its length carry upward only and never
-/// reach the last one.
-fn myers(t: []const u8, p: []const u8) i64 {
+/// 1 to 64 characters; bits past its length carry upward only and never reach the
+/// last one. Where in `p` each character stands is a table for ASCII and a short
+/// list for the rest, which a text holds few of (`ç`, `ã`, `é`).
+fn myers(comptime T: type, t: []const T, p: []const T) i64 {
     var peq: [128]u64 = @splat(0);
-    for (p, 0..) |c, i| peq[c] |= @as(u64, 1) << @intCast(i);
+    var wide: [64]T = undefined;
+    var wide_eq: [64]u64 = undefined;
+    var nwide: usize = 0;
+    for (p, 0..) |c, i| {
+        const bit = @as(u64, 1) << @intCast(i);
+        if (c < 128) {
+            peq[c] |= bit;
+        } else {
+            const k = std.mem.indexOfScalar(T, wide[0..nwide], c) orelse blk: {
+                wide[nwide] = c;
+                wide_eq[nwide] = 0;
+                nwide += 1;
+                break :blk nwide - 1;
+            };
+            wide_eq[k] |= bit;
+        }
+    }
     const last = @as(u64, 1) << @intCast(p.len - 1);
     var pv: u64 = std.math.maxInt(u64);
     var mv: u64 = 0;
     var score: i64 = @intCast(p.len);
     for (t) |c| {
-        const eq = peq[c];
+        const eq = if (c < 128) peq[c] else if (std.mem.indexOfScalar(T, wide[0..nwide], c)) |k| wide_eq[k] else 0;
         const xv = eq | mv;
         const xh = (((eq & pv) +% pv) ^ pv) | eq;
         var ph = mv | ~(xh | pv);
@@ -558,7 +573,7 @@ fn refSwaps(a: []const u8, b: []const u8, al: std.mem.Allocator) !usize {
     return d[(a.len + 1) * w + b.len + 1];
 }
 
-test "levenshtein and damerau_levenshtein agree with the whole-table definitions, over bytes and code points, short and past one word" {
+test "levenshtein and damerau_levenshtein agree with the whole-table definitions, over bytes and accented code points, short and past one word" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -569,17 +584,18 @@ test "levenshtein and damerau_levenshtein agree with the whole-table definitions
     var wide_x: [90]u21 = undefined;
     var wide_y: [90]u21 = undefined;
     var mem: [64 * 1024]u8 = undefined;
+    const accented = [4]u21{ 'a', 0xE7, 0xE3, 0x20AC };
     for (0..3000) |round| {
         const alphabet: u8 = if (round % 3 == 0) 2 else 4;
         const nx = rnd.uintLessThan(usize, if (round % 5 == 0) 90 else 12);
         const ny = rnd.uintLessThan(usize, if (round % 7 == 0) 90 else 12);
         for (x[0..nx], wide_x[0..nx]) |*c, *wc| {
             c.* = 'a' + rnd.uintLessThan(u8, alphabet);
-            wc.* = c.*;
+            wc.* = accented[c.* - 'a'];
         }
         for (y[0..ny], wide_y[0..ny]) |*c, *wc| {
             c.* = 'a' + rnd.uintLessThan(u8, alphabet);
-            wc.* = c.*;
+            wc.* = accented[c.* - 'a'];
         }
         errdefer std.debug.print("`{s}` `{s}`\n", .{ x[0..nx], y[0..ny] });
         const edits: i64 = @intCast(try refEdits(x[0..nx], y[0..ny], a));
