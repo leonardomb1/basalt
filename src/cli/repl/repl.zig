@@ -375,6 +375,7 @@ pub fn entryStatements(arena: std.mem.Allocator, text: []const u8, entry_at: usi
             .func => |fd| .{ .kind = .function, .name = fd.name },
             .param => |p| .{ .kind = .param, .name = p.name },
             .let_const => |l| .{ .kind = .let, .name = l.name },
+            .let_table => |l| .{ .kind = .let, .name = l.name, .table = true },
             else => null,
         };
         if (!(f.stmt == .func and f.stmt.func.body == .stmts)) {
@@ -541,15 +542,22 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try sess.decls.heldLets(a),
+                .table_store = &sess.decls.tables,
             }, &rdiag) catch |e| {
+                sess.decls.pruneTables();
                 if (e == error.OutOfMemory) return e;
                 try msg.print("error: {s}\n", .{if (rdiag.msg.len > 0) rdiag.msg else @errorName(e)});
                 try msg.flush();
                 return;
             };
+            sess.decls.pruneTables();
             if (stands) try freezer.commit(&sess.decls);
         }
-        if (sess.announce and stands) for (pending) |p| try msg.print("ok: {s} {s}\n", .{ @tagName(p.id.kind), p.id.name });
+        if (sess.announce and stands) for (pending) |p| {
+            try msg.print("ok: {s} {s}", .{ @tagName(p.id.kind), p.id.name });
+            if (sess.decls.tables.find(p.id.name)) |t| try msg.print(" (table, {d} row{s} held)", .{ t.rows, if (t.rows == 1) "" else "s" });
+            try msg.writeByte('\n');
+        };
         try msg.flush();
         return;
     }
@@ -558,7 +566,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
 
     if (prog.explain == .plan) {
         var adiag: analyze.Diag = .{};
-        const plan = analyze.analyzeOpts(a, prepared, .{ .lanes = (runtime.RunOptions{}).lanes() }, &adiag) catch |e| switch (e) {
+        const plan = analyze.analyzeOpts(a, prepared, .{ .lanes = (runtime.RunOptions{}).lanes(), .held_tables = try sess.decls.tables.facts(a) }, &adiag) catch |e| switch (e) {
             error.OutOfMemory => return e,
             error.AnalyzeFailed => {
                 try msg.print("error: {s}\n", .{adiag.msg});
@@ -580,9 +588,11 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
     var rdiag: runtime.Diag = .{};
     var freezer = LetFreezer.init(a);
     defer freezer.commit(&sess.decls) catch {};
+    defer sess.decls.pruneTables();
     _ = runtime.run(alloc, prepared, .{
         .on_let = freezer.hook(),
         .held = try sess.decls.heldLets(a),
+        .table_store = &sess.decls.tables,
         .catalog_cache = sess.catalog_cache,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = sess.format,
@@ -625,6 +635,7 @@ fn rerunWithSearch(gpa: std.mem.Allocator, sess: *Session, text: []const u8, acc
     var rdiag: runtime.Diag = .{};
     _ = runtime.run(gpa, try appendDisplaySinks(a, prog), .{
         .held = try sess.decls.heldLets(a),
+        .table_store = &sess.decls.tables,
         .catalog_cache = sess.catalog_cache,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = .table,
@@ -683,7 +694,7 @@ fn shown(p: ast.Pipeline) bool {
 
 fn isDeclaration(st: ast.Stmt) bool {
     return switch (st) {
-        .kind, .param, .connection, .binding, .func, .let_const => true,
+        .kind, .param, .connection, .binding, .func, .let_const, .let_table => true,
         else => false,
     };
 }

@@ -177,6 +177,80 @@ def catalog_cache(binary):
     k.close()
 
 
+def table_lets(binary):
+    """`LET t = TABLE (...)` in a session: held across scripts, replaced, forgotten."""
+    k = Kernel(binary, "--format", "json", "-j", "1")
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "src.csv")
+    with open(src, "w") as f:
+        f.write("id,grp\n" + "".join(f"{i},g{i % 3}\n" for i in range(30)))
+    _, st = k.run(f"-- training rows\nLET t = TABLE (SELECT id, grp FROM '{src}' WHERE id >= 6);", id="tl1")
+    report("table LET: a cell declares it, marked a table with the rows it holds",
+           st["ok"] and st.get("declared") == [{"kind": "let", "name": "t", "table": True, "rows": 24}], st)
+    data, st = k.run(f"LOAD INTO '{d}/train.csv' AS SELECT * FROM t;\nSELECT count(*) AS n FROM t;", id="tl2")
+    with open(os.path.join(d, "train.csv")) as f:
+        saved = f.read().count("\n")
+    report("table LET: a later cell reads the rows held, its query not run again",
+           st["ok"] and rows(data) == [{"n": 24}] and st.get("rows_read") == 0 and saved == 25, (data, st))
+
+    q = "SELECT grp FROM t WHERE id > 0"
+    k.send(op="hover", id="th", script=q, pos=q.index(" t ") + 1)
+    _, st = k.reply()
+    h = st.get("hover") or {}
+    report("table LET: hover shows its columns and the rows the session holds",
+           h.get("kind") == "let" and h.get("type") == "table" and h.get("rows") == 24 and h.get("doc") == "training rows"
+           and [(c["name"], c["type"]) for c in h.get("columns") or []] == [("id", "int"), ("grp", "string")], st)
+    k.send(op="definition", id="td", script=q, pos=q.index(" t ") + 1)
+    _, st = k.reply()
+    report("table LET: definition is where the cell that declared it named it",
+           st.get("definition") == {"file": "session", "line": 2, "col": 5, "end_line": 2, "end_col": 6, "id": "tl1"}, st)
+    k.send(op="complete", id="tc", script="SELECT * FROM t", pos=15)
+    _, st = k.reply()
+    items = (st.get("complete") or {}).get("items", [])
+    k.send(op="complete", id="tc2", script="SELECT g FROM t", pos=8)
+    _, st2 = k.reply()
+    cols = [(i["text"], i["kind"]) for i in (st2.get("complete") or {}).get("items", [])]
+    k.send(op="complete", id="tc3", script="SELECT $", pos=8)
+    _, st3 = k.reply()
+    report("table LET: complete offers it as a table, its rows beside it, and its columns, never as `$t`",
+           {"text": "t", "kind": "table", "detail": "table LET, 24 rows"} in items and ("grp", "column") in cols
+           and all(i["text"] != "$t" for i in (st3.get("complete") or {}).get("items", [])), (st, st2, st3))
+    k.send(op="check", id="tk", script="SELECT nope FROM t;\nSELECT $t AS v;")
+    _, st = k.reply()
+    msgs = [(x["line"], x["msg"]) for x in st.get("diagnostics") or []]
+    report("table LET: check types a read of it by the columns held, and refuses `$t`",
+           st["ok"] and len(msgs) == 2 and msgs[0] == (1, "unknown field `nope`") and msgs[1][0] == 2
+           and "`$t` names table LET `t`" in msgs[1][1], st)
+    k.send(op="format", id="tf", script="select grp   from t;")
+    _, st = k.reply()
+    report("table LET: format reads it as the session's table", st["ok"] and st.get("formatted"), st)
+
+    _, st = k.run("LET t = TABLE (SELECT 1 AS a);", id="tl3")
+    data, st2 = k.run("SELECT * FROM t;")
+    report("table LET: declared anew, it holds the new query's rows in place of the old",
+           st.get("declared") == [{"kind": "let", "name": "t", "table": True, "rows": 1}] and rows(data) == [{"a": 1}], (st, data, st2))
+    _, st = k.run("LET t = 5;")
+    data, st2 = k.run("SELECT $t AS v;")
+    _, st3 = k.run("SELECT * FROM t;")
+    report("table LET: a scalar LET of the name replaces it, as one LET replaces another",
+           st["ok"] and rows(data) == [{"v": 5}] and not st3["ok"] and "unknown source `t`" in st3["error"]["msg"], (st, data, st3))
+    _, st = k.run("LET t = TABLE (SELECT 2 AS b);")
+    data, st2 = k.run("SELECT * FROM t;")
+    _, st3 = k.run("SELECT $t AS v;")
+    report("table LET: and a table LET replaces a scalar one",
+           rows(data) == [{"b": 2}] and not st3["ok"] and "`FROM t`" in st3["error"]["msg"], (data, st3))
+    _, st = k.run("LET u = TABLE (SELECT 'no' AS x FROM nope);")
+    _, st2 = k.run("SELECT * FROM u;")
+    report("table LET: one whose declaration does not stand is neither declared nor held",
+           not st["ok"] and not st2["ok"], (st, st2))
+
+    k.send(op="reset", id="tr")
+    _, st = k.reply()
+    _, st2 = k.run("SELECT * FROM t;")
+    report("table LET: reset lets the held rows go", st["ok"] and not st2["ok"] and "unknown source `t`" in st2["error"]["msg"], st2)
+    k.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
@@ -653,6 +727,7 @@ def main(binary):
     code = k.close()
     report("close exits 0", code == 0, code)
 
+    table_lets(binary)
     catalog_cache(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")

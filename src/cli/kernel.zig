@@ -96,9 +96,13 @@
 //!
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
-//! succeeds. A declaration keeps the comment above it and where its name stood in
-//! the script that made it, the request's `id` with it: what `hover` and
-//! `definition` answer for it.
+//! succeeds. A table LET (`LET t = TABLE (...)`) holds its rows so, in memory while
+//! the session's tables fit in the operator memory (2 GiB) and past it in a spill
+//! file under `$TMPDIR`, until it is declared anew or the session resets or ends;
+//! `declared` marks it `"table": true` with the `rows` it holds, and `check`,
+//! `complete` and `hover` know its columns. A declaration keeps the comment above it
+//! and where its name stood in the script that made it, the request's `id` with it:
+//! what `hover` and `definition` answer for it.
 
 const std = @import("std");
 const pagecache = @import("../exec/pagecache.zig");
@@ -463,7 +467,8 @@ fn checkScript(a: std.mem.Allocator, out: *Out, decls: *const cli.DeclStore, req
     for (params, overrides) |p, *o| o.* = .{ .name = p.key, .value = p.val };
 
     const st = try cli.sessionText(a, decls, script);
-    const issues = try cli.checkText(a, st.text, "<repl>", ".", .{ .overrides = overrides, .known = known, .declarations_only = true, .strict_params = .request });
+    const held = try @constCast(&decls.tables).facts(a);
+    const issues = try cli.checkText(a, st.text, "<repl>", ".", .{ .overrides = overrides, .known = known, .held = held, .declarations_only = true, .strict_params = .request });
 
     var aw = std.Io.Writer.Allocating.init(a);
     const w = &aw.writer;
@@ -715,7 +720,15 @@ const ErrorInfo = struct {
     transient: bool = false,
 };
 
-const Declared = struct { kind: []const u8, name: []const u8 };
+const Declared = struct { kind: []const u8, name: []const u8, table: ?bool = null, rows: ?u64 = null };
+
+/// What the session holds of each table LET `declared` names: its rows, once a run
+/// gave them.
+fn heldRows(declared: []Declared, decls: *cli.DeclStore) void {
+    for (declared) |*d| if (d.table != null) {
+        if (decls.tables.find(d.name)) |t| d.rows = t.rows;
+    };
+}
 
 const Status = struct {
     ok: bool,
@@ -1086,7 +1099,7 @@ fn runScript(
         }
     }
     const declared = try a.alloc(Declared, kept.len);
-    for (declared, kept) |*d, p| d.* = .{ .kind = @tagName(p.id.kind), .name = p.id.name };
+    for (declared, kept) |*d, p| d.* = .{ .kind = @tagName(p.id.kind), .name = p.id.name, .table = if (p.id.table) true else null };
 
     if (entry.executable == 0) {
         if (!stands or declaresLet(entry.pending)) {
@@ -1102,7 +1115,13 @@ fn runScript(
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
+                .table_store = &decls.tables,
             }, &rdiag) catch |e| {
+                {
+                    shared.lock.lock();
+                    defer shared.lock.unlock();
+                    decls.pruneTables();
+                }
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (e == error.Aborted or runtime.aborting()) {
                     runtime.resetAbort();
@@ -1116,11 +1135,11 @@ fn runScript(
                 if (req.utf16) inUnits(a, &ei, script);
                 return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared, .@"error" = ei });
             };
-            if (stands) {
-                shared.lock.lock();
-                defer shared.lock.unlock();
-                try freezer.commit(decls);
-            }
+            shared.lock.lock();
+            defer shared.lock.unlock();
+            decls.pruneTables();
+            if (stands) try freezer.commit(decls);
+            heldRows(declared, decls);
         }
         return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     }
@@ -1147,7 +1166,7 @@ fn runScript(
     var failed: ?anyerror = null;
     if (entry.prog.explain == .plan) {
         var adiag: analyze.Diag = .{};
-        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = (runtime.RunOptions{ .threads = opts.threads }).lanes() }, &adiag)) |plan| {
+        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = (runtime.RunOptions{ .threads = opts.threads }).lanes(), .held_tables = try decls.tables.facts(a) }, &adiag)) |plan| {
             var aw = std.Io.Writer.Allocating.init(a);
             try analyze.render(plan, &aw.writer);
             if (format == .arrow) {
@@ -1177,6 +1196,7 @@ fn runScript(
             .max_rows = req.max_rows orelse opts.max_rows,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
+            .table_store = &decls.tables,
             .on_load = .{ .ctx = &cap, .f = Capture.onLoad },
             .summary_out = &summary,
         }, &rdiag) catch |e| {
@@ -1185,6 +1205,12 @@ fn runScript(
         ran = true;
     }
     q.stop();
+    {
+        shared.lock.lock();
+        defer shared.lock.unlock();
+        decls.pruneTables();
+    }
+    heldRows(declared, decls);
 
     cap.stop();
     const results = cap.results.items;
@@ -1364,11 +1390,11 @@ test "writeObject: the status frame's objects match std.json's spelling on UTF-8
         try writeObject(&new.writer, e);
         try std.testing.expectEqualStrings(old.written(), new.written());
     }
-    const decl = [_]Declared{ .{ .kind = "connection", .name = "pg" }, .{ .kind = "let", .name = "a\"b" } };
+    const decl = [_]Declared{ .{ .kind = "connection", .name = "pg" }, .{ .kind = "let", .name = "a\"b" }, .{ .kind = "let", .name = "t", .table = true, .rows = 3 } };
     const res = [_]ResultFrame{.{ .statement = 1, .kind = "select", .line = 2, .col = 1, .rows = 1 << 40, .elapsed_ms = 0, .truncated = true }};
     inline for (.{ @as([]const Declared, &decl), @as([]const Declared, &.{}), @as([]const ResultFrame, &res) }) |items| {
         var old = std.Io.Writer.Allocating.init(a);
-        try std.json.Stringify.value(items, .{}, &old.writer);
+        try std.json.Stringify.value(items, .{ .emit_null_optional_fields = false }, &old.writer);
         var new = std.Io.Writer.Allocating.init(a);
         try writeObjects(&new.writer, items);
         try std.testing.expectEqualStrings(old.written(), new.written());

@@ -10,7 +10,7 @@
 //!   - `$…`: params and LETs;
 //!   - `lib.…`: a library's functions (`@include … AS lib`); `conn.…`: that
 //!     connection's tables, `schema.table`; `x.…` otherwise: columns;
-//!   - a bare word: CTEs, connections, declared functions, the columns of the
+//!   - a bare word: CTEs, table LETs, connections, declared functions, the columns of the
 //!     tables and files the entry names, the built-in functions, then keywords —
 //!     spelled in the case of the prefix.
 //!
@@ -39,9 +39,13 @@ pub const ConnTables = struct { conn: []const u8, tables: []const []const u8 };
 
 pub const Column = struct { name: []const u8, type: []const u8 = "" };
 
+/// A name offered with what an editor shows beside it: a table LET and its rows.
+pub const Named = struct { name: []const u8, detail: []const u8 = "" };
+
 pub const Names = struct {
     connections: []const []const u8 = &.{},
     ctes: []const []const u8 = &.{},
+    table_lets: []const Named = &.{},
     functions: []const []const u8 = &.{},
     params: []const []const u8 = &.{},
     tables: []const ConnTables = &.{},
@@ -329,6 +333,7 @@ pub fn complete(arena: std.mem.Allocator, names: Names, text: []const u8, cursor
     }
 
     for (names.ctes) |n| if (startsWithFold(n, word)) try add(&out, .{ .text = n, .kind = .cte });
+    for (names.table_lets) |n| if (startsWithFold(n.name, word)) try add(&out, .{ .text = n.name, .kind = .table, .detail = n.detail });
     for (names.connections) |n| if (startsWithFold(n, word)) try add(&out, .{ .text = n, .kind = .connection });
     for (names.functions) |n| if (startsWithFold(n, word)) try add(&out, .{ .text = n, .kind = .function });
     for (names.columns) |c| if (startsWithFold(c.name, word)) try add(&out, .{ .text = c.name, .kind = .column, .detail = c.type });

@@ -2,6 +2,8 @@
 //! and local paths, cached per session.
 
 const DeclStore = @import("../entry.zig").DeclStore;
+const isTableLet = @import("../entry.zig").isTableLet;
+const HeldTable = @import("../../runtime/held.zig").HeldTable;
 const Editor = @import("line.zig").Editor;
 const Session = @import("repl.zig").Session;
 const analyze = @import("../../runtime/analyze.zig");
@@ -269,10 +271,15 @@ pub fn suggestFor(arena: std.mem.Allocator, cx: *const Completer, text: []const 
     var conns = std.array_list.Managed([]const u8).init(arena);
     var fns = std.array_list.Managed([]const u8).init(arena);
     var params = std.array_list.Managed([]const u8).init(arena);
+    var tables = std.array_list.Managed(complete.Named).init(arena);
     for (cx.decls.items.items) |e| switch (e.kind) {
         .connection => try conns.append(e.name),
         .function => try fns.append(e.name),
-        .param, .let => try params.append(e.name),
+        .param => try params.append(e.name),
+        .let => if (isTableLet(e.text)) {
+            const held = cx.decls.tables.find(e.name);
+            try tables.append(.{ .name = e.name, .detail = if (held) |t| try msgfmt.allocPrint(arena, "table LET, {d} row{s}", .{ t.rows, if (t.rows == 1) "" else "s" }) else "table LET" });
+        } else try params.append(e.name),
     };
     try loopVarsAt(text, cursor, &params);
 
@@ -295,6 +302,7 @@ pub fn suggestFor(arena: std.mem.Allocator, cx: *const Completer, text: []const 
     const r = try complete.complete(arena, .{
         .connections = conns.items,
         .ctes = ctes.items,
+        .table_lets = tables.items,
         .functions = fns.items,
         .params = params.items,
         .tables = src.tables,
@@ -352,7 +360,32 @@ fn sourcesIn(arena: std.mem.Allocator, cx: *const Completer, text: []const u8, c
         if (file_like)
             for (sourceColumns(cx, lit)) |col| try columns.append(col);
     }
+    for (cx.decls.tables.list.items) |t| if (namesWord(text, t.name))
+        for (try heldColumns(arena, t)) |col| try columns.append(col);
     return .{ .tables = tables.items, .columns = columns.items };
+}
+
+/// The columns a held table LET has, with their types.
+pub fn heldColumns(arena: std.mem.Allocator, t: *const HeldTable) ![]const complete.Column {
+    const out = try arena.alloc(complete.Column, t.schema.fields.len);
+    for (t.schema.fields, out) |f, *c| c.* = .{ .name = f.name, .type = try f.ty.name(arena) };
+    return out;
+}
+
+/// Whether `text` has `name` as a word of its own, outside strings and comments.
+fn namesWord(text: []const u8, name: []const u8) bool {
+    var i: usize = 0;
+    while (i < text.len) {
+        if (sql_lexer.spanAt(text, i)) |sp| {
+            i = sp.end;
+            continue;
+        }
+        const starts = i == 0 or !(std.ascii.isAlphanumeric(text[i - 1]) or text[i - 1] == '_' or text[i - 1] == '$' or text[i - 1] == '.');
+        const end = i + name.len;
+        if (starts and end <= text.len and std.ascii.eqlIgnoreCase(text[i..end], name) and (end == text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '.' or text[end] == '('))) return true;
+        i += 1;
+    }
+    return false;
 }
 
 /// The columns, with their types, of the tables and files `text` names: what a

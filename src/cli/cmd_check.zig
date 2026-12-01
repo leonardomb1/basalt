@@ -24,6 +24,8 @@ pub const CheckIssue = struct { msg: []const u8, pos: ?ast.Pos = null, end: ?ast
 pub const CheckOpts = struct {
     overrides: []const analyze.ParamOverride = &.{},
     known: []const analyze.KnownTable = &.{},
+    /// The table LETs a session holds, read with the columns they were given.
+    held: []const analyze.KnownTable = &.{},
     declarations_only: bool = false,
     strict_params: ?ParamVia = null,
     remote: ?*remote.Resolver = null,
@@ -58,6 +60,7 @@ pub fn checkText(a: std.mem.Allocator, text: []const u8, label: []const u8, dir:
     _ = try analyze.analyzeOpts(a, prog, .{
         .overrides = overrides,
         .known_tables = opts.known,
+        .held_tables = opts.held,
         .issues = &found,
         .declarations_only = opts.declarations_only or perrs.items.len > 0,
     }, &adiag);

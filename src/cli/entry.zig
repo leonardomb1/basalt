@@ -8,6 +8,8 @@ const isQuit = @import("repl/repl.zig").isQuit;
 const parser = @import("../lang/sql_parser.zig");
 const sql_lexer = @import("../lang/sql_lexer.zig");
 const HeldLet = @import("../runtime/env.zig").HeldLet;
+const RunOptions = @import("../runtime/env.zig").RunOptions;
+const TableStore = @import("../runtime/held.zig").TableStore;
 const Value = @import("../exec/value.zig").Value;
 const nested = @import("../exec/nested.zig");
 const std = @import("std");
@@ -74,8 +76,9 @@ pub fn splitStatements(arena: std.mem.Allocator, s: []const u8) ![]const []const
 
 pub const DeclKind = enum { connection, function, param, let };
 
-/// A declaration's kind and name, and whether it is written `EXPORT`.
-pub const DeclId = struct { kind: DeclKind, name: []const u8, exported: bool = false };
+/// A declaration's kind and name, whether it is written `EXPORT`, and, for a LET,
+/// whether it holds a table (`LET t = TABLE (...)`).
+pub const DeclId = struct { kind: DeclKind, name: []const u8, exported: bool = false, table: bool = false };
 
 pub fn nextWord(s: []const u8, i: *usize) ?[]const u8 {
     while (i.* < s.len and std.ascii.isWhitespace(s[i.*])) i.* += 1;
@@ -110,8 +113,9 @@ pub fn declOf(stmt_in: []const u8) ?DeclId {
         return if (n.len == 0) null else .{ .kind = .param, .name = n, .exported = exported };
     }
     if (std.ascii.eqlIgnoreCase(w, "let")) {
+        const at = i;
         const n = identPrefix(nextWord(stmt, &i) orelse return null);
-        return if (n.len == 0) null else .{ .kind = .let, .name = n, .exported = exported };
+        return if (n.len == 0) null else .{ .kind = .let, .name = n, .exported = exported, .table = holdsTable(stmt[at..]) };
     }
     if (!std.ascii.eqlIgnoreCase(w, "create") and !std.ascii.eqlIgnoreCase(w, "export")) return null;
     w = nextWord(stmt, &i) orelse return null;
@@ -128,6 +132,27 @@ pub fn declOf(stmt_in: []const u8) ?DeclId {
         return null;
     const n = identPrefix(nextWord(stmt, &i) orelse return null);
     return if (n.len == 0) null else .{ .kind = kind, .name = n, .exported = exported };
+}
+
+/// Whether the text after a LET's keyword, `t = TABLE (...)`, holds a table.
+fn holdsTable(rest: []const u8) bool {
+    var i: usize = 0;
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    while (i < rest.len and (std.ascii.isAlphanumeric(rest[i]) or rest[i] == '_')) i += 1;
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    if (i >= rest.len or rest[i] != '=') return false;
+    i += 1;
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    if (i + 5 > rest.len or !std.ascii.eqlIgnoreCase(rest[i .. i + 5], "table")) return false;
+    i += 5;
+    while (i < rest.len and std.ascii.isWhitespace(rest[i])) i += 1;
+    return i < rest.len and rest[i] == '(';
+}
+
+/// Whether declaration text `text` is a table LET's, comments above it aside.
+pub fn isTableLet(text: []const u8) bool {
+    const d = declOf(text) orelse return false;
+    return d.kind == .let and d.table;
 }
 
 /// Where a declaration's name stands: `script`, `session` or an included file's path,
@@ -180,8 +205,10 @@ fn pastComments(stmt: []const u8) []const u8 {
     return stmt[i..];
 }
 
-/// The session's declarations as text, replayed ahead of each entry, and the value
-/// each LET was given when its entry ran, which it holds until declared anew.
+/// The session's declarations as text, replayed ahead of each entry, the value each
+/// LET was given when its entry ran, which it holds until declared anew, and the rows
+/// each table LET was given (`tables`), held as long (`runtime/held.zig`). A copy of
+/// the store (`clone`) holds the tables' names, columns and rows, never their rows.
 pub const DeclStore = struct {
     pub const Entry = struct { kind: DeclKind, name: []u8, text: []u8, origin: Origin = .{} };
     const Held = struct { name: []u8, arena: *std.heap.ArenaAllocator, value: Value };
@@ -189,14 +216,16 @@ pub const DeclStore = struct {
     gpa: std.mem.Allocator,
     items: std.array_list.Managed(Entry),
     held: std.array_list.Managed(Held),
+    tables: TableStore,
 
     pub fn init(gpa: std.mem.Allocator) DeclStore {
-        return .{ .gpa = gpa, .items = std.array_list.Managed(Entry).init(gpa), .held = std.array_list.Managed(Held).init(gpa) };
+        return .{ .gpa = gpa, .items = std.array_list.Managed(Entry).init(gpa), .held = std.array_list.Managed(Held).init(gpa), .tables = TableStore.forSession(gpa, null, (RunOptions{}).spill_cap) };
     }
     pub fn deinit(self: *DeclStore) void {
         self.clear();
         self.items.deinit();
         self.held.deinit();
+        self.tables.deinit();
     }
     pub fn clear(self: *DeclStore) void {
         for (self.items.items) |e| {
@@ -207,6 +236,18 @@ pub const DeclStore = struct {
         self.items.clearRetainingCapacity();
         for (self.held.items) |h| self.freeHeld(h);
         self.held.clearRetainingCapacity();
+        self.tables.clear();
+    }
+
+    /// Lets go of each table a run held whose LET the session does not declare as a
+    /// table: one an entry declared that did not stand, or one declared anew since.
+    pub fn pruneTables(self: *DeclStore) void {
+        self.tables.retain(self, struct {
+            fn keep(store: *DeclStore, name: []const u8) bool {
+                const e = store.find(.let, name) orelse return false;
+                return isTableLet(e.text);
+            }
+        }.keep);
     }
 
     /// Keeps `v` as LET `name`'s value, a copy of its own.
@@ -250,7 +291,10 @@ pub const DeclStore = struct {
 
     /// `put`, keeping where the name was declared.
     pub fn putAt(self: *DeclStore, id: DeclId, text: []const u8, origin: Origin) !void {
-        if (id.kind == .let) self.drop(id.name);
+        if (id.kind == .let) {
+            self.drop(id.name);
+            self.tables.drop(id.name);
+        }
         const dup_text = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(dup_text);
         const own = try self.ownOrigin(origin);
@@ -275,6 +319,8 @@ pub const DeclStore = struct {
         errdefer c.deinit();
         for (self.items.items) |e| try c.putAt(.{ .kind = e.kind, .name = e.name }, e.text, e.origin);
         for (self.held.items) |h| try c.hold(h.name, h.value);
+        c.tables.deinit();
+        c.tables = try @constCast(&self.tables).cloneFacts(gpa);
         return c;
     }
 
@@ -367,6 +413,10 @@ test "declOf names session declarations" {
         try std.testing.expectEqualStrings(c[2], @tagName(d.kind));
     }
 
+    try std.testing.expect(declOf("LET t = TABLE (SELECT 1 AS a)").?.table);
+    try std.testing.expect(declOf("let t=table(SELECT 1 AS a)").?.table);
+    try std.testing.expect(!declOf("LET t = (SELECT 1 AS a)").?.table);
+    try std.testing.expect(!declOf("LET table = 1").?.table);
     try std.testing.expect(declOf("SELECT 1") == null);
     try std.testing.expect(declOf("CREATE TABLE t") == null);
     try std.testing.expect(declOf("CREATE OR SOMETHING CONNECTION erp") == null);
@@ -393,4 +443,40 @@ test "DeclStore holds a LET's value, of any kind, until the LET is declared anew
     try store.hold("c", .{ .int = 1 });
     store.clear();
     try std.testing.expectEqual(@as(usize, 0), store.held.items.len);
+}
+
+test "DeclStore lets a held table go when its LET is declared anew, when no table LET of its name stands, and when the session clears; a copy holds its rows' count, not its rows" {
+    const HeldTable = @import("../runtime/held.zig").HeldTable;
+    const gpa = std.testing.allocator;
+    var store = DeclStore.init(gpa);
+    defer store.deinit();
+    try store.put(declOf("-- rows\nLET t = TABLE (SELECT 1 AS a)").?, "-- rows\nLET t = TABLE (SELECT 1 AS a)");
+    try store.put(declOf("LET s = 1").?, "LET s = 1");
+    for ([_][]const u8{ "t", "s", "u" }) |name| {
+        const t = try HeldTable.create(gpa, name);
+        t.rows = 3;
+        store.tables.put(t) catch |e| {
+            t.destroy(gpa);
+            return e;
+        };
+    }
+    store.pruneTables();
+    try std.testing.expect(store.tables.find("t") != null);
+    try std.testing.expect(store.tables.find("s") == null);
+    try std.testing.expect(store.tables.find("u") == null);
+
+    var copy = try store.clone(gpa);
+    defer copy.deinit();
+    try std.testing.expectEqual(@as(u64, 3), copy.tables.find("t").?.rows);
+    try std.testing.expectEqual(@as(usize, 0), copy.tables.find("t").?.batches.len);
+
+    try store.put(.{ .kind = .let, .name = "T" }, "LET T = TABLE (SELECT 2 AS a)");
+    try std.testing.expect(store.tables.find("t") == null);
+    const again = try HeldTable.create(gpa, "T");
+    store.tables.put(again) catch |e| {
+        again.destroy(gpa);
+        return e;
+    };
+    store.clear();
+    try std.testing.expect(store.tables.find("T") == null);
 }

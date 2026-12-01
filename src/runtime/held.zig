@@ -290,3 +290,35 @@ test "a held table keeps its rows in memory, then those past the budget in a fil
     try testing.expect(store.find("t") == null);
     try testing.expectEqual(@as(usize, 0), try dir.count());
 }
+
+test "a session's store spills into a scratch directory of its own, made at the first spill and removed with its tables" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(testing.allocator, ".");
+    defer testing.allocator.free(base);
+    var store = TableStore.forSession(testing.allocator, base, 1 << 20);
+    defer store.deinit();
+    const schema = types.Schema{ .fields = &.{.{ .name = "n", .ty = types.Type.init(.int) }} };
+    var src = std.heap.ArenaAllocator.init(testing.allocator);
+    defer src.deinit();
+
+    var it = tmp.dir.iterate();
+    try testing.expect((try it.next()) == null);
+    const t = try HeldTable.create(testing.allocator, "t");
+    var put = false;
+    defer if (!put) t.destroy(testing.allocator);
+    var w = try spill.Writer.init(try store.space(), t.arena.allocator(), &schema, "table");
+    try w.write(try intBatch(src.allocator(), &schema, 0, 5));
+    try t.finish(schema, &.{}, &w);
+    try store.put(t);
+    put = true;
+    try testing.expectEqual(@as(u64, 5), t.rows);
+    try testing.expectEqual(@as(u64, 0), t.bytes);
+    try testing.expectEqual(@as(u64, 0), store.memBytes());
+
+    it = tmp.dir.iterate();
+    try testing.expect((try it.next()) != null);
+    store.clear();
+    it = tmp.dir.iterate();
+    try testing.expect((try it.next()) == null);
+}

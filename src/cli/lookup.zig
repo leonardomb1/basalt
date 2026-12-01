@@ -8,7 +8,9 @@
 //! would: a connection's tables and columns are asked under `connect` alone.
 //!
 //! Every declaration keeps where its name stands (`entry.Origin`): that is what
-//! `definition` answers, and why a built-in or a column has none. A local include
+//! `definition` answers, and why a built-in or a column has none. A table LET is a
+//! table where the script reads it (`FROM t`): its hover shows the columns and rows
+//! the session holds for it, none until a run gave them. A local include
 //! is read from the working directory, as the kernel resolves it; a remote one only
 //! from the cache that pinned it, never fetched. A connection's hover shows its
 //! TYPE and the OPTIONS whose value is a literal under a name that holds no secret,
@@ -36,13 +38,16 @@ const print = @import("../lang/print.zig");
 const jsontext = @import("../exec/jsontext.zig");
 const Value = @import("../exec/value.zig").Value;
 const utf16 = @import("../base/utf16.zig");
+const HeldTable = @import("../runtime/held.zig").HeldTable;
 
-/// The names in scope for `script`: the session's, those its `@include`s export to
-/// it, then its own.
+/// The names in scope for `script`: the session's, with what its table LETs hold,
+/// those its `@include`s export to it, then its own.
 pub fn scopeFor(gpa: std.mem.Allocator, arena: std.mem.Allocator, session: *const DeclStore, script: []const u8) !DeclStore {
     var scope = DeclStore.init(gpa);
     errdefer scope.deinit();
     for (session.items.items) |e| try scope.putAt(.{ .kind = e.kind, .name = e.name }, e.text, e.origin);
+    scope.tables.deinit();
+    scope.tables = try @constCast(&session.tables).cloneFacts(gpa);
     try declareIncludes(&scope, arena, script);
     try declareFrom(&scope, arena, script);
     return scope;
@@ -143,6 +148,8 @@ pub const Hover = struct {
     /// A PARAM's bound value or a LET's held one, as JSON.
     value: ?[]const u8 = null,
     columns: ?[]const complete.Column = null,
+    /// The rows a table LET holds.
+    rows: ?u64 = null,
     /// Where it is declared, for `definition`.
     origin: ?Origin = null,
 };
@@ -179,6 +186,7 @@ pub fn resolve(arena: std.mem.Allocator, cx: *const Completer, session: *const D
         return null;
     }
     const n = w.parts[0];
+    if (!w.call) if (scope.find(.let, n)) |e| if (entry.isTableLet(e.text)) return try declHover(arena, e, n, w.start, w.end, session, params);
     if (!w.call) if (scope.find(.connection, n)) |e| return try declHover(arena, e, n, w.start, w.end, session, params);
     if (scope.find(.function, n)) |e| return try declHover(arena, e, n, w.start, w.end, session, params);
     if (w.call) {
@@ -234,7 +242,13 @@ fn declHover(arena: std.mem.Allocator, e: *const DeclStore.Entry, shown: []const
                 h.value = try std.json.Stringify.valueAlloc(arena, v, .{});
             };
         },
-        .let => if (try heldFor(arena, session, e)) |v| {
+        .let => if (entry.isTableLet(stmt)) {
+            h.type = "table";
+            if (try heldTableFor(arena, session, e)) |t| {
+                h.rows = t.rows;
+                h.columns = try repl_catalog.heldColumns(arena, t);
+            }
+        } else if (try heldFor(arena, session, e)) |v| {
             var aw = std.Io.Writer.Allocating.init(arena);
             try jsontext.scalar(&aw.writer, v, .{ .decimal = .string });
             h.value = aw.written();
@@ -255,6 +269,15 @@ fn heldFor(arena: std.mem.Allocator, session: *const DeclStore, e: *const DeclSt
     const ran = session.find(.let, e.name) orelse return null;
     const same = std.mem.eql(u8, try oneLine(arena, pastComments(ran.text)), try oneLine(arena, pastComments(e.text)));
     return if (same) v else null;
+}
+
+/// The table the session holds for table LET `e`, as `heldFor` finds a LET's value.
+fn heldTableFor(arena: std.mem.Allocator, session: *const DeclStore, e: *const DeclStore.Entry) !?*const HeldTable {
+    const t = session.tables.find(e.name) orelse return null;
+    if (std.mem.eql(u8, e.origin.file, "session")) return t;
+    const ran = session.find(.let, e.name) orelse return null;
+    const same = std.mem.eql(u8, try oneLine(arena, pastComments(ran.text)), try oneLine(arena, pastComments(e.text)));
+    return if (same) t else null;
 }
 
 /// The type of a value a LET holds, or null for a nested one.
@@ -439,6 +462,7 @@ pub fn writeHover(w: *std.Io.Writer, h: ?Hover, text: []const u8, units: bool) !
         try jsontext.string(w, v);
     };
     if (x.value) |v| try w.print(",\"value\":{s}", .{v});
+    if (x.rows) |n| try w.print(",\"rows\":{d}", .{n});
     if (x.columns) |cols| {
         try w.writeAll(",\"columns\":[");
         for (cols, 0..) |c, i| {
@@ -564,6 +588,39 @@ test "resolve: a session PARAM's type, default and bound value, a LET's held val
     const ran = (try testHover(a, &session, "-- the answer\nLET n =  41 + 1;\nSELECT $n AS n", "$n AS", null)).?;
     try testing.expectEqualStrings("script", ran.origin.?.file);
     try testing.expectEqualStrings("42", ran.value.?);
+}
+
+test "resolve: a table LET read as a table shows its columns and the rows the session holds, its column a type; one a script declares anew holds none yet" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var session = DeclStore.init(testing.allocator);
+    defer session.deinit();
+    const cell = "LET t = TABLE (SELECT 1 AS id, 'x' AS name)";
+    try session.putAt(declOf(cell).?, cell, entry.originIn("session", "c1", cell, cell[4..5]));
+    const t = try HeldTable.create(testing.allocator, "t");
+    const fields = try t.arena.allocator().dupe(@import("../lang/types.zig").Schema.Field, &.{
+        .{ .name = "id", .ty = @import("../lang/types.zig").Type.init(.int) },
+        .{ .name = "name", .ty = @import("../lang/types.zig").Type.init(.string).asNullable() },
+    });
+    t.schema = .{ .fields = fields };
+    t.rows = 7;
+    session.tables.put(t) catch |e| {
+        t.destroy(testing.allocator);
+        return e;
+    };
+    const h = (try testHover(a, &session, "SELECT name FROM t WHERE id > 1", " t ", null)).?;
+    try testing.expectEqualStrings("let", h.kind);
+    try testing.expectEqualStrings("table", h.type.?);
+    try testing.expectEqual(@as(?u64, 7), h.rows);
+    try testing.expectEqualStrings("name", h.columns.?[1].name);
+    try testing.expectEqualStrings("session", h.origin.?.file);
+    const col = (try testHover(a, &session, "SELECT name FROM t WHERE id > 1", " name", null)).?;
+    try testing.expectEqualStrings("column", col.kind);
+    try testing.expectEqualStrings("string", col.type.?);
+    const anew = (try testHover(a, &session, "LET t = TABLE (SELECT 2 AS k);\nSELECT k FROM t;", " t;", null)).?;
+    try testing.expectEqualStrings("script", anew.origin.?.file);
+    try testing.expect(anew.rows == null);
 }
 
 test "resolve: a connection shows its TYPE and literal options, never a secret, an env() value or a URL's password" {
