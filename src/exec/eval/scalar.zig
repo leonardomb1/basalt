@@ -111,7 +111,7 @@ pub const Arg = enum {
         };
     }
 
-    fn typed(comptime a: Arg) bool {
+    fn typed(a: Arg) bool {
         return a == .dec or a == .day or a == .micros;
     }
 
@@ -119,12 +119,26 @@ pub const Arg = enum {
         return if (a.optional()) ?a.Base() else a.Base();
     }
 
-    fn optional(comptime a: Arg) bool {
+    fn optional(a: Arg) bool {
         return a == .opt_str or a == .opt_int;
     }
 
-    fn text(comptime a: Arg) bool {
+    fn text(a: Arg) bool {
         return a == .str or a == .opt_str;
+    }
+
+    /// The `Operand` field an argument of this kind is read into.
+    fn slot(comptime a: Arg) []const u8 {
+        return switch (a) {
+            .str, .opt_str => "str",
+            .int, .exact_int, .opt_int, .num => "num",
+            .dec => "dec",
+            .day => "day",
+            .micros => "micros",
+            .temporal, .clock => "temporal",
+            .unit => "unit",
+            .field => "field",
+        };
     }
 };
 
@@ -288,14 +302,24 @@ pub fn allStamps(days: []const i32) bool {
     return bad == 0;
 }
 
-/// An argument across a batch as the kernel reads it, or null when absent.
-fn Operand(comptime a: Arg) type {
-    if (a == .unit or a == .field) return ?a.Base();
-    if (a == .temporal or a == .clock) return ?Temporal;
-    return if (a.text()) ?Str else if (a.typed()) ?Typed(a.Base()) else ?Num;
+/// An argument across a batch as the kernel reads it, or null when absent, in the
+/// field its kind's `slot` names.
+const Operand = union {
+    str: ?Str,
+    num: ?Num,
+    dec: ?Typed(Decimal),
+    day: ?Typed(i32),
+    micros: ?Typed(i64),
+    temporal: ?Temporal,
+    unit: ?TimeUnit,
+    field: ?TimeField,
+};
+
+fn OperandOf(comptime a: Arg) type {
+    return @FieldType(Operand, a.slot());
 }
 
-noinline fn vecArg(comptime a: Arg, arena: std.mem.Allocator, v: Vec, n: usize) VecError!Operand(a) {
+noinline fn vecArg(comptime a: Arg, arena: std.mem.Allocator, v: Vec, n: usize) VecError!OperandOf(a) {
     if (comptime a.text()) return asStr(v) orelse error.Unsupported;
     if (comptime a.typed()) return try typedArg(a, arena, v, n);
     if (comptime a == .unit or a == .field) return if (v == .scalar and v.scalar == .string) a.word(v.scalar.string) orelse error.Unsupported else error.Unsupported;
@@ -382,7 +406,8 @@ fn isBytes(v: Vec) bool {
 pub fn typeRule(comptime F: type) fn (*TypeCtx, ast.Expr.Call) TypeError!Type {
     return struct {
         fn rule(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
-            const nullable = try checkArgs(comptime argsOf(F), comptime nullFirst(F), self, c, F.signature);
+            const args = comptime argsOf(F);
+            const nullable = try checkArgs(&args, nullFirst(F), self, c, F.signature);
             if (@hasDecl(F, "check")) try F.check(self, c);
             return resultType(F, c, null).withNull(nullable or (@hasDecl(F, "may_null") and F.may_null));
         }
@@ -391,17 +416,12 @@ pub fn typeRule(comptime F: type) fn (*TypeCtx, ast.Expr.Call) TypeError!Type {
 
 /// The typing plumbing for every function of one argument shape: the call's arity
 /// against `signature`, each argument of its kind, and whether one is nullable.
-noinline fn checkArgs(comptime args: anytype, comptime null_first: bool, self: *TypeCtx, c: ast.Expr.Call, signature: []const u8) TypeError!bool {
-    const required = comptime blk: {
-        var n = 0;
-        for (args) |a| {
-            if (!a.optional()) n += 1;
-        }
-        break :blk n;
-    };
+noinline fn checkArgs(args: []const Arg, null_first: bool, self: *TypeCtx, c: ast.Expr.Call, signature: []const u8) TypeError!bool {
+    var required: usize = 0;
+    for (args) |a| required += @intFromBool(!a.optional());
     if (c.args.len < required or c.args.len > args.len) return self.err("`{s}` takes {s}", .{ c.name, signature });
     var nullable = false;
-    inline for (args, 0..) |a, i| if (i < c.args.len) {
+    for (args[0..c.args.len], 0..) |a, i| {
         const t = try self.argType(c, i);
         const ok = switch (a) {
             .str, .opt_str => t.kind != .array and t.kind != .@"struct" and t.kind != .map,
@@ -412,15 +432,16 @@ noinline fn checkArgs(comptime args: anytype, comptime null_first: bool, self: *
             .micros => t.kind == .time or t.kind == .timestamp,
             .temporal => temporalish(t),
             .clock => temporalish(t) or t.kind == .time,
-            .unit, .field => c.args[i].* == .str_lit and a.word(c.args[i].str_lit) != null,
+            .unit => c.args[i].* == .str_lit and timeUnit(c.args[i].str_lit) != null,
+            .field => c.args[i].* == .str_lit and timeField(c.args[i].str_lit) != null,
         };
         if (!ok and !t.unknown) return self.err("`{s}` argument {d} must be {s}, got {s}", .{ c.name, i + 1, argWord(a), @tagName(t.kind) });
         if (t.nullable and !(i == 0 and null_first)) nullable = true;
-    };
+    }
     return nullable;
 }
 
-fn argWord(comptime a: Arg) []const u8 {
+fn argWord(a: Arg) []const u8 {
     return switch (a) {
         .str, .opt_str => "text or bytes",
         .int, .exact_int, .opt_int => "an INT",
@@ -445,7 +466,7 @@ pub fn Scalar(comptime F: type) type {
         }
 
         /// The row form, the arguments in `given` already evaluated (by an overload).
-        pub fn evalWith(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize, given: []const ?Value) EvalError!Value {
+        pub inline fn evalWith(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize, given: []const ?Value) EvalError!Value {
             const g = (try gather(comptime argsOf(F), comptime flagsOf(F), arena, c, batch, row, given)) orelse return .null;
             var buf = std.array_list.Managed(u8).init(arena);
             const cx = Cx{ .arena = arena, .buf = &buf, .call = c, .bytes = g.bytes };
@@ -487,24 +508,21 @@ pub fn Scalar(comptime F: type) type {
             return @hasDecl(F, "resultType") and @typeInfo(@TypeOf(F.resultType)).@"fn".params.len == 2;
         }
 
-        fn typeOf(c: ast.Expr.Call, arg: ?Type) Type {
-            return resultType(F, c, arg);
-        }
-
         /// The kernel, the arguments in `given` already evaluated (by an overload,
         /// which picked its variant by argument `on`).
-        pub fn vecWith(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, given: []const ?Vec, on: usize) VecError!Vec {
+        pub inline fn vecWith(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, given: []const ?Vec, on: usize) VecError!Vec {
             const n = batch.len;
-            var kern: Kernel(argsOf(F), Payload(F), flag(F, "value_scale")) = undefined;
-            try begin(comptime argsOf(F), Payload(F), comptime flag(F, "value_scale"), &kern, arena, c, batch, given, if (comptime readsArg()) on else null, &typeOf);
-            const out = &kern.out;
-            const ops = kern.ops;
-            var cx = Cx{ .arena = arena, .buf = out.buf(), .call = c, .bytes = kern.bytes };
+            const args = comptime argsOf(F);
+            var ops: [args.len]Operand = undefined;
+            const got = try readArgs(&args, &ops, arena, c, batch, given, if (comptime readsArg()) on else null);
+            var kout = try Out(Payload(F), flag(F, "value_scale")).init(arena, n, resultType(F, c, got.arg_ty));
+            const out = &kout;
+            var cx = Cx{ .arena = arena, .buf = out.buf(), .call = c, .bytes = got.bytes };
             rows: for (0..n) |i| {
                 cx.mark = out.begin();
                 var t: Args(F) = undefined;
-                inline for (comptime argsOf(F), 0..) |a, k| {
-                    if (ops[k]) |op| {
+                inline for (args, 0..) |a, k| {
+                    if (@field(ops[k], a.slot())) |op| {
                         if (at(a, op, i)) |x| {
                             t[k] = x;
                         } else if (comptime k == 0 and nullFirst(F)) {
@@ -687,12 +705,6 @@ pub fn Numeric(comptime M: type) type {
     });
 }
 
-fn OperandTuple(comptime args: anytype) type {
-    var fields: [args.len]type = undefined;
-    for (args, 0..) |a, i| fields[i] = Operand(a);
-    return std.meta.Tuple(&fields);
-}
-
 /// A row's arguments read as their kinds, and whether the first is BYTES.
 fn Gathered(comptime args: anytype, comptime fl: Flags) type {
     return struct { t: ArgTuple(args, fl.null_first), bytes: bool };
@@ -728,29 +740,31 @@ noinline fn gather(comptime args: anytype, comptime fl: Flags, arena: std.mem.Al
     return g;
 }
 
-/// A kernel's output column and its arguments read for it, before any row.
-fn Kernel(comptime args: anytype, comptime P: type, comptime keep_scale: bool) type {
-    return struct { out: Out(P, keep_scale), ops: OperandTuple(args), bytes: bool };
-}
-
-/// The kernel's plumbing for every function of one argument and result shape, filling
-/// `k`: each argument evaluated (or taken from `given`), the output typed by `rt`
-/// (handed argument `on`'s type when `on` is set) and the arguments read as their kinds.
-noinline fn begin(comptime args: anytype, comptime P: type, comptime keep_scale: bool, k: *Kernel(args, P, keep_scale), arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, given: []const ?Vec, on: ?usize, rt: *const fn (ast.Expr.Call, ?Type) Type) VecError!void {
+/// The kernel's plumbing for every function, before any row: each argument
+/// evaluated (or taken from `given`) and read into `ops` as its kind, whether the
+/// first is BYTES, and argument `on`'s type when `on` is set.
+noinline fn readArgs(args: []const Arg, ops: []Operand, arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, given: []const ?Vec, on: ?usize) VecError!struct { bytes: bool, arg_ty: ?Type } {
     const n = batch.len;
-    var vecs: [args.len]?Vec = @splat(null);
-    try evalArgs(arena, c, batch, given, &vecs);
+    var buf: [8]?Vec = @splat(null);
+    const vecs = buf[0..args.len];
+    try evalArgs(arena, c, batch, given, vecs);
     const arg_ty: ?Type = if (on) |o| if (o < vecs.len) if (vecs[o]) |v| vecType(v) else null else null else null;
-    k.* = .{ .out = try Out(P, keep_scale).init(arena, n, rt(c, arg_ty)), .ops = undefined, .bytes = false };
-    inline for (args, 0..) |a, i| {
-        if (vecs[i]) |v| {
-            if (i == 0) k.bytes = isBytes(v);
-            k.ops[i] = try vecArg(a, arena, v, n);
-        } else {
-            if (comptime !a.optional()) return error.Unsupported;
-            k.ops[i] = null;
-        }
+    var bytes = false;
+    for (args, vecs, ops, 0..) |a, vo, *op, i| {
+        const v = vo orelse {
+            if (!a.optional()) return error.Unsupported;
+            op.* = switch (a) {
+                .opt_str => .{ .str = null },
+                else => .{ .num = null },
+            };
+            continue;
+        };
+        if (i == 0) bytes = isBytes(v);
+        op.* = switch (a) {
+            inline else => |ca| @unionInit(Operand, ca.slot(), try vecArg(ca, arena, v, n)),
+        };
     }
+    return .{ .bytes = bytes, .arg_ty = arg_ty };
 }
 
 /// The call's arguments over `batch`, as many as `vecs` holds, those in `given` as given.
