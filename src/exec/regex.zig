@@ -389,7 +389,9 @@ pub const Regex = struct {
     }
 
     /// The first bytes of what each branch's first item can match, when that item is
-    /// a literal or a class that must match once; null for anything else.
+    /// a literal or a class that must match once; null for anything else. A class
+    /// that takes a stray byte (`[\W]`) adds it, and then holds every lead byte too,
+    /// so no character's inside is skipped to.
     fn firstBytes(gpa: std.mem.Allocator, alt: []const []const Item) !?*const [256]bool {
         if (alt.len == 0) return null;
         const set = try gpa.create([256]bool);
@@ -412,6 +414,9 @@ pub const Regex = struct {
                     if (wide) for (0xC2..0x100) |c| {
                         set[c] = true;
                     };
+                    for (0x80..0x100) |c| {
+                        if (cl.has(invalid_base + @as(u21, @intCast(c)))) set[c] = true;
+                    }
                 },
                 else => return null,
             }
@@ -1296,9 +1301,9 @@ test "regex: the start prefilters find the match, and the captures, the plain se
         "a$",                "(?:ab|ac)d",  "c(a|b)",             "ab.*?ba", "^$",
         ".*z",               "[a-c]{2,}d",  "éa|éb",            "\\.a",    "a+",
         "^ab",               "ab$",         "^éa$",              "^",       "$",
-        "^furiously",        "c d",
+        "^furiously",        "c d",         "[\\W]",              "[\\S]b",
     };
-    const pieces = [_][]const u8{ "a", "b", "c", "d", "x", "y", "z", " ", ".", "é", "ü", "\xff", "\xc3", "0", "special", "requests", "pinto beans", "furiously ", "blithely", "quickly" };
+    const pieces = [_][]const u8{ "a", "b", "c", "d", "x", "y", "z", " ", ".", "é", "ü", "\xff", "\xc3", "\x80", "0", "special", "requests", "pinto beans", "furiously ", "blithely", "quickly" };
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const rnd = prng.random();
     for (patterns) |pat| for ([_]bool{ false, true }) |icase| {
