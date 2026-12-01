@@ -714,11 +714,14 @@ pub const Window = struct {
 
     /// MIN (`want` .lt) or MAX by a monotonic deque of the values that can still win,
     /// in `aggregate/funcs.zig`'s `order`, a later equal value displacing an earlier one.
-    fn Deque(comptime T: type, comptime want: std.math.Order) type {
+    fn Deque(comptime T: type) type {
         return struct {
             pub const In = T;
             const Item = struct { v: T, p: usize };
-            pub const State = struct { q: std.ArrayList(Item) = .empty, head: usize = 0 };
+            pub const State = struct { q: std.ArrayList(Item) = .empty, head: usize = 0, want: std.math.Order };
+            pub fn init(_: Ctx, agg: ast.AggFunc) State {
+                return .{ .want = if (agg == .min) .lt else .gt };
+            }
             pub fn reset(s: *State) void {
                 s.q.clearRetainingCapacity();
                 s.head = 0;
@@ -726,7 +729,7 @@ pub const Window = struct {
             pub fn add(s: *State, x: T, p: usize, cx: Ctx) !void {
                 while (s.q.items.len > s.head) {
                     const o = aggFuncs.order(T, x, s.q.items[s.q.items.len - 1].v);
-                    if (o != .eq and o != want) break;
+                    if (o != .eq and o != s.want) break;
                     s.q.items.len -= 1;
                 }
                 try s.q.append(cx.alloc, .{ .v = x, .p = p });
@@ -801,10 +804,13 @@ pub const Window = struct {
     /// A sliding aggregate over a mergeable state `M` (`M.of` one value, `M.merge`
     /// two) through a `TwoStack`, its answer `M`'s by `answer`: SKEWNESS, KURTOSIS
     /// and PRODUCT, which no value can be taken back out of.
-    fn Merged(comptime M: type, comptime answer: fn (M) Value) type {
+    fn Merged(comptime M: type, comptime answer: fn (ast.AggFunc, M) Value) type {
         return struct {
             pub const In = f64;
-            pub const State = struct { stack: TwoStack(M, .{}, M.merge) = .{} };
+            pub const State = struct { func: ast.AggFunc, stack: TwoStack(M, .{}, M.merge) = .{} };
+            pub fn init(_: Ctx, agg: ast.AggFunc) State {
+                return .{ .func = agg };
+            }
             pub fn reset(s: *State) void {
                 s.stack.reset();
             }
@@ -815,17 +821,9 @@ pub const Window = struct {
                 try s.stack.pop(cx.alloc);
             }
             pub fn finish(s: *const State, _: Ctx) !Value {
-                return answer(s.stack.get());
+                return answer(s.func, s.stack.get());
             }
         };
-    }
-
-    fn ShapeAnswer(comptime func: ast.AggFunc) fn (aggFuncs.MomentsOf(4)) Value {
-        return struct {
-            fn f(m: aggFuncs.MomentsOf(4)) Value {
-                return aggFuncs.shapeOf(func, m);
-            }
-        }.f;
     }
 
     const Prod = struct {
@@ -837,7 +835,7 @@ pub const Window = struct {
         fn merge(a: Prod, b: Prod) Prod {
             return .{ .n = a.n + b.n, .p = a.p * b.p };
         }
-        fn answer(m: Prod) Value {
+        fn answer(_: ast.AggFunc, m: Prod) Value {
             return if (m.n == 0) .null else .{ .float = m.p };
         }
     };
@@ -967,9 +965,56 @@ pub const Window = struct {
     /// and one for every kind read as a value.
     fn runAt(comptime A: type, comptime k: types.TypeKind) Run {
         return switch (comptime read.lane(A.In, k)) {
-            .slow, .value => Slider(A, null).run,
+            .value => Slider(A, null).run,
+            .slow => if (A.In == Value) Slider(A, null).run else Natived(A).run,
+            .i64, .dec => |l| if (A.In == f64) Floated(A).run else Slider(A, comptime read.laneKind(A.In, l)).run,
             else => |l| Slider(A, comptime read.laneKind(A.In, l)).run,
         };
+    }
+
+    /// `A`'s FLOAT loop over an INT, TIME, TIMESTAMP or DECIMAL column converted
+    /// once, each value as `read.conv` reads it.
+    fn Floated(comptime A: type) type {
+        return struct {
+            fn run(col: ?column.Column, fr: Frames, l: Layout, cx: Ctx, agg: ast.AggFunc, bd: *column.Builder) anyerror!void {
+                return Slider(A, .float).run(try asFloats(cx.scratch, col.?), fr, l, cx, agg, bd);
+            }
+        };
+    }
+
+    /// `A`'s loop over a column of a kind it does not read directly, cast once to
+    /// the kind that holds `A.In` (`read.asNative`).
+    fn Natived(comptime A: type) type {
+        return struct {
+            fn run(col: ?column.Column, fr: Frames, l: Layout, given: Ctx, agg: ast.AggFunc, bd: *column.Builder) anyerror!void {
+                var cx = given;
+                if (!@hasDecl(A, "keeps_arg_type")) cx.ty = read.inType(A.In, cx.out);
+                const c = try read.asNative(A.In, col.?, col.?.len, cx);
+                return Slider(A, comptime read.laneKind(A.In, read.lane(A.In, nativeOf(A.In)))).run(c, fr, l, given, agg, bd);
+            }
+        };
+    }
+
+    fn nativeOf(comptime In: type) types.TypeKind {
+        return switch (In) {
+            i64 => .int,
+            f64 => .float,
+            i32 => .date,
+            bool => .bool,
+            Decimal => .decimal,
+            []const u8 => .string,
+            else => unreachable,
+        };
+    }
+
+    noinline fn asFloats(a: std.mem.Allocator, c: column.Column) !column.Column {
+        const out = try a.alloc(f64, c.len);
+        if (c.ty.kind == .decimal) {
+            for (out, 0..) |*o, i| o.* = read.get(Decimal, .any, c, i).toF64();
+        } else for (out, c.data.i64[0..c.len]) |*o, x| {
+            o.* = @floatFromInt(x);
+        }
+        return .{ .ty = types.Type.init(.float).withNull(c.ty.nullable), .len = c.len, .validity = c.validity, .data = .{ .f64 = out } };
     }
 
     fn runOf(comptime A: type, kind: types.TypeKind) Run {
@@ -990,8 +1035,8 @@ pub const Window = struct {
                 .decimal => runAt(AvgDecimal, .decimal),
                 else => runOf(FloatSum, kind),
             },
-            inline .min, .max => |m| switch (kind) {
-                inline else => |k| runAt(Deque(read.Phys(k) orelse Value, if (m == .min) .lt else .gt), k),
+            .min, .max => switch (kind) {
+                inline else => |k| runAt(Deque(read.Phys(k) orelse Value), k),
             },
             .median => runOf(Median, kind),
             .bool_and => runOf(aggFuncs.BoolFold(true), kind),
@@ -1000,7 +1045,7 @@ pub const Window = struct {
             .bit_or => runOf(BitStack(.@"or"), kind),
             .bit_xor => runOf(aggFuncs.Bits(.xor), kind),
             .var_samp, .var_pop, .stddev_samp, .stddev_pop => if (kind == .int) runAt(Spread(true), .int) else runOf(Spread(false), kind),
-            inline .skewness, .kurtosis => |sk| runOf(Merged(aggFuncs.MomentsOf(4), ShapeAnswer(sk)), kind),
+            .skewness, .kurtosis => runOf(Merged(aggFuncs.MomentsOf(4), aggFuncs.shapeOf), kind),
             .product => runOf(Merged(Prod, Prod.answer), kind),
             .any_value, .arg_max, .arg_min, .array_agg, .string_agg, .percentile_cont, .percentile_disc, .mode, .entropy => unreachable,
         };
