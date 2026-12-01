@@ -230,8 +230,114 @@ const WinklerScore = struct {
 /// length less one away; a matched pair out of order is half a transposition,
 /// rounded down; the score is the mean of the share of `a` matched, the share of
 /// `b` matched and the share of matches in order. An empty text scores 0, even
-/// against another.
+/// against another. An `a` of up to 256 characters is matched by bit masks
+/// (`jaroBits`), a longer one by scanning (`jaroScan`); both find the same matches.
 fn jaro(comptime T: type, a: []const T, b: []const T, al: std.mem.Allocator) !f64 {
+    if (a.len == 0 or b.len == 0) return 0;
+    if (a.len <= 64) return jaroBits(T, 1, a, b);
+    if (a.len <= 128) return jaroBits(T, 2, a, b);
+    if (a.len <= 256) return jaroBits(T, 4, a, b);
+    return jaroScan(T, a, b, al);
+}
+
+/// `jaroScan`'s matches found a word of positions at a time: bit `i` of a
+/// character's mask says `a[i]` is that character, so the match of `b[j]` is the
+/// lowest bit of its mask, less the matched positions, inside the window around
+/// `j`. The window only moves right and ends at `a`'s end, so once it starts past
+/// that end no later character of `b` matches. The transpositions pair the matched
+/// positions of `a`, in order, with the matched characters of `b`, as the scan does.
+fn jaroBits(comptime T: type, comptime W: usize, a: []const T, b: []const T) f64 {
+    var pm: Masks(T, W) = undefined;
+    pm.init(a);
+    const reach = @max(@max(a.len, b.len) / 2, 1) - 1;
+    var fa: [W]u64 = @splat(0);
+    var mb: [64 * W]T = undefined;
+    var m: usize = 0;
+    for (b, 0..) |cb, j| {
+        const lo = j -| reach;
+        const hi = @min(j + reach + 1, a.len);
+        if (lo >= hi) break;
+        const eq = pm.of(cb);
+        found: inline for (0..W) |w| {
+            const cand = eq[w] & ~fa[w] & span(lo, hi, w);
+            if (cand != 0) {
+                fa[w] |= cand & (~cand +% 1);
+                mb[m] = cb;
+                m += 1;
+                break :found;
+            }
+        }
+    }
+    if (m == 0) return 0;
+    var swapped: usize = 0;
+    var k: usize = 0;
+    inline for (0..W) |w| {
+        var bits = fa[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            swapped += @intFromBool(a[64 * w + @ctz(bits)] != mb[k]);
+            k += 1;
+        }
+    }
+    return jaroOf(m, a.len, b.len, swapped);
+}
+
+/// The bits of positions `[lo, hi)` that fall in word `w`.
+inline fn span(lo: usize, hi: usize, comptime w: usize) u64 {
+    const l = std.math.clamp(lo, 64 * w, 64 * w + 64) - 64 * w;
+    const h = std.math.clamp(hi, 64 * w, 64 * w + 64) - 64 * w;
+    if (h <= l) return 0;
+    return (~@as(u64, 0) >> @intCast(64 - (h - l))) << @intCast(l);
+}
+
+/// Where each character of a text of up to `64 * W` stands, a bit a position: an
+/// ASCII character's mask from a table, any other's from a list of the text's own.
+fn Masks(comptime T: type, comptime W: usize) type {
+    return struct {
+        ascii: [128][W]u64,
+        wide: [64 * W]T,
+        wide_eq: [64 * W][W]u64,
+        nwide: usize,
+
+        fn init(self: *@This(), s: []const T) void {
+            @memset(&self.ascii, @splat(0));
+            self.nwide = 0;
+            for (s, 0..) |c, i| {
+                const bit = @as(u64, 1) << @intCast(i % 64);
+                if (c < 128) {
+                    self.ascii[c][i / 64] |= bit;
+                    continue;
+                }
+                const k = std.mem.indexOfScalar(T, self.wide[0..self.nwide], c) orelse blk: {
+                    self.wide[self.nwide] = c;
+                    self.wide_eq[self.nwide] = @splat(0);
+                    self.nwide += 1;
+                    break :blk self.nwide - 1;
+                };
+                self.wide_eq[k][i / 64] |= bit;
+            }
+        }
+
+        inline fn of(self: *const @This(), c: T) [W]u64 {
+            if (c < 128) return self.ascii[c];
+            const k = std.mem.indexOfScalar(T, self.wide[0..self.nwide], c) orelse return @splat(0);
+            return self.wide_eq[k];
+        }
+    };
+}
+
+/// The jaro score of `m` matches, `swapped` of them out of order, between texts of
+/// `la` and `lb` characters.
+fn jaroOf(m: usize, la: usize, lb: usize, swapped: usize) f64 {
+    const mf: f64 = @floatFromInt(m);
+    var sim = mf / @as(f64, @floatFromInt(la));
+    sim += mf / @as(f64, @floatFromInt(lb));
+    sim += (mf - @as(f64, @floatFromInt(swapped / 2))) / mf;
+    return sim / 3.0;
+}
+
+/// The matches found by scanning each window of `a` for the first unmatched equal
+/// character, with a flag a character of each text.
+fn jaroScan(comptime T: type, a: []const T, b: []const T, al: std.mem.Allocator) !f64 {
     if (a.len == 0 or b.len == 0) return 0;
     const reach = @max(@max(a.len, b.len) / 2, 1) - 1;
     const fa = try al.alloc(bool, a.len);
@@ -259,11 +365,7 @@ fn jaro(comptime T: type, a: []const T, b: []const T, al: std.mem.Allocator) !f6
         swapped += @intFromBool(a[i] != cb);
         i += 1;
     };
-    const mf: f64 = @floatFromInt(m);
-    var sim = mf / @as(f64, @floatFromInt(a.len));
-    sim += mf / @as(f64, @floatFromInt(b.len));
-    sim += (mf - @as(f64, @floatFromInt(swapped / 2))) / mf;
-    return sim / 3.0;
+    return jaroOf(m, a.len, b.len, swapped);
 }
 
 /// pg_trgm's `similarity`: the trigrams both texts hold over those either holds, 0
@@ -495,6 +597,38 @@ test "jaro_similarity and jaro_winkler_similarity: DuckDB's scores, the prefix b
     }) |cs| {
         errdefer std.debug.print("{s}\n", .{cs[0]});
         try std.testing.expectEqual(cs[1], (try testing_util.evalLit(a, cs[0])).float);
+    }
+}
+
+test "jaro's bit masks score every pair as the scan does, to the last bit, over bytes and code points of one to four words and past them" {
+    var prng = std.Random.DefaultPrng.init(0x7a20);
+    const rnd = prng.random();
+    var x: [300]u8 = undefined;
+    var y: [300]u8 = undefined;
+    var wide_x: [300]u21 = undefined;
+    var wide_y: [300]u21 = undefined;
+    var mem: [4096]u8 = undefined;
+    const accented = [8]u21{ 'a', 0xE7, 'b', 0xE3, 0x20AC, 'c', invalid_base + 0xff, 0x10FFFF };
+    const lens = [_]usize{ 8, 24, 70, 140, 300 };
+    for (0..40_000) |round| {
+        const alphabet = 1 + rnd.uintLessThan(u8, 8);
+        const nx = rnd.uintAtMost(usize, lens[rnd.uintLessThan(usize, lens.len)]);
+        const ny = rnd.uintAtMost(usize, lens[rnd.uintLessThan(usize, lens.len)]);
+        for (x[0..nx], wide_x[0..nx]) |*c, *wc| {
+            c.* = 'a' + rnd.uintLessThan(u8, alphabet);
+            wc.* = accented[c.* - 'a'];
+        }
+        for (y[0..ny], wide_y[0..ny]) |*c, *wc| {
+            c.* = 'a' + rnd.uintLessThan(u8, if (round % 9 == 0) 8 else alphabet);
+            wc.* = accented[c.* - 'a'];
+        }
+        errdefer std.debug.print("`{s}` `{s}`\n", .{ x[0..nx], y[0..ny] });
+        var fba = std.heap.FixedBufferAllocator.init(&mem);
+        try std.testing.expectEqual(try jaroScan(u8, x[0..nx], y[0..ny], fba.allocator()), try jaro(u8, x[0..nx], y[0..ny], fba.allocator()));
+        fba.reset();
+        try std.testing.expectEqual(try jaroScan(u8, y[0..ny], x[0..nx], fba.allocator()), try jaro(u8, y[0..ny], x[0..nx], fba.allocator()));
+        fba.reset();
+        try std.testing.expectEqual(try jaroScan(u21, wide_x[0..nx], wide_y[0..ny], fba.allocator()), try jaro(u21, wide_x[0..nx], wide_y[0..ny], fba.allocator()));
     }
 }
 
