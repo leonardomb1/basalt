@@ -20,6 +20,7 @@
 //! copies through as its bytes.
 
 const std = @import("std");
+const sorting = @import("../../base/sorting.zig");
 const column = @import("../../exec/column.zig");
 const types = @import("../../lang/types.zig");
 const footer = @import("../parquet/footer.zig");
@@ -553,8 +554,8 @@ fn sameTree(arena: std.mem.Allocator, a: variant.Node, b: variant.Node) !bool {
                     return std.mem.order(u8, p.key, q.key) == .lt;
                 }
             }.f;
-            std.mem.sort(variant.Field, l, {}, lt);
-            std.mem.sort(variant.Field, r, {}, lt);
+            try sorting.stable(variant.Field, arena, l, {}, lt);
+            try sorting.stable(variant.Field, arena, r, {}, lt);
             for (l, r) |p, q| if (!std.mem.eql(u8, p.key, q.key) or !try sameTree(arena, p.value, q.value)) return false;
             return true;
         },

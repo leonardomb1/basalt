@@ -666,7 +666,7 @@ fn patchObject(a: std.mem.Allocator, orig: []const u8, fresh: []const u8, sets: 
             try added.appendSlice(value);
         }
     }
-    std.mem.sort(Edit, edits.items, {}, struct {
+    std.sort.pdq(Edit, edits.items, {}, struct {
         fn lt(_: void, x: Edit, y: Edit) bool {
             return x.at < y.at;
         }

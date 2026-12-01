@@ -31,6 +31,7 @@
 //! batch at a time; `Written` is what `_last_checkpoint` records.
 
 const std = @import("std");
+const sorting = @import("../../base/sorting.zig");
 const HttpClient = @import("../../net/http_std.zig");
 const delta = @import("delta.zig");
 const dlog = @import("delta_log.zig");
@@ -170,14 +171,14 @@ pub fn cleanLog(arena: std.mem.Allocator, root: []const u8, version: u64, keep_m
     var cands = std.array_list.Managed(u64).init(arena);
     var it = parts.iterator();
     while (it.next()) |kv| if (kv.key_ptr.* <= version and kv.value_ptr.* == whole.get(kv.key_ptr.*).?) try cands.append(kv.key_ptr.*);
-    std.mem.sort(u64, cands.items, {}, std.sort.desc(u64));
+    std.sort.pdq(u64, cands.items, {}, std.sort.desc(u64));
     const cutoff = now_ms -| keep_ms;
     const floor = for (cands.items) |c| {
         const at = commits.get(c) orelse continue;
         const ts = commitTime(arena, at) orelse continue;
         if (ts <= cutoff) break c;
     } else return 0;
-    std.mem.sort(Doomed, all.items, {}, struct {
+    try sorting.stable(Doomed, arena, all.items, {}, struct {
         fn lt(_: void, x: Doomed, y: Doomed) bool {
             return x.v < y.v;
         }

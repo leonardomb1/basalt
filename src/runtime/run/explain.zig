@@ -386,7 +386,7 @@ pub const LoopReport = struct {
     const Group = struct { shape: u64, lead: Entry, facts: RunFacts, rows: std.ArrayListUnmanaged(usize) = .empty, elsewhere: usize = 0 };
 
     fn render(self: *LoopReport, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
-        std.sort.block(Entry, self.entries.items, {}, struct {
+        std.sort.pdq(Entry, self.entries.items, {}, struct {
             fn lt(_: void, a: Entry, b: Entry) bool {
                 return a.row < b.row or (a.row == b.row and a.seq < b.seq);
             }

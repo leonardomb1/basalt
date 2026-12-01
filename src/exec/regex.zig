@@ -694,7 +694,7 @@ const Prog = struct {
             },
             else => {},
         };
-        std.mem.sort(u32, cuts[0..n], {}, std.sort.asc(u32));
+        std.sort.pdq(u32, cuts[0..n], {}, std.sort.asc(u32));
         var m: usize = 0;
         for (cuts[0..n]) |c| {
             if (c >= top or (m > 0 and cuts[m - 1] == c)) continue;

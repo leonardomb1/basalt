@@ -27,6 +27,7 @@
 const Value = @import("../../value.zig").Value;
 const Decimal = @import("../../value.zig").Decimal;
 const agg_args = @import("../../agg_args.zig");
+const sorting = @import("../../../base/sorting.zig");
 const ast = @import("../../../lang/ast.zig");
 const column = @import("../../column.zig");
 const eval = @import("../../eval.zig");
@@ -544,7 +545,7 @@ pub fn Collect(comptime fin: fn ([]const []const u8, Ctx) anyerror!Value) type {
 fn sortedRows(rows: []const []const u8, a: std.mem.Allocator) ![]agg_args.Row {
     const out = try a.alloc(agg_args.Row, rows.len);
     for (rows, out) |r, *o| o.* = agg_args.decode(r, try a.alloc(Value, agg_args.valueCount(r)));
-    if (out.len > 0 and out[0].keys.len > 0) std.sort.block(agg_args.Row, out, {}, struct {
+    if (out.len > 0 and out[0].keys.len > 0) try sorting.stable(agg_args.Row, a, out, {}, struct {
         fn lt(_: void, x: agg_args.Row, y: agg_args.Row) bool {
             for (x.keys, 0..) |flag, i| {
                 const code = flag - 'a';
@@ -749,7 +750,7 @@ pub fn Tally(comptime T: type, comptime func: ast.AggFunc) type {
             const h = s.vals orelse return .null;
             if (h.n == 0) return .null;
             const xs = try h.gather(cx.scratch);
-            std.mem.sort(T, xs, {}, struct {
+            try sorting.stable(T, cx.scratch, xs, {}, struct {
                 fn lt(_: void, a: T, b: T) bool {
                     return order(T, a, b) == .lt;
                 }

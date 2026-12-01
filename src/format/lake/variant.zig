@@ -18,6 +18,7 @@
 //! key past the dictionary or a type the format lacks fails with `VariantCorrupt`.
 
 const std = @import("std");
+const sorting = @import("../../base/sorting.zig");
 const jsontext = @import("../../exec/jsontext.zig");
 const Value = @import("../../exec/value.zig").Value;
 const testing = std.testing;
@@ -298,7 +299,7 @@ fn renderNode(arena: std.mem.Allocator, w: *std.Io.Writer, node: Node, depth: us
         .prim => |b| _ = try renderAt(w, .{ .offset_size = 1, .size = 0, .offsets = &.{0}, .bytes = &.{} }, b, depth),
         .object => |fs| {
             const sorted = try arena.dupe(Field, fs);
-            std.mem.sort(Field, sorted, {}, fieldLess);
+            try sorting.stable(Field, arena, sorted, {}, fieldLess);
             try w.writeByte('{');
             for (sorted, 0..) |f, i| {
                 if (i > 0) try w.writeByte(',');
@@ -324,7 +325,7 @@ pub fn build(arena: std.mem.Allocator, node: Node) Error!Encoded {
     var keys = std.StringArrayHashMapUnmanaged(void).empty;
     try collectKeys(arena, node, &keys, 0);
     const sorted = try arena.dupe([]const u8, keys.keys());
-    std.mem.sort([]const u8, sorted, {}, keyLess);
+    std.sort.pdq([]const u8, sorted, {}, keyLess);
     var ids = std.StringHashMapUnmanaged(u32).empty;
     for (sorted, 0..) |k, i| try ids.put(arena, k, @intCast(i));
     var out = std.ArrayList(u8).empty;
@@ -403,7 +404,7 @@ fn put(arena: std.mem.Allocator, out: *std.ArrayList(u8), node: Node, ids: *cons
         },
         .object => |fs| {
             const fields = try arena.dupe(Field, fs);
-            std.mem.sort(Field, fields, {}, fieldLess);
+            std.sort.pdq(Field, fields, {}, fieldLess);
             for (fields[0..fields.len -| 1], fields[@min(1, fields.len)..]) |a, b| if (std.mem.eql(u8, a.key, b.key)) return error.VariantCorrupt;
             var parts = std.ArrayList(u8).empty;
             const offs = try arena.alloc(usize, fields.len + 1);

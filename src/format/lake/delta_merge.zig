@@ -739,7 +739,7 @@ pub fn readds(a: std.mem.Allocator, name: []const u8, root: []const u8, touched:
             const ref = dvs.Ref{ .name = name, .root = root, .file = f.path, .d = try dvs.descriptor(name, f.path, d) };
             try all.appendSlice(try roaring.rowsIn(a, try dvs.load(a, &ref, std.math.maxInt(u64))));
         }
-        std.mem.sort(u64, all.items, {}, std.sort.asc(u64));
+        std.sort.pdq(u64, all.items, {}, std.sort.asc(u64));
         var n: usize = 0;
         for (all.items, 0..) |x, i| if (i == 0 or x != all.items[n - 1]) {
             all.items[n] = x;
