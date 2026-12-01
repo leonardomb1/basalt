@@ -1036,16 +1036,21 @@ const Side = decimal_ops.Side;
 /// columns, and for a commutative `+` or `*` a decimal column first, or an INT
 /// column with a constant.
 fn laneShape(comptime op: ast.BinOp, comptime lk: Side, comptime rk: Side) bool {
-    if (lk == .one and rk == .one or lk == .int and rk == .int) return false;
+    if (lk == .one and rk == .one) return false;
     if (op == .sub or op == .mod) return true;
-    return lk == .dec or lk == .d64 or (lk == .int and rk == .one);
+    return lk != .one;
 }
 
+/// An INT column is read as a narrow decimal at scale 0, the same i64 elements.
 fn sideOf(v: Vec) Side {
     return switch (v) {
         .scalar => .one,
-        .col => |c| if (c.ty.kind == .int) .int else if (c.data == .d64) .d64 else .dec,
+        .col => |c| if (c.ty.kind == .int or c.data == .d64) .d64 else .dec,
     };
+}
+
+fn isIntCol(v: Vec) bool {
+    return v == .col and v.col.ty.kind == .int;
 }
 
 fn sideScale(v: Vec) u8 {
@@ -1079,12 +1084,12 @@ const DecLane = struct {
 /// columns, or a scale `lanePlan` refuses), and the rows take `decimalOp`.
 noinline fn decLane(op: ast.BinOp, l0: Vec, r0: Vec) ?DecLane {
     if (op != .add and op != .sub and op != .mul and op != .mod) return null;
-    const swap = (op == .add or op == .mul) and (sideOf(l0) == .one or sideOf(l0) == .int and (sideOf(r0) == .dec or sideOf(r0) == .d64));
+    const swap = (op == .add or op == .mul) and (sideOf(l0) == .one or isIntCol(l0) and !isIntCol(r0) and r0 == .col);
     const l = if (swap) r0 else l0;
     const r = if (swap) l0 else r0;
     const lk = sideOf(l);
     const rk = sideOf(r);
-    if (lk == .one and rk == .one or lk == .int and rk == .int) return null;
+    if (lk == .one and rk == .one or isIntCol(l) and isIntCol(r)) return null;
     const ls = sideScale(l);
     const rs = sideScale(r);
     const plan = decimal_ops.lanePlan(op, ls, rs) orelse return null;
@@ -1111,7 +1116,7 @@ noinline fn decRow(op: ast.BinOp, l: *const Vec, r: *const Vec, i: usize) VecErr
 fn laneSrc(v: Vec, scale: u8, f: i128, c: i128) decimal_ops.LaneSrc {
     return switch (v) {
         .scalar => .{ .scale = scale, .f = f, .c = c },
-        .col => |col| if (col.ty.kind == .int) .{ .ints = col.data.i64, .scale = scale, .f = f, .c = c } else switch (column.decimals(col)) {
+        .col => |col| if (col.ty.kind == .int) .{ .narrow = @ptrCast(col.data.i64), .nscale = 0, .scale = scale, .f = f, .c = c } else switch (column.decimals(col)) {
             .wide => |ds| .{ .decs = ds, .scale = scale, .f = f, .c = c },
             .narrow => |nw| .{ .narrow = nw.cells, .nscale = nw.scale, .scale = scale, .f = f, .c = c },
         },

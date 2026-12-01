@@ -186,12 +186,12 @@ pub fn formatDecimal(arena: std.mem.Allocator, unscaled: i128, scale: u8) ![]con
 
 /// How a lane operand is held: an INT column, a wide or narrow decimal column, or
 /// one constant.
-pub const Side = enum { int, dec, d64, one };
+pub const Side = enum { dec, d64, one };
 
 /// One operand of a lane kernel: its column's elements (`ints`, `decs` or `narrow`
 /// at `nscale`), the scale it is read at, the factor `f` that brings it to the
 /// result scale, and, for a constant, `c`, its unscaled value already brought there.
-pub const LaneSrc = struct { ints: []const i64 = &.{}, decs: []const Decimal = &.{}, narrow: []const Dec64 = &.{}, nscale: u8 = 0, scale: u8, f: i128, c: i128 };
+pub const LaneSrc = struct { decs: []const Decimal = &.{}, narrow: []const Dec64 = &.{}, nscale: u8 = 0, scale: u8, f: i128, c: i128 };
 
 /// The result scale `s` of `op` over operands read at scales `ls` and `rs`, and
 /// the factors that raise each to it; null when the lane cannot hold it (past 38
@@ -272,7 +272,6 @@ inline fn laneRow(comptime op: ast.BinOp, comptime lk: Side, comptime rk: Side, 
 inline fn laneAt(comptime op: ast.BinOp, comptime k: Side, src: LaneSrc, i: usize) ?i128 {
     return switch (k) {
         .one => src.c,
-        .int => if (op == .mul) src.ints[i] else @as(i128, src.ints[i]) * src.f,
         .dec => blk: {
             const d = src.decs[i];
             if (d.scale != src.scale) break :blk null;
