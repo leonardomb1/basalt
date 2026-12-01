@@ -400,6 +400,20 @@ pub const JoinIndex = struct {
     filter_checked: std.atomic.Value(u64) = .init(0),
     filter_dropped: std.atomic.Value(u64) = .init(0),
     filter_off: std.atomic.Value(bool) = .init(false),
+    /// Made by `createNumbered`: every row a key indexes, part after part and
+    /// ascending within a part (part p's at `part_starts[p]..part_starts[p + 1]`),
+    /// beside each its key's number within the part (`part_keys`), and each build
+    /// row's place among them (`row_places`, `no_place` for a row in none);
+    /// `numberedPart` reads one part, `keyNumber` a probe row's key. A numbered
+    /// index keeps no chains (`next` is empty). Empty otherwise.
+    part_rows: []const u32 = &.{},
+    part_starts: []const u32 = &.{},
+    part_keys: []const u32 = &.{},
+    row_places: []const u32 = &.{},
+    /// The distinct keys over every part, numbered `0..key_count` by `keyNumber`.
+    key_count: u32 = 0,
+
+    pub const no_place = std.math.maxInt(u32);
 
     const Part = struct {
         table: keytable.GroupTable = undefined,
@@ -409,10 +423,20 @@ pub const JoinIndex = struct {
         /// chain's first row, so a probe reads one slot where `table` reads a slot,
         /// then a record. Empty otherwise.
         ints: []Slot = &.{},
+        /// The part's distinct keys, and the number its first key takes among every
+        /// part's (the keys of the parts before it).
+        keys: u32 = 0,
+        base: u32 = 0,
     };
 
-    /// A key word and 1 + the first build row holding it; 0 marks an empty slot.
-    const Slot = extern struct { key: i64, row: u32, _pad: u32 = 0 };
+    /// A key word, 1 + the first build row holding it (0 marks an empty slot) and the
+    /// key's number within its part, in the order the part met its keys.
+    const Slot = extern struct { key: i64, row: u32, id: u32 = 0 };
+
+    /// One part of a numbered index: its rows ascending, each one's key number within
+    /// the part, below `count`, `base`, what lifts that number to `keyNumber`'s, and
+    /// `at`, where its rows start in `part_rows`.
+    pub const NumberedPart = struct { rows: []const u32, keys: []const u32, count: u32, base: u32, at: u32 };
 
     /// A build at least this large is partitioned and filled in parallel.
     const parallel_min = 1 << 16;
@@ -441,11 +465,38 @@ pub const JoinIndex = struct {
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
+        return drainAndIndex(state, build, right_schema, right_keys, left_kinds, cap, threads, false);
+    }
+
+    /// `createMeeting`, its keys numbered (`part_rows`, `keyNumber`), for a join that
+    /// takes each key's rows together rather than walking their chain.
+    pub fn createNumbered(
+        state: std.mem.Allocator,
+        build: Op,
+        right_schema: *const types.Schema,
+        right_keys: []const usize,
+        left_kinds: ?[]const types.TypeKind,
+        cap: usize,
+        threads: usize,
+    ) anyerror!*JoinIndex {
+        return drainAndIndex(state, build, right_schema, right_keys, left_kinds, cap, threads, true);
+    }
+
+    fn drainAndIndex(
+        state: std.mem.Allocator,
+        build: Op,
+        right_schema: *const types.Schema,
+        right_keys: []const usize,
+        left_kinds: ?[]const types.TypeKind,
+        cap: usize,
+        threads: usize,
+        numbered: bool,
+    ) anyerror!*JoinIndex {
         var pull = std.heap.ArenaAllocator.init(pagecache.process);
         defer pull.deinit();
         var bytes: usize = 0;
         const chunks = try drainBuild(pull.allocator(), build, &bytes, cap);
-        return fromBatchesMeeting(state, chunks, right_schema, right_keys, left_kinds, bytes, cap, threads);
+        return fromBatchesWith(state, chunks, right_schema, right_keys, left_kinds, bytes, cap, threads, numbered);
     }
 
     /// Index `chunks` (holding `bytes`), copied into `state`; checked against `cap`
@@ -475,6 +526,20 @@ pub const JoinIndex = struct {
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
+        return fromBatchesWith(state, chunks, right_schema, right_keys, left_kinds, bytes, cap, threads, false);
+    }
+
+    fn fromBatchesWith(
+        state: std.mem.Allocator,
+        chunks: []const Batch,
+        right_schema: *const types.Schema,
+        right_keys: []const usize,
+        left_kinds: ?[]const types.TypeKind,
+        bytes: usize,
+        cap: usize,
+        threads: usize,
+        numbered: bool,
+    ) anyerror!*JoinIndex {
         var n: usize = 0;
         for (chunks) |b| n += b.len;
         if (n >= std.math.maxInt(u32)) return error.JoinBuildTooLarge;
@@ -498,7 +563,7 @@ pub const JoinIndex = struct {
         if (right_keys.len > keyhash.max_fixed_keys) self.fixed = false;
         self.want = want;
         self.kinds = kinds;
-        const chain = try state.alloc(u32, n);
+        const chain = try state.alloc(u32, if (numbered) 0 else n);
         @memset(chain, 0);
         self.next = chain;
 
@@ -527,6 +592,16 @@ pub const JoinIndex = struct {
         }
         b.starts[nparts] = at;
         b.order = try state.alloc(u32, at);
+        var laid = std.heap.ArenaAllocator.init(pagecache.process);
+        defer laid.deinit();
+        if (numbered) {
+            b.ids = try state.alloc(u32, at);
+            b.places = try state.alloc(u32, n);
+            if (b.enc != null and right_keys.len == 1) {
+                b.laid_keys = try laid.allocator().alloc(i64, at);
+                b.laid_hashes = try laid.allocator().alloc(u64, at);
+            }
+        }
         try par.each(threads, b.nc, &b, Build.scatterChunk);
 
         const tsa = try state.create(std.heap.ThreadSafeAllocator);
@@ -535,11 +610,23 @@ pub const JoinIndex = struct {
         self.parts = try state.alloc(Part, nparts);
         try par.each(threads, nparts, &b, Build.fillPart);
         if (b.failed) |e| return e;
+        if (numbered) {
+            var base: u32 = 0;
+            for (self.parts) |*pt| {
+                pt.base = base;
+                base += pt.keys;
+            }
+            self.key_count = base;
+            self.part_rows = b.order;
+            self.part_starts = b.starts;
+            self.part_keys = b.ids;
+            self.row_places = b.places;
+        }
         for (b.nulls) |nl| if (nl) {
             self.has_null_key = true;
             break;
         };
-        self.unique = std.mem.allEqual(u32, chain, 0);
+        self.unique = if (numbered) self.key_count == at else std.mem.allEqual(u32, chain, 0);
         self.hashes = b.hashes;
         self.null_keys = b.nulls;
         if (b.enc) |e| self.absent = e.absent;
@@ -584,6 +671,14 @@ pub const JoinIndex = struct {
         alloc: std.mem.Allocator = undefined,
         failed: ?anyerror = null,
         vals: []Value = &.{},
+        /// For a numbered index, each row of `order`'s key number within its part,
+        /// and each build row's place in `order`; for one of one fixed-width key,
+        /// each row of `order`'s key word and hash, laid in `order` as the scatter
+        /// meets them, so each part reads its own in order.
+        ids: []u32 = &.{},
+        places: []u32 = &.{},
+        laid_keys: []i64 = &.{},
+        laid_hashes: []u64 = &.{},
 
         fn part(b: *const Build, h: u64) usize {
             return if (b.nparts == 1) 0 else keytable.partOf(h);
@@ -618,8 +713,16 @@ pub const JoinIndex = struct {
             const r0, const r1 = par.bounds(b.n, b.nc, c);
             const offs = b.offs[c * b.nparts ..][0..b.nparts];
             for (r0..r1) |r| {
-                if (b.dropped(r)) continue;
+                if (b.dropped(r)) {
+                    if (b.places.len > 0) b.places[r] = no_place;
+                    continue;
+                }
                 const p = b.part(b.hashes[r]);
+                if (b.places.len > 0) b.places[r] = offs[p];
+                if (b.laid_keys.len > 0) {
+                    b.laid_keys[offs[p]] = b.enc.?.keys[r];
+                    b.laid_hashes[offs[p]] = b.hashes[r];
+                }
                 b.order[offs[p]] = @intCast(r);
                 offs[p] += 1;
             }
@@ -634,11 +737,12 @@ pub const JoinIndex = struct {
         fn fill(b: *Build, p: usize) !void {
             const ix = b.ix;
             const rows_ = b.order[b.starts[p]..b.starts[p + 1]];
+            const ids = if (b.ids.len > 0) b.ids[b.starts[p]..b.starts[p + 1]] else b.ids[0..0];
             const slots = keytable.GroupTable.capAtLeast(rows_.len, 16);
             const pt = &ix.parts[p];
             pt.* = .{};
-            if (b.enc) |e| if (ix.keys.len == 1) return b.fillInts(pt, rows_, e.keys, slots);
-            pt.table = try keytable.GroupTable.init(b.alloc, slots);
+            if (b.enc) |e| if (ix.keys.len == 1) return if (ids.len > 0) b.numberInts(pt, p) else b.fillInts(pt, rows_, e.keys, slots);
+            pt.table = try keytable.GroupTable.init(b.alloc, if (ids.len > 0) @min(slots, numbered_slots) else slots);
             pt.fixed = try b.alloc.create(keytable.FixedStore(Head));
             pt.fixed.* = .init(b.alloc, ix.keys.len, &head_payload);
             pt.boxed = try b.alloc.create(keytable.GroupStore(Head));
@@ -647,13 +751,19 @@ pub const JoinIndex = struct {
             std.mem.reverse(u32, rows_);
             var sl = driver.slices(0, rows_.len);
             if (b.enc) |e| {
-                var v = Link(keytable.FixedStore(Head)){ .ix = ix, .tb = &pt.table, .st = pt.fixed };
+                var v = Link(keytable.FixedStore(Head)){ .ix = ix, .tb = &pt.table, .st = pt.fixed, .ids = ids };
                 const runs = keytable.Runs(i64).over(nk, rows_, b.hashes, e.keys, e.masks);
                 while (try sl.next()) |r| try keytable.probe(keytable.FixedStore(Head), .alias, &runs, r[0], r[1], &v);
+                pt.keys = @intCast(pt.fixed.len);
             } else {
-                var v = Link(keytable.GroupStore(Head)){ .ix = ix, .tb = &pt.table, .st = pt.boxed };
+                var v = Link(keytable.GroupStore(Head)){ .ix = ix, .tb = &pt.table, .st = pt.boxed, .ids = ids };
                 const vals = keytable.ValueRows{ .cols = ix.build_batch.columns, .idx = ix.keys, .buf = b.vals[(b.nc + p) * nk ..][0..nk], .hashes = b.hashes, .rows = rows_ };
                 while (try sl.next()) |r| try keytable.probe(keytable.GroupStore(Head), .alias, &vals, r[0], r[1], &v);
+                pt.keys = @intCast(pt.boxed.len);
+            }
+            if (ids.len > 0) {
+                std.mem.reverse(u32, rows_);
+                std.mem.reverse(u32, ids);
             }
         }
 
@@ -688,16 +798,80 @@ pub const JoinIndex = struct {
             pt.ints = t;
         }
 
+        /// A numbered index's one-key partition `p`: each row's key found or added in
+        /// build order, its first row kept, and its number set beside the row, the
+        /// keys and hashes read in the part's own order (`laid_keys`). The table starts
+        /// at `numbered_slots` and doubles as its keys fill it, so it is sized for the
+        /// keys rather than the rows: a key can have many rows, and the probe then
+        /// reads a table that fits a cache. No chain is kept.
+        fn numberInts(b: *Build, pt: *Part, p: usize) !void {
+            const lo = b.starts[p];
+            const hi = b.starts[p + 1];
+            const rows_ = b.order[lo..hi];
+            const hashes = b.laid_hashes[lo..hi];
+            var t = try b.alloc.alloc(Slot, @min(keytable.GroupTable.capAtLeast(rows_.len, 16), numbered_slots));
+            @memset(t, .{ .key = 0, .row = 0 });
+            var m = t.len - 1;
+            var count: u32 = 0;
+            for (rows_, b.laid_keys[lo..hi], hashes, b.ids[lo..hi], 0..) |r, k, h, *id, j| {
+                try driver.atStep(j);
+                if (j + 8 < hashes.len) @prefetch(&t[hashes[j + 8] & m], .{ .rw = .write, .locality = 3 });
+                var i = h & m;
+                id.* = while (true) : (i = (i + 1) & m) {
+                    const sl = &t[i];
+                    if (sl.row == 0) {
+                        sl.* = .{ .key = k, .row = r + 1, .id = count };
+                        count += 1;
+                        break sl.id;
+                    }
+                    if (sl.key == k) break sl.id;
+                };
+                if ((count + 1) * 10 >= t.len * 7) {
+                    t = try b.rehash(t, t.len * 2);
+                    m = t.len - 1;
+                }
+            }
+            pt.keys = count;
+            pt.ints = t;
+        }
+
+        /// The slots a numbered index's tables start with, doubling as its keys fill them.
+        const numbered_slots = 1 << 10;
+
+        /// Table `t`'s keys moved into one of `slots` slots, each at its hash's place.
+        fn rehash(b: *Build, t: []Slot, slots: usize) ![]Slot {
+            const c = try b.alloc.alloc(Slot, slots);
+            @memset(c, .{ .key = 0, .row = 0 });
+            const m = slots - 1;
+            for (t) |s| {
+                if (s.row == 0) continue;
+                var i = b.hashes[s.row - 1] & m;
+                while (c[i].row != 0) i = (i + 1) & m;
+                c[i] = s;
+            }
+            b.alloc.free(t);
+            return c;
+        }
+
         /// `fill`'s side of `keytable.probe`: each build row prepended to its key's
-        /// chain, the rows taken in reverse so a chain stays in build order.
+        /// chain, the rows taken in reverse so a chain stays in build order; for a
+        /// numbered index, its key's number set beside it and the key's first row
+        /// kept, with no chain.
         fn Link(comptime Store: type) type {
             return struct {
                 ix: *JoinIndex,
                 tb: *keytable.GroupTable,
                 st: *Store,
+                /// A numbered index's key numbers, one a row in the order the rows
+                /// are met; empty otherwise.
+                ids: []u32,
+                at: usize = 0,
 
                 pub inline fn hit(c: *@This(), r: usize, _: u64, _: anytype, x: keytable.Hit(Store)) !void {
-                    c.ix.link(Head.of(x.rec.tail), x.found, r);
+                    if (c.ids.len == 0) return c.ix.link(Head.of(x.rec.tail), x.found, r);
+                    Head.of(x.rec.tail).* = r;
+                    c.ids[c.at] = x.slot;
+                    c.at += 1;
                 }
             };
         }
@@ -794,6 +968,41 @@ pub const JoinIndex = struct {
         const nk = self.keys.len;
         const slot = pt.table.find(h, @as([]const Value, p.boxed[r * nk ..][0..nk]), pt.boxed) orelse return null;
         return @intCast(Head.of(pt.boxed.at(slot).tail).*);
+    }
+
+    /// The number of probe row `r`'s key among a numbered index's keys (as
+    /// `numberedPart` numbers them), or null where no build row holds it. It repeats
+    /// `first`'s lookup rather than sharing one body with it, through which `first`,
+    /// the hash join's probe, ran slower.
+    pub fn keyNumber(self: *const JoinIndex, p: Probe, r: usize) ?u32 {
+        if (p.miss[r]) return null;
+        const h = p.hashes[r];
+        const pt = self.partOfHash(h);
+        if (pt.ints.len > 0) {
+            const k = p.enc.?.key(r);
+            if (k.mask != 0) return null;
+            const m = pt.ints.len - 1;
+            var i = h & m;
+            while (true) : (i = (i + 1) & m) {
+                const sl = pt.ints[i];
+                if (sl.row == 0) return null;
+                if (sl.key == k.vals[0]) return pt.base + sl.id;
+            }
+        }
+        if (self.fixed) return pt.base + (pt.table.find(h, p.enc.?.key(r), pt.fixed) orelse return null);
+        const nk = self.keys.len;
+        return pt.base + (pt.table.find(h, @as([]const Value, p.boxed[r * nk ..][0..nk]), pt.boxed) orelse return null);
+    }
+
+    /// Part `p` of a numbered index, `0..numberedParts()`.
+    pub fn numberedPart(self: *const JoinIndex, p: usize) NumberedPart {
+        const lo = self.part_starts[p];
+        const hi = self.part_starts[p + 1];
+        return .{ .rows = self.part_rows[lo..hi], .keys = self.part_keys[lo..hi], .count = self.parts[p].keys, .base = self.parts[p].base, .at = lo };
+    }
+
+    pub fn numberedParts(self: *const JoinIndex) usize {
+        return self.parts.len;
     }
 
     pub fn chainNext(self: *const JoinIndex, row: usize) ?usize {
@@ -2866,4 +3075,91 @@ test "join: an int key meets a float key as a float, whichever side is built" {
     try expectSameRows(&.{ "7|i1", "9007199254740993|i0" }, float_built.rows);
     const int_int = try runJoin(a, .{ .kind = .semi, .left = &exact, .right = &ints });
     try expectSameRows(&.{"7|e1"}, int_int.rows);
+}
+
+test "join: a numbered index gives equal keys one number and different keys another, holds each part's rows in order, and numbers a probe row's key alike" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rnd = std.Random.DefaultPrng.init(17);
+    const rand = rnd.random();
+    const t_i = types.Type.init(.int).asNullable();
+    const t_s = types.Type.init(.string).asNullable();
+    const t_d = types.Type.decimal(18, 2).asNullable();
+    const Shape = struct { tys: []const types.Type, n: usize, threads: usize };
+    const shapes = [_]Shape{
+        .{ .tys = &.{t_i}, .n = 70_000, .threads = 4 },
+        .{ .tys = &.{t_i}, .n = 3_000, .threads = 4 },
+        .{ .tys = &.{ t_i, t_s }, .n = 70_000, .threads = 4 },
+        .{ .tys = &.{t_d}, .n = 70_000, .threads = 4 },
+        .{ .tys = &.{ t_i, t_s }, .n = 3_000, .threads = 1 },
+    };
+    for (shapes) |sh| {
+        const fields = try a.alloc(types.Schema.Field, sh.tys.len);
+        for (fields, sh.tys) |*f, ty| f.* = .{ .name = "k", .ty = ty };
+        const schema = try a.create(types.Schema);
+        schema.* = .{ .fields = fields };
+        const cols = try a.alloc(column.Column, sh.tys.len);
+        for (cols, sh.tys) |*c, ty| {
+            var b = try column.Builder.initCapacity(a, ty, sh.n);
+            for (0..sh.n) |_| {
+                const x = rand.intRangeAtMost(i64, 0, 900);
+                try b.append(if (rand.uintLessThan(u8, 25) == 0) .null else switch (ty.kind) {
+                    .int => .{ .int = x },
+                    .string => .{ .string = if (@mod(x, 3) == 0) "a" else "bb" },
+                    else => .{ .decimal = .{ .unscaled = x * 10, .scale = 2 } },
+                });
+            }
+            c.* = try b.finish();
+        }
+        const batch = Batch{ .schema = schema, .columns = cols, .len = sh.n };
+        const keys = try a.alloc(usize, sh.tys.len);
+        for (keys, 0..) |*k, i| k.* = i;
+        const ix = try JoinIndex.fromBatchesWith(a, &.{batch}, schema, keys, null, 0, std.math.maxInt(usize), sh.threads, true);
+        try testing.expectEqual(@as(usize, 0), ix.next.len);
+
+        const number = try a.alloc(?u32, sh.n);
+        @memset(number, null);
+        for (0..ix.numberedParts()) |p| {
+            const np = ix.numberedPart(p);
+            for (np.rows, np.keys, 0..) |r, k, i| {
+                if (i > 0) try testing.expect(np.rows[i - 1] < r);
+                try testing.expect(k < np.count);
+                try testing.expectEqual(np.at + i, ix.row_places[r]);
+                try testing.expect(number[r] == null);
+                number[r] = np.base + k;
+            }
+        }
+        var by_key = std.StringHashMap(u32).init(a);
+        var first = std.AutoHashMap(u32, usize).init(a);
+        for (number, 0..) |num, r| {
+            var text = std.array_list.Managed(u8).init(a);
+            var has_null = false;
+            for (cols) |c| {
+                const v = c.getValue(r);
+                has_null = has_null or v.isNull();
+                try text.appendSlice(try cellText(a, v));
+                try text.append('|');
+            }
+            const g = num orelse {
+                try testing.expect(has_null);
+                try testing.expectEqual(JoinIndex.no_place, ix.row_places[r]);
+                continue;
+            };
+            try testing.expect(!has_null);
+            try testing.expect(g < ix.key_count);
+            const got = try by_key.getOrPut(text.items);
+            if (got.found_existing) try testing.expectEqual(got.value_ptr.*, g) else got.value_ptr.* = g;
+            const f = try first.getOrPut(g);
+            if (!f.found_existing) f.value_ptr.* = r;
+        }
+        try testing.expectEqual(@as(usize, ix.key_count), by_key.count());
+        try testing.expectEqual(@as(usize, ix.key_count), first.count());
+
+        const pr = try ix.probe(a, batch, keys, try ix.probeEncoder(a, keys));
+        for (number, 0..) |num, r| {
+            try testing.expectEqual(num, ix.keyNumber(pr, r));
+            if (num) |g| try testing.expectEqual(first.get(g).?, ix.first(pr, r).?);
+        }
+    }
 }
