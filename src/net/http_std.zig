@@ -42,7 +42,6 @@ tls_buffer_size: if (disable_tls) u0 else usize = if (disable_tls) 0 else TlsCli
 /// If non-null, ssl secrets are logged to a stream. Creating such a stream
 /// allows other processes with access to that stream to decrypt all
 /// traffic over connections created with this `Client`.
-ssl_key_log: ?*TlsClient.SslKeyLog = null,
 /// Seconds a connect, read or write may wait on a silent server before it fails;
 /// 0 for none. A REST source's own `timeout_ms` still bounds each request.
 io_timeout_s: u32 = @intCast(@divTrunc(netconn.request_timeout_ms, 1000)),
@@ -341,7 +340,6 @@ pub const Connection = struct {
                     .{
                         .host = .{ .explicit = remote_host },
                         .ca = .{ .bundle = client.ca_bundle },
-                        .ssl_key_log = client.ssl_key_log,
                         .read_buffer = tls_read_buffer,
                         .write_buffer = socket_write_buffer,
                         .allow_truncation_attacks = true,

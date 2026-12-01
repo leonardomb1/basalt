@@ -75,7 +75,7 @@ application_cipher: tls.ApplicationCipher,
 /// If non-null, ssl secrets are logged to a stream. Creating such a log file
 /// allows other programs with access to that file to decrypt all traffic over
 /// this connection.
-ssl_key_log: ?*SslKeyLog,
+comptime ssl_key_log: ?*SslKeyLog = null,
 
 pub const ReadError = error{
     /// The alert description will be stored in `alert`.
@@ -137,7 +137,7 @@ pub const Options = struct {
     ///
     /// Only the `writer` field is observed during the handshake (`init`).
     /// After that, the other fields are populated.
-    ssl_key_log: ?*SslKeyLog = null,
+    comptime ssl_key_log: ?*SslKeyLog = null,
     /// By default, reaching the end-of-stream when reading from the server will
     /// cause `error.TlsConnectionTruncated` to be returned, unless a close_notify
     /// message has been received. By setting this flag to `true`, instead, the
@@ -979,7 +979,6 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             .received_close_notify = false,
                             .allow_truncation_attacks = options.allow_truncation_attacks,
                             .application_cipher = app_cipher,
-                            .ssl_key_log = options.ssl_key_log,
                         };
                     },
                     else => return error.TlsUnexpectedMessage,
