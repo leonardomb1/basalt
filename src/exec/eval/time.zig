@@ -390,8 +390,39 @@ fn signedYear(out: []u8, y: i64) usize {
 }
 
 /// `x` in decimal, zero-padded to at least `width` digits, written to `out`; the
-/// bytes written.
-fn padded(out: []u8, x: u64, width: usize) usize {
+/// bytes written. A number of up to two or four digits is copied a pair of digits
+/// at a time from `digit_pairs`.
+inline fn padded(out: []u8, x: u64, comptime width: usize) usize {
+    if (width <= 2 and x < 100) {
+        if (width == 1 and x < 10) {
+            out[0] = @intCast('0' + x);
+            return 1;
+        }
+        out[0..2].* = digit_pairs[x];
+        return 2;
+    }
+    if (width >= 3 and width <= 4 and x < 10000) {
+        const hi = x / 100;
+        if (width == 3 and hi < 10) {
+            out[0] = @intCast('0' + hi);
+            out[1..3].* = digit_pairs[x % 100];
+            return 3;
+        }
+        out[0..2].* = digit_pairs[hi];
+        out[2..4].* = digit_pairs[x % 100];
+        return 4;
+    }
+    return paddedAny(out, x, width);
+}
+
+const digit_pairs: [100][2]u8 = blk: {
+    var t: [100][2]u8 = undefined;
+    for (&t, 0..) |*p, i| p.* = .{ '0' + i / 10, '0' + i % 10 };
+    break :blk t;
+};
+
+/// `padded` for any number and width.
+fn paddedAny(out: []u8, x: u64, width: usize) usize {
     var len: usize = 1;
     var v = x / 10;
     while (v != 0) : (v /= 10) len += 1;
