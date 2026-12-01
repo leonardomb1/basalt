@@ -2748,6 +2748,74 @@ test "trim, btrim, ltrim and rtrim take an optional set of characters to strip; 
     try expectRefusedAlike(alloc, &tmp, "SELECT ltrim(code, '0', '1') AS x FROM '$B/codes.csv';", "`ltrim` takes (s[, characters])");
 }
 
+test "a catalog's misspelt items pair up by jaro_winkler_similarity over a self cross join, and a prefix-blocked join compares only the pairs that share it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "items.csv", .data = 
+        \\code,descr
+        \\1,ABRACADEIRA NYLON 3.6X200MM
+        \\2, bracadeira nylon 3.6x200mm
+        \\3,TRAVESSA METALICA 1.00M
+        \\4,TREVESSA METALICA 1.00M
+        \\5,ANDAIME SCAFOM-RUX 1.50M
+        \\6,ANDAIME SCASFON-RUX 1.50M
+        \\7,PARAFUSO SEXTAVADO M8
+        \\8,PORCA SEXTAVADA M8
+        \\9,TRAVA QUEDAS
+        \\10,ARRUELA LISA M8
+        \\11,
+        \\
+    });
+    const items = "WITH items AS (SELECT code, upper(trim(descr)) AS d FROM '$B/items.csv') ";
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/pairs.csv' AS " ++ items ++
+        \\SELECT a.code, b.code AS other, round(jaro_winkler_similarity(a.d, b.d), 4) AS jw, levenshtein(a.d, b.d) AS lev,
+        \\  damerau_levenshtein(a.d, b.d) AS dl, round(trigram_similarity(a.d, b.d), 4) AS trgm, soundex(b.d) AS sx
+        \\FROM items a CROSS JOIN items b
+        \\WHERE a.code < b.code AND jaro_winkler_similarity(a.d, b.d) > 0.92 ORDER BY a.code;
+    , 1, &.{});
+    try expectFile(&tmp, "pairs.csv", "code,other,jw,lev,dl,trgm,sx\n1,2,0.9236,1,1,0.8333,B623\n3,4,0.9404,1,1,0.7778,T612\n5,6,0.9322,2,2,0.7,A535\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/blocked.csv' AS " ++ items ++
+        \\SELECT a.code, b.code AS other FROM items a JOIN items b ON left(a.d, 2) = left(b.d, 2)
+        \\WHERE a.code < b.code AND jaro_winkler_similarity(a.d, b.d) > 0.92 ORDER BY a.code;
+    , 1, &.{});
+    try expectFile(&tmp, "blocked.csv", "code,other\n3,4\n5,6\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/nulls.csv' AS " ++ items ++
+        \\SELECT code, levenshtein(d, 'X') AS lev, jaro_similarity(d, 'X') AS j, soundex(d) AS sx FROM items WHERE code IN (9, 11) ORDER BY code;
+    , 1, &.{});
+    try expectFile(&tmp, "nulls.csv", "code,lev,j,sx\n9,12,0,T612\n11,,,\n");
+}
+
+test "a supplier spelt eight ways meets its name by trigram_similarity after unaccent, and two other suppliers do not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "sup.csv", .data = 
+        \\name
+        \\METALURGICA SAO JOSE LTDA
+        \\METALURGICA SÃO JOSÉ LTDA
+        \\Metalurgica Sao Jose Ltda.
+        \\METALURGICA S. JOSE LTDA
+        \\METALÚRGICA SÃO JOSÉ
+        \\METAL. SAO JOSE LTDA
+        \\METALURGICA SAO JOSE - LTDA
+        \\METALURGIA SAO JOSE LTDA
+        \\SAO JOSE MATERIAIS LTDA
+        \\METALURGICA SANTA RITA LTDA
+        \\
+    });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/raw.csv' AS SELECT name, round(trigram_similarity(name, 'METALURGICA SAO JOSE LTDA'), 4) AS s FROM '$B/sup.csv'
+        \\WHERE trigram_similarity(name, 'METALURGICA SAO JOSE LTDA') < 0.9 ORDER BY s DESC;
+    , 1, &.{});
+    try expectFile(&tmp, "raw.csv", "name,s\nMETALURGICA S. JOSE LTDA,0.8519\nMETALURGIA SAO JOSE LTDA,0.8214\nMETAL. SAO JOSE LTDA,0.7037\nMETALURGICA SÃO JOSÉ LTDA,0.6774\nMETALURGICA SANTA RITA LTDA,0.5588\nSAO JOSE MATERIAIS LTDA,0.4286\nMETALÚRGICA SÃO JOSÉ,0.3824\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/same.csv' AS SELECT count(*) AS n, min(soundex(unaccent(name))) AS sx FROM '$B/sup.csv'
+        \\WHERE trigram_similarity(unaccent(name), 'METALURGICA SAO JOSE LTDA') > 0.6;
+    , 1, &.{});
+    try expectFile(&tmp, "same.csv", "n,sx\n8,M342\n");
+}
+
 test "a filter on a later join's key keeps the earlier join's qualifier when restated for the probe side" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -82,6 +82,15 @@ const math = [_]Builtin{
     auto("isnan", m.Class(.nan)), auto("isinf", m.Class(.inf)), auto("isfinite", m.Class(.finite)),
 };
 
+const z = @import("fn_fuzzy.zig");
+
+/// The text similarity functions (`fn_fuzzy.zig`).
+const fuzzy = [_]Builtin{
+    auto("levenshtein", z.Levenshtein),    auto("damerau_levenshtein", z.DamerauLevenshtein),
+    auto("jaro_similarity", z.Jaro),       auto("jaro_winkler_similarity", z.JaroWinkler),
+    auto("trigram_similarity", z.Trigram), auto("soundex", z.Soundex),
+};
+
 pub const max_str_bytes = 1 << 20;
 
 /// `mod(a, b)` is `a % b`, in both forms.
@@ -110,7 +119,7 @@ pub const Builtin = struct {
     io: bool = false,
 };
 
-pub const builtins = base ++ records[0..records.len].* ++ math;
+pub const builtins = base ++ records[0..records.len].* ++ math ++ fuzzy;
 
 const base = [_]Builtin{
     .{ .name = "now", .type_fn = typing.now, .eval_fn = per_row.now, .vec_fn = vectorized.now },

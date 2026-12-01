@@ -40,6 +40,49 @@ never fails a load.
 | `ascii(s)` | the first character's code point |
 | `chr(n)` | the character with code point `n` |
 
+## Similar texts
+
+These compare two texts by character, as `length` counts them, and always run
+here, never in a source.
+
+| function | returns |
+|---|---|
+| `levenshtein(a, b)` | the fewest one-character insertions, deletions and substitutions that turn one text into the other, as an `INT`: `levenshtein('TREVESSA', 'TRAVESSA')` is `1`. DuckDB's counts bytes, so an accented letter is two edits there and one here |
+| `damerau_levenshtein(a, b)` | the same with a swap of two neighbouring characters as one edit: `damerau_levenshtein('ab', 'ba')` is `1`, where `levenshtein` gives `2`. As in DuckDB, a swapped pair may have edits between its letters, so `'ca'` to `'abc'` is `2` |
+| `jaro_similarity(a, b)` | how many characters the texts share, each within half the longer length of its place, and how many of those are in order, as a `FLOAT` from `0` to `1` (DuckDB's score); `0` when either text is empty |
+| `jaro_winkler_similarity(a, b)` | the jaro score raised, when above `0.7`, by a tenth of what it lacks of `1` for each of the first four characters the texts share: `jaro_winkler_similarity('SCASFON-RUX', 'SCAFOM-RUX')` is about `0.934`. It favours texts that begin alike, so a letter added in front scores lower than one changed inside (`'BRACADEIRA'` and `'ABRACADEIRA'` about `0.803`, where `levenshtein` gives `1`) |
+| `trigram_similarity(a, b)` | the share of three-character runs the texts have in common, as PostgreSQL's pg_trgm `similarity()` counts them, as a `FLOAT` from `0` to `1`: each word of letters and digits lower-cased and padded with two spaces before and one after, the runs of both texts as sets; `0` when either has no word. Word order counts for nothing: `trigram_similarity('NYLON BRACADEIRA', 'bracadeira nylon')` is `1`. pg_trgm answers a `REAL`, the same ratio to about seven digits. A letter is one `initcap` reads as one, Latin, Greek or Cyrillic; pg_trgm also counts the letters of scripts without case and signs such as `ﬁ` |
+| `soundex(s)` | the four-character code of how a name sounds, as PostgreSQL's fuzzystrmatch `soundex()` gives it: the first ASCII letter, then the digits of the consonants after it, so `Robert` and `Rupert` are both `R163`; `''` when there is no ASCII letter. A letter outside A–Z is skipped, so `soundex(unaccent(s))` codes accented text. As in PostgreSQL, an `h`, a `w` or any character that is not a letter between two letters of one digit codes both: `Ashcraft` is `A226`, where the census rule gives `A261` |
+
+The distances and the jaro scores take time in the product of the two lengths:
+two descriptions of a hundred characters compare in microseconds, while a pair
+whose lengths multiply past 100,000,000 (two texts of 10,000 characters) fails
+rather than run for seconds; compare a part, as `left(s, 1000)`.
+`trigram_similarity` and `soundex` grow with the length alone.
+
+### Finding near-duplicates
+
+Every row against every other is a cross join of `n × n` pairs, 400 million for
+20,000 items, so compare only pairs that share something cheap to group by,
+such as the first two letters, and score those:
+
+```sql
+WITH items AS (
+  SELECT code, upper(unaccent(trim(descr))) AS d FROM 'items.csv'
+)
+SELECT a.code, b.code AS other, a.d, b.d AS other_d,
+       jaro_winkler_similarity(a.d, b.d) AS score
+FROM items a JOIN items b ON left(a.d, 2) = left(b.d, 2)
+WHERE a.code < b.code AND jaro_winkler_similarity(a.d, b.d) > 0.92
+ORDER BY score DESC;
+```
+
+A pair that differs in the grouping key itself (a letter added in front) is never
+compared, so run a second pass grouped by another key, such as the last word,
+and keep its pairs by `levenshtein(a.d, b.d) <= 2` or by
+`trigram_similarity(a.d, b.d) > 0.6`, which do not lean on the beginning as the
+jaro score does.
+
 ## Conversions and conditions
 
 The rules of each conversion are under [Expressions and types](expressions.md).

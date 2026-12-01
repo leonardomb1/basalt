@@ -693,6 +693,11 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "translate(s, 'a')", .msg = "`translate` takes (string, from, to)" },
         .{ .src = "chr(s)", .msg = "`chr` takes one INT argument" },
         .{ .src = "chr(i, i)", .msg = "`chr` takes one INT argument" },
+        .{ .src = "levenshtein(s)", .msg = "`levenshtein` takes (a, b)" },
+        .{ .src = "damerau_levenshtein(s, s, s)", .msg = "`damerau_levenshtein` takes (a, b)" },
+        .{ .src = "jaro_winkler_similarity(s, arr)", .msg = "`jaro_winkler_similarity` argument 2 must be text or bytes, got array" },
+        .{ .src = "trigram_similarity(arr, s)", .msg = "`trigram_similarity` argument 1 must be text or bytes, got array" },
+        .{ .src = "soundex(s, s)", .msg = "`soundex` takes (s)" },
     };
     for (cases) |cs| {
         var ctx = TypeCtx{ .schema = test_schema, .arena = ar.allocator() };
@@ -790,6 +795,12 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
         .{ .src = "try_strptime(s, '%Y')", .kind = .timestamp, .nullable = true },
         .{ .src = "translate(s, 'a', ns)", .kind = .string, .nullable = true },
         .{ .src = "chr(ni)", .kind = .string, .nullable = true },
+        .{ .src = "levenshtein(s, ns)", .kind = .int, .nullable = true },
+        .{ .src = "damerau_levenshtein(s, s)", .kind = .int, .nullable = false },
+        .{ .src = "jaro_similarity(ns, s)", .kind = .float, .nullable = true },
+        .{ .src = "jaro_winkler_similarity(s, i)", .kind = .float, .nullable = false },
+        .{ .src = "trigram_similarity(s, s)", .kind = .float, .nullable = false },
+        .{ .src = "soundex(ns)", .kind = .string, .nullable = true },
     };
     for (cases) |cs| {
         var ctx = TypeCtx{ .schema = test_schema, .arena = ar.allocator() };
