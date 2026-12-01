@@ -1,6 +1,8 @@
 //! Date and time arithmetic: truncation, extraction, adding units, differences,
-//! strftime/strptime and ISO 8601 parsing, on microseconds since the epoch. The
-//! calendar and the text parsers are `civil.zig`'s; this file names them for SQL.
+//! strftime/strptime and ISO 8601 parsing, on microseconds since the epoch, and
+//! extraction and strftime over a column on its days or instants, a field or a
+//! format read once for the column. The calendar and the text parsers are
+//! `civil.zig`'s; this file names them for SQL.
 
 const EvalError = @import("../eval.zig").EvalError;
 const Value = @import("../value.zig").Value;
@@ -72,26 +74,57 @@ pub fn truncMicros(us: i64, u: TimeUnit) EvalError!i64 {
 /// The field's number at `us`; the ISO week and year are those of the Thursday of
 /// its Monday-to-Sunday week.
 pub fn extractField(us: i64, u: TimeField) i64 {
-    const day = civil.dayOf(us);
-    const f = civil.fieldsOfMicros(us);
     return switch (u) {
-        .year => f.y,
-        .month => f.m,
-        .week => blk: {
-            const thu = isoWeekStart(day) + 3;
-            const ty = civilFromDays(thu).y;
-            break :blk @divFloor(thu - daysFromCivil(ty, 1, 1), 7) + 1;
-        },
-        .day => f.d,
-        .hour => f.h,
-        .minute => f.mi,
-        .second => f.s,
+        inline else => |f| fieldOf(f, civil.dayOf(us), civil.timeOfDay(us)),
+    };
+}
+
+/// The field's number on the day `day`, `tod` microseconds past its midnight, each
+/// field working out only what it reads.
+pub inline fn fieldOf(comptime u: TimeField, day: i64, tod: i64) i64 {
+    const secs: u32 = @intCast(@as(u64, @intCast(tod)) / 1_000_000);
+    return switch (u) {
+        .year => civilFromDays(day).y,
+        .month => civilFromDays(day).m,
+        .week => isoWeekOf(day).week,
+        .day => civilFromDays(day).d,
+        .hour => secs / 3600,
+        .minute => secs % 3600 / 60,
+        .second => secs % 60,
         .dow => civil.weekday(day),
         .isodow => day - isoWeekStart(day) + 1,
-        .doy => day - daysFromCivil(f.y, 1, 1) + 1,
-        .quarter => (f.m - 1) / 3 + 1,
+        .doy => day - daysFromCivil(civilFromDays(day).y, 1, 1) + 1,
+        .quarter => (civilFromDays(day).m - 1) / 3 + 1,
         .isoyear => civilFromDays(isoWeekStart(day) + 3).y,
     };
+}
+
+const IsoWeek = struct { year: i64, week: i64 };
+
+/// The ISO year and week of `day`: those of the Thursday of its week.
+fn isoWeekOf(day: i64) IsoWeek {
+    const thu = isoWeekStart(day) + 3;
+    const ty = civilFromDays(thu).y;
+    return .{ .year = ty, .week = @divFloor(thu - daysFromCivil(ty, 1, 1), 7) + 1 };
+}
+
+/// `extractField` of each day's midnight in `days`, every one a midnight a
+/// timestamp holds, the field picked once for the run.
+pub fn extractDays(u: TimeField, days: []const i32, out: []i64) void {
+    switch (u) {
+        inline else => |f| for (days, out) |d, *o| {
+            o.* = fieldOf(f, d, 0);
+        },
+    }
+}
+
+/// `extractField` of each instant in `us`, the field picked once for the run.
+pub fn extractMicros(u: TimeField, us: []const i64, out: []i64) void {
+    switch (u) {
+        inline else => |f| for (us, out) |x, *o| {
+            o.* = fieldOf(f, civil.dayOf(x), civil.timeOfDay(x));
+        },
+    }
 }
 
 pub fn mulI64(a: i64, b: i64) EvalError!i64 {
@@ -197,70 +230,180 @@ const month_names = [_][]const u8{ "January", "February", "March", "April", "May
 /// of the month padded with a space (`%e`); and the hour of a 12-hour clock
 /// (`%I`, 12 for 0) with `AM` or `PM` (`%p`).
 pub fn strftimeInto(out: *std.array_list.Managed(u8), us: i64, fmt: []const u8) EvalError!void {
-    const f = civil.fieldsOfMicros(us);
-    var i: usize = 0;
-    while (i < fmt.len) : (i += 1) {
-        if (fmt[i] != '%') {
-            try out.append(fmt[i]);
-            continue;
+    const l = try Layout.init(fmt);
+    try out.ensureUnusedCapacity(l.most);
+    out.items.len += l.write(out.unusedCapacitySlice(), civil.dayOf(us), civil.timeOfDay(us));
+}
+
+/// A `strftime` format read once: checked, the most bytes one value can write, and
+/// which numbers of the date its directives read, so a column under one format
+/// works each of them out once a row and writes into room it makes once.
+pub const Layout = struct {
+    fmt: []const u8,
+    /// The most bytes one value writes.
+    most: usize,
+    /// The most bytes a value of a year from 0 to 9999 writes.
+    usual: usize,
+    reads: Reads,
+
+    const Reads = packed struct { civil: bool = false, clock: bool = false, dow: bool = false, iso: bool = false, doy: bool = false };
+
+    /// The layout of `fmt`, CastFailed for a directive `strftime` does not write or
+    /// a lone `%` at its end.
+    pub fn init(fmt: []const u8) error{CastFailed}!Layout {
+        if (badStrftime(fmt) != null) return error.CastFailed;
+        var l: Layout = .{ .fmt = fmt, .most = 0, .usual = 0, .reads = .{} };
+        var i: usize = 0;
+        while (i < fmt.len) : (i += 1) {
+            if (fmt[i] != '%') {
+                l.most += 1;
+                l.usual += 1;
+                continue;
+            }
+            i += 1;
+            const width: [2]usize = switch (fmt[i]) {
+                '%', 'w', 'u' => .{ 1, 1 },
+                'p' => .{ 2, 2 },
+                'a', 'b' => .{ 3, 3 },
+                'A', 'B' => .{ 9, 9 },
+                'Y', 'G' => .{ 4, 21 },
+                'j' => .{ 3, 21 },
+                else => .{ 2, 21 },
+            };
+            l.usual += width[0];
+            l.most += width[1];
+            switch (fmt[i]) {
+                'Y', 'y', 'm', 'd', 'e', 'b', 'B' => l.reads.civil = true,
+                'H', 'I', 'p', 'M', 'S' => l.reads.clock = true,
+                'a', 'A', 'w', 'u' => l.reads.dow = true,
+                'G', 'V' => l.reads.iso = true,
+                'j' => {
+                    l.reads.civil = true;
+                    l.reads.doy = true;
+                },
+                else => {},
+            }
         }
-        i += 1;
-        if (i >= fmt.len) return error.CastFailed;
-        switch (fmt[i]) {
-            'Y' => try signedYear(out, f.y),
-            'G' => try signedYear(out, extractField(us, .isoyear)),
-            'y' => try padded(out, @abs(f.y) % 100, 2),
-            'm' => try padded(out, f.m, 2),
-            'd' => try padded(out, f.d, 2),
-            'e' => {
-                if (f.d < 10) try out.append(' ');
-                try padded(out, f.d, 1);
-            },
-            'H' => try padded(out, f.h, 2),
-            'I' => try padded(out, if (f.h % 12 == 0) 12 else f.h % 12, 2),
-            'p' => try out.appendSlice(if (f.h < 12) "AM" else "PM"),
-            'M' => try padded(out, f.mi, 2),
-            'S' => try padded(out, f.s, 2),
-            'a', 'A' => {
-                const name = weekday_names[@intCast(extractField(us, .dow))];
-                try out.appendSlice(if (fmt[i] == 'a') name[0..3] else name);
-            },
-            'b', 'B' => {
-                const name = month_names[f.m - 1];
-                try out.appendSlice(if (fmt[i] == 'b') name[0..3] else name);
-            },
-            'w' => try padded(out, @intCast(extractField(us, .dow)), 1),
-            'u' => try padded(out, @intCast(extractField(us, .isodow)), 1),
-            'j' => try padded(out, @intCast(extractField(us, .doy)), 3),
-            'V' => try padded(out, @intCast(extractField(us, .week)), 2),
-            '%' => try out.append('%'),
-            else => return error.CastFailed,
-        }
+        return l;
     }
+
+    /// The format at the day `day`, `tod` microseconds past its midnight, written
+    /// to `out`, which holds `most` bytes; the bytes written.
+    pub fn write(l: *const Layout, out: []u8, day: i64, tod: i64) usize {
+        var c: civil.Date = .{ .y = 0, .m = 1, .d = 1 };
+        var h: u32 = 0;
+        var mi: u32 = 0;
+        var s: u32 = 0;
+        var dow: u3 = 0;
+        var iso: IsoWeek = .{ .year = 0, .week = 0 };
+        var doy: i64 = 0;
+        if (l.reads.civil) c = civilFromDays(day);
+        if (l.reads.clock) {
+            const secs: u32 = @intCast(@as(u64, @intCast(tod)) / 1_000_000);
+            h = secs / 3600;
+            mi = secs % 3600 / 60;
+            s = secs % 60;
+        }
+        if (l.reads.dow) dow = civil.weekday(day);
+        if (l.reads.iso) iso = isoWeekOf(day);
+        if (l.reads.doy) doy = day - daysFromCivil(c.y, 1, 1) + 1;
+        const fmt = l.fmt;
+        var k: usize = 0;
+        var i: usize = 0;
+        while (i < fmt.len) : (i += 1) {
+            if (fmt[i] != '%') {
+                out[k] = fmt[i];
+                k += 1;
+                continue;
+            }
+            i += 1;
+            k += switch (fmt[i]) {
+                'Y' => signedYear(out[k..], c.y),
+                'G' => signedYear(out[k..], iso.year),
+                'y' => padded(out[k..], @abs(c.y) % 100, 2),
+                'm' => padded(out[k..], c.m, 2),
+                'd' => padded(out[k..], c.d, 2),
+                'e' => blk: {
+                    const pad: usize = @intFromBool(c.d < 10);
+                    out[k] = ' ';
+                    break :blk pad + padded(out[k + pad ..], c.d, 1);
+                },
+                'H' => padded(out[k..], h, 2),
+                'I' => padded(out[k..], if (h % 12 == 0) 12 else h % 12, 2),
+                'p' => blk: {
+                    out[k..][0..2].* = if (h < 12) "AM".* else "PM".*;
+                    break :blk 2;
+                },
+                'M' => padded(out[k..], mi, 2),
+                'S' => padded(out[k..], s, 2),
+                'a' => putName(out[k..], weekday_table[dow], true),
+                'A' => putName(out[k..], weekday_table[dow], false),
+                'b' => putName(out[k..], month_table[c.m - 1], true),
+                'B' => putName(out[k..], month_table[c.m - 1], false),
+                'w' => padded(out[k..], dow, 1),
+                'u' => padded(out[k..], @as(u64, (@as(u32, dow) + 6) % 7) + 1, 1),
+                'j' => padded(out[k..], @intCast(doy), 3),
+                'V' => padded(out[k..], @intCast(iso.week), 2),
+                '%' => blk: {
+                    out[k] = '%';
+                    break :blk 1;
+                },
+                else => unreachable,
+            };
+        }
+        return k;
+    }
+};
+
+/// A weekday's or month's name in a fixed nine bytes, so it is copied whole.
+const Name = struct { text: [9]u8, len: u8 };
+
+fn nameTable(comptime names: []const []const u8) [names.len]Name {
+    var t: [names.len]Name = undefined;
+    for (names, &t) |s, *n| {
+        n.text = @splat(' ');
+        @memcpy(n.text[0..s.len], s);
+        n.len = s.len;
+    }
+    return t;
+}
+
+const weekday_table = nameTable(&weekday_names);
+const month_table = nameTable(&month_names);
+
+/// The `abbrev` three letters or the whole of a name, written with its nine bytes
+/// into `out`, which holds them; the bytes the name takes.
+fn putName(out: []u8, n: Name, comptime abbrev: bool) usize {
+    if (abbrev) {
+        out[0..3].* = n.text[0..3].*;
+        return 3;
+    }
+    out[0..9].* = n.text;
+    return n.len;
 }
 
 /// A year as a date prints it: `-` before year 0, then at least four digits.
-fn signedYear(out: *std.array_list.Managed(u8), y: i64) !void {
-    if (y < 0) try out.append('-');
-    try padded(out, @abs(y), 4);
+fn signedYear(out: []u8, y: i64) usize {
+    const neg: usize = @intFromBool(y < 0);
+    out[0] = '-';
+    return neg + padded(out[neg..], @abs(y), 4);
 }
 
-/// `x` in decimal, zero-padded to at least `width` digits.
-fn padded(out: *std.array_list.Managed(u8), x: u64, width: usize) !void {
-    var b: [20]u8 = undefined;
-    var i: usize = b.len;
-    var v = x;
-    while (true) {
+/// `x` in decimal, zero-padded to at least `width` digits, written to `out`; the
+/// bytes written.
+fn padded(out: []u8, x: u64, width: usize) usize {
+    var len: usize = 1;
+    var v = x / 10;
+    while (v != 0) : (v /= 10) len += 1;
+    len = @max(len, width);
+    v = x;
+    var i = len;
+    while (i > 0) {
         i -= 1;
-        b[i] = @intCast('0' + v % 10);
+        out[i] = @intCast('0' + v % 10);
         v /= 10;
-        if (v == 0) break;
     }
-    while (b.len - i < width) {
-        i -= 1;
-        b[i] = '0';
-    }
-    try out.appendSlice(b[i..]);
+    return len;
 }
 
 /// Numbers take up to their width in digits, `%y` pivots as POSIX does (69-99 are
@@ -496,6 +639,165 @@ test "extract's dow, isodow, doy, quarter and isoyear, and strftime's names, wee
     try std.testing.expectEqualStrings("Q", badStrftime("%Y-%Q").?);
     try std.testing.expectEqualStrings("e", badStrptime("%d/%e").?);
     try std.testing.expectEqual(@as(?[]const u8, null), badStrptime("%Y-%m-%d %H:%M:%S %y %%"));
+}
+
+test "extract's fields one at a time, of days and of instants, and strftime's format read once agree with the bodies they replaced, from year -290308 to 294247" {
+    const Old = struct {
+        fn extract(us: i64, u: TimeField) i64 {
+            const day = civil.dayOf(us);
+            const f = civil.fieldsOfMicros(us);
+            return switch (u) {
+                .year => f.y,
+                .month => f.m,
+                .week => blk: {
+                    const thu = isoWeekStart(day) + 3;
+                    const ty = civilFromDays(thu).y;
+                    break :blk @divFloor(thu - daysFromCivil(ty, 1, 1), 7) + 1;
+                },
+                .day => f.d,
+                .hour => f.h,
+                .minute => f.mi,
+                .second => f.s,
+                .dow => civil.weekday(day),
+                .isodow => day - isoWeekStart(day) + 1,
+                .doy => day - daysFromCivil(f.y, 1, 1) + 1,
+                .quarter => (f.m - 1) / 3 + 1,
+                .isoyear => civilFromDays(isoWeekStart(day) + 3).y,
+            };
+        }
+
+        fn strftime(out: *std.array_list.Managed(u8), us: i64, fmt: []const u8) EvalError!void {
+            const f = civil.fieldsOfMicros(us);
+            var i: usize = 0;
+            while (i < fmt.len) : (i += 1) {
+                if (fmt[i] != '%') {
+                    try out.append(fmt[i]);
+                    continue;
+                }
+                i += 1;
+                if (i >= fmt.len) return error.CastFailed;
+                switch (fmt[i]) {
+                    'Y' => try appendYear(out, f.y),
+                    'G' => try appendYear(out, extract(us, .isoyear)),
+                    'y' => try appendPadded(out, @abs(f.y) % 100, 2),
+                    'm' => try appendPadded(out, f.m, 2),
+                    'd' => try appendPadded(out, f.d, 2),
+                    'e' => {
+                        if (f.d < 10) try out.append(' ');
+                        try appendPadded(out, f.d, 1);
+                    },
+                    'H' => try appendPadded(out, f.h, 2),
+                    'I' => try appendPadded(out, if (f.h % 12 == 0) 12 else f.h % 12, 2),
+                    'p' => try out.appendSlice(if (f.h < 12) "AM" else "PM"),
+                    'M' => try appendPadded(out, f.mi, 2),
+                    'S' => try appendPadded(out, f.s, 2),
+                    'a', 'A' => {
+                        const name = weekday_names[@intCast(extract(us, .dow))];
+                        try out.appendSlice(if (fmt[i] == 'a') name[0..3] else name);
+                    },
+                    'b', 'B' => {
+                        const name = month_names[f.m - 1];
+                        try out.appendSlice(if (fmt[i] == 'b') name[0..3] else name);
+                    },
+                    'w' => try appendPadded(out, @intCast(extract(us, .dow)), 1),
+                    'u' => try appendPadded(out, @intCast(extract(us, .isodow)), 1),
+                    'j' => try appendPadded(out, @intCast(extract(us, .doy)), 3),
+                    'V' => try appendPadded(out, @intCast(extract(us, .week)), 2),
+                    '%' => try out.append('%'),
+                    else => return error.CastFailed,
+                }
+            }
+        }
+
+        fn appendYear(out: *std.array_list.Managed(u8), y: i64) !void {
+            if (y < 0) try out.append('-');
+            try appendPadded(out, @abs(y), 4);
+        }
+
+        fn appendPadded(out: *std.array_list.Managed(u8), x: u64, width: usize) !void {
+            var b: [20]u8 = undefined;
+            var i: usize = b.len;
+            var v = x;
+            while (true) {
+                i -= 1;
+                b[i] = @intCast('0' + v % 10);
+                v /= 10;
+                if (v == 0) break;
+            }
+            while (b.len - i < width) {
+                i -= 1;
+                b[i] = '0';
+            }
+            try out.appendSlice(b[i..]);
+        }
+    };
+    const fmts = [_][]const u8{
+        "%Y %m %d %H %M %S %y %a %A %b %B %w %u %j %V %G %e %I %p %%",
+        "%G-W%V",
+        "%a %b",
+        "%Y-%m-%d %j %u %w %y %A %B",
+        "%I %p",
+        "%H:%M:%S",
+        "",
+        "plain",
+        "%%%Y%%",
+        "%e|%j|%V|%G|%Y",
+    };
+    const bad = [_][]const u8{ "%", "%Y-%", "%Q", "a%-d", "%%%" };
+    var rnd = std.Random.DefaultPrng.init(0x5f71);
+    const r = rnd.random();
+    const lim = @divFloor(std.math.maxInt(i64), us_per_day);
+    const edges = [_]i64{ daysFromCivil(0, 1, 1), daysFromCivil(-1, 12, 31), daysFromCivil(0, 12, 31), daysFromCivil(1, 1, 1), daysFromCivil(9999, 12, 31), daysFromCivil(10000, 1, 1), daysFromCivil(-10000, 1, 1), -lim, lim, 0, -1 };
+    var old = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer old.deinit();
+    var new = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer new.deinit();
+    var days: [64]i32 = undefined;
+    var stamps: [64]i64 = undefined;
+    var got: [64]i64 = undefined;
+    var layouts: [fmts.len]Layout = undefined;
+    for (fmts, &layouts) |f, *l| l.* = try Layout.init(f);
+    for (bad) |f| try std.testing.expectError(error.CastFailed, Layout.init(f));
+    for (0..6000) |round| {
+        for (&days, &stamps, 0..) |*d, *us, k| {
+            const day: i64 = switch ((round * days.len + k) % 5) {
+                0 => r.intRangeAtMost(i64, -lim, lim),
+                1 => r.intRangeAtMost(i64, daysFromCivil(-400, 1, 1), daysFromCivil(400, 12, 31)),
+                2 => r.intRangeAtMost(i64, daysFromCivil(1900, 1, 1), daysFromCivil(2100, 12, 31)),
+                3 => r.intRangeAtMost(i64, daysFromCivil(9990, 1, 1), daysFromCivil(10010, 12, 31)),
+                else => edges[r.uintLessThan(usize, edges.len)] + r.intRangeAtMost(i64, -8, 8),
+            };
+            d.* = @intCast(std.math.clamp(day, -lim, lim));
+            us.* = if (k % 7 == 0) r.int(i64) else d.* * us_per_day +| r.intRangeLessThan(i64, 0, us_per_day);
+        }
+        for (std.enums.values(TimeField)) |u| {
+            extractDays(u, &days, &got);
+            for (days, got) |d, g| {
+                errdefer std.debug.print("day {d} {t}\n", .{ d, u });
+                try std.testing.expectEqual(Old.extract(d * us_per_day, u), g);
+            }
+            extractMicros(u, &stamps, &got);
+            for (stamps, got) |us, g| {
+                errdefer std.debug.print("us {d} {t}\n", .{ us, u });
+                try std.testing.expectEqual(Old.extract(us, u), g);
+                try std.testing.expectEqual(g, extractField(us, u));
+            }
+        }
+        const f = fmts[round % fmts.len];
+        const l = &layouts[round % fmts.len];
+        for (days, stamps) |d, us| {
+            for ([_]i64{ d * us_per_day, us }) |x| {
+                errdefer std.debug.print("{d} `{s}`\n", .{ x, f });
+                old.clearRetainingCapacity();
+                new.clearRetainingCapacity();
+                try Old.strftime(&old, x, f);
+                try strftimeInto(&new, x, f);
+                try std.testing.expectEqualStrings(old.items, new.items);
+                try std.testing.expect(new.items.len <= l.most);
+                if (civilFromDays(civil.dayOf(x)).y >= 0 and civilFromDays(civil.dayOf(x)).y <= 9999 and std.mem.indexOf(u8, f, "%G") == null) try std.testing.expect(new.items.len <= l.usual);
+            }
+        }
+    }
 }
 
 test "a DATE no timestamp holds fails wherever it becomes one, as CAST does, on the row and the batch path (D1)" {

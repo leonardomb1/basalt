@@ -541,7 +541,7 @@ const LastDayOfStamp = struct {
 /// The last day of `day`'s month; one past what a DATE holds is CastFailed.
 fn monthEnd(day: i64) EvalError!i32 {
     const c = civil.civilFromDays(day);
-    return std.math.cast(i32, civil.daysFromCivil(c.y, c.m, civil.daysInMonth(c.y, c.m))) orelse error.CastFailed;
+    return std.math.cast(i32, day - c.d + civil.daysInMonth(c.y, c.m)) orelse error.CastFailed;
 }
 
 /// Whole seconds since the epoch, rounded down; a TIME's since midnight, as
@@ -793,3 +793,15 @@ pub const Concat = struct {
         return cx.written();
     }
 };
+
+test "last_day's month end counted from the day agrees with the date it was built as, over every year a DATE holds" {
+    var rnd = std.Random.DefaultPrng.init(0x1a57);
+    const r = rnd.random();
+    for (0..200_000) |i| {
+        const day: i64 = if (i % 2 == 0) r.int(i32) else r.intRangeAtMost(i64, civil.daysFromCivil(-800, 1, 1), civil.daysFromCivil(10400, 12, 31));
+        const c = civil.civilFromDays(day);
+        const want = std.math.cast(i32, civil.daysFromCivil(c.y, c.m, civil.daysInMonth(c.y, c.m)));
+        errdefer std.debug.print("{d}\n", .{day});
+        if (want) |w| try std.testing.expectEqual(w, try monthEnd(day)) else try std.testing.expectError(error.CastFailed, monthEnd(day));
+    }
+}

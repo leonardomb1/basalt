@@ -281,7 +281,7 @@ const Temporal = union(enum) {
 /// Whether every day in `days` has a midnight a timestamp holds, in one pass with
 /// no branch per row; a batch with one that has not goes row by row, where that
 /// row is CastFailed.
-fn allStamps(days: []const i32) bool {
+pub fn allStamps(days: []const i32) bool {
     const lim = comptime @divFloor(std.math.maxInt(i64), civil.us_per_day);
     var bad: u1 = 0;
     for (days) |d| bad |= @intFromBool(d > lim) | @intFromBool(d < -lim);

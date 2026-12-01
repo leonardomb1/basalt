@@ -1411,7 +1411,7 @@ pub fn mkCol(ty: Type, n: usize, validity: Bitmap, data: Column.Data) Vec {
     return .{ .col = .{ .ty = ty, .len = n, .validity = validity, .data = data } };
 }
 
-fn copyBits(arena: std.mem.Allocator, v: Bitmap, n: usize) VecError!Bitmap {
+pub fn copyBits(arena: std.mem.Allocator, v: Bitmap, n: usize) VecError!Bitmap {
     return .{ .bits = try arena.dupe(u8, v.bits[0 .. (n + 7) / 8]), .len = n };
 }
 

@@ -16,6 +16,10 @@ const strArg = @import("vec.zig").strArg;
 const asStr = @import("vec.zig").asStr;
 const Filled = @import("vec.zig").Filled;
 const Scalar = @import("scalar.zig").Scalar;
+const allStamps = @import("scalar.zig").allStamps;
+const copyBits = @import("vec.zig").copyBits;
+const fn_scalar = @import("fn_scalar.zig");
+const time = @import("time.zig");
 const Match = @import("fn_scalar.zig").Match;
 const Like = @import("strings.zig").Like;
 const caseMapInto = @import("strings.zig").caseMapInto;
@@ -162,6 +166,69 @@ pub const vectorized = struct {
         var res = out.finish(Type.init(.bool));
         res.col.ty = Type.init(.bool).withNull(nullable or out.any);
         return res;
+    }
+
+    /// `extract` of one field over a DATE, TIME or TIMESTAMP column, the field picked
+    /// once for the batch and a DATE read from its days, every one a midnight a
+    /// timestamp holds (else the rows answer, as the row form checks each). Any
+    /// other shape runs as `Extract`'s kernel.
+    pub fn extract(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
+        if (c.args.len != 2) return error.Unsupported;
+        const fv = try evalVec(arena, c.args[0], batch);
+        const tv = try evalVec(arena, c.args[1], batch);
+        if (fv == .scalar and fv.scalar == .string and tv == .col) if (time.timeField(fv.scalar.string)) |u| {
+            const col = tv.col;
+            const n = batch.len;
+            const fast = switch (col.ty.kind) {
+                .date => allStamps(col.data.i32[0..n]),
+                .time, .timestamp => true,
+                else => false,
+            };
+            if (fast) {
+                var out = try Filled(i64).masked(arena, n, try copyBits(arena, col.validity, n));
+                if (col.ty.kind == .date) time.extractDays(u, col.data.i32[0..n], out.d) else time.extractMicros(u, col.data.i64[0..n], out.d);
+                return out.finish(Type.init(.int));
+            }
+        };
+        return Scalar(fn_scalar.Extract).vecWith(arena, c, batch, &.{ fv, tv }, 0);
+    }
+
+    /// `strftime` of a DATE or TIMESTAMP column under one format: the format read
+    /// once (`Layout`), each row's date worked out once, from its days for a DATE
+    /// (every one a midnight a timestamp holds, else the rows answer), and written
+    /// into room made once. Any other shape runs as `Strftime`'s kernel.
+    pub fn strftime(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
+        if (c.args.len != 2) return error.Unsupported;
+        const tv = try evalVec(arena, c.args[0], batch);
+        const fv = try evalVec(arena, c.args[1], batch);
+        if (tv == .col and fv == .scalar and fv.scalar == .string) if (time.Layout.init(fv.scalar.string)) |l| {
+            const col = tv.col;
+            const n = batch.len;
+            switch (col.ty.kind) {
+                .date => if (allStamps(col.data.i32[0..n])) return strftimeColumn(arena, l, col, true, n),
+                .timestamp => return strftimeColumn(arena, l, col, false, n),
+                else => {},
+            }
+        } else |_| {};
+        return Scalar(fn_scalar.Strftime).vecWith(arena, c, batch, &.{ tv, fv }, 0);
+    }
+
+    /// `strftime`'s kernel: each valid row of `col`, its days or its instants,
+    /// written under `l`.
+    fn strftimeColumn(arena: std.mem.Allocator, l: time.Layout, col: column.Column, comptime days: bool, n: usize) VecError!Vec {
+        var app = try column.BytesAppender.init(arena, n);
+        try app.values.ensureTotalCapacity(n * l.usual);
+        const bm = try copyBits(arena, col.validity, n);
+        for (0..n) |i| {
+            if (bm.get(i)) {
+                try app.values.ensureUnusedCapacity(l.most);
+                const day: i64 = if (days) col.data.i32[i] else civil.dayOf(col.data.i64[i]);
+                const tod: i64 = if (days) 0 else civil.timeOfDay(col.data.i64[i]);
+                app.values.items.len += l.write(app.values.unusedCapacitySlice(), day, tod);
+            }
+            try app.endRow();
+        }
+        return mkCol(Type.init(.string).withNull(!bm.allSet(n)), n, bm, .{ .bytes = try app.finish() });
     }
 
     /// NULL where `a = b`, else `a`, for operands of one kind (others run row by row).
