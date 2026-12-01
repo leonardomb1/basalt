@@ -34,7 +34,36 @@ pub fn daysFromCivil(y0: i64, m: u32, d: u32) i64 {
     return era * 146097 + doe - 719468;
 }
 
+/// The date of a day, by Neri and Schneider's Euclidean affine functions (2022) on
+/// unsigned words: the day shifted by `ns_cycles` 400-year cycles is never negative
+/// within `ns_reach` days of the epoch, so each division is by a constant on a
+/// non-negative number; a day past that reach is read by eras (`civilFromDaysByEras`).
 pub fn civilFromDays(z0: i64) Date {
+    if (z0 < -ns_reach or z0 > ns_reach) return civilFromDaysByEras(z0);
+    const n: u64 = @intCast(z0 + ns_shift_days);
+    const n1 = 4 * n + 3;
+    const cent = n1 / 146097;
+    const nc: u32 = @intCast(n1 % 146097 / 4);
+    const p2: u64 = 2939745 * (4 * @as(u64, nc) + 3);
+    const yoc: u32 = @intCast(p2 >> 32);
+    const ny: u32 = @as(u32, @truncate(p2)) / 2939745 / 4;
+    const n3: u32 = 2141 * ny + 197913;
+    const m: u32 = n3 >> 16;
+    const d: u32 = (n3 & 0xffff) / 2141;
+    const jan = ny >= 306;
+    const y: i64 = @as(i64, @intCast(100 * cent + yoc)) - ns_shift_years + @intFromBool(jan);
+    return .{ .y = y, .m = if (jan) m - 12 else m, .d = d + 1 };
+}
+
+/// The 400-year cycles `civilFromDays` shifts a day by, and the days either side of
+/// the epoch it reads so (about three billion years).
+const ns_cycles: i64 = 1 << 23;
+const ns_shift_days: i64 = 719468 + 146097 * ns_cycles;
+const ns_shift_years: i64 = 400 * ns_cycles;
+const ns_reach: i64 = 1 << 40;
+
+/// The date of a day by 400-year eras, for any day `civilFromDays` does not reach.
+fn civilFromDaysByEras(z0: i64) Date {
     const z = z0 + 719468;
     const era = @divFloor(z, 146097);
     const doe = z - era * 146097;
@@ -654,6 +683,25 @@ test "civil: days and dates round-trip through year 0, negative eras and the i32
         const c = civilFromDays(e);
         try testing.expectEqual(e, daysFromCivil(c.y, c.m, c.d));
         try testing.expect(c.m >= 1 and c.m <= 12 and c.d >= 1 and c.d <= daysInMonth(c.y, c.m));
+    }
+}
+
+test "civil: civilFromDays's affine form gives the era form's date for every day of years -800 to 10400, a million seeded i32 days and both edges of its reach" {
+    var z: i64 = daysFromCivil(-800, 1, 1);
+    while (z <= daysFromCivil(10400, 12, 31)) : (z += 1) try testing.expectEqual(civilFromDaysByEras(z), civilFromDays(z));
+    var rnd = std.Random.DefaultPrng.init(0x4e53);
+    const r = rnd.random();
+    for (0..1_000_000) |i| {
+        const e: i64 = switch (i % 4) {
+            0, 1 => r.int(i32),
+            2 => r.intRangeAtMost(i64, -ns_reach, ns_reach),
+            else => (if (r.boolean()) ns_reach else -ns_reach) + r.intRangeAtMost(i64, -800, 800),
+        };
+        errdefer std.debug.print("{d}\n", .{e});
+        try testing.expectEqual(civilFromDaysByEras(e), civilFromDays(e));
+    }
+    for ([_]i64{ std.math.minInt(i32), std.math.maxInt(i32), -ns_reach, ns_reach, -ns_reach - 1, ns_reach + 1, daysFromCivil(-max_year, 1, 1), daysFromCivil(max_year, 12, 31) }) |e| {
+        try testing.expectEqual(civilFromDaysByEras(e), civilFromDays(e));
     }
 }
 
