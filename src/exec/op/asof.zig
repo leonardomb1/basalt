@@ -365,14 +365,17 @@ pub const AsofJoin = struct {
 
     const Work = par.Started(*const Pass, Pass.one);
 
-    /// The right side is read once the left has a row: no left row has no output.
-    pub fn next(self: *AsofJoin, _: std.mem.Allocator) anyerror!?Batch {
+    /// The right side is read once the left has a row: no left row has no output. A
+    /// batch is handed out copied into `arena`, as every operator's is, since its piece's
+    /// arena is reset with its round while a caller holding its input (a join's build
+    /// side, a breaker) still reads it.
+    pub fn next(self: *AsofJoin, arena: std.mem.Allocator) anyerror!?Batch {
         while (true) {
             const r = &self.rounds[self.cur];
             while (r.at < r.outs.items.len) {
                 const b = r.outs.items[r.at];
                 r.at += 1;
-                if (b.len > 0) return b;
+                if (b.len > 0) return try b.deepCopy(arena);
             }
             if (self.probe_ended and !self.working) {
                 self.release();
@@ -824,6 +827,54 @@ test "asof: every comparison, inner and left, keyed and not, matches a scan of e
         if (outer) try testing.expectEqual(@as(i64, @intCast(ls.len)), next_id);
         for (ls[@intCast(next_id)..]) |l| try testing.expect(nearest(l, rs, op, keyed) == null);
     };
+}
+
+test "asof: batches held by the caller, as a join's build side holds them, still read right once later rounds reuse the arenas and the join has ended" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rnd = std.Random.DefaultPrng.init(29);
+    const r = rnd.random();
+    const ls = try a.alloc(Row, 300);
+    const rs = try a.alloc(Row, 120);
+    for (ls) |*x| x.* = .{ .k = r.intRangeAtMost(i64, 0, 5), .t = r.intRangeAtMost(i64, -20, 60) };
+    for (rs) |*x| x.* = .{ .k = r.intRangeAtMost(i64, 0, 5), .t = r.intRangeAtMost(i64, 0, 40) };
+    for ([_]usize{ 1, 4 }) |threads| {
+        var lts = TestSource{ .schema_ = asof_left_schema, .batches = try rowBatches(a, &asof_left_schema, ls, 17) };
+        var rts = TestSource{ .schema_ = asof_right_schema, .batches = try rowBatches(a, &asof_right_schema, rs, 23) };
+        var lscan = Scan{ .src = lts.src() };
+        var rscan = Scan{ .src = rts.src() };
+        var j = AsofJoin{
+            .probe = .{ .scan = &lscan },
+            .build = .{ .scan = &rscan },
+            .left_keys = &.{1},
+            .right_keys = &.{1},
+            .left_on = 2,
+            .right_on = 2,
+            .op = .ge,
+            .outer = true,
+            .left_schema = &asof_left_schema,
+            .right_schema = &asof_right_schema,
+            .out_schema = &asof_out_schema,
+            .state = a,
+            .threads = threads,
+            .round_rows = 20,
+            .piece_rows = 8,
+        };
+        const top = Op{ .asof_join = &j };
+        var held = std.array_list.Managed(Batch).init(a);
+        while (try top.next(a)) |b| try held.append(b);
+        top.release();
+        var id: i64 = 0;
+        for (held.items) |b| for (0..b.len) |row| {
+            try testing.expectEqual(id, b.columns[0].getValue(row).int);
+            const want = nearest(ls[@intCast(id)], rs, .ge, true);
+            const got = b.columns[3].getValue(row);
+            if (want) |w| try testing.expectEqual(@as(i64, @intCast(w)), got.int) else try testing.expect(got.isNull());
+            id += 1;
+        };
+        try testing.expectEqual(@as(i64, @intCast(ls.len)), id);
+    }
 }
 
 test "asof: the comparison words order as the values compare, a date as its midnight against a timestamp" {
