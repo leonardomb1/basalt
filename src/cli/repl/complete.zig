@@ -137,6 +137,7 @@ const listed = [_]Builtin{
     .{ .name = "date_add", .sig = "date_add(unit, n, ts)" },
     .{ .name = "date_diff", .sig = "date_diff(unit, start, end)" },
     .{ .name = "make_date", .sig = "make_date(year, month, day)" },
+    .{ .name = "last_day", .sig = "last_day(d)" },
     .{ .name = "epoch", .sig = "epoch(ts)" },
     .{ .name = "epoch_ms", .sig = "epoch_ms(ts)" },
     .{ .name = "epoch_us", .sig = "epoch_us(ts)" },

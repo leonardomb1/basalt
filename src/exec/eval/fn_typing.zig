@@ -6,6 +6,12 @@ const TypeCtx = @import("../eval.zig").TypeCtx;
 const TypeError = @import("../eval.zig").TypeError;
 const ast = @import("../../lang/ast.zig");
 const badStrftime = @import("time.zig").badStrftime;
+const badStrptime = @import("time.zig").badStrptime;
+const field_names = @import("time.zig").field_names;
+const strftime_codes = @import("time.zig").strftime_codes;
+const strptime_codes = @import("time.zig").strptime_codes;
+const timeField = @import("time.zig").timeField;
+const unit_names = @import("time.zig").unit_names;
 const bindParams = @import("row.zig").bindParams;
 const boolish = @import("../eval.zig").boolish;
 const comparable = @import("../eval.zig").comparable;
@@ -121,10 +127,12 @@ pub const typing = struct {
         const name = c.name;
         if (c.args.len != 2) return self.err("`{s}` takes (unit, timestamp)", .{name});
         if (c.args[0].* != .str_lit) return self.err("`{s}` needs a literal unit", .{name});
-        if (timeUnit(c.args[0].str_lit) == null)
-            return self.err("unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
-        const a = try self.argType(c, 1);
         const extract = eq(name, "extract");
+        if (extract and timeField(c.args[0].str_lit) == null)
+            return self.err("unknown time unit `{s}` (units: " ++ field_names ++ ")", .{c.args[0].str_lit});
+        if (!extract and timeUnit(c.args[0].str_lit) == null)
+            return self.err("unknown time unit `{s}` (units: " ++ unit_names ++ ")", .{c.args[0].str_lit});
+        const a = try self.argType(c, 1);
         if (extract and a.kind == .time and !a.unknown) {
             try clockUnit(self, c);
             return Type.init(.int).withNull(a.nullable);
@@ -136,7 +144,7 @@ pub const typing = struct {
 
     /// A call over a TIME takes a unit of a day's clock: hour, minute or second.
     fn clockUnit(self: *TypeCtx, c: ast.Expr.Call) TypeError!void {
-        const u = timeUnit(c.args[0].str_lit).?;
+        const u = timeField(c.args[0].str_lit).?;
         if (u == .hour or u == .minute or u == .second) return;
         return self.err("`{s}` of a TIME takes hour, minute or second: a time of day has no {s}", .{ c.name, @tagName(u) });
     }
@@ -469,7 +477,7 @@ pub const typing = struct {
         if (c.args.len != 3) return self.err("`date_add` takes (unit, n, timestamp)", .{});
         if (c.args[0].* != .str_lit) return self.err("`date_add` needs a literal unit", .{});
         const u = timeUnit(c.args[0].str_lit) orelse
-            return self.err("unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
+            return self.err("unknown time unit `{s}` (units: " ++ unit_names ++ ")", .{c.args[0].str_lit});
         const nt = try self.argType(c, 1);
         if (!numericish(nt)) return self.err("`date_add` needs an integer amount", .{});
         const a = try self.argType(c, 2);
@@ -488,7 +496,7 @@ pub const typing = struct {
         if (c.args.len != 3) return self.err("`date_diff` takes (unit, start, end)", .{});
         if (c.args[0].* != .str_lit) return self.err("`date_diff` needs a literal unit", .{});
         if (timeUnit(c.args[0].str_lit) == null)
-            return self.err("unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
+            return self.err("unknown time unit `{s}` (units: " ++ unit_names ++ ")", .{c.args[0].str_lit});
         const a = try self.argType(c, 1);
         const b = try self.argType(c, 2);
         const at = a.kind == .time and !a.unknown;
@@ -513,6 +521,13 @@ pub const typing = struct {
         return Type.init(.date).withNull(nn);
     }
 
+    pub fn lastDay(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
+        if (c.args.len != 1) return self.err("`last_day` takes one argument", .{});
+        const a = try self.argType(c, 0);
+        if (!temporalish(a)) return self.err("`last_day` needs a date or timestamp", .{});
+        return Type.init(.date).withNull(a.nullable);
+    }
+
     pub fn epoch(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
         if (c.args.len != 1) return self.err("`{s}` takes one argument", .{c.name});
         const a = try self.argType(c, 0);
@@ -535,7 +550,7 @@ pub const typing = struct {
         const f = try self.argType(c, 1);
         if (c.args[1].* == .str_lit) {
             if (badStrftime(c.args[1].str_lit)) |bad|
-                return self.err("`strftime` does not support `%{s}` (supported: %Y %m %d %H %M %S %y %%)", .{bad});
+                return self.err("`strftime` does not support `%{s}` (supported: " ++ strftime_codes ++ ")", .{bad});
         }
         return Type.init(.string).withNull(a.nullable or f.nullable);
     }
@@ -545,8 +560,8 @@ pub const typing = struct {
         const a = try self.wantText(c, 0);
         const f = try self.wantText(c, 1);
         if (c.args[1].* == .str_lit) {
-            if (badStrftime(c.args[1].str_lit)) |bad|
-                return self.err("`{s}` does not support `%{s}` (supported: %Y %m %d %H %M %S %y %%)", .{ c.name, bad });
+            if (badStrptime(c.args[1].str_lit)) |bad|
+                return self.err("`{s}` does not support `%{s}` (supported: " ++ strptime_codes ++ ")", .{ c.name, bad });
         }
         return Type.init(.timestamp).withNull(eq(c.name, "try_strptime") or a.nullable or f.nullable);
     }
@@ -700,6 +715,9 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "date_add('hour', 1, tm)", .msg = "`date_add` needs a date or timestamp" },
         .{ .src = "strftime(tm, '%H')", .msg = "`strftime` needs a date or timestamp" },
         .{ .src = "make_date(2024, 1)", .msg = "`make_date` takes (year, month, day)" },
+        .{ .src = "last_day()", .msg = "`last_day` takes one argument" },
+        .{ .src = "last_day(tm)", .msg = "`last_day` needs a date or timestamp" },
+        .{ .src = "last_day(s)", .msg = "`last_day` needs a date or timestamp" },
         .{ .src = "make_date(2024, s, 1)", .msg = "`make_date` needs integer arguments" },
         .{ .src = "epoch()", .msg = "`epoch` takes one argument" },
         .{ .src = "epoch(i)", .msg = "`epoch` needs a date, timestamp or time" },
@@ -708,9 +726,14 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "to_timestamp(d)", .msg = "`to_timestamp` needs a numeric argument" },
         .{ .src = "strftime(ts)", .msg = "`strftime` takes (timestamp, format)" },
         .{ .src = "strftime(s, '%Y')", .msg = "`strftime` needs a date or timestamp" },
-        .{ .src = "strftime(ts, '%Q')", .msg = "`strftime` does not support `%Q` (supported: %Y %m %d %H %M %S %y %%)" },
+        .{ .src = "strftime(ts, '%Q')", .msg = "`strftime` does not support `%Q` (supported: %Y %m %d %H %M %S %y %a %A %b %B %w %u %j %V %G %e %I %p %%)" },
         .{ .src = "strptime(s)", .msg = "`strptime` takes (text, format)" },
         .{ .src = "try_strptime(s, '%Y-%q')", .msg = "`try_strptime` does not support `%q` (supported: %Y %m %d %H %M %S %y %%)" },
+        .{ .src = "strptime(s, '%d %b %Y')", .msg = "`strptime` does not support `%b` (supported: %Y %m %d %H %M %S %y %%)" },
+        .{ .src = "extract('dows', d)", .msg = "unknown time unit `dows` (units: year, month, week, day, hour, minute, second, dow, isodow, doy, quarter, isoyear)" },
+        .{ .src = "extract('dow', tm)", .msg = "`extract` of a TIME takes hour, minute or second: a time of day has no dow" },
+        .{ .src = "date_trunc('quarter', d)", .msg = "unknown time unit `quarter` (units: year, month, week, day, hour, minute, second)" },
+        .{ .src = "date_add('doy', 1, d)", .msg = "unknown time unit `doy` (units: year, month, week, day, hour, minute, second)" },
         .{ .src = "translate(s, 'a')", .msg = "`translate` takes (string, from, to)" },
         .{ .src = "chr(s)", .msg = "`chr` takes one INT argument" },
         .{ .src = "chr(i, i)", .msg = "`chr` takes one INT argument" },
@@ -804,12 +827,17 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
         .{ .src = "date_add('hour', 1, ts)", .kind = .timestamp, .nullable = false },
         .{ .src = "date_diff('day', d, ts)", .kind = .int, .nullable = false },
         .{ .src = "make_date(2024, ni, 1)", .kind = .date, .nullable = true },
+        .{ .src = "last_day(ts)", .kind = .date, .nullable = false },
+        .{ .src = "last_day(d)", .kind = .date, .nullable = false },
         .{ .src = "epoch(ts)", .kind = .int, .nullable = false },
         .{ .src = "epoch_us(ts)", .kind = .int, .nullable = false },
         .{ .src = "epoch(tm)", .kind = .int, .nullable = false },
         .{ .src = "epoch_ms(ntm)", .kind = .int, .nullable = true },
         .{ .src = "extract('hour', tm)", .kind = .int, .nullable = false },
         .{ .src = "extract('seconds', ntm)", .kind = .int, .nullable = true },
+        .{ .src = "extract('isodow', d)", .kind = .int, .nullable = false },
+        .{ .src = "extract('QUARTER', ts)", .kind = .int, .nullable = false },
+        .{ .src = "strftime(ts, '%A %e %I:%M %p')", .kind = .string, .nullable = false },
         .{ .src = "date_diff('minute', tm, ntm)", .kind = .int, .nullable = true },
         .{ .src = "d - d", .kind = .int, .nullable = false },
         .{ .src = "to_timestamp(f)", .kind = .timestamp, .nullable = false },

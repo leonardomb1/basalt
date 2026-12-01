@@ -207,10 +207,16 @@ dialect; the rest run in basalt.
 The units are `year`, `month`, `week`, `day`, `hour`, `minute` and `second`,
 in any case and singular or plural (`'hours'` is `'hour'`), as PostgreSQL and
 DuckDB read them.
-`week` is the ISO week: it starts on Monday, `extract` numbers it 1–53 with
-week 1 holding the year's first Thursday, and `date_diff` counts the Mondays
-crossed. `check` rejects an unknown unit even over a SQL table whose columns it
-has not seen.
+`week` is the ISO week, as PostgreSQL's: it starts on Monday, `extract` numbers
+it 1–53 with week 1 holding the year's first Thursday, and `date_diff` counts the
+Mondays crossed. `extract` also reads PostgreSQL's `dow`, the weekday from Sunday
+as 0 to Saturday as 6; `isodow`, from Monday as 1 to Sunday as 7; `doy`, the day of
+the year from 1; `quarter`, 1 to 4; and `isoyear`, the ISO year the week belongs to,
+the one holding its Thursday, so `2024-12-30` is in week 1 of 2025 and `2021-01-03`
+in week 53 of 2020. These five are `extract`'s alone, in any case but never plural;
+`date_trunc`, `date_add` and `date_diff` take the seven units above. `check` rejects
+an unknown unit even over a SQL table whose columns it has not seen. `extract`
+runs in basalt, never pushed down to a SQL source.
 
 A `DATE` holds about ±5.8 million years, a `TIMESTAMP` ±292,277 years either
 side of 1970. A date past what a timestamp holds is an error wherever it would
@@ -238,6 +244,7 @@ on a time are errors from `check`.
 | `date_add(unit, n, ts)` | the time moved by `n` units; month and year arithmetic clamps the day of the month (`2026-01-31` plus a month is `2026-02-28`) |
 | `date_diff(unit, start, end)` | the number of units from `start` to `end` |
 | `make_date(year, month, day)` | the date |
+| `last_day(d)` | the last day of the month of a date or timestamp, a `DATE`: `last_day(DATE '2024-02-10')` is `2024-02-29` |
 | `epoch(ts)` | whole seconds since 1970-01-01 00:00:00, as Unix time counts them (floored, so `1969-12-31 23:59:59.5` is `-1`) |
 | `epoch_ms(ts)` | whole milliseconds since 1970-01-01 00:00:00, floored likewise; `to_timestamp(epoch_ms(ts) / 1000.0)` reads it back |
 | `epoch_us(ts)` | microseconds since 1970-01-01 00:00:00, a timestamp's full resolution |
@@ -246,8 +253,11 @@ on a time are errors from `check`.
 | `strptime(text, format)` | the timestamp read out of text: `strptime(dt, '%d/%m/%Y')` |
 | `try_strptime(text, format)` | the same, but null where the text does not fit |
 
-Other dialects' spellings read as these: `year(d)`, `month`, `week`, `day`
-(`dayofmonth`), `hour`, `minute` and `second` as `extract`, `date_part(unit, d)` as
+Other dialects' spellings read as these: `year(d)`, `quarter`, `month`, `week`,
+`day` (`dayofmonth`), `hour`, `minute` and `second` as `extract`, and so
+`dayofweek(d)` as `extract(dow FROM d)` — from Sunday as 0, as DuckDB counts it,
+where MySQL's `DAYOFWEEK` counts from 1 — `isodow(d)`, `dayofyear(d)` as `doy` and
+`isoyear(d)`; `date_part(unit, d)` as
 `extract(unit, d)`, `datediff(unit, start, end)` as `date_diff` (MySQL's
 `datediff(end, start)` counts days), and `substring(s, start, n)` or
 `SUBSTRING(s FROM start FOR n)` as `substr`; a function of the script by one of
@@ -269,10 +279,25 @@ WITH g AS (SELECT u, ts, lag(ts) OVER (PARTITION BY u ORDER BY ts) AS prev FROM 
 SELECT u, ts, CASE WHEN ts - prev > INTERVAL '30' MINUTE THEN 1 ELSE 0 END AS new_session FROM g
 ```
 
-The format codes are `%Y %m %d %H %M %S %y %%`. `strftime`'s `%Y` is the
-year as a date prints it: at least four digits, more past 9999, and `-` before
-year 0 (`-0001` is 2 BC), so `strftime(d, '%Y-%m-%d')` is `CAST(d AS STRING)`;
-`%y` is its last two digits without the sign. `strptime` takes a number
+`strftime` writes these codes, C's in its own locale, and fails on any other, at
+`check` where the format is a literal:
+
+| code | writes |
+|---|---|
+| `%Y` | the year as a date prints it: at least four digits, more past 9999, and `-` before year 0 (`-0001` is 2 BC), so `strftime(d, '%Y-%m-%d')` is `CAST(d AS STRING)` |
+| `%y` | the year's last two digits, without the sign |
+| `%m`, `%d` | the month and the day of the month, two digits |
+| `%e` | the day of the month padded with a space, `' 5'` |
+| `%H`, `%M`, `%S` | the hour from `00` to `23`, the minute and the second, two digits |
+| `%I`, `%p` | the hour of a 12-hour clock, `12` for midnight and noon, and `AM` or `PM` |
+| `%a`, `%A` | the weekday in English, `Mon` or `Monday` |
+| `%b`, `%B` | the month in English, `Jan` or `January` |
+| `%w`, `%u` | the weekday as a digit, Sunday `0` to Saturday `6`, or Monday `1` to Sunday `7` |
+| `%j` | the day of the year, three digits |
+| `%V`, `%G` | the ISO week, two digits, and the ISO year it belongs to, written as `%Y` is: `strftime(DATE '2024-12-30', '%G-W%V-%u')` is `2025-W01-1` |
+| `%%` | a `%` |
+
+`strptime` reads `%Y %m %d %H %M %S %y %%`; it takes a number
 shorter than its width (`3/1/2026`) and pivots `%y` at 69. Text that does not
 fit the format, or a day that does not exist, is an error that stops the
 statement, as a failed `CAST` does — one bad date in a file loads nothing;

@@ -8,7 +8,13 @@ const std = @import("std");
 const civil = @import("../../base/civil.zig");
 
 pub const TimeUnit = civil.Part;
+pub const TimeField = civil.Field;
 const formatTimestamp = @import("format.zig").formatTimestamp;
+
+/// The units an error names: those of `date_trunc`, `date_add` and `date_diff`, and
+/// the fields `extract` reads besides them.
+pub const unit_names = "year, month, week, day, hour, minute, second";
+pub const field_names = unit_names ++ ", dow, isodow, doy, quarter, isoyear";
 
 pub const daysFromCivil = civil.daysFromCivil;
 pub const civilFromDays = civil.civilFromDays;
@@ -23,6 +29,12 @@ fn isoWeekStart(day: i64) i64 {
 /// The unit `name` spells, singular or plural, ignoring case.
 pub fn timeUnit(name: []const u8) ?TimeUnit {
     return TimeUnit.parse(name);
+}
+
+/// The field of `extract` `name` spells: a unit as `timeUnit` reads it, or another
+/// field by its name in any case.
+pub fn timeField(name: []const u8) ?TimeField {
+    return TimeField.parse(name);
 }
 
 /// A DATE as its midnight's microseconds, as `CAST(d AS TIMESTAMP)` reads it: a
@@ -57,7 +69,9 @@ pub fn truncMicros(us: i64, u: TimeUnit) EvalError!i64 {
     return mulI64(start, us_per_day);
 }
 
-pub fn extractField(us: i64, u: TimeUnit) i64 {
+/// The field's number at `us`; the ISO week and year are those of the Thursday of
+/// its Monday-to-Sunday week.
+pub fn extractField(us: i64, u: TimeField) i64 {
     const day = civil.dayOf(us);
     const f = civil.fieldsOfMicros(us);
     return switch (u) {
@@ -72,6 +86,11 @@ pub fn extractField(us: i64, u: TimeUnit) i64 {
         .hour => f.h,
         .minute => f.mi,
         .second => f.s,
+        .dow => civil.weekday(day),
+        .isodow => day - isoWeekStart(day) + 1,
+        .doy => day - daysFromCivil(f.y, 1, 1) + 1,
+        .quarter => (f.m - 1) / 3 + 1,
+        .isoyear => civilFromDays(isoWeekStart(day) + 3).y,
     };
 }
 
@@ -139,27 +158,46 @@ pub fn dateDiff(a_us: i64, b_us: i64, u: TimeUnit) i64 {
     }
 }
 
+/// The directives `strftime` writes and `strptime` reads, as their errors list them.
+pub const strftime_codes = "%Y %m %d %H %M %S %y %a %A %b %B %w %u %j %V %G %e %I %p %%";
+pub const strptime_codes = "%Y %m %d %H %M %S %y %%";
+
+/// The first directive of `fmt` that `strftime` does not write, or a lone `%` at
+/// its end; null when there is none.
 pub fn badStrftime(fmt: []const u8) ?[]const u8 {
+    return badDirective(fmt, "YmdHMSyaAbBwujVGeIp%");
+}
+
+/// As `badStrftime`, for the directives `strptime` reads.
+pub fn badStrptime(fmt: []const u8) ?[]const u8 {
+    return badDirective(fmt, "YmdHMSy%");
+}
+
+fn badDirective(fmt: []const u8, known: []const u8) ?[]const u8 {
     var i: usize = 0;
     while (i < fmt.len) : (i += 1) {
         if (fmt[i] != '%') continue;
         i += 1;
         if (i >= fmt.len) return fmt[fmt.len - 1 ..];
-        switch (fmt[i]) {
-            'Y', 'y', 'm', 'd', 'H', 'M', 'S', '%' => {},
-            else => return fmt[i .. i + 1],
-        }
+        if (std.mem.indexOfScalar(u8, known, fmt[i]) == null) return fmt[i .. i + 1];
     }
     return null;
 }
 
-/// `strftime` over exactly `%Y %m %d %H %M %S %y %%`, appended to `out`; any other
-/// directive is an error, never a silent passthrough. `%Y` is the year as a date
-/// prints it, at least four digits and `-` before year 0; `%y` is its last two
-/// digits, sign dropped, as DuckDB has it.
+const weekday_names = [_][]const u8{ "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+
+/// `strftime` over exactly `strftime_codes`, appended to `out`; any other directive
+/// is an error, never a silent passthrough. `%Y` is the year as a date prints it, at
+/// least four digits and `-` before year 0, and `%G`, the ISO year, likewise; `%y`
+/// is the year's last two digits, sign dropped, as DuckDB has it. The rest are C's
+/// in its own locale: English weekday and month names, whole (`%A %B`) or their first
+/// three letters (`%a %b`); the weekday from Sunday as 0 (`%w`) or Monday as 1 (`%u`);
+/// the day of the year in three digits (`%j`); the ISO week in two (`%V`); the day
+/// of the month padded with a space (`%e`); and the hour of a 12-hour clock
+/// (`%I`, 12 for 0) with `AM` or `PM` (`%p`).
 pub fn strftimeInto(out: *std.array_list.Managed(u8), us: i64, fmt: []const u8) EvalError!void {
     const f = civil.fieldsOfMicros(us);
-    const year = @abs(f.y);
     var i: usize = 0;
     while (i < fmt.len) : (i += 1) {
         if (fmt[i] != '%') {
@@ -169,20 +207,42 @@ pub fn strftimeInto(out: *std.array_list.Managed(u8), us: i64, fmt: []const u8) 
         i += 1;
         if (i >= fmt.len) return error.CastFailed;
         switch (fmt[i]) {
-            'Y' => {
-                if (f.y < 0) try out.append('-');
-                try padded(out, year, 4);
-            },
-            'y' => try padded(out, year % 100, 2),
+            'Y' => try signedYear(out, f.y),
+            'G' => try signedYear(out, extractField(us, .isoyear)),
+            'y' => try padded(out, @abs(f.y) % 100, 2),
             'm' => try padded(out, f.m, 2),
             'd' => try padded(out, f.d, 2),
+            'e' => {
+                if (f.d < 10) try out.append(' ');
+                try padded(out, f.d, 1);
+            },
             'H' => try padded(out, f.h, 2),
+            'I' => try padded(out, if (f.h % 12 == 0) 12 else f.h % 12, 2),
+            'p' => try out.appendSlice(if (f.h < 12) "AM" else "PM"),
             'M' => try padded(out, f.mi, 2),
             'S' => try padded(out, f.s, 2),
+            'a', 'A' => {
+                const name = weekday_names[@intCast(extractField(us, .dow))];
+                try out.appendSlice(if (fmt[i] == 'a') name[0..3] else name);
+            },
+            'b', 'B' => {
+                const name = month_names[f.m - 1];
+                try out.appendSlice(if (fmt[i] == 'b') name[0..3] else name);
+            },
+            'w' => try padded(out, @intCast(extractField(us, .dow)), 1),
+            'u' => try padded(out, @intCast(extractField(us, .isodow)), 1),
+            'j' => try padded(out, @intCast(extractField(us, .doy)), 3),
+            'V' => try padded(out, @intCast(extractField(us, .week)), 2),
             '%' => try out.append('%'),
             else => return error.CastFailed,
         }
     }
+}
+
+/// A year as a date prints it: `-` before year 0, then at least four digits.
+fn signedYear(out: *std.array_list.Managed(u8), y: i64) !void {
+    if (y < 0) try out.append('-');
+    try padded(out, @abs(y), 4);
 }
 
 /// `x` in decimal, zero-padded to at least `width` digits.
@@ -400,6 +460,42 @@ test "strftime prints the true year outside 0..9999, as a date prints it (D14)" 
     try std.testing.expectEqualStrings("-0001-06-01", (try evalLit(a, "strftime(make_date(-1, 6, 1), '%Y-%m-%d')")).string);
     try std.testing.expectEqualStrings("12345", (try evalLit(a, "strftime(make_date(12345, 1, 1), '%Y')")).string);
     try std.testing.expectEqualStrings((try evalLit(a, "CAST(make_date(-1, 6, 1) AS STRING)")).string, (try evalLit(a, "strftime(make_date(-1, 6, 1), '%Y-%m-%d')")).string);
+}
+
+test "extract's dow, isodow, doy, quarter and isoyear, and strftime's names, weekday numbers, day of year, ISO week and year, space-padded day and 12-hour clock" {
+    const at = struct {
+        fn f(y: i64, m: u32, d: u32, h: i64) i64 {
+            return daysFromCivil(y, m, d) * us_per_day + h * 3_600_000_000 + 5 * 60_000_000 + 9_000_000;
+        }
+    }.f;
+    const Case = struct { us: i64, dow: i64, isodow: i64, doy: i64, quarter: i64, isoyear: i64, week: i64, text: []const u8 };
+    var out = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer out.deinit();
+    for ([_]Case{
+        .{ .us = at(2024, 12, 30, 13), .dow = 1, .isodow = 1, .doy = 365, .quarter = 4, .isoyear = 2025, .week = 1, .text = "Mon Monday Dec December|1 1|365|01 2025|30|01 PM" },
+        .{ .us = at(2021, 1, 3, 0), .dow = 0, .isodow = 7, .doy = 3, .quarter = 1, .isoyear = 2020, .week = 53, .text = "Sun Sunday Jan January|0 7|003|53 2020| 3|12 AM" },
+        .{ .us = at(2024, 2, 29, 12), .dow = 4, .isodow = 4, .doy = 60, .quarter = 1, .isoyear = 2024, .week = 9, .text = "Thu Thursday Feb February|4 4|060|09 2024|29|12 PM" },
+        .{ .us = at(1969, 12, 31, 23), .dow = 3, .isodow = 3, .doy = 365, .quarter = 4, .isoyear = 1970, .week = 1, .text = "Wed Wednesday Dec December|3 3|365|01 1970|31|11 PM" },
+        .{ .us = at(2023, 7, 1, 11), .dow = 6, .isodow = 6, .doy = 182, .quarter = 3, .isoyear = 2023, .week = 26, .text = "Sat Saturday Jul July|6 6|182|26 2023| 1|11 AM" },
+    }) |c| {
+        errdefer std.debug.print("{d}\n", .{c.us});
+        try std.testing.expectEqual(c.dow, extractField(c.us, .dow));
+        try std.testing.expectEqual(c.isodow, extractField(c.us, .isodow));
+        try std.testing.expectEqual(c.doy, extractField(c.us, .doy));
+        try std.testing.expectEqual(c.quarter, extractField(c.us, .quarter));
+        try std.testing.expectEqual(c.isoyear, extractField(c.us, .isoyear));
+        try std.testing.expectEqual(c.week, extractField(c.us, .week));
+        out.clearRetainingCapacity();
+        try strftimeInto(&out, c.us, "%a %A %b %B|%w %u|%j|%V %G|%e|%I %p");
+        try std.testing.expectEqualStrings(c.text, out.items);
+    }
+    out.clearRetainingCapacity();
+    try strftimeInto(&out, civil.dayMicrosChecked(daysFromCivil(-1, 1, 1)).?, "%G|%Y");
+    try std.testing.expectEqualStrings("-0002|-0001", out.items);
+    try std.testing.expectEqual(@as(?[]const u8, null), badStrftime("%e %I:%M %p %a %j %V %G %u %w %%"));
+    try std.testing.expectEqualStrings("Q", badStrftime("%Y-%Q").?);
+    try std.testing.expectEqualStrings("e", badStrptime("%d/%e").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), badStrptime("%Y-%m-%d %H:%M:%S %y %%"));
 }
 
 test "a DATE no timestamp holds fails wherever it becomes one, as CAST does, on the row and the batch path (D1)" {
@@ -907,7 +1003,7 @@ test "date_trunc, extract, date_add, date_diff and strptime agree with the bodie
         const u = units[i % units.len];
         errdefer std.debug.print("{d} {d} {t}\n", .{ a, b, u });
         try std.testing.expectEqual(Old.trunc(a, u), truncMicros(a, u));
-        try std.testing.expectEqual(Old.extract(a, u), extractField(a, u));
+        try std.testing.expectEqual(Old.extract(a, u), extractField(a, .of(u)));
         if (i % 3 != 0) try std.testing.expectEqual(Old.diff(a, b, u), dateDiff(a, b, u));
         const n: i64 = switch (i % 4) {
             0 => r.intRangeAtMost(i64, -1000, 1000),

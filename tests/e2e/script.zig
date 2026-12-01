@@ -2362,6 +2362,10 @@ test "check validates a literal date unit or strftime format where the columns' 
         .{ .sql = "SELECT max(date_add('weekss', 1, ts)) AS m FROM p.dbo.t;", .bad = "unknown time unit `weekss`" },
         .{ .sql = "SELECT date_trunc('week', ts) AS w FROM p.dbo.t;", .bad = null },
         .{ .sql = "SELECT max(date_add('weeks', 1, ts)) AS m FROM p.dbo.t;", .bad = null },
+        .{ .sql = "SELECT extract(isodow FROM ts) AS w, quarter(ts) AS q FROM p.dbo.t;", .bad = null },
+        .{ .sql = "SELECT extract(quarters FROM ts) AS q FROM p.dbo.t;", .bad = "unknown time unit `quarters`" },
+        .{ .sql = "SELECT date_trunc('quarter', ts) AS q FROM p.dbo.t;", .bad = "unknown time unit `quarter`" },
+        .{ .sql = "SELECT strftime(ts, '%a %e %b %Y %I:%M %p') AS s FROM p.dbo.t;", .bad = null },
     };
     for (cases) |tc| {
         const src = try std.fmt.allocPrint(a, "CREATE CONNECTION p TYPE sqlserver OPTIONS (host = 'h');\n{s}", .{tc.sql});

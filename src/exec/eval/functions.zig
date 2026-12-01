@@ -182,6 +182,7 @@ const base = [_]Builtin{
     .{ .name = "date_add", .type_fn = typing.dateAdd, .eval_fn = f.DateAdd.eval, .vec_fn = f.DateAdd.vec },
     .{ .name = "date_diff", .type_fn = typing.dateDiff, .eval_fn = S(f.DateDiff).eval, .vec_fn = S(f.DateDiff).vec },
     .{ .name = "make_date", .type_fn = typing.makeDate, .eval_fn = S(f.MakeDate).eval, .vec_fn = S(f.MakeDate).vec },
+    .{ .name = "last_day", .type_fn = typing.lastDay, .eval_fn = f.LastDay.eval, .vec_fn = f.LastDay.vec },
     .{ .name = "epoch", .type_fn = typing.epoch, .eval_fn = S(f.Epoch).eval, .vec_fn = S(f.Epoch).vec },
     .{ .name = "epoch_ms", .type_fn = typing.epoch, .eval_fn = S(f.EpochMs).eval, .vec_fn = S(f.EpochMs).vec },
     .{ .name = "epoch_us", .type_fn = typing.epoch, .eval_fn = S(f.EpochUs).eval, .vec_fn = S(f.EpochUs).vec },
@@ -344,6 +345,10 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "strftime(t, s)",                                       "try_strptime(u, '%Y-%m-%d')",                   "try_strptime(s, u)",
         "strptime('2020-02-02', '%Y-%m-%d')",                   "greatest(dt, date_add('day', 3, dt))",          "least(t, date_trunc('day', t))",
         "dt - dt",                                              "dt - CAST('2000-01-01' AS DATE)",               "CAST('2000-01-01' AS DATE) - dt",
+        "extract('dow', t)",                                    "extract('isodow', dt)",                         "extract('doy', t)",
+        "extract('quarter', dt)",                               "extract('isoyear', t)",                         "extract('isoyear', dt)",
+        "strftime(t, '%a %A %b %B %w %u %j %V %G %e %I %p')",   "strftime(dt, '%G-W%V-%u')",                     "last_day(dt)",
+        "last_day(t)",                                          "last_day(if(m > 0, dt, null))",
     }, true);
     try testing_util.expectVecMatchesRows(a, batch, &.{
         "strptime(u, '%Y-%m-%d')",                                    "make_date(i, z, g)",                                        "make_date(nullif(z, 0), 1 / z, 1)",
@@ -351,6 +356,26 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "date_diff('day', nullif(t, t), date_add('day', 1 / z, dt))", "date_add('year', m, dt)",                                   "date_add('second', m, t)",
         "strftime(t, concat('%', s))",                                "date_add('month', i * 100000000, dt)",
     }, false);
+}
+
+test "last_day: the month's last day of a date or a timestamp, leap Februaries, and a date past what a timestamp holds" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]struct { []const u8, i64, u32, u32 }{
+        .{ "last_day(DATE '2024-02-10')", 2024, 2, 29 },
+        .{ "last_day(DATE '2023-02-28')", 2023, 2, 28 },
+        .{ "last_day(DATE '1900-02-01')", 1900, 2, 28 },
+        .{ "last_day(DATE '2000-02-01')", 2000, 2, 29 },
+        .{ "last_day(TIMESTAMP '2026-12-31 23:59:59.999999')", 2026, 12, 31 },
+        .{ "last_day(TIMESTAMP '1969-04-01 00:00:00')", 1969, 4, 30 },
+        .{ "last_day(make_date(1000000, 11, 2))", 1000000, 11, 30 },
+        .{ "last_day(make_date(-44, 3, 15))", -44, 3, 31 },
+    }) |c| {
+        errdefer std.debug.print("`{s}`\n", .{c[0]});
+        try std.testing.expectEqual(@as(i32, @intCast(civil.daysFromCivil(c[1], c[2], c[3]))), (try testing_util.evalLit(a, c[0])).date);
+    }
+    try std.testing.expect((try testing_util.evalLit(a, "last_day(CAST(NULL AS DATE))")) == .null);
 }
 
 test "TIME builtins and comparisons: the kernels give the row forms' values and nulls, a time read as its instant of one day" {

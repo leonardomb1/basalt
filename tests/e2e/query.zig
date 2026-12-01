@@ -1785,6 +1785,44 @@ test "week: ISO weeks from Monday, in date_trunc, extract, date_add and date_dif
     try expectFile(&tmp, "w.csv", "wed,sun,w53,w1,crossed,plus2\n2026-09-28 00:00:00,2026-09-28 00:00:00,53,1,1,2026-10-14\n");
 }
 
+test "extract's dow, isodow, doy, quarter and isoyear and their spellings, and strftime's names, weekday numbers, day of year, ISO week, padded day and 12-hour clock" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "d.csv", .data = "id,d\n1,2024-12-29\n2,2021-01-03\n3,2024-02-29\n4,\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/f.csv' AS SELECT
+        \\  extract(dow FROM DATE '2024-12-29') AS dow, extract(ISODOW FROM DATE '2024-12-29') AS isodow,
+        \\  extract(doy FROM TIMESTAMP '2024-12-31 10:00:00') AS doy, extract(quarter FROM DATE '2024-08-01') AS q, extract(isoyear FROM DATE '2021-01-03') AS iy,
+        \\  dayofweek(DATE '2024-12-30') AS dw, isodow(DATE '2024-12-30') AS idw, dayofyear(DATE '2024-03-01') AS dy,
+        \\  quarter(DATE '2024-12-30') AS qq, isoyear(DATE '2024-12-30') AS iy2, date_part('dow', DATE '2024-12-30') AS dp,
+        \\  strftime(TIMESTAMP '2024-12-30 00:05:09', '%a %d %b %Y, %I:%M %p') AS s1, strftime(DATE '2024-03-05', '%A, %e %B (%j) %G-W%V-%u %w') AS s2;
+    , 1, &.{});
+    try expectFile(&tmp, "f.csv", "dow,isodow,doy,q,iy,dw,idw,dy,qq,iy2,dp,s1,s2\n0,7,366,3,2020,1,1,61,4,2025,1,\"Mon 30 Dec 2024, 12:05 AM\",\"Tuesday,  5 March (065) 2024-W10-2 2\"\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/g.csv' AS SELECT id, dayofweek(d) AS dw, isodow(d) AS idw, dayofyear(d) AS dy, quarter(d) AS q, isoyear(d) AS iy, extract(week FROM d) AS w,
+        \\  strftime(d, '%a|%B|%e|%j|%G-%V') AS s
+        \\FROM (SELECT id, CAST(d AS DATE) AS d FROM '$B/d.csv') ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "g.csv", "id,dw,idw,dy,q,iy,w,s\n1,0,7,364,4,2024,52,Sun|December|29|364|2024-52\n2,0,7,3,1,2020,53,Sun|January| 3|003|2020-53\n3,4,4,60,1,2024,9,Thu|February|29|060|2024-09\n4,,,,,,,\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT extract(quarters FROM CAST(d AS DATE)) AS q FROM '$B/d.csv';", "unknown time unit `quarters`");
+    try expectRefusedAlike(alloc, &tmp, "SELECT strptime(d, '%d %b %Y') AS t FROM '$B/d.csv';", "`strptime` does not support `%b`");
+    try expectRefusedAlike(alloc, &tmp, "SELECT date_trunc('quarter', CAST(d AS DATE)) AS q FROM '$B/d.csv';", "unknown time unit `quarter`");
+}
+
+test "last_day: the last day of a date's or a timestamp's month, as a DATE, leap Februaries included" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "d.csv", .data = "id,ts\n1,2024-02-10 08:00:00\n2,2023-02-28 23:59:59\n3,2026-12-01 00:00:00\n4,\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/l.csv' AS SELECT id, last_day(ts) AS from_ts, last_day(CAST(ts AS DATE)) AS from_d, last_day(ts) = date_add('day', -1, date_add('month', 1, CAST(date_trunc('month', ts) AS DATE))) AS same
+        \\FROM (SELECT id, CAST(ts AS TIMESTAMP) AS ts FROM '$B/d.csv') ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "l.csv", "id,from_ts,from_d,same\n1,2024-02-29,2024-02-29,true\n2,2023-02-28,2023-02-28,true\n3,2026-12-31,2026-12-31,true\n4,,,\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT last_day(CAST('10:00' AS TIME)) AS l FROM '$B/d.csv';", "`last_day` needs a date or timestamp");
+}
+
 test "other dialects' spellings: year() and the other parts, date_part, substring, datediff, and a date moved by an INTERVAL" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

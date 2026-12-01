@@ -452,10 +452,13 @@ fn expandCall(cx: *Ctx, c: ast.Expr.Call, subst: ?*Subst, depth: usize) Error!*a
     return mk(cx, .{ .call = .{ .name = c.name, .args = args, .distinct = c.distinct, .span = c.span } });
 }
 
-/// `year(d)` and its kin, each read as `extract` of its unit.
+/// `year(d)` and its kin, each read as `extract` of its unit; `dayofweek` is
+/// `dow`, from Sunday as 0, as DuckDB has it (MySQL's counts from 1).
 const date_parts = [_][2][]const u8{
-    .{ "year", "year" },      .{ "month", "month" }, .{ "week", "week" },     .{ "day", "day" },
-    .{ "dayofmonth", "day" }, .{ "hour", "hour" },   .{ "minute", "minute" }, .{ "second", "second" },
+    .{ "year", "year" },       .{ "month", "month" },   .{ "week", "week" },     .{ "day", "day" },
+    .{ "dayofmonth", "day" },  .{ "hour", "hour" },     .{ "minute", "minute" }, .{ "second", "second" },
+    .{ "dayofweek", "dow" },   .{ "isodow", "isodow" }, .{ "dayofyear", "doy" }, .{ "quarter", "quarter" },
+    .{ "isoyear", "isoyear" },
 };
 
 /// Other names of a builtin, read as it whatever the arguments.

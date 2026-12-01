@@ -195,6 +195,40 @@ pub const Part = enum {
     }
 };
 
+/// What `extract` reads out of a date or a timestamp: each `Part`'s number, and the
+/// counts PostgreSQL names beside them: `dow`, the weekday from Sunday as 0 to
+/// Saturday as 6; `isodow`, from Monday as 1 to Sunday as 7; `doy`, the day of the
+/// year from 1; `quarter`, 1 to 4; and `isoyear`, the ISO 8601 year, the one holding
+/// the Thursday of the date's ISO week.
+pub const Field = enum {
+    year,
+    month,
+    week,
+    day,
+    hour,
+    minute,
+    second,
+    dow,
+    isodow,
+    doy,
+    quarter,
+    isoyear,
+
+    /// A `Part` as `Part.parse` reads it, or another field by its name in any case.
+    pub fn parse(name: []const u8) ?Field {
+        if (Part.parse(name)) |p| return of(p);
+        var buf: [16]u8 = undefined;
+        if (name.len == 0 or name.len >= buf.len) return null;
+        return std.meta.stringToEnum(Field, std.ascii.lowerString(buf[0..name.len], name));
+    }
+
+    pub fn of(p: Part) Field {
+        return switch (p) {
+            inline else => |t| @field(Field, @tagName(t)),
+        };
+    }
+};
+
 /// How a source spells dates and times as text; `Text` turns one into a parser.
 pub const Spelling = struct {
     trim: bool,
@@ -767,6 +801,19 @@ test "civil: Part.parse reads every unit singular or plural, in any case" {
     try testing.expectEqual(@as(?i64, 3_600_000_000), Part.hour.fixedMicros());
     try testing.expectEqual(@as(?i64, 60_000_000), Part.minute.fixedMicros());
     try testing.expectEqual(@as(?i64, 1_000_000), Part.second.fixedMicros());
+}
+
+test "civil: Field.parse reads every Part as Part.parse does, and PostgreSQL's other fields in any case" {
+    for (std.enums.values(Part)) |p| {
+        try testing.expectEqual(@as(?Field, .of(p)), Field.parse(@tagName(p)));
+        try testing.expectEqualStrings(@tagName(p), @tagName(Field.of(p)));
+    }
+    for ([_]struct { []const u8, Field }{ .{ "HOURS", .hour }, .{ "dow", .dow }, .{ "ISODOW", .isodow }, .{ "Doy", .doy }, .{ "quarter", .quarter }, .{ "IsoYear", .isoyear } }) |c| {
+        try testing.expectEqual(@as(?Field, c[1]), Field.parse(c[0]));
+    }
+    for ([_][]const u8{ "", "dows", "quarters", "isoyears", "weekday", "dayofweek", "epoch", " dow", "aaaaaaaaaaaaaaaa" }) |bad| {
+        try testing.expectEqual(@as(?Field, null), Field.parse(bad));
+    }
 }
 
 fn testDay(y: i64, m: u32, d: u32) i64 {

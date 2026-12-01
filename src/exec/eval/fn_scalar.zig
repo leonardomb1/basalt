@@ -443,11 +443,11 @@ pub const DateTrunc = struct {
     }
 };
 
-/// `extract`: a unit's number; a TIME, read as its instant of 1970-01-01, gives
-/// its hour, minute or second, the units its typing lets through.
+/// `extract`: a field's number; a TIME, read as its instant of 1970-01-01, gives
+/// its hour, minute or second, the fields its typing lets through.
 pub const Extract = struct {
-    pub const args = .{ .unit, .clock };
-    pub fn apply(_: Cx, u: TimeUnit, us: i64) EvalError!i64 {
+    pub const args = .{ .field, .clock };
+    pub fn apply(_: Cx, u: time.TimeField, us: i64) EvalError!i64 {
         return time.extractField(us, u);
     }
 };
@@ -501,6 +501,39 @@ pub const MakeDate = struct {
         return std.math.cast(i32, days) orelse failWith(error.CastFailed, bad, .{ y, m, d });
     }
 };
+
+/// `last_day`: the last day of the month a DATE or TIMESTAMP falls in, a DATE; a
+/// date keeps the whole range a DATE holds, never read as a timestamp.
+pub const LastDay = Overload(struct {
+    pub const variants = .{ LastDayOfDate, LastDayOfStamp };
+    pub fn pick(_: ast.Expr.Call, k: TypeKind) ?usize {
+        return switch (k) {
+            .date => 0,
+            .timestamp => 1,
+            else => null,
+        };
+    }
+});
+
+const LastDayOfDate = struct {
+    pub const args = .{.day};
+    pub fn apply(_: Cx, d: i32) EvalError!i32 {
+        return monthEnd(d);
+    }
+};
+
+const LastDayOfStamp = struct {
+    pub const args = .{.micros};
+    pub fn apply(_: Cx, us: i64) EvalError!i32 {
+        return monthEnd(civil.dayOf(us));
+    }
+};
+
+/// The last day of `day`'s month; one past what a DATE holds is CastFailed.
+fn monthEnd(day: i64) EvalError!i32 {
+    const c = civil.civilFromDays(day);
+    return std.math.cast(i32, civil.daysFromCivil(c.y, c.m, civil.daysInMonth(c.y, c.m))) orelse error.CastFailed;
+}
 
 /// Whole seconds since the epoch, rounded down; a TIME's since midnight, as
 /// PostgreSQL's `extract(epoch FROM t)` counts them.

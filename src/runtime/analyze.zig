@@ -904,13 +904,15 @@ pub fn analyzeWith(arena: std.mem.Allocator, raw_program: ast.Program, cli: []co
 fn checkLiteralArgs(diag: *Diag, e: *const ast.Expr) Error!void {
     switch (e.*) {
         .call => |c| {
-            const unit_fn = std.mem.eql(u8, c.name, "date_trunc") or std.mem.eql(u8, c.name, "extract") or
-                std.mem.eql(u8, c.name, "date_add") or std.mem.eql(u8, c.name, "date_diff");
-            if (unit_fn and c.args.len > 0 and c.args[0].* == .str_lit and eval.timeUnit(c.args[0].str_lit) == null)
-                return fail(diag, "unknown time unit `{s}` (units: year, month, week, day, hour, minute, second)", .{c.args[0].str_lit});
+            const unit_fn = std.mem.eql(u8, c.name, "date_trunc") or std.mem.eql(u8, c.name, "date_add") or std.mem.eql(u8, c.name, "date_diff");
+            const lit = c.args.len > 0 and c.args[0].* == .str_lit;
+            if (unit_fn and lit and eval.timeUnit(c.args[0].str_lit) == null)
+                return fail(diag, "unknown time unit `{s}` (units: " ++ eval.unit_names ++ ")", .{c.args[0].str_lit});
+            if (std.mem.eql(u8, c.name, "extract") and lit and eval.timeField(c.args[0].str_lit) == null)
+                return fail(diag, "unknown time unit `{s}` (units: " ++ eval.field_names ++ ")", .{c.args[0].str_lit});
             if (std.mem.eql(u8, c.name, "strftime") and c.args.len == 2 and c.args[1].* == .str_lit)
                 if (eval.badStrftime(c.args[1].str_lit)) |bad|
-                    return fail(diag, "`strftime` does not support `%{s}` (supported: %Y %m %d %H %M %S %y %%)", .{bad});
+                    return fail(diag, "`strftime` does not support `%{s}` (supported: " ++ eval.strftime_codes ++ ")", .{bad});
             for (c.args) |a| try checkLiteralArgs(diag, a);
         },
         .unary => |u| try checkLiteralArgs(diag, u.e),
