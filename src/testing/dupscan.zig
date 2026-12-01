@@ -388,7 +388,7 @@ pub const plan = [_]Rule{
         "net/conn.zig",
     } },
     .{ .home = "queue", .pattern = queue_pattern, .exact = true, .allow = &.{
-        "runtime/parallel.zig",
+        "exec/par.zig",
     } },
     .{ .home = "sql", .pattern = sql_pattern, .under = "db/", .exact = true, .allow = &.{
         "db/sql.zig",

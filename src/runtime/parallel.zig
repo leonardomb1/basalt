@@ -322,12 +322,7 @@ pub const WorkQueue = struct {
     }
 };
 
-/// The next of `n` items off the shared counter `next`, or null once all are
-/// taken: the steal under `WorkQueue.take`, for a loop that latches its own stop.
-pub inline fn claim(next: *std.atomic.Value(usize), n: usize, comptime order: std.builtin.AtomicOrder) ?usize {
-    const i = next.fetchAdd(1, order);
-    return if (i >= n) null else i;
-}
+pub const claim = @import("../exec/par.zig").claim;
 
 /// A lane's private allocators: a thread-unsafe gpa, a work arena for the chain it
 /// builds, and a batch arena reset between batches. Init in place; it must not move.

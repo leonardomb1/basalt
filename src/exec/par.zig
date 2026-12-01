@@ -29,6 +29,14 @@ pub fn bounds(n: usize, nc: usize, c: usize) [2]usize {
     return .{ @min(n, c * step), @min(n, (c + 1) * step) };
 }
 
+/// The next of `n` items off the shared counter `next`, or null once all are
+/// taken: the one steal every work-sharing loop takes its items by (`Started`,
+/// `runtime/parallel.zig`'s `WorkQueue.take`), for a loop that latches its own stop.
+pub inline fn claim(next: *std.atomic.Value(usize), n: usize, comptime order: std.builtin.AtomicOrder) ?usize {
+    const i = next.fetchAdd(1, order);
+    return if (i >= n) null else i;
+}
+
 /// Calls `f(ctx, i)` once for every `i` below `count`, on up to `threads` threads,
 /// or `error.Aborted` when the run is cancelled before every item is taken.
 pub fn each(threads: usize, count: usize, ctx: anytype, comptime f: fn (@TypeOf(ctx), usize) void) error{Aborted}!void {
@@ -74,8 +82,7 @@ pub fn Started(comptime Ctx: type, comptime f: fn (Ctx, usize) void) type {
         fn work(self: *Self) void {
             while (true) {
                 if (driver.aborting()) return;
-                const i = self.next.fetchAdd(1, .monotonic);
-                if (i >= self.count) return;
+                const i = claim(&self.next, self.count, .monotonic) orelse return;
                 const span = trace.begin(comptime trace.short(Ctx), i);
                 defer span.end();
                 f(self.ctx, i);
