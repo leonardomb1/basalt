@@ -61,22 +61,7 @@ pub fn Files(comptime R: type, comptime O: type) type {
             self.stream.close();
         }
 
-        fn schemaFn(ptr: *anyopaque) types.Schema {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.schema;
-        }
-
-        fn nextFn(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.next(arena);
-        }
-
-        fn closeFn(ptr: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            self.close();
-        }
-
-        const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
+        const vtable = driver.sourceVTable(Self);
 
         pub fn source(self: *Self) driver.Source {
             return .{ .ptr = self, .vtable = &vtable };

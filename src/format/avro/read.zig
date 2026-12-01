@@ -290,22 +290,7 @@ pub const Reader = struct {
         self.blk.deinit();
     }
 
-    fn schemaFn(ptr: *anyopaque) types.Schema {
-        const self: *Reader = @ptrCast(@alignCast(ptr));
-        return self.schema;
-    }
-
-    fn nextFn(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
-        const self: *Reader = @ptrCast(@alignCast(ptr));
-        return self.next(arena);
-    }
-
-    fn closeFn(ptr: *anyopaque) void {
-        const self: *Reader = @ptrCast(@alignCast(ptr));
-        self.close();
-    }
-
-    const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
+    const vtable = driver.sourceVTable(Reader);
 
     pub fn source(self: *Reader) driver.Source {
         return .{ .ptr = self, .vtable = &vtable };
