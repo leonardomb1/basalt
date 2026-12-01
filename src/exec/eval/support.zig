@@ -104,12 +104,17 @@ pub fn keyF64(v: Value) f64 {
     return if (v == .decimal) v.decimal.keyF64() else toF64(v);
 }
 
+/// The thread's compiled pattern, in `buf` with its text; the pattern's first reuse
+/// adds its DFA in what is left of `buf` (`regex.Regex.addDfa`), so a pattern that
+/// changes every row never builds one.
 const RegexCache = struct {
     buf: [16 * 1024]u8 = undefined,
+    fba: std.heap.FixedBufferAllocator = undefined,
     src: []const u8 = undefined,
     re: regex.Regex = undefined,
     icase: bool = false,
     valid: bool = false,
+    reused: bool = false,
 };
 
 threadlocal var regex_cache: RegexCache = .{};
@@ -203,19 +208,24 @@ pub fn cachedRegex(pattern: []const u8) regex.Error!regex.Regex {
 
 pub fn cachedRegexOpts(pattern: []const u8, opts: regex.Options) regex.Error!regex.Regex {
     const c = &regex_cache;
-    if (c.valid and c.icase == opts.icase and std.mem.eql(u8, c.src, pattern)) return c.re;
-    var fba = std.heap.FixedBufferAllocator.init(&c.buf);
+    if (c.valid and c.icase == opts.icase and std.mem.eql(u8, c.src, pattern)) {
+        if (!c.reused) c.re.addDfa(c.fba.allocator());
+        c.reused = true;
+        return c.re;
+    }
+    c.fba = std.heap.FixedBufferAllocator.init(&c.buf);
     c.valid = false;
+    c.reused = false;
     c.icase = opts.icase;
+    c.src = c.fba.allocator().dupe(u8, pattern) catch return error.OutOfMemory;
     var why: regex.Why = .{};
-    c.re = regex.Regex.compileWhy(fba.allocator(), pattern, opts, &why) catch |e| {
+    c.re = regex.Regex.compileWhy(c.fba.allocator(), pattern, .{ .icase = opts.icase, .dfa = false }, &why) catch |e| {
         if (e == error.BadPattern) {
             fail_note.len = regex.explain(&fail_note.buf, pattern, why).len;
             fail_note.err = error.CastFailed;
         }
         return e;
     };
-    c.src = fba.allocator().dupe(u8, pattern) catch return error.OutOfMemory;
     c.valid = true;
     return c.re;
 }
@@ -432,6 +442,9 @@ test "regexp_replace: the compiled-pattern cache keys on bytes, not on identity"
 
     try std.testing.expectError(error.BadPattern, cachedRegex("("));
     re = try cachedRegex("(a)-(b)");
+    try std.testing.expect(re.lazy == null);
+    re = try cachedRegex("(a)-(b)");
+    try std.testing.expect(re.lazy != null);
     try std.testing.expectEqual(@as(?[2]usize, .{ 0, 3 }), try re.find("a-b", 0, &caps));
     try std.testing.expectEqual(@as(?[2]usize, .{ 2, 3 }), caps[2]);
     try std.testing.expectEqual(@as(?[2]usize, null), try re.find("b-a", 0, &caps));

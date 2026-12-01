@@ -66,7 +66,7 @@ pub const typing = struct {
         var pbuf: [16 * 1024]u8 = undefined;
         var pfba = std.heap.FixedBufferAllocator.init(&pbuf);
         var why: regex.Why = .{};
-        const re = regex.Regex.compileWhy(pfba.allocator(), p, .{}, &why) catch |e| {
+        const re = regex.Regex.compileWhy(pfba.allocator(), p, .{ .dfa = false }, &why) catch |e| {
             if (e != error.BadPattern) return self.err("invalid regular expression `{s}`", .{p});
             var buf: [512]u8 = undefined;
             return self.err("{s}", .{regex.explain(&buf, p, why)});

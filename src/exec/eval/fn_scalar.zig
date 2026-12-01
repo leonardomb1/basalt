@@ -652,8 +652,8 @@ fn regexFind(s: []const u8, p: []const u8, caps: *regex.Captures) EvalError!?[2]
 pub const RegexpMatches = struct {
     pub const args = .{ .str, .str };
     pub fn apply(_: Cx, s: []const u8, p: []const u8) EvalError!bool {
-        var caps: regex.Captures = undefined;
-        return (try regexFind(s, p, &caps)) != null;
+        const re = cachedRegex(p) catch |e| return regexErr(e);
+        return re.matches(s) catch |e| regexErr(e);
     }
 };
 

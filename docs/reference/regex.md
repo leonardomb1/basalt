@@ -28,11 +28,17 @@ in DuckDB: `regexp_replace('ação', '\b', '|', 'g')` is `|a|çã|o|`. A boundar
 is only ever between two characters, where DuckDB's also finds a `\B` between
 the two bytes of `ç`. `i` folds ASCII letters.
 
-The matcher backtracks, so a pattern that backtracks without end — a nested
-quantifier like `(a+)+` against text it fails on — stops with an error rather
-than hanging. A repeated literal, `.` or class (`a+`, `.*`, `[^,]{2,}`) repeats
-over text of any length; a repeated group (`(ab)+`, `(?:a|x)*`) repeats up to
-about 500,000 times in one match, past which the match fails with the same error —
-write a group of single characters as a class (`[ax]*`), which has no limit. A
-repetition of a group beyond its minimum that matches nothing ends the loop, as
-in PostgreSQL, so `regexp_matches('aab', '^(a*)*b$')` is true.
+Most patterns run on a DFA the engine builds as it reads, so a search takes time
+linear in the text whatever the pattern: `(a+)+b` against a long run of `a`s
+answers in one pass, and `\b\w+ly\b` reads each word once. The leftmost match
+and its groups are the ones a backtracker would find, greedy and lazy
+quantifiers included. Two kinds of pattern run on that backtracker instead: a
+group repeated past its minimum that can match nothing (`(a*)*`, `(a|)+`), and a
+count too large to spell out (`a{1,5000}`); so do the groups of a match some ten
+thousand characters long, in a pattern that captures any. There a
+pattern that backtracks without end — a nested quantifier against text it fails
+on — stops with an error rather than hanging, and a repeated group (`(ab)+`)
+repeats up to about 500,000 times in one match, past which the match fails with
+the same error — write a group of single characters as a class (`[ax]*`), which
+has no limit. A repetition of a group beyond its minimum that matches nothing
+ends the loop, as in PostgreSQL, so `regexp_matches('aab', '^(a*)*b$')` is true.

@@ -14,7 +14,27 @@
 //! words that for an error message.
 //!
 //! Compilation takes an allocator so callers can hand it a
-//! `FixedBufferAllocator` over stack memory. Matching is continuation-passing
+//! `FixedBufferAllocator` over stack memory. Most patterns are matched by a DFA
+//! built as the subject needs it (`Dfa`, over the program `Prog` compiles the
+//! pattern to), in time linear in the subject: a forward pass finds where the
+//! leftmost-first match ends, keeping the order the backtracker below tries its
+//! paths in and dropping every path a match makes it never try, and the pattern
+//! reversed, run back from that end, finds where it starts; `matches` stops at the
+//! first end it meets. A start the DFA would reach in its idle state is skipped to
+//! with the prefix or first-byte prefilters. Captures come from a backtracker
+//! over the same program kept to the match the DFA found, which marks each
+//! instruction and place it tries and never tries one twice (`Prog.captures`);
+//! a match too long for its marks goes to the backtracker below, run once from
+//! the start the DFA found. The DFA's states live in a room taken
+//! from the compile's allocator, as much as it has up to a bound, and last across
+//! calls (so a `Regex` with one is used by one thread at a time); a search that
+//! outgrows the room falls back to the backtracker, which the DFA leaves off for
+//! good after a few, as does a pattern the DFA does not take: a group repeated
+//! past its minimum that can match nothing (`(a*)*`, whose rule below needs the
+//! place each repetition began) or counts past `Prog.max_insts` instructions
+//! (`a{1,5000}`).
+//!
+//! The backtracker is continuation-passing
 //! (`Cont` is what remains once the current atom succeeds, an index into
 //! `Machine.conts`; `seq` resumes an item after a repetition that began at
 //! `start`), which is what lets a group backtrack into the sequence that follows
@@ -30,13 +50,15 @@
 //! character: `.`, a class or a literal takes one UTF-8 code point, and a byte
 //! that starts no valid sequence is a character of its own.
 //!
-//! Backtracking is worst-case exponential, so every `find` runs under a step
-//! budget and gives up with `PatternTooComplex`, an error and never a null, so a
-//! pathological pattern cannot read as a non-matching one: `(a|aa)+b` against a
-//! run of `a`s doubles its splits per character (28 took 2.5 seconds, 40 would
-//! take hours). The allowance has a per-character term so a long subject with a
-//! cheap pattern never trips it. A repetition of a group beyond its minimum that matches
-//! nothing ends the loop, so `(a*)*` cannot spin.
+//! Backtracking is worst-case exponential, so every backtracker run is under a
+//! step budget and gives up with `PatternTooComplex`, an error and never a null, so
+//! a pathological pattern cannot read as a non-matching one: on the backtracker
+//! alone `(a|aa)+b` against a run of `a`s doubles its splits per character (28 took
+//! 2.5 seconds, 40 would take hours). On the DFA such a search ends in one pass, so
+//! the budget binds only a pattern the DFA does not take and the captures of a
+//! long match it found. The allowance has a per-character term so a long subject with a
+//! cheap pattern never trips it. A repetition of a group beyond its minimum that
+//! matches nothing ends the loop, so `(a*)*` cannot spin.
 
 const std = @import("std");
 const simd = @import("simd.zig");
@@ -240,8 +262,10 @@ const Group = struct { alt: []const []const Item, cap: ?u8 };
 
 const Item = struct { atom: Atom, min: u32 = 1, max: u32 = 1, lazy: bool = false };
 
-/// `icase` matches a letter in either case, as a literal and inside a class.
-pub const Options = struct { icase: bool = false };
+/// `icase` matches a letter in either case, as a literal and inside a class. `dfa`
+/// builds the DFA with the compile; without it the backtracker matches until
+/// `Regex.addDfa`.
+pub const Options = struct { icase: bool = false, dfa: bool = true };
 
 /// `regexp_replace`'s flags: `g` replaces every match, `i` ignores case. Null for
 /// any other letter.
@@ -278,6 +302,10 @@ pub const Regex = struct {
     /// The whole pattern when it is one run of exact literals, perhaps opening with
     /// `^` and closing with `$`, and captures nothing: matched as bytes, no machine.
     whole: ?Literal = null,
+    /// The DFA's states, null where the pattern is matched by the backtracker alone:
+    /// one `Dfa` does not take, a whole literal, or a compile whose allocator had no
+    /// room. Mutable behind the pointer, so a copy of the `Regex` shares it.
+    lazy: ?*Lazy = null,
 
     const Literal = struct {
         text: []const u8,
@@ -324,7 +352,23 @@ pub const Regex = struct {
         if (alt.len == 1) re.need = longestLiteral(gpa, alt[0]) catch "";
         if (re.prefix.len == 0 and !re.anchored) re.first = firstBytes(gpa, alt) catch null;
         if (alt.len == 1 and re.ngroups == 1) re.whole = wholeLiteral(gpa, alt[0]) catch null;
+        if (opts.dfa) re.addDfa(gpa);
         return re;
+    }
+
+    /// Builds the DFA in `gpa`, where its states then grow: 2 to 16 KiB for each
+    /// direction, as much as `gpa` has room for. Left out for a whole literal, a
+    /// pattern `Dfa` does not take, or an allocator short of that room.
+    pub fn addDfa(self: *Regex, gpa: std.mem.Allocator) void {
+        if (self.lazy == null and self.whole == null) self.lazy = Lazy.init(gpa, self.alt) catch null;
+    }
+
+    /// `branch` past the zero-width assertions it opens with (`\b`, `^`): a match
+    /// starts where the first item after them matches.
+    fn afterAsserts(branch: []const Item) []const Item {
+        var k: usize = 0;
+        while (k < branch.len and isAssert(branch[k].atom)) k += 1;
+        return branch[k..];
     }
 
     /// `branch` as a `Literal` when it is nothing but exact literals between an
@@ -356,14 +400,16 @@ pub const Regex = struct {
         return if (it.atom == .lit) it.atom.lit else null;
     }
 
-    /// The exact literals every branch opens with.
+    /// The exact literals every branch opens with, past its leading assertions.
     fn commonPrefix(gpa: std.mem.Allocator, alt: []const []const Item) ![]const u8 {
         if (alt.len == 0) return "";
         var out: std.ArrayList(u8) = .empty;
+        const head = afterAsserts(alt[0]);
         var k: usize = 0;
         while (true) : (k += 1) {
-            const cp = if (k < alt[0].len) exactLit(alt[0][k]) orelse break else break;
-            for (alt[1..]) |b| {
+            const cp = if (k < head.len) exactLit(head[k]) orelse break else break;
+            for (alt[1..]) |branch| {
+                const b = afterAsserts(branch);
                 if (k >= b.len or exactLit(b[k]) != cp) return out.items;
             }
             try appendLit(gpa, &out, cp);
@@ -388,15 +434,16 @@ pub const Regex = struct {
         return out.items;
     }
 
-    /// The first bytes of what each branch's first item can match, when that item is
-    /// a literal or a class that must match once; null for anything else. A class
-    /// that takes a stray byte (`[\W]`) adds it, and then holds every lead byte too,
-    /// so no character's inside is skipped to.
+    /// The first bytes of what each branch's first item past its leading assertions
+    /// can match, when that item is a literal or a class that must match once; null
+    /// for anything else. A class that takes a stray byte (`[\W]`) adds it, and
+    /// then holds every lead byte too, so no character's inside is skipped to.
     fn firstBytes(gpa: std.mem.Allocator, alt: []const []const Item) !?*const [256]bool {
         if (alt.len == 0) return null;
         const set = try gpa.create([256]bool);
         @memset(set, false);
-        for (alt) |branch| {
+        for (alt) |whole_branch| {
+            const branch = afterAsserts(whole_branch);
             if (branch.len == 0 or branch[0].min == 0) return null;
             switch (branch[0].atom) {
                 .lit => |cp| {
@@ -444,18 +491,54 @@ pub const Regex = struct {
             caps[0] = span;
             return span;
         }
+        if (from > s.len) return null;
+        if (self.need.len > 0 and simd.find(s, self.need, from) == null) return null;
+        if (self.dfa()) |lz| {
+            if (lz.span(self, s, from)) |got| {
+                const span = got orelse return null;
+                caps.* = .{null} ** max_groups;
+                if (self.ngroups == 1) {
+                    caps[0] = span;
+                    return span;
+                }
+                if (try lz.fwd.prog.captures(s, span, caps)) return span;
+                if (try self.captureAt(s, span[0], caps)) |m| return m;
+            } else |_| lz.overflowed();
+        }
+        return self.backtrack(s, from, caps);
+    }
+
+    /// Whether the pattern matches anywhere in `s`: `find` with no span, which the
+    /// DFA answers at the first end it meets.
+    pub fn matches(self: Regex, s: []const u8) Error!bool {
+        var caps: Captures = undefined;
+        if (self.whole != null) return (try self.find(s, 0, &caps)) != null;
+        if (self.need.len > 0 and simd.find(s, self.need, 0) == null) return false;
+        if (self.dfa()) |lz| {
+            if (lz.forward(self, s, 0, true)) |end| return end != null else |_| lz.overflowed();
+        }
+        return (try self.backtrack(s, 0, &caps)) != null;
+    }
+
+    fn dfa(self: Regex) ?*Lazy {
+        const lz = self.lazy orelse return null;
+        return if (lz.on()) lz else null;
+    }
+
+    fn budget(s: []const u8) u64 {
+        return 10_000_000 + 4 * @as(u64, s.len);
+    }
+
+    /// `find` on the backtracker alone, trying each start from `from` the
+    /// prefilters leave.
+    fn backtrack(self: Regex, s: []const u8, from: usize, caps: *Captures) Error!?[2]usize {
         var sfa = std.heap.stackFallback(8 * 1024, std.heap.smp_allocator);
-        var m = Machine{ .s = s, .caps = caps, .gpa = sfa.get(), .steps = 10_000_000 + 4 * @as(u64, s.len) };
+        var m = Machine{ .s = s, .caps = caps, .gpa = sfa.get(), .steps = budget(s) };
         defer m.deinit();
         if (self.need.len > 0 and simd.find(s, self.need, from) == null) return null;
         var start = from;
         while (start <= s.len) : (start += if (start < s.len) unitAt(s, start).len else 1) {
-            if (self.prefix.len > 0) {
-                start = simd.find(s, self.prefix, start) orelse return null;
-            } else if (self.first) |set| {
-                while (start < s.len and !set[s[start]]) start += 1;
-                if (start == s.len) return null;
-            }
+            if (self.prefix.len > 0 or self.first != null) start = self.nextStart(s, start) orelse return null;
             caps.* = .{null} ** max_groups;
             for (self.alt) |branch| {
                 if (try m.run(branch, start)) |end| {
@@ -466,6 +549,680 @@ pub const Regex = struct {
             if (self.lead_any or self.anchored) break;
         }
         return null;
+    }
+
+    /// The match the backtracker finds starting at `start`, with its captures: the
+    /// groups of the one the DFA found there.
+    fn captureAt(self: Regex, s: []const u8, start: usize, caps: *Captures) Error!?[2]usize {
+        var sfa = std.heap.stackFallback(8 * 1024, std.heap.smp_allocator);
+        var m = Machine{ .s = s, .caps = caps, .gpa = sfa.get(), .steps = budget(s) };
+        defer m.deinit();
+        for (self.alt) |branch| {
+            if (try m.run(branch, start)) |end| {
+                caps[0] = .{ start, end };
+                return .{ start, end };
+            }
+        }
+        return null;
+    }
+
+    /// The first place at or after `from` the prefix occurs, or a byte of `first`;
+    /// null where none does and so no match can start.
+    fn nextStart(self: Regex, s: []const u8, from: usize) ?usize {
+        if (self.prefix.len > 0) return simd.find(s, self.prefix, from);
+        const set = self.first.?;
+        var i = from;
+        while (i < s.len and !set[s[i]]) i += 1;
+        return if (i < s.len) i else null;
+    }
+};
+
+fn isAssert(a: Atom) bool {
+    return switch (a) {
+        .bol, .eol, .boundary => true,
+        else => false,
+    };
+}
+
+/// Whether some branch can match without taking a character, assertions read as
+/// holding.
+fn nullable(alt: []const []const Item) bool {
+    for (alt) |branch| {
+        for (branch) |it| {
+            const takes = switch (it.atom) {
+                .lit, .any, .class => true,
+                .group => |g| !nullable(g.alt),
+                else => false,
+            };
+            if (it.min > 0 and takes) break;
+        } else return true;
+    }
+    return false;
+}
+
+const Op = enum(u8) { unit, split, jmp, save, bol, eol, word, not_word, match };
+
+/// One instruction of a `Prog`: `unit` takes a character atom `x` matches,
+/// `split` goes on at `x` and, after every path from there, at `y`, `jmp` at `x`;
+/// `save` notes the place in capture slot `x` (a group's start `2g`, its end
+/// `2g + 1`) and the DFA passes over it; the assertions go on at the next
+/// instruction where they hold.
+const Inst = struct { op: Op, x: u16 = 0, y: u16 = 0 };
+
+const any_atom: Atom = .any;
+
+/// The pattern as instructions for `Dfa`: `fwd` reads it left to right, from 0
+/// for a match at the start or from `seek`, a lazy `.*?` before it, for one
+/// anywhere, and `rev` reads it right to left from a match's end (its `^` and `$`
+/// swapped). Characters fall into classes that every atom matches whole or not at
+/// all, so a state steps on a class.
+const Prog = struct {
+    fwd: []const Inst,
+    rev: []const Inst,
+    seek: u16,
+    /// The class of each code point below 256; above, that of the run from each of
+    /// `cuts` to the next, `cuts[0]` being 256.
+    low: [256]u8,
+    cuts: []const u32,
+    cut_class: []const u8,
+    /// Per class: bit j set when atom j matches it, and `word_bit` when it is a
+    /// `\w` character.
+    accept: []const u64,
+    /// A state's row of transitions is `1 << shift` wide.
+    shift: u4,
+    /// Whether the pattern holds `\b` or `\B`, and `^` or `$`: a state keeps the
+    /// flag those read only when it does.
+    word: bool,
+    edge: bool,
+
+    const max_insts = 1000;
+    const max_atoms = 63;
+    const word_bit: u64 = 1 << 63;
+    const none = std.math.maxInt(u16);
+
+    fn build(gpa: std.mem.Allocator, alt: []const []const Item) !*const Prog {
+        var atoms: Atoms = .{};
+        var e = Emit{ .atoms = &atoms };
+        try e.alt(alt);
+        _ = try e.add(.{ .op = .match });
+        const seek = try e.add(.{ .op = .split, .x = 0, .y = e.n + 1 });
+        _ = try e.add(.{ .op = .unit, .x = try atoms.index(&any_atom) });
+        _ = try e.add(.{ .op = .jmp, .x = seek });
+        const p = try gpa.create(Prog);
+        p.fwd = try gpa.dupe(Inst, e.insts[0..e.n]);
+        e = .{ .atoms = &atoms, .rev = true };
+        try e.alt(alt);
+        _ = try e.add(.{ .op = .match });
+        p.rev = try gpa.dupe(Inst, e.insts[0..e.n]);
+        p.seek = seek;
+        p.word = false;
+        p.edge = false;
+        for (p.fwd) |in| switch (in.op) {
+            .word, .not_word => p.word = true,
+            .bol, .eol => p.edge = true,
+            else => {},
+        };
+        try p.partition(gpa, atoms.list[0..atoms.n]);
+        return p;
+    }
+
+    /// The classes: code points alike to every atom, and to `\w`, share one.
+    fn partition(p: *Prog, gpa: std.mem.Allocator, atoms: []const *const Atom) !void {
+        var sigs: [256]u64 = undefined;
+        var k: usize = 0;
+        for (0..256) |cp| p.low[cp] = try classFor(&sigs, &k, signature(atoms, @intCast(cp)));
+        var ncut: usize = 1;
+        for (atoms) |a| ncut += switch (a.*) {
+            .lit => 2,
+            .class => |cl| 2 * cl.ranges.len,
+            else => 0,
+        };
+        const cuts = try gpa.alloc(u32, ncut);
+        cuts[0] = 256;
+        var n: usize = 1;
+        const top: u32 = invalid_base + 0x100;
+        for (atoms) |a| switch (a.*) {
+            .lit => |cp| {
+                cuts[n] = @min(@max(cp, 256), top);
+                cuts[n + 1] = @min(@max(@as(u32, cp) + 1, 256), top);
+                n += 2;
+            },
+            .class => |cl| for (cl.ranges) |r| {
+                cuts[n] = @min(@max(r[0], 256), top);
+                cuts[n + 1] = @min(@max(@as(u32, r[1]) + 1, 256), top);
+                n += 2;
+            },
+            else => {},
+        };
+        std.mem.sort(u32, cuts[0..n], {}, std.sort.asc(u32));
+        var m: usize = 0;
+        for (cuts[0..n]) |c| {
+            if (c >= top or (m > 0 and cuts[m - 1] == c)) continue;
+            cuts[m] = c;
+            m += 1;
+        }
+        const cut_class = try gpa.alloc(u8, m);
+        for (cuts[0..m], cut_class) |c, *cls| cls.* = try classFor(&sigs, &k, signature(atoms, @intCast(c)));
+        p.cuts = cuts[0..m];
+        p.cut_class = cut_class;
+        p.accept = try gpa.dupe(u64, sigs[0..k]);
+        p.shift = @intCast(std.math.log2_int_ceil(usize, k));
+    }
+
+    fn signature(atoms: []const *const Atom, cp: u21) u64 {
+        var m: u64 = if (cp < 0x80 and isWordByte(@intCast(cp))) word_bit else 0;
+        for (atoms, 0..) |a, j| {
+            const in = switch (a.*) {
+                .lit => |c| c == cp,
+                .any => true,
+                .class => |cl| cl.has(cp),
+                else => unreachable,
+            };
+            if (in) m |= @as(u64, 1) << @intCast(j);
+        }
+        return m;
+    }
+
+    fn classFor(sigs: *[256]u64, k: *usize, sig: u64) error{Unsupported}!u8 {
+        for (sigs[0..k.*], 0..) |s, i| if (s == sig) return @intCast(i);
+        if (k.* == sigs.len) return error.Unsupported;
+        sigs[k.*] = sig;
+        k.* += 1;
+        return @intCast(k.* - 1);
+    }
+
+    fn classOf(p: *const Prog, cp: u21) u8 {
+        if (cp < 256) return p.low[cp];
+        var lo: usize = 0;
+        var hi: usize = p.cuts.len;
+        while (hi - lo > 1) {
+            const mid = (lo + hi) / 2;
+            if (p.cuts[mid] <= cp) lo = mid else hi = mid;
+        }
+        return p.cut_class[lo];
+    }
+
+    /// The class of the character `s[q..i]`, as the backward pass reads it.
+    fn classBefore(p: *const Prog, s: []const u8, q: usize, i: usize) u8 {
+        if (i - q > 1) return p.classOf(unitAt(s, q).cp);
+        return if (s[q] < 0x80) p.low[s[q]] else p.classOf(invalid_base + @as(u21, s[q]));
+    }
+
+    /// How many (instruction, place) marks `captures` keeps, on the stack.
+    const max_marks = 1 << 18;
+
+    const Job = struct { pc: u16 = 0, slot: u16 = none, pos: usize };
+
+    /// The captures of the leftmost-first match the DFA found at `span`, into
+    /// `caps`: a backtracker over `fwd` from `span[0]` that marks each instruction
+    /// and place it tries and never tries one twice (where a place leads does not
+    /// hang on how it was reached), keeps to the span, and takes the first path to
+    /// reach `match` at its end, the one `Machine` takes. False where the marks
+    /// would pass `max_marks`.
+    fn captures(p: *const Prog, s: []const u8, span: [2]usize, caps: *Captures) error{OutOfMemory}!bool {
+        const width = span[1] - span[0] + 1;
+        if (p.fwd.len * width > max_marks) return false;
+        var marks: [max_marks / 64]u64 = undefined;
+        @memset(marks[0 .. (p.fwd.len * width + 63) / 64], 0);
+        var slots: [2 * max_groups]usize = @splat(std.math.maxInt(usize));
+        var sfa = std.heap.stackFallback(4096, std.heap.smp_allocator);
+        const gpa = sfa.get();
+        var jobs: std.ArrayList(Job) = .empty;
+        defer jobs.deinit(gpa);
+        try jobs.append(gpa, .{ .pos = span[0] });
+        while (jobs.pop()) |job| {
+            if (job.slot != none) {
+                slots[job.slot] = job.pos;
+                continue;
+            }
+            var pc = job.pc;
+            var pos = job.pos;
+            while (true) {
+                const bit = @as(usize, pc) * width + (pos - span[0]);
+                if (marks[bit >> 6] >> @intCast(bit & 63) & 1 != 0) break;
+                marks[bit >> 6] |= @as(u64, 1) << @intCast(bit & 63);
+                const in = p.fwd[pc];
+                switch (in.op) {
+                    .unit => {
+                        if (pos == span[1]) break;
+                        const u = unitAt(s, pos);
+                        const cls = if (u.len == 1 and s[pos] < 0x80) p.low[s[pos]] else p.classOf(u.cp);
+                        if (pos + u.len > span[1] or p.accept[cls] >> @intCast(in.x) & 1 == 0) break;
+                        pos += u.len;
+                        pc += 1;
+                    },
+                    .split => {
+                        try jobs.append(gpa, .{ .pc = in.y, .pos = pos });
+                        pc = in.x;
+                    },
+                    .jmp => pc = in.x,
+                    .save => {
+                        try jobs.append(gpa, .{ .slot = in.x, .pos = slots[in.x] });
+                        slots[in.x] = pos;
+                        pc += 1;
+                    },
+                    .bol => if (pos == 0) {
+                        pc += 1;
+                    } else break,
+                    .eol => if (pos == s.len) {
+                        pc += 1;
+                    } else break,
+                    .word, .not_word => if (wordEdge(s, pos) == (in.op == .word)) {
+                        pc += 1;
+                    } else break,
+                    .match => {
+                        if (pos != span[1]) break;
+                        for (caps, 0..) |*c, g| c.* = if (slots[2 * g] == std.math.maxInt(usize)) null else .{ slots[2 * g], slots[2 * g + 1] };
+                        caps[0] = span;
+                        return true;
+                    },
+                }
+            }
+        }
+        return false;
+    }
+};
+
+/// The character atoms of a `Prog`, each numbered once however often its item is
+/// repeated.
+const Atoms = struct {
+    list: [Prog.max_atoms]*const Atom = undefined,
+    n: u16 = 0,
+
+    fn index(self: *Atoms, a: *const Atom) error{Unsupported}!u16 {
+        for (self.list[0..self.n], 0..) |b, i| if (b == a) return @intCast(i);
+        if (self.n == Prog.max_atoms) return error.Unsupported;
+        self.list[self.n] = a;
+        self.n += 1;
+        return self.n - 1;
+    }
+};
+
+/// Writes a pattern's items as `Prog` instructions, reversed for `rev`. A counted
+/// item is written out once per repetition, the optional ones each a `split` past
+/// all of them; `Unsupported` for what the DFA does not take.
+const Emit = struct {
+    insts: [Prog.max_insts]Inst = undefined,
+    n: u16 = 0,
+    atoms: *Atoms,
+    rev: bool = false,
+
+    fn add(e: *Emit, in: Inst) error{Unsupported}!u16 {
+        if (e.n == Prog.max_insts) return error.Unsupported;
+        e.insts[e.n] = in;
+        e.n += 1;
+        return e.n - 1;
+    }
+
+    fn alt(e: *Emit, branches: []const []const Item) error{Unsupported}!void {
+        var chain: u16 = Prog.none;
+        for (branches, 0..) |b, k| {
+            if (k + 1 == branches.len) {
+                try e.seq(b);
+                break;
+            }
+            const sp = try e.add(.{ .op = .split, .x = e.n + 1 });
+            try e.seq(b);
+            chain = try e.add(.{ .op = .jmp, .x = chain });
+            e.insts[sp].y = e.n;
+        }
+        while (chain != Prog.none) {
+            const next = e.insts[chain].x;
+            e.insts[chain].x = e.n;
+            chain = next;
+        }
+    }
+
+    fn seq(e: *Emit, items: []const Item) error{Unsupported}!void {
+        for (0..items.len) |k| try e.item(&items[if (e.rev) items.len - 1 - k else k]);
+    }
+
+    fn item(e: *Emit, it: *const Item) error{Unsupported}!void {
+        const assert_op: ?Op = switch (it.atom) {
+            .bol => if (e.rev) .eol else .bol,
+            .eol => if (e.rev) .bol else .eol,
+            .boundary => |edge| if (edge) .word else .not_word,
+            else => null,
+        };
+        if (assert_op) |op| {
+            if (it.min > 0) _ = try e.add(.{ .op = op });
+            return;
+        }
+        const inf = std.math.maxInt(u32);
+        if (it.min > Prog.max_insts or (it.max != inf and it.max > Prog.max_insts)) return error.Unsupported;
+        if (it.max > it.min and it.atom == .group and nullable(it.atom.group.alt)) return error.Unsupported;
+        for (0..it.min) |_| try e.once(it);
+        if (it.max == inf) {
+            const sp = try e.add(.{ .op = .split });
+            try e.once(it);
+            _ = try e.add(.{ .op = .jmp, .x = sp });
+            e.fork(sp, it.lazy);
+            return;
+        }
+        var chain: u16 = Prog.none;
+        for (it.min..it.max) |_| {
+            chain = try e.add(.{ .op = .split, .y = chain });
+            try e.once(it);
+        }
+        while (chain != Prog.none) {
+            const prev = e.insts[chain].y;
+            e.fork(chain, it.lazy);
+            chain = prev;
+        }
+    }
+
+    /// The `split` at `sp` set to enter what follows it or go past the end, in the
+    /// order its quantifier prefers.
+    fn fork(e: *Emit, sp: u16, lazy: bool) void {
+        e.insts[sp].x = if (lazy) e.n else sp + 1;
+        e.insts[sp].y = if (lazy) sp + 1 else e.n;
+    }
+
+    fn once(e: *Emit, it: *const Item) error{Unsupported}!void {
+        switch (it.atom) {
+            .group => |g| {
+                const cap = if (e.rev) null else g.cap;
+                if (cap) |c| _ = try e.add(.{ .op = .save, .x = 2 * @as(u16, c) });
+                try e.alt(g.alt);
+                if (cap) |c| _ = try e.add(.{ .op = .save, .x = 2 * @as(u16, c) + 1 });
+            },
+            else => _ = try e.add(.{ .op = .unit, .x = try e.atoms.index(&it.atom) }),
+        }
+    }
+};
+
+/// A lazily built DFA over one of a `Prog`'s programs. A state is the ordered list
+/// of instructions its threads stand at, before the assertions ahead of them are
+/// read, with the flags those need: whether it is at the subject's edge (the start
+/// of its pass) and whether the character it last took was `\w`. Stepping on a
+/// class follows each thread through splits and assertions, which the class's
+/// `\w`-ness decides, and takes the class where a `unit` matches it; in `first`
+/// (leftmost-first) order a thread reaching `match` drops every thread after it,
+/// as a backtracker that succeeds there never tries them. A transition is cached
+/// per state and class, with whether a match ended just before the class.
+const Dfa = struct {
+    prog: *const Prog,
+    insts: []const Inst,
+    first: bool,
+    seek: ?u16,
+    states: []Node,
+    trans: []u32,
+    pool: []u16,
+    table: []u32,
+    n: u32 = 0,
+    used: u32 = 0,
+    /// States 1 to `idle` are `seek` alone, a search with nothing under way.
+    idle: u32 = 0,
+    /// The start states, by entry (0, `seek`) and flags.
+    starts: [2][4]u32 = undefined,
+
+    const Node = struct { off: u32, len: u16, flags: u8, eof: u8 = 0 };
+    const edge_flag: u8 = 1;
+    const word_flag: u8 = 2;
+    const matched: u32 = 1 << 31;
+    const dead: u32 = 0;
+    /// The largest and smallest room tried, in bytes, halving from one to the other
+    /// until the allocator has it.
+    const max_room = 16 * 1024;
+    const min_room = 2 * 1024;
+
+    /// A DFA whose states fit in one block of about `room` bytes, each with eight
+    /// instructions on average.
+    fn init(gpa: std.mem.Allocator, prog: *const Prog, insts: []const Inst, first: bool, seek: ?u16) !Dfa {
+        const row = @as(usize, 1) << prog.shift;
+        var room: usize = max_room;
+        const block, const cap = while (true) : (room /= 2) {
+            const cap = @max(16, room / (4 * row + @sizeOf(Node) + 2 * @sizeOf(u32) + 8 * @sizeOf(u16)));
+            const words = 2 * cap + cap * row + std.math.ceilPowerOfTwoAssert(usize, 2 * cap) + 4 * cap;
+            if (gpa.alloc(u32, words)) |b| break .{ b, cap } else |e| if (room <= min_room) return e;
+        };
+        const slots = std.math.ceilPowerOfTwoAssert(usize, 2 * cap);
+        var d = Dfa{
+            .prog = prog,
+            .insts = insts,
+            .first = first,
+            .seek = seek,
+            .states = std.mem.bytesAsSlice(Node, std.mem.sliceAsBytes(block[0 .. 2 * cap])),
+            .trans = block[2 * cap ..][0 .. cap * row],
+            .table = block[2 * cap + cap * row ..][0..slots],
+            .pool = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(block[2 * cap + cap * row + slots ..][0 .. 4 * cap])),
+        };
+        d.reset();
+        return d;
+    }
+
+    fn reset(d: *Dfa) void {
+        d.states[0] = .{ .off = 0, .len = 0, .flags = 0 };
+        d.n = 1;
+        d.used = 0;
+        @memset(d.table, 0);
+        for (0..4) |f| d.starts[1][f] = if (d.seek) |sk| d.intern(&.{sk}, d.flagsFor(f & 1 != 0, f & 2 != 0)) catch unreachable else dead;
+        d.idle = d.n - 1;
+        for (0..4) |f| d.starts[0][f] = d.intern(&.{0}, d.flagsFor(f & 1 != 0, f & 2 != 0)) catch unreachable;
+    }
+
+    fn flagsFor(d: *const Dfa, edge: bool, word: bool) u8 {
+        return (if (edge and d.prog.edge) edge_flag else 0) | (if (word and d.prog.word) word_flag else 0);
+    }
+
+    fn start(d: *const Dfa, seeking: bool, edge: bool, word: bool) u32 {
+        return d.starts[@intFromBool(seeking)][@as(usize, @intFromBool(edge)) | @as(usize, @intFromBool(word)) << 1];
+    }
+
+    fn intern(d: *Dfa, pcs: []const u16, flags: u8) error{DfaFull}!u32 {
+        if (pcs.len == 0) return dead;
+        const mask = d.table.len - 1;
+        var i = std.hash.Wyhash.hash(flags, std.mem.sliceAsBytes(pcs)) & mask;
+        while (d.table[i] != 0) : (i = (i + 1) & mask) {
+            const id = d.table[i] - 1;
+            const st = d.states[id];
+            if (st.flags == flags and std.mem.eql(u16, d.pool[st.off..][0..st.len], pcs)) return id;
+        }
+        if (d.n == d.states.len or d.used + pcs.len > d.pool.len) return error.DfaFull;
+        @memcpy(d.pool[d.used..][0..pcs.len], pcs);
+        d.states[d.n] = .{ .off = d.used, .len = @intCast(pcs.len), .flags = flags };
+        @memset(d.trans[@as(usize, d.n) << d.prog.shift ..][0 .. @as(usize, 1) << d.prog.shift], 0);
+        d.table[i] = d.n + 1;
+        d.used += @intCast(pcs.len);
+        d.n += 1;
+        return d.n - 1;
+    }
+
+    const Closure = struct { len: usize, matched: bool };
+
+    /// The `unit` instructions the threads of `st` reach, in order, where the next
+    /// character is `\w` per `nw` and the place is the end of the pass per `eol`.
+    fn closure(d: *const Dfa, st: Node, eol: bool, nw: bool, out: *[Prog.max_insts]u16) Closure {
+        const bol = st.flags & edge_flag != 0;
+        const pw = st.flags & word_flag != 0;
+        var seen = std.StaticBitSet(Prog.max_insts).initEmpty();
+        var stack: [2 * Prog.max_insts + 1]u16 = undefined;
+        var n: usize = 0;
+        var hit = false;
+        for (d.pool[st.off..][0..st.len]) |root| {
+            stack[0] = root;
+            var sp: usize = 1;
+            while (sp > 0) {
+                sp -= 1;
+                const pc = stack[sp];
+                if (seen.isSet(pc)) continue;
+                seen.set(pc);
+                const in = d.insts[pc];
+                const go: ?u16 = switch (in.op) {
+                    .unit => blk: {
+                        out[n] = pc;
+                        n += 1;
+                        break :blk null;
+                    },
+                    .match => {
+                        hit = true;
+                        if (d.first) return .{ .len = n, .matched = true };
+                        continue;
+                    },
+                    .jmp => in.x,
+                    .save => pc + 1,
+                    .split => blk: {
+                        stack[sp] = in.y;
+                        sp += 1;
+                        break :blk in.x;
+                    },
+                    .bol => if (bol) pc + 1 else null,
+                    .eol => if (eol) pc + 1 else null,
+                    .word => if (pw != nw) pc + 1 else null,
+                    .not_word => if (pw == nw) pc + 1 else null,
+                };
+                if (go) |g| {
+                    stack[sp] = g;
+                    sp += 1;
+                }
+            }
+        }
+        return .{ .len = n, .matched = hit };
+    }
+
+    /// The transition of state `id` on class `cls`, computed and cached.
+    fn step(d: *Dfa, id: u32, cls: u8) error{DfaFull}!u32 {
+        const p = d.prog;
+        const nw = p.accept[cls] & Prog.word_bit != 0;
+        var units: [Prog.max_insts]u16 = undefined;
+        const c = d.closure(d.states[id], false, nw, &units);
+        var next: [Prog.max_insts]u16 = undefined;
+        var seen = std.StaticBitSet(Prog.max_insts).initEmpty();
+        var k: usize = 0;
+        for (units[0..c.len]) |pc| {
+            if (p.accept[cls] >> @intCast(d.insts[pc].x) & 1 == 0) continue;
+            var t = pc + 1;
+            while (d.insts[t].op == .jmp) t = d.insts[t].x;
+            if (seen.isSet(t)) continue;
+            seen.set(t);
+            next[k] = t;
+            k += 1;
+        }
+        const to = try d.intern(next[0..k], d.flagsFor(false, nw));
+        const entry = (to + 1) | (if (c.matched) matched else 0);
+        d.trans[(@as(usize, id) << p.shift) | cls] = entry;
+        return entry;
+    }
+
+    /// Whether a match ends where state `id` stands at the end of its pass, the
+    /// subject's edge per `edge` and the character past it `\w` per `nw`.
+    fn eof(d: *Dfa, id: u32, edge: bool, nw: bool) bool {
+        const bit: u3 = @intCast(2 * (@as(u8, @intFromBool(edge)) << 1 | @intFromBool(nw)));
+        const st = &d.states[id];
+        if (st.eof >> bit & 1 == 0) {
+            var units: [Prog.max_insts]u16 = undefined;
+            const m = d.closure(st.*, edge, nw, &units).matched;
+            st.eof |= (@as(u8, 1) | @as(u8, @intFromBool(m)) << 1) << bit;
+        }
+        return st.eof >> bit & 2 != 0;
+    }
+};
+
+/// A pattern's two DFAs: forward in leftmost-first order, and backward over the
+/// reversed program to the leftmost start, in which no order matters.
+const Lazy = struct {
+    fwd: Dfa,
+    rev: Dfa,
+    /// Searches that outgrew the states' room; past `max_overflows` the DFA is left
+    /// off and the backtracker takes every search.
+    overflows: u8 = 0,
+
+    const max_overflows = 2;
+
+    fn init(gpa: std.mem.Allocator, alt: []const []const Item) !*Lazy {
+        const p = try Prog.build(gpa, alt);
+        const lz = try gpa.create(Lazy);
+        lz.* = .{ .fwd = try Dfa.init(gpa, p, p.fwd, true, p.seek), .rev = try Dfa.init(gpa, p, p.rev, false, null) };
+        return lz;
+    }
+
+    fn on(lz: *const Lazy) bool {
+        return lz.overflows <= max_overflows;
+    }
+
+    fn overflowed(lz: *Lazy) void {
+        lz.overflows +|= 1;
+        lz.fwd.reset();
+        lz.rev.reset();
+    }
+
+    /// The leftmost-first match at or after `from`.
+    fn span(lz: *Lazy, re: Regex, s: []const u8, from: usize) error{DfaFull}!?[2]usize {
+        const end = try lz.forward(re, s, from, false) orelse return null;
+        if (re.anchored or re.lead_any) return .{ from, end };
+        return .{ try lz.backward(s, from, end) orelse return error.DfaFull, end };
+    }
+
+    /// Where the leftmost-first match at or after `from` ends, or with `earliest`
+    /// the first place any match ends.
+    fn forward(lz: *Lazy, re: Regex, s: []const u8, from: usize, earliest: bool) error{DfaFull}!?usize {
+        const d = &lz.fwd;
+        const p = d.prog;
+        const trans = d.trans;
+        const shift = p.shift;
+        const seeking = !re.anchored;
+        const idle = if (seeking and (re.prefix.len > 0 or re.first != null)) d.idle else 0;
+        var id = d.start(seeking, from == 0, from > 0 and isWordByte(s[from - 1]));
+        var i = from;
+        var last: ?usize = null;
+        while (true) {
+            if (id <= idle) {
+                const c = re.nextStart(s, i) orelse return last;
+                if (c > i) {
+                    i = c;
+                    id = d.start(true, false, isWordByte(s[c - 1]));
+                }
+            }
+            if (i == s.len) return if (d.eof(id, true, false)) s.len else last;
+            const b = s[i];
+            var cls: u8 = undefined;
+            var len: usize = 1;
+            if (b < 0x80) {
+                cls = p.low[b];
+            } else {
+                const u = unitAt(s, i);
+                cls = p.classOf(u.cp);
+                len = u.len;
+            }
+            var t = trans[(@as(usize, id) << shift) | cls];
+            if (t == 0) t = try d.step(id, cls);
+            if (t & Dfa.matched != 0) {
+                last = i;
+                if (earliest) return i;
+            }
+            id = (t & ~Dfa.matched) - 1;
+            if (id == Dfa.dead) return last;
+            i += len;
+        }
+    }
+
+    /// The leftmost start of a match that ends at `end`, read back to `from`.
+    fn backward(lz: *Lazy, s: []const u8, from: usize, end: usize) error{DfaFull}!?usize {
+        const d = &lz.rev;
+        const p = d.prog;
+        const trans = d.trans;
+        const shift = p.shift;
+        var id = d.start(false, end == s.len, end < s.len and isWordByte(s[end]));
+        var i = end;
+        var last: ?usize = null;
+        while (true) {
+            if (i == from) return if (d.eof(id, from == 0, from > 0 and isWordByte(s[from - 1]))) from else last;
+            const b = s[i - 1];
+            var q = i - 1;
+            var cls: u8 = undefined;
+            if (b < 0x80) {
+                cls = p.low[b];
+            } else {
+                q = unitBefore(s, from, i);
+                cls = p.classBefore(s, q, i);
+            }
+            var t = trans[(@as(usize, id) << shift) | cls];
+            if (t == 0) t = try d.step(id, cls);
+            if (t & Dfa.matched != 0) last = i;
+            id = (t & ~Dfa.matched) - 1;
+            if (id == Dfa.dead) return last;
+            i = q;
+        }
     }
 };
 
@@ -1020,9 +1777,9 @@ fn expandReplacement(buf: *std.array_list.Managed(u8), s: []const u8, repl: []co
 }
 
 test "regex: literals, classes, anchors, groups" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compile(a, "^ab+c$");
@@ -1044,24 +1801,23 @@ test "regex: literals, classes, anchors, groups" {
 }
 
 test "regex: the ClickBench host-extraction pattern" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
     const pat = "^https?://(?:www\\.)?([^/]+)/.*$";
 
-    const got = try replaceFirstRe(std.testing.allocator, try Regex.compile(fba.allocator(), pat), "http://www.example.com/a/b", "\\1");
+    const got = try replaceFirstRe(std.testing.allocator, try Regex.compile(ar.allocator(), pat), "http://www.example.com/a/b", "\\1");
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("example.com", got);
 
-    fba.reset();
-    const got2 = try replaceFirstRe(std.testing.allocator, try Regex.compile(fba.allocator(), pat), "https://sub.host.org/x", "\\1");
+    const got2 = try replaceFirstRe(std.testing.allocator, try Regex.compile(ar.allocator(), pat), "https://sub.host.org/x", "\\1");
     defer std.testing.allocator.free(got2);
     try std.testing.expectEqualStrings("sub.host.org", got2);
 }
 
 test "regex: counted quantifiers" {
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compile(a, "^a{3}$");
@@ -1080,9 +1836,9 @@ test "regex: counted quantifiers" {
 }
 
 test "regex: lazy quantifiers" {
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compile(a, "a+?");
@@ -1103,9 +1859,9 @@ test "regex: lazy quantifiers" {
 }
 
 test "regex: malformed quantifiers are rejected" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     const bad = [_][]const u8{ "a{", "a{}", "a{2", "a{2,1}", "a{x}", "a{,3}", "a*??", "a**", "a*+", "{2}" };
     for (bad) |pat| {
         try std.testing.expectError(Error.BadPattern, Regex.compile(a, pat));
@@ -1113,9 +1869,9 @@ test "regex: malformed quantifiers are rejected" {
 }
 
 test "regex: a backreference or an unknown letter escape is refused, a punctuation escape is literal" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     for ([_][]const u8{ "(a)\\1", "\\Aa", "a\\z", "[\\b]", "[\\B]" }) |pat| {
         try std.testing.expectError(Error.BadPattern, Regex.compile(a, pat));
     }
@@ -1125,9 +1881,9 @@ test "regex: a backreference or an unknown letter escape is refused, a punctuati
 }
 
 test "regex: \\xHH and \\x{H..} name a code point, in a class and out, folded under icase, and a malformed one is refused" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compile(a, "^\\x41\\x{42}c$");
@@ -1147,9 +1903,9 @@ test "regex: \\xHH and \\x{H..} name a code point, in a class and out, folded un
 }
 
 test "regex: characters are UTF-8 code points, a stray byte one of its own" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compile(a, "^a.ão$");
@@ -1177,21 +1933,27 @@ test "regex: characters are UTF-8 code points, a stray byte one of its own" {
 }
 
 test "regex: no match leaves the subject alone" {
-    var buf: [8 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const got = try replaceFirstRe(std.testing.allocator, try Regex.compile(fba.allocator(), "^x(y)z$"), "plain", "\\1");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const got = try replaceFirstRe(std.testing.allocator, try Regex.compile(ar.allocator(), "^x(y)z$"), "plain", "\\1");
     try std.testing.expectEqualStrings("plain", got);
 }
 
-test "regex: a pathological pattern gives up instead of hanging" {
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+test "regex: a pathological pattern ends in one pass on the DFA, and gives up on the backtracker instead of hanging" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     const re = try Regex.compile(a, "(a|aa)+b");
-    try std.testing.expectError(Error.PatternTooComplex, re.find("a" ** 40 ++ "cb", 0, &caps));
+    try std.testing.expect((try re.find("a" ** 40 ++ "cb", 0, &caps)) == null);
+    try std.testing.expect(!try re.matches("a" ** 40 ++ "cb"));
     try std.testing.expect((try re.find("a" ** 40 ++ "c", 0, &caps)) == null);
+    try std.testing.expectEqual([2]usize{ 0, 41 }, (try re.find("a" ** 40 ++ "b", 0, &caps)).?);
+    try std.testing.expectEqual([2]usize{ 39, 40 }, caps[1].?);
+    const slow = try Regex.compile(a, "(a|aa|)+b");
+    try std.testing.expect(slow.lazy == null);
+    try std.testing.expectError(Error.PatternTooComplex, slow.find("a" ** 40 ++ "cb", 0, &caps));
 
     const deep = try Regex.compile(a, "a{1,1000000}b");
     try std.testing.expectError(Error.PatternTooComplex, deep.find("a" ** 100_000 ++ "cb", 0, &caps));
@@ -1223,9 +1985,9 @@ test "regex: a pathological pattern gives up instead of hanging" {
 }
 
 test "regex: a leading .* tries one start, so a long non-matching subject stays linear" {
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     const line = "2026-10-22 12:00:01 INFO request served in 12ms from cache\n";
@@ -1254,9 +2016,9 @@ test "regex: groups nested past 128 deep are too complex, not a stack overflow" 
 }
 
 test "regex: a repetition of a group that matches nothing ends the loop" {
-    var buf: [16 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     try std.testing.expectEqual([2]usize{ 0, 3 }, (try (try Regex.compile(a, "^(a*)*b$")).find("aab", 0, &caps)).?);
@@ -1266,9 +2028,9 @@ test "regex: a repetition of a group that matches nothing ends the loop" {
 }
 
 test "regex: icase folds literals and classes, a negated class included; replaceAllRe advances past empty matches" {
-    var buf: [32 * 1024]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    const a = fba.allocator();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
     var caps: Captures = undefined;
 
     var re = try Regex.compileOpts(a, "hello", .{ .icase = true });
@@ -1301,7 +2063,8 @@ test "regex: the start prefilters find the match, and the captures, the plain se
         "a$",                "(?:ab|ac)d",  "c(a|b)",             "ab.*?ba", "^$",
         ".*z",               "[a-c]{2,}d",  "éa|éb",            "\\.a",    "a+",
         "^ab",               "ab$",         "^éa$",              "^",       "$",
-        "^furiously",        "c d",         "[\\W]",              "[\\S]b",
+        "^furiously",        "c d",         "[\\W]",              "[\\S]b",  "\\bab",
+        "\\Bc|\\ba",         "[^\\d]+",
     };
     const pieces = [_][]const u8{ "a", "b", "c", "d", "x", "y", "z", " ", ".", "é", "ü", "\xff", "\xc3", "\x80", "0", "special", "requests", "pinto beans", "furiously ", "blithely", "quickly" };
     var prng = std.Random.DefaultPrng.init(0x5eed);
@@ -1317,6 +2080,7 @@ test "regex: the start prefilters find the match, and the captures, the plain se
         plain.need = "";
         plain.whole = null;
         plain.first = null;
+        plain.lazy = null;
         for (0..400) |_| {
             var s = std.ArrayList(u8).empty;
             for (0..rnd.uintLessThan(usize, 8)) |_| try s.appendSlice(a, pieces[rnd.uintLessThan(usize, pieces.len)]);
@@ -1428,4 +2192,146 @@ test "regex: a refused pattern names what it holds and where, in characters from
         var buf: [512]u8 = undefined;
         try std.testing.expectEqualStrings(cs[1], explain(&buf, cs[0], why));
     }
+}
+
+/// A random pattern of the vocabulary the engine reads, groups nested at most
+/// `depth` deep and capturing at most nine.
+fn randomPattern(rnd: std.Random, gpa: std.mem.Allocator, out: *std.ArrayList(u8), depth: u8, caps: *u8) !void {
+    const atoms = [_][]const u8{ "a", "b", "c", "l", "y", " ", "é", "_", "1", ".", "\\w", "\\W", "\\d", "\\s", "\\S", "[ab]", "[^a]", "[a-c]", "[é-ü]", "[\\W]", "[^\\s]", "[\\w-]", "\\x{e9}", "ly" };
+    const asserts = [_][]const u8{ "\\b", "\\B", "^", "$" };
+    const quants = [_][]const u8{ "*", "+", "?", "{2}", "{1,3}", "{0,2}", "{2,}", "{0}" };
+    const branches = 1 + @as(usize, if (rnd.uintLessThan(u8, 5) == 0) rnd.uintLessThan(u8, 3) else 0);
+    for (0..branches) |b| {
+        if (b > 0) try out.append(gpa, '|');
+        for (0..rnd.uintLessThan(usize, 5)) |_| {
+            const pick = rnd.uintLessThan(u8, 20);
+            if (pick < 3) {
+                try out.appendSlice(gpa, asserts[rnd.uintLessThan(usize, asserts.len)]);
+            } else if (pick < 6 and depth > 0) {
+                const capture = caps.* < max_groups - 1 and rnd.boolean();
+                if (capture) caps.* += 1;
+                try out.appendSlice(gpa, if (capture) "(" else "(?:");
+                try randomPattern(rnd, gpa, out, depth - 1, caps);
+                try out.append(gpa, ')');
+            } else {
+                try out.appendSlice(gpa, atoms[rnd.uintLessThan(usize, atoms.len)]);
+            }
+            if (rnd.boolean()) {
+                try out.appendSlice(gpa, quants[rnd.uintLessThan(usize, quants.len)]);
+                if (rnd.uintLessThan(u8, 3) == 0) try out.append(gpa, '?');
+            }
+        }
+    }
+}
+
+const Walk = union(enum) { found: []const Captures, failed: Error };
+
+/// Every match of `re` in `s` as `regexp_extract_all` walks them, with its
+/// captures, or the error that stopped the walk.
+fn walkMatches(gpa: std.mem.Allocator, re: Regex, s: []const u8) !Walk {
+    var out: std.ArrayList(Captures) = .empty;
+    var caps: Captures = undefined;
+    var at: usize = 0;
+    while (at <= s.len) {
+        const span = (re.find(s, at, &caps) catch |e| return .{ .failed = e }) orelse break;
+        try out.append(gpa, caps);
+        at = span[1];
+        if (span[0] == span[1]) at += if (at < s.len) unitAt(s, at).len else 1;
+    }
+    return .{ .found = out.items };
+}
+
+/// `rounds` random patterns, each against random subjects: the DFA's matches,
+/// spans and captures, walked as `regexp_extract_all` walks them, and `matches`,
+/// against the backtracker's with no prefilter, which may give up where the DFA
+/// answers but never the reverse. Returns how many patterns took the DFA.
+fn differential(seed: u64, rounds: usize) !usize {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const pieces = [_][]const u8{ "a", "b", "c", "l", "y", "ly", " ", "é", "ü", "_", "1", "\xff", "\x80", "\xc3", "aa", "ab", "-" };
+    var on_dfa: usize = 0;
+    for (0..rounds) |_| {
+        _ = ar.reset(.retain_capacity);
+        const a = ar.allocator();
+        var pat: std.ArrayList(u8) = .empty;
+        var ngroups: u8 = 0;
+        try randomPattern(rnd, a, &pat, 2, &ngroups);
+        const re = Regex.compileOpts(a, pat.items, .{ .icase = rnd.uintLessThan(u8, 8) == 0 }) catch |e| switch (e) {
+            error.BadPattern => continue,
+            else => return e,
+        };
+        if (re.lazy != null) on_dfa += 1;
+        var plain = re;
+        plain.anchored = false;
+        plain.prefix = "";
+        plain.need = "";
+        plain.whole = null;
+        plain.first = null;
+        plain.lazy = null;
+        for (0..12) |_| {
+            var s: std.ArrayList(u8) = .empty;
+            for (0..rnd.uintLessThan(usize, 10)) |_| try s.appendSlice(a, pieces[rnd.uintLessThan(usize, pieces.len)]);
+            errdefer std.debug.print("pattern `{s}` subject `{s}`\n", .{ pat.items, s.items });
+            const want = try walkMatches(a, plain, s.items);
+            const got = try walkMatches(a, re, s.items);
+            if (want == .failed) continue;
+            try std.testing.expect(got == .found);
+            try std.testing.expectEqualDeep(want.found, got.found);
+            try std.testing.expectEqual(want.found.len > 0, try re.matches(s.items));
+            for ([_]usize{ 1, 2 }) |from| {
+                if (from > s.items.len) continue;
+                var c1: Captures = undefined;
+                var c2: Captures = undefined;
+                const w = plain.find(s.items, from, &c2) catch continue;
+                try std.testing.expectEqual(w, try re.find(s.items, from, &c1));
+                if (w != null) try std.testing.expectEqualDeep(c2, c1);
+            }
+        }
+    }
+    return on_dfa;
+}
+
+test "regex: the DFA finds the matches, spans and captures the backtracker finds, on random patterns and subjects" {
+    const on_dfa = try differential(0xdfa5eed, 1500);
+    try std.testing.expect(on_dfa > 1000);
+}
+
+test "regex: a search whose DFA outgrows its room falls back to the backtracker, and past a few the DFA is left off" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rnd = prng.random();
+    const re = try Regex.compile(a, "(?:a|b)*a(?:a|b){9}c");
+    var plain = re;
+    plain.lazy = null;
+    var s: [400]u8 = undefined;
+    for (0..12) |k| {
+        for (&s) |*c| c.* = if (rnd.boolean()) 'a' else 'b';
+        s[s.len - 1] = if (k % 2 == 0) 'c' else 'a';
+        var c1: Captures = undefined;
+        var c2: Captures = undefined;
+        const want = try plain.find(&s, 0, &c2);
+        try std.testing.expectEqual(want, try re.find(&s, 0, &c1));
+        try std.testing.expectEqual(want != null, try re.matches(&s));
+    }
+    try std.testing.expect(!re.lazy.?.on());
+}
+
+test "regex: \\b before the first character skips to where a match can start, and a class with a stray byte starts at one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var caps: Captures = undefined;
+    const fin = try Regex.compile(a, "\\bfinal\\b");
+    try std.testing.expectEqualStrings("final", fin.prefix);
+    try std.testing.expectEqual([2]usize{ 10, 15 }, (try fin.find("finally a final word", 0, &caps)).?);
+    const ly = try Regex.compile(a, "\\b\\w+ly\\b");
+    try std.testing.expect(ly.first.?['q'] and !ly.first.?[' ']);
+    try std.testing.expectEqual([2]usize{ 4, 11 }, (try ly.find("the quickly", 0, &caps)).?);
+    const stray = try Regex.compile(a, "[\\W]");
+    try std.testing.expect(stray.first.?[0x80] and stray.first.?[0xc3]);
+    try std.testing.expectEqual([2]usize{ 1, 2 }, (try stray.find("a\x80", 0, &caps)).?);
 }
