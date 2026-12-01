@@ -1053,9 +1053,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     var connections = std.StringHashMap(ast.Connection).init(arena);
     for (program.stmts[1..]) |s| if (s == .connection) {
         if (try connectionProblem(arena, s.connection)) |why| {
-            const e = fail(diag, "{s}", .{why});
-            diag.pos = s.connection.pos;
-            return e;
+            return failPos(diag, s.connection.pos, "{s}", .{why});
         }
         try connections.put(s.connection.name, s.connection);
     };
@@ -1071,9 +1069,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
     for (program.stmts) |s| if (s == .param) {
         const p = s.param;
         if (params_map.contains(p.name)) {
-            const e = fail(diag, "duplicate PARAM `{s}`", .{p.name});
-            diag.pos = p.pos;
-            return e;
+            return failPos(diag, p.pos, "duplicate PARAM `{s}`", .{p.name});
         }
         var bound: ?*const ast.Expr = null;
         var text: ?[]const u8 = null;
@@ -1127,9 +1123,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
             if (all_known and !readsFiles(le)) {
                 const v = eval.constEval(arena, le, known_names.items, known_values.items) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    const e = fail(diag, "LET `{s}`: {s}", .{ l.name, eval.takeFailure(err) orelse env_mod.errLabel(err) });
-                    diag.pos = l.pos;
-                    return e;
+                    return failPos(diag, l.pos, "LET `{s}`: {s}", .{ l.name, eval.takeFailure(err) orelse env_mod.errLabel(err) });
                 };
                 try known_names.append(l.name);
                 try known_values.append(v);
@@ -1141,9 +1135,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
         }
     };
     for (program.stmts) |s| if (s == .connection) if (try connectionRefProblem(arena, s.connection, &params_map)) |why| {
-        const e = fail(diag, "{s}", .{why.msg});
-        diag.pos = why.pos;
-        return e;
+        return failPos(diag, why.pos, "{s}", .{why.msg});
     };
     for (program.stmts) |s| switch (s) {
         .throw => try checkScriptStmt(arena, s, program, &params_map, .{ .names = known_names.items, .values = known_values.items }, diag),
@@ -2764,16 +2756,12 @@ pub fn checkSourceForm(arena: std.mem.Allocator, lead: ast.Stage, connector: []c
         return e;
     }
     for (lead.hints) |h| if (std.mem.eql(u8, h.key, "sample") and targets.sampleHint(lead.hints) == null) {
-        const e = fail(diag, "`sample` takes a whole number of rows, 1 or more", .{});
-        diag.pos = h.pos;
-        return e;
+        return failPos(diag, h.pos, "`sample` takes a whole number of rows, 1 or more", .{});
     };
     if (std.mem.eql(u8, connector, "http")) {
         const all = try std.mem.concat(arena, ast.Hint, &.{ conn_hints, lead.hints });
         if (try http_client.optionProblem(arena, all, true, true)) |p| {
-            const e = fail(diag, "{s}", .{p.msg});
-            diag.pos = p.pos;
-            return e;
+            return failPos(diag, p.pos, "{s}", .{p.msg});
         }
     }
 }
