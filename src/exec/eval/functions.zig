@@ -125,6 +125,7 @@ pub const builtins = base ++ records[0..records.len].* ++ math ++ fuzzy;
 const base = [_]Builtin{
     .{ .name = "now", .type_fn = typing.now, .eval_fn = per_row.now, .vec_fn = vectorized.now },
     .{ .name = "today", .type_fn = typing.today, .eval_fn = per_row.today, .vec_fn = vectorized.today },
+    .{ .name = "random", .type_fn = typing.random, .eval_fn = per_row.random, .vec_fn = vectorized.random },
     .{ .name = "regexp_replace", .type_fn = typing.regexpReplace, .eval_fn = per_row.regexpReplace, .vec_fn = S(f.RegexpReplace).vec },
     .{ .name = "regexp_matches", .type_fn = typing.regexpMatches, .eval_fn = S(f.RegexpMatches).eval, .vec_fn = S(f.RegexpMatches).vec },
     .{ .name = "regexp_extract", .type_fn = typing.regexpExtract, .eval_fn = S(f.RegexpExtract).eval, .vec_fn = S(f.RegexpExtract).vec },
@@ -406,6 +407,29 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "date_diff('day', nullif(t, t), date_add('day', 1 / z, dt))", "date_add('year', m, dt)",                                   "date_add('second', m, t)",
         "strftime(t, concat('%', s))",                                "date_add('month', i * 100000000, dt)",
     }, false);
+}
+
+test "random: a new FLOAT in [0, 1) a row, in the kernel and the row form alike, never one value for the batch" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const batch = try testBatch(a);
+    var diag: @import("../../lang/sql_parser.zig").Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const e = try @import("../../lang/sql_parser.zig").parseExprStr(a, "random()", &diag);
+    const v = try @import("vec.zig").evalVecNode(a, e, batch);
+    try std.testing.expectEqual(batch.len, v.col.len);
+    try std.testing.expect(v.col.ty.kind == .float and !v.col.ty.nullable);
+    var seen = std.AutoHashMap(u64, void).init(a);
+    for (v.col.data.f64[0..batch.len]) |x| {
+        try std.testing.expect(x >= 0 and x < 1);
+        try seen.put(@bitCast(x), {});
+    }
+    for (0..batch.len) |i| {
+        const x = (try @import("row.zig").evalRow(a, e, batch, i)).float;
+        try std.testing.expect(x >= 0 and x < 1);
+        try seen.put(@bitCast(x), {});
+    }
+    try std.testing.expectEqual(2 * batch.len, seen.count());
 }
 
 test "last_day: the month's last day of a date or a timestamp, leap Februaries, and a date past what a timestamp holds" {

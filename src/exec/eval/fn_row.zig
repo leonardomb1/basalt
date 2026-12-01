@@ -42,6 +42,12 @@ pub const per_row = struct {
         return .{ .date = @intCast(civil.dayOf(clockOf(c))) };
     }
 
+    /// A new FLOAT in [0, 1) on every call, from the thread's own generator.
+    pub fn random(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize) EvalError!Value {
+        _ = .{ arena, c, batch, row };
+        return .{ .float = std.crypto.random.float(f64) };
+    }
+
     /// Both the pattern and the replacement are evaluated before either is checked
     /// for NULL, and the flags only then.
     pub fn regexpReplace(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch, row: usize) EvalError!Value {

@@ -1828,6 +1828,26 @@ test "current_date, current_timestamp and current_time are today(), now() and it
     try std.testing.expect(std.mem.startsWith(u8, got, "current_date,later\n") and std.mem.endsWith(u8, got, ",true\n"));
 }
 
+test "random(): a new FLOAT in [0, 1) on every row, in a projection, a filter and an order, never one value for the query" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/r.csv' AS SELECT count(*) AS n, count(DISTINCT r) AS d, min(r) >= 0 AS lo, max(r) < 1 AS hi
+        \\FROM (SELECT random() AS r FROM range(20000));
+    , 4, &.{});
+    try expectFile(&tmp, "r.csv", "n,d,lo,hi\n20000,20000,true,true\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/f.csv' AS SELECT count(*) BETWEEN 8000 AND 12000 AS about_half FROM range(20000) WHERE random() < 0.5;
+    , 4, &.{});
+    try expectFile(&tmp, "f.csv", "about_half\ntrue\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/o.csv' AS SELECT count(*) AS n, count(DISTINCT range) AS d FROM (SELECT range FROM range(1000) ORDER BY random() LIMIT 10);
+    , 1, &.{});
+    try expectFile(&tmp, "o.csv", "n,d\n10,10\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT random(7) AS r FROM range(3);", "`random` takes no arguments");
+}
+
 test "width_bucket: PostgreSQL's buckets over INTs, DECIMALs and FLOATs, counted down when low is above high, and its refusals" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

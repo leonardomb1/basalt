@@ -39,6 +39,14 @@ pub const vectorized = struct {
         return .{ .scalar = .{ .date = @intCast(civil.dayOf(clockOf(c))) } };
     }
 
+    /// A column of new FLOATs in [0, 1), one a row, never one value for the batch.
+    pub fn random(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
+        _ = c;
+        var out = try Filled(f64).init(arena, batch.len);
+        for (out.d) |*x| x.* = std.crypto.random.float(f64);
+        return out.finish(Type.init(.float));
+    }
+
     /// A percentile's values: its first argument's, as they are.
     pub fn percentile(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
         return evalVec(arena, c.args[0], batch);

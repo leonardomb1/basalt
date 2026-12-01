@@ -85,6 +85,7 @@ const signed = blk: {
 const listed = [_]Builtin{
     .{ .name = "now", .sig = "now()" },
     .{ .name = "today", .sig = "today()" },
+    .{ .name = "random", .sig = "random()" },
     .{ .name = "regexp_replace", .sig = "regexp_replace(s, pattern, replacement[, flags])" },
     .{ .name = "search", .sig = "search(cols, text[, unaccent])" },
     .{ .name = "regexp_matches", .sig = "regexp_matches(s, pattern)" },

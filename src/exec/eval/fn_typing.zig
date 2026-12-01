@@ -39,6 +39,11 @@ pub const typing = struct {
         return Type.init(.date);
     }
 
+    pub fn random(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
+        if (c.args.len != 0) return self.err("`random` takes no arguments", .{});
+        return Type.init(.float);
+    }
+
     pub fn regexpReplace(self: *TypeCtx, c: ast.Expr.Call) TypeError!Type {
         if (c.args.len != 3 and c.args.len != 4) return self.err("`regexp_replace` takes (string, pattern, replacement[, flags])", .{});
         _ = try literalPattern(self, c);
@@ -720,6 +725,7 @@ test "builtin typing: a wrong argument count or kind is refused with the functio
         .{ .src = "width_bucket(i, 0, 10, f)", .msg = "`width_bucket` argument 4 must be an INT, got float" },
         .{ .src = "width_bucket(i, 0, 10, 0)", .msg = "`width_bucket` count must be greater than zero, got 0" },
         .{ .src = "width_bucket(f, 0, 10, -3)", .msg = "`width_bucket` count must be greater than zero, got -3" },
+        .{ .src = "random(1)", .msg = "`random` takes no arguments" },
         .{ .src = "last_day()", .msg = "`last_day` takes one argument" },
         .{ .src = "last_day(tm)", .msg = "`last_day` needs a date or timestamp" },
         .{ .src = "last_day(s)", .msg = "`last_day` needs a date or timestamp" },
@@ -769,6 +775,7 @@ test "builtin typing: result kinds, nullability and decimal shapes" {
     const cases = [_]struct { src: []const u8, kind: types.TypeKind, nullable: bool, precision: u8 = 0, scale: u8 = 0 }{
         .{ .src = "now()", .kind = .timestamp, .nullable = false },
         .{ .src = "today()", .kind = .date, .nullable = false },
+        .{ .src = "random()", .kind = .float, .nullable = false },
         .{ .src = "regexp_replace(ns, 'a', 'b', 'gi')", .kind = .string, .nullable = true },
         .{ .src = "regexp_matches(s, ns)", .kind = .bool, .nullable = true },
         .{ .src = "regexp_matches(s, 'a')", .kind = .bool, .nullable = false },

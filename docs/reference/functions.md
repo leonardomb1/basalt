@@ -182,6 +182,7 @@ The hashes are over the value's text. For a row's change key, write
 | `exp(x)`, `ln(x)`, `log10(x)`, `log2(x)`, `log(base, x)` | FLOATs; a logarithm of a number that is not positive, or to a base that is not positive or is 1, is null. There is no one-argument `log`, as engines disagree on its base |
 | `cbrt(x)` | the cube root, a FLOAT, defined for negatives |
 | `pi()` | π |
+| `random()` | a FLOAT from 0 up to, not including, 1, a new one on every row and every call, as PostgreSQL's: never folded into one value for the query nor sent to a SQL source, so `ORDER BY random() LIMIT 10` samples ten rows and `WHERE random() < 0.1` about a tenth; there is no seed |
 | `sin(x)`, `cos(x)`, `tan(x)`, `cot(x)` | in radians, FLOATs; `cot(0)` is null |
 | `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` | in radians; `asin`/`acos` outside [-1, 1] are null; `atan2` takes the quadrant from both signs |
 | `degrees(x)`, `radians(x)` | converts between the two |
