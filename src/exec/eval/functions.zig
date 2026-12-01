@@ -155,6 +155,7 @@ const base = [_]Builtin{
     .{ .name = "contains", .type_fn = typing.strPredicate, .eval_fn = S(f.Match(.contains)).eval, .vec_fn = S(f.Match(.contains)).vec },
     .{ .name = "search", .type_fn = fn_search.typeSearch, .eval_fn = fn_search.rowSearch, .vec_fn = fn_search.vecSearch },
     .{ .name = "like", .type_fn = typing.strPredicate, .eval_fn = S(f.Match(.like)).eval, .vec_fn = vectorized.like },
+    .{ .name = "ilike", .type_fn = typing.strPredicate, .eval_fn = S(f.Match(.ilike)).eval, .vec_fn = vectorized.ilike },
     auto("trim", f.Trim(.both)),
     auto("ltrim", f.Trim(.left)),
     auto("rtrim", f.Trim(.right)),
@@ -495,6 +496,38 @@ test "hashing and text builtins: the kernels give the row forms' values, nulls a
     try testing_util.expectVecMatchesRows(a, batch, &.{
         "from_base64(u)", "md5(i)", "concat_ws('-', s, null, u)", "concat_ws(null, s)", "xxhash64(d)", "concat_ws('-', i, s, dt)",
     }, false);
+}
+
+test "ilike: LIKE of the text and the pattern lowered as lower() lowers them, ASCII and the letters it folds beyond, in the kernel as the row form" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]struct { []const u8, bool }{
+        .{ "'ÁRVORE' ILIKE 'á%'", true },
+        .{ "'árvore' ILIKE 'ÁRV_RE'", true },
+        .{ "'Apple' ILIKE 'aPPLE'", true },
+        .{ "'Apple' ILIKE 'apple_'", false },
+        .{ "'ΟΔΟΣ' ILIKE 'οδοσ'", true },
+        .{ "'ЖУК' ILIKE '%ук'", true },
+        .{ "'ŸES' ILIKE 'ÿ%'", true },
+        .{ "'İ' ILIKE 'i'", false },
+        .{ "'Straße' ILIKE 'STRASSE'", false },
+        .{ "'50% OFF' ILIKE '50%off'", true },
+        .{ "'50% OFF' ILIKE '50_off'", false },
+        .{ "'50% OFF' ILIKE '50% off'", true },
+        .{ "'abc' NOT ILIKE 'A%'", false },
+        .{ "ilike('XyZ', '_y_')", true },
+    }) |c| {
+        errdefer std.debug.print("`{s}`\n", .{c[0]});
+        try std.testing.expectEqual(c[1], (try testing_util.evalLit(a, c[0])).bool);
+    }
+    try std.testing.expect((try testing_util.evalLit(a, "NULL ILIKE 'a'")) == .null);
+    try std.testing.expect((try testing_util.evalLit(a, "'a' ILIKE NULL")) == .null);
+    const batch = try testBatch(a);
+    try testing_util.expectVecMatchesRows(a, batch, &.{
+        "s ILIKE 'P%'",      "s ILIKE '%I%'",                 "s ILIKE u",     "upper(s) ILIKE '%e%'",
+        "s NOT ILIKE '%A%'", "ilike(concat(s, 'É'), '%é')", "ilike(s, 'B')", "u ILIKE '2%-%'",
+    }, true);
 }
 
 test "regexp builtins: the kernels give the row forms' values, nulls and errors" {

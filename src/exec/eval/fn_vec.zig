@@ -18,6 +18,7 @@ const Filled = @import("vec.zig").Filled;
 const Scalar = @import("scalar.zig").Scalar;
 const Match = @import("fn_scalar.zig").Match;
 const Like = @import("strings.zig").Like;
+const caseMapInto = @import("strings.zig").caseMapInto;
 const simd = @import("../simd.zig");
 const strAt = @import("vec.zig").strAt;
 const compareVecs = @import("vec.zig").compareVecs;
@@ -95,10 +96,8 @@ pub const vectorized = struct {
         return mkCol(Type.init(.string).withNull(any), n, bm, .{ .bytes = try out.finish() });
     }
 
-    /// `s LIKE p` over a string column and one pattern, read once (`Like`): its
-    /// longest piece is searched for across the batch's bytes at once, and only a
-    /// row the piece lies wholly inside is matched, so a row without it is never
-    /// visited. Any other shape runs row by row, as `Match(.like)`.
+    /// `s LIKE p` over a string column and one pattern, by `likeColumn`. Any other
+    /// shape runs row by row, as `Match(.like)`.
     pub fn like(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
         if (c.args.len != 2) return error.Unsupported;
         const sv = try evalVec(arena, c.args[0], batch);
@@ -107,10 +106,38 @@ pub const vectorized = struct {
         if (pv != .scalar or pv.scalar != .string or str == null or str.? != .col) {
             return Scalar(Match(.like)).vecWith(arena, c, batch, &.{ sv, pv }, 0);
         }
+        return likeColumn(arena, str.?.col.d, str.?.col.v, sv.col.ty.nullable, pv.scalar.string, batch.len);
+    }
+
+    /// `s ILIKE p` over a string column and one pattern: the column's values and the
+    /// pattern lowered as `lower()` lowers them, a value at a time, then `like`'s
+    /// kernel over them. Any other shape runs row by row, as `Match(.ilike)`.
+    pub fn ilike(arena: std.mem.Allocator, c: ast.Expr.Call, batch: Batch) VecError!Vec {
+        if (c.args.len != 2) return error.Unsupported;
+        const sv = try evalVec(arena, c.args[0], batch);
+        const pv = try evalVec(arena, c.args[1], batch);
+        const str = asStr(sv);
+        if (pv != .scalar or pv.scalar != .string or str == null or str.? != .col) {
+            return Scalar(Match(.ilike)).vecWith(arena, c, batch, &.{ sv, pv }, 0);
+        }
         const d = str.?.col.d;
         const valid = str.?.col.v;
-        const l = Like.init(pv.scalar.string);
         const n = batch.len;
+        var low = try column.BytesAppender.init(arena, n);
+        for (0..n) |i| {
+            if (valid.get(i)) try caseMapInto(&low.values, d.at(i), false);
+            try low.endRow();
+        }
+        var pat = std.array_list.Managed(u8).init(arena);
+        try caseMapInto(&pat, pv.scalar.string, false);
+        return likeColumn(arena, try low.finish(), valid, sv.col.ty.nullable, pat.items, n);
+    }
+
+    /// `like`'s kernel, the pattern read once (`Like`): its longest piece is searched
+    /// for across the batch's bytes at once, and only a row the piece lies wholly
+    /// inside is matched, so a row without it is never visited.
+    fn likeColumn(arena: std.mem.Allocator, d: column.Bytes, valid: Bitmap, nullable: bool, pattern: []const u8, n: usize) VecError!Vec {
+        const l = Like.init(pattern);
         var out = try Filled(bool).init(arena, n);
         @memset(out.d, false);
         for (0..n) |i| if (!valid.get(i)) out.setNull(i);
@@ -133,7 +160,7 @@ pub const vectorized = struct {
             if (valid.get(i)) out.d[i] = l.match(d.at(i));
         }
         var res = out.finish(Type.init(.bool));
-        res.col.ty = Type.init(.bool).withNull(sv.col.ty.nullable or out.any);
+        res.col.ty = Type.init(.bool).withNull(nullable or out.any);
         return res;
     }
 

@@ -33,6 +33,7 @@ never fails a load.
 | `strpos(s, sub)` | where `sub` first starts (from 1), `0` when it does not occur |
 | `starts_with(s, prefix)`, `ends_with(s, suffix)`, `contains(s, sub)` | whether the text starts with, ends with or holds the other |
 | `like(s, pattern)` | `s LIKE pattern` as a call |
+| `ilike(s, pattern)` | `s ILIKE pattern` as a call: `LIKE` of the text and the pattern each lowered as `lower()` lowers them, so `'ÁRVORE' ILIKE 'á%'` holds and a letter `lower()` keeps (`İ`, `ẞ`) matches only itself |
 | `repeat(s, n)` | the text `n` times over |
 | `reverse(s)` | the characters in reverse order |
 | `initcap(s)` | each run of letters and digits capitalized |

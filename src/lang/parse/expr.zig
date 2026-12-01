@@ -149,8 +149,8 @@ pub fn buildBalanced(self: *Parser, op: ast.BinOp, items: []const *ast.Expr) Err
     return self.mk(.{ .binary = .{ .op = op, .l = try self.buildBalanced(op, items[0..mid]), .r = try self.buildBalanced(op, items[mid..]) } });
 }
 
-/// `LIKE`, `IN` and `BETWEEN` bind tighter than comparisons, as in PostgreSQL:
-/// `a = b LIKE c` is `a = (b LIKE c)`.
+/// `LIKE`, `ILIKE`, `IN` and `BETWEEN` bind tighter than comparisons, as in
+/// PostgreSQL: `a = b LIKE c` is `a = (b LIKE c)`.
 const like_bp = 41;
 
 /// Binding powers, low to high: `or` 10, `and` 20, unary `not` 25, `??` 30, comparisons
@@ -204,23 +204,25 @@ pub fn parseBin(self: *Parser, min_bp: u8) Error!*ast.Expr {
             }
             continue;
         }
-        if (self.isKw("like") and min_bp < like_bp) {
+        if ((self.isKw("like") or self.isKw("ilike")) and min_bp < like_bp) {
+            const name: []const u8 = if (self.isKw("like")) "like" else "ilike";
             _ = self.advance();
             const pat = try self.parseBin(like_bp);
             const args = try self.arena.alloc(*ast.Expr, 2);
             args[0] = lhs;
             args[1] = pat;
-            lhs = try self.mk(.{ .call = .{ .name = "like", .args = args } });
+            lhs = try self.mk(.{ .call = .{ .name = name, .args = args } });
             continue;
         }
-        if (self.isKw("not") and self.peekKw("like") and min_bp < like_bp) {
+        if (self.isKw("not") and (self.peekKw("like") or self.peekKw("ilike")) and min_bp < like_bp) {
             _ = self.advance();
+            const name: []const u8 = if (self.isKw("like")) "like" else "ilike";
             _ = self.advance();
             const pat = try self.parseBin(like_bp);
             const args = try self.arena.alloc(*ast.Expr, 2);
             args[0] = lhs;
             args[1] = pat;
-            const call = try self.mk(.{ .call = .{ .name = "like", .args = args } });
+            const call = try self.mk(.{ .call = .{ .name = name, .args = args } });
             lhs = try self.mk(.{ .unary = .{ .op = .not, .e = call } });
             continue;
         }
@@ -336,7 +338,7 @@ pub fn parseUnary(self: *Parser) Error!*ast.Expr {
         _ = self.advance();
         return self.existsSubquery(true, pos);
     }
-    if (self.isKw("not") and !self.peekKw("like") and !self.peekKw("in")) {
+    if (self.isKw("not") and !self.peekKw("like") and !self.peekKw("ilike") and !self.peekKw("in")) {
         _ = self.advance();
         const e = try self.parseBin(25);
         return self.mk(.{ .unary = .{ .op = .not, .e = e } });

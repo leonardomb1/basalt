@@ -116,6 +116,23 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   - A SQL Server `text` or `ntext` column, which SQL Server compares by no `=`,
     goes as its `VARCHAR(MAX)` or `NVARCHAR(MAX)` (same text, same collation),
     in a `WHERE` and in a join's key list alike.
+  - `ILIKE` folds case as `lower()` does, one character to one, so it descends
+    only where the catalog shows the source's own case-insensitive match folds
+    every letter of the pattern so, and only as a filter the engine applies again;
+    `NOT ILIKE`, and an `ILIKE` whose value is used, stay in the engine, as a
+    source folds more (PostgreSQL's `İ` to `i`, MySQL's `_ai_ci` accents). On
+    PostgreSQL it goes as `ILIKE` under a libc locale other than C or POSIX on a
+    UTF-8 database, which lowers a character at a time as `lower()` does; under C,
+    POSIX, ICU (which lowers a final `Σ` to `ς`) or any other deterministic
+    collation only for a pattern of ASCII letters; never under a nondeterministic
+    collation or a `citext` column. On MySQL a utf8mb4 or utf8mb3 column takes any
+    pattern, as `LIKE` under a `_ci` collation and as `LOWER(col) LIKE LOWER('…')`
+    under a `_bin` or `_cs` one, and a latin1 column, whose `_ci` collations leave
+    `Œ`, `Š`, `Ž` and `Ÿ` unfolded, a pattern of ASCII letters; not on MariaDB.
+    SQL Server takes a pattern of printable ASCII, as `LIKE` under a `_CI`
+    collation and `LOWER(col) LIKE LOWER('…')` under any other. A Turkish or Azeri
+    locale or collation, whose `I` lowers to a dotless `ı`, keeps it in the engine,
+    as do StarRocks and Doris; so does a pattern holding `_` or `\`, as for `LIKE`.
   - `length()` and `strpos()` never descend (MySQL's `LENGTH` counts bytes, SQL
     Server's `LEN` drops trailing spaces), nor a `LIKE` pattern holding `_` (a
     byte in a SQL Server `varchar` under a UTF-8 collation); SQL Server's `[` is

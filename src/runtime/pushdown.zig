@@ -492,6 +492,7 @@ fn buildProjection(arena: std.mem.Allocator, dialect: Dialect, src_schema: types
 pub const Need = @import("pushdown/translate.zig").Need;
 pub const ColFacts = @import("pushdown/translate.zig").ColFacts;
 pub const Facts = @import("pushdown/translate.zig").Facts;
+pub const Fold = @import("pushdown/translate.zig").Fold;
 pub const Opts = @import("pushdown/translate.zig").Opts;
 pub const translatePred = @import("pushdown/translate.zig").translatePred;
 pub const wantsFacts = @import("pushdown/translate.zig").wantsFacts;

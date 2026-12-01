@@ -1828,6 +1828,23 @@ test "current_date, current_timestamp and current_time are today(), now() and it
     try std.testing.expect(std.mem.startsWith(u8, got, "current_date,later\n") and std.mem.endsWith(u8, got, ",true\n"));
 }
 
+test "ILIKE and NOT ILIKE: LIKE with the text and pattern lowered as lower() lowers them, ASCII, Latin, Greek and Cyrillic, as a filter, a value and a call" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "w.csv", .data = "id,w\n1,ÁRVORE\n2,árvore\n3,Arvore\n4,ΟΔΟΣ\n5,Straße\n6,İstanbul\n7,\n8,ЖУК\n" });
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/a.csv' AS SELECT id FROM '$B/w.csv' WHERE w ILIKE 'á%' ORDER BY id;", 4, &.{});
+    try expectFile(&tmp, "a.csv", "id\n1\n2\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/n.csv' AS SELECT id FROM '$B/w.csv' WHERE w NOT ILIKE '%R%' ORDER BY id;", 1, &.{});
+    try expectFile(&tmp, "n.csv", "id\n4\n6\n8\n");
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/v.csv' AS SELECT id, w ILIKE '%οδοσ' AS greek, ilike(w, 'ж%') AS cyr, w ILIKE 'STRASSE' AS ss, w ILIKE 'i%' AS dotted, w ILIKE '_rvore' AS one
+        \\FROM '$B/w.csv' ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "v.csv", "id,greek,cyr,ss,dotted,one\n1,false,false,false,false,true\n2,false,false,false,false,true\n3,false,false,false,false,true\n4,true,false,false,false,false\n5,false,false,false,false,false\n6,false,false,false,false,false\n7,,,,,\n8,false,true,false,false,false\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT id FROM '$B/w.csv' WHERE ilike(w);", "`ilike` takes (string, string)");
+}
+
 test "random(): a new FLOAT in [0, 1) on every row, in a projection, a filter and an order, never one value for the query" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

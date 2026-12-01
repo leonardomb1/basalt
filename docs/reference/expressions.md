@@ -1,7 +1,7 @@
 # Expressions and types
 
 SQL-ish, Pratt-parsed. Precedence (high→low): unary `- ~` → `* / %` →
-`+ - ||` → `<< >>` → `&` → `^` → `|` → `LIKE IN BETWEEN` → comparisons
+`+ - ||` → `<< >>` → `&` → `^` → `|` → `LIKE ILIKE IN BETWEEN` → comparisons
 `= == != <> < <= > >= IS` → `??` → `NOT` → `AND` → `OR`. As in PostgreSQL,
 `NOT a = b` is `NOT (a = b)` and `a = b LIKE c` is `a = (b LIKE c)`.
 
@@ -251,6 +251,13 @@ columns it has not seen.
 - `x LIKE 'a%'`, `x IN (1, 2, 3)` (expands to an OR-chain),
   `x [NOT] BETWEEN a AND b` (inclusive; expands to `x >= a AND x <= b`, so it
   pushes down like any other pair of comparisons).
+- `x [NOT] ILIKE 'a%'` — `LIKE` ignoring case, as PostgreSQL's: the text and the
+  pattern are lowered as `lower()` lowers them, ASCII and the Latin-1, Latin
+  Extended-A, Greek and Cyrillic letters one character to one, so `'ÁRVORE' ILIKE
+  'á%'` and `'ΟΔΟΣ' ILIKE 'οδοσ'` hold, while a letter `lower()` keeps (`İ`, `ẞ`)
+  matches only itself and `ß` never `ss`. It descends to a SQL source only where
+  the catalog shows the source's own case-insensitive match keeps every row basalt
+  keeps ([Pushdown](../language/pushdown.md)); `NOT ILIKE` stays in basalt.
 - `LET x = <val> IN <body>` — local binding, inlined at plan time.
 
 - `TRY_CAST(x AS T)` — CAST that yields null instead of failing on a bad value;

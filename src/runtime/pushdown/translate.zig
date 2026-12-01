@@ -67,7 +67,16 @@ pub const ColFacts = struct {
     /// 2017 on (and Azure SQL), MySQL 8.0.17 on, whose REGEXP_REPLACE keeps the
     /// subject's character set (never MariaDB).
     trims: bool = false,
+    /// Which letters the source's own case-insensitive match (`ilikeExpr`) folds
+    /// as the engine's `lower()` does, so `ilike` keeps at least the engine's rows.
+    fold: Fold = .none,
 };
+
+/// How far a column's case-insensitive match folds what `lower()` folds: `ascii`,
+/// A to Z alone (a pattern of ASCII letters), or `all`, each of the Latin, Greek
+/// and Cyrillic pairs `lower()` maps, one character to one. A Turkish or Azeri
+/// locale, whose `I` lowers to a dotless `ı`, folds `none`.
+pub const Fold = enum { none, ascii, all };
 
 pub const Facts = std.StringHashMap(ColFacts);
 
@@ -1067,6 +1076,7 @@ const Tx = struct {
     /// `like`/`starts_with`/`ends_with`/`contains` on a literal pattern. The source's `_`
     /// is a character, the engine's a byte; SQL Server reads `[` as a class, mysql `\` as an escape.
     fn likePred(self: Tx, c: ast.Expr.Call, like: Like, need: Need) Err!?[]const u8 {
+        if (like == .folded) return self.ilikePred(c, need);
         if (c.args.len != 2 or c.args[1].* != .str_lit) return null;
         const raw = c.args[1].str_lit;
         if (!self.dialect.textLitOk(raw)) return null;
@@ -1082,7 +1092,7 @@ const Tx = struct {
             .prefix => try self.fmt("{s}%", .{body.items}),
             .suffix => try self.fmt("%{s}", .{body.items}),
             .infix => try self.fmt("%{s}%", .{body.items}),
-            .raw, .none => body.items,
+            .raw, .none, .folded => body.items,
         };
         const k = self.kind(c.args[0]);
         if (k != .text and k != .unknown) return null;
@@ -1097,6 +1107,59 @@ const Tx = struct {
         const target = (try self.value(c.args[0])) orelse return null;
         return try self.fmt("({s} LIKE {s})", .{ target, try self.dialect.strLit(self.arena, pat) });
     }
+
+    /// `ilike` on a literal pattern of a column, never kept narrower than the engine
+    /// keeps it: sent only as a superset, and only where the column's `fold` folds
+    /// every letter the pattern holds (`all`, or `ascii` for a pattern of ASCII
+    /// alone) in the dialect's case-insensitive match (`ilikeExpr`). Its `NOT`, and a
+    /// value that must be exact, stay in the engine: a source folds more than the
+    /// engine (PostgreSQL's `İ` to `i`, a MySQL `_ai_ci` collation accents too).
+    /// Where the source decides, it is the dialect's own form as written. A `_` or
+    /// `\` keeps it in the engine, as for `like`.
+    fn ilikePred(self: Tx, c: ast.Expr.Call, need: Need) Err!?[]const u8 {
+        if (need == .subset or need == .exact) return null;
+        if (c.args.len != 2 or c.args[1].* != .str_lit or c.args[0].* != .field) return null;
+        const raw = c.args[1].str_lit;
+        if (!self.dialect.textLitOk(raw)) return null;
+        var ascii = true;
+        var body = std.array_list.Managed(u8).init(self.arena);
+        for (raw) |ch| {
+            if (ch == '_' or ch == '\\') return null;
+            if (ch >= 0x80) ascii = false;
+            if (ch == '%') try body.append(ch) else if (!try self.dialect.likeLiteral(&body, ch)) return null;
+        }
+        const k = self.kind(c.args[0]);
+        if (k != .text and k != .unknown) return null;
+        const known: ?ColFacts = if (k == .text) k.text.facts else null;
+        if (need != .source) {
+            const f = known orelse {
+                self.want();
+                return null;
+            };
+            switch (f.fold) {
+                .none => return null,
+                .ascii => if (!ascii) return null,
+                .all => {},
+            }
+        }
+        const target = (try self.value(c.args[0])) orelse return null;
+        return try self.ilikeExpr(target, try self.dialect.strLit(self.arena, body.items), if (known) |f| f.collation else "");
+    }
+
+    /// The dialect's case-insensitive LIKE: PostgreSQL's `ILIKE`, which lowers both
+    /// sides by the column's locale; `LIKE` under a MySQL `_ci` or SQL Server `_CI`
+    /// collation, which folds; elsewhere `LOWER` of both sides, those dialects'
+    /// `LOWER` folding by the column's character set.
+    fn ilikeExpr(self: Tx, target: []const u8, pat: []const u8, collation: []const u8) Err![]const u8 {
+        const folding = switch (self.dialect) {
+            .postgres => return try self.fmt("({s} ILIKE {s})", .{ target, pat }),
+            .mysql => std.mem.endsWith(u8, collation, "_ci"),
+            .sqlserver => std.mem.indexOf(u8, collation, "_CI") != null,
+            .starrocks, .doris => false,
+        };
+        if (folding) return try self.fmt("({s} LIKE {s})", .{ target, pat });
+        return try self.fmt("(LOWER({s}) LIKE LOWER({s}))", .{ target, pat });
+    }
 };
 
 /// How a function reads text: `every` argument or the `first` only, its result
@@ -1104,8 +1167,9 @@ const Tx = struct {
 const Text = enum { none, every, first, args };
 
 /// The pattern a LIKE-family function matches: its literal as written (`raw`), or
-/// the literal as a prefix, suffix or infix.
-const Like = enum { none, raw, prefix, suffix, infix };
+/// the literal as a prefix, suffix or infix; `folded`, as written and matched
+/// case-insensitively (`ilike`).
+const Like = enum { none, raw, prefix, suffix, infix, folded };
 
 /// One function the pushdown knows. `sql` is the portable spelling `render` uses;
 /// `descends` false keeps it engine-side; `text` and `like` say how it reads text;
@@ -1145,6 +1209,7 @@ pub const pushable = [_]Pushable{
     .{ .name = "concat", .sql = "CONCAT", .min_args = 2, .max_args = variadic, .render = render.concat, .text = .every, .total = true },
     .{ .name = "coalesce", .sql = "COALESCE", .min_args = 2, .max_args = variadic, .render = render.plain, .text = .args, .total = true },
     .{ .name = "like", .min_args = 2, .max_args = 2, .like = .raw, .total = true },
+    .{ .name = "ilike", .min_args = 2, .max_args = 2, .like = .folded, .total = true },
     .{ .name = "starts_with", .min_args = 2, .max_args = 2, .like = .prefix, .total = true },
     .{ .name = "ends_with", .min_args = 2, .max_args = 2, .like = .suffix, .total = true },
     .{ .name = "contains", .min_args = 2, .max_args = 2, .like = .infix, .total = true },
@@ -1855,6 +1920,54 @@ test "translateCall: trim strips the engine's space, tab, CR and LF on each dial
     sent.need = .source;
     try testing.expectEqualStrings("(LTRIM(RTRIM([b])) = 'x')", (try translatePred(a, e, .sqlserver, sent)).?);
     try testing.expectEqualStrings("(TRIM(`b`) = 'x')", (try translatePred(a, e, .mysql, sent)).?);
+}
+
+test "translatePred: ilike descends as a superset where the column's fold covers the pattern's letters, in each dialect's case-insensitive form, and its NOT stays" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ascii = try callExpr(a, "ilike", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, "ab%") });
+    const wide = try callExpr(a, "ilike", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, "á%") });
+    const opts = Opts{ .schema = testSchema(), .check_fields = true };
+    for ([_]Dialect{ .postgres, .mysql, .sqlserver, .starrocks, .doris }) |d| {
+        var wants = false;
+        var asked = opts;
+        asked.wants_facts = &wants;
+        try testing.expect((try translatePred(a, ascii, d, asked)) == null);
+        try testing.expect(wants);
+    }
+    const Case = struct { d: Dialect, f: ColFacts, e: *ast.Expr, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .d = .postgres, .f = .{ .text = true, .fold = .all }, .e = wide, .want = "(\"b\" ILIKE 'á%')" },
+        .{ .d = .postgres, .f = .{ .text = true, .fold = .ascii }, .e = ascii, .want = "(\"b\" ILIKE 'ab%')" },
+        .{ .d = .postgres, .f = .{ .text = true, .fold = .ascii }, .e = wide, .want = null },
+        .{ .d = .postgres, .f = .{ .text = true, .fold = .none }, .e = ascii, .want = null },
+        .{ .d = .mysql, .f = .{ .text = true, .fold = .all, .collation = "utf8mb4_0900_ai_ci" }, .e = wide, .want = "(`b` LIKE 'á%')" },
+        .{ .d = .mysql, .f = .{ .text = true, .fold = .all, .collation = "utf8mb4_bin" }, .e = wide, .want = "(LOWER(`b`) LIKE LOWER('á%'))" },
+        .{ .d = .mysql, .f = .{ .text = true, .fold = .ascii, .collation = "latin1_swedish_ci" }, .e = wide, .want = null },
+        .{ .d = .sqlserver, .f = .{ .text = true, .fold = .ascii, .collation = "SQL_Latin1_General_CP1_CI_AS" }, .e = ascii, .want = "([b] LIKE 'ab%')" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .fold = .ascii, .collation = "Latin1_General_BIN2" }, .e = ascii, .want = "(LOWER([b]) LIKE LOWER('ab%'))" },
+        .{ .d = .sqlserver, .f = .{ .text = true, .fold = .ascii, .collation = "Latin1_General_CI_AS" }, .e = wide, .want = null },
+        .{ .d = .starrocks, .f = .{ .text = true }, .e = ascii, .want = null },
+    }) |c| {
+        var facts = Facts.init(a);
+        try facts.put("b", c.f);
+        var with = opts;
+        with.facts = &facts;
+        const got = try translatePred(a, c.e, c.d, with);
+        if (c.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
+        try testing.expect((try translatePred(a, try ast.mk(a, .{ .unary = .{ .op = .not, .e = c.e } }), c.d, with)) == null);
+    }
+    var facts = Facts.init(a);
+    try facts.put("b", .{ .text = true, .fold = .all });
+    var with = opts;
+    with.facts = &facts;
+    const under = try callExpr(a, "ilike", &[_]*ast.Expr{ try fld(a, "b"), try strLit(a, "a_c") });
+    try testing.expect((try translatePred(a, under, .postgres, with)) == null);
+    var sent = opts;
+    sent.need = .source;
+    try testing.expectEqualStrings("(\"b\" ILIKE 'á%')", (try translatePred(a, wide, .postgres, sent)).?);
+    try testing.expectEqualStrings("(LOWER(`b`) LIKE LOWER('á%'))", (try translatePred(a, wide, .mysql, sent)).?);
 }
 
 test "translateCall: ceil is CEILING on sqlserver, CEIL elsewhere" {

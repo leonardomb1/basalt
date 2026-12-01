@@ -38,7 +38,7 @@ pub const keywords = [_][]const u8{
     "groups",   "include",   "intersect",  "last",      "lateral",    "natural",    "next",       "no",
     "only",     "others",    "resource",   "returns",   "show",       "stdin",      "tables",     "ties",
     "values",   "asof",
-} ++ [_][]const u8{ "current_date", "current_time", "current_timestamp" };
+} ++ [_][]const u8{ "current_date", "current_time", "current_timestamp", "ilike" };
 
 fn isKeyword(word: []const u8) bool {
     for (keywords) |k| if (std.ascii.eqlIgnoreCase(word, k)) return true;

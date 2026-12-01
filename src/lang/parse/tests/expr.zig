@@ -35,6 +35,13 @@ test "sql expr: LIKE, IN and BETWEEN bind tighter than comparisons, NOT looser, 
     const nt = try parseExprStr(a, "NOT a = b", &diag);
     try testing.expectEqual(ast.UnOp.not, nt.unary.op);
     try testing.expectEqual(ast.BinOp.eq, nt.unary.e.binary.op);
+    const il = try parseExprStr(a, "f = name ILIKE 'a%'", &diag);
+    try testing.expectEqual(ast.BinOp.eq, il.binary.op);
+    try testing.expectEqualStrings("ilike", il.binary.r.call.name);
+    const nil = try parseExprStr(a, "name NOT ILIKE 'a' || x", &diag);
+    try testing.expectEqual(ast.UnOp.not, nil.unary.op);
+    try testing.expectEqualStrings("ilike", nil.unary.e.call.name);
+    try testing.expectEqualStrings("concat", nil.unary.e.call.args[1].call.name);
 }
 
 test "sql expr: current_date, current_timestamp and current_time are today(), now() and now() as a TIME, a column of the name quoted or qualified" {

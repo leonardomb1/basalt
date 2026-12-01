@@ -92,17 +92,26 @@ pub fn Length(comptime chars: bool) type {
     };
 }
 
-pub const Affix = enum { starts_with, ends_with, contains, like };
+pub const Affix = enum { starts_with, ends_with, contains, like, ilike };
 
+/// `ilike` is `like` of the text and the pattern each lowered as `lower()` lowers
+/// them, both written to `cx.buf`.
 pub fn Match(comptime how: Affix) type {
     return struct {
         pub const args = .{ .str, .str };
-        pub fn apply(_: Cx, s: []const u8, p: []const u8) EvalError!bool {
+        pub fn apply(cx: Cx, s: []const u8, p: []const u8) EvalError!bool {
             return switch (how) {
                 .starts_with => std.mem.startsWith(u8, s, p),
                 .ends_with => std.mem.endsWith(u8, s, p),
                 .contains => simd.find(s, p, 0) != null,
                 .like => Like.init(p).match(s),
+                .ilike => blk: {
+                    const at = cx.buf.items.len;
+                    try caseMapInto(cx.buf, s, false);
+                    const mid = cx.buf.items.len;
+                    try caseMapInto(cx.buf, p, false);
+                    break :blk Like.init(cx.buf.items[mid..]).match(cx.buf.items[at..mid]);
+                },
             };
         }
     };

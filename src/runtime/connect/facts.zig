@@ -107,7 +107,7 @@ pub fn takeRows(answers: []TableAnswer, b: anytype) !void {
         const ans = &answers[k];
         switch (b.columns[1].getValue(r)) {
             .string => |name| try ans.facts.put(try ans.facts.allocator.dupe(u8, name), try colFacts(ans.facts.allocator, b, r, 1)),
-            else => ans.rows = valueRows(b.columns[10].getValue(r)),
+            else => ans.rows = valueRows(b.columns[1 + fact_cols].getValue(r)),
         }
     }
 }
@@ -137,6 +137,11 @@ fn colFacts(ca: std.mem.Allocator, b: anytype, r: usize, at: usize) !pushdown.Co
             else => "",
         },
         .trims = flag(b.columns[at + 8].getValue(r)),
+        .fold = switch (index(b.columns[at + 9].getValue(r)) orelse 0) {
+            1 => .ascii,
+            2 => .all,
+            else => .none,
+        },
     };
 }
 
@@ -173,7 +178,8 @@ const mssql_cols =
     \\ 0,
     \\ CONCAT(TYPE_NAME(c.user_type_id), '(', c.max_length, ',', c.precision, ',', c.scale, ')'),
     \\ c.collation_name,
-    \\ CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 14 OR CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 1 ELSE 0 END
+    \\ CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 14 OR CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 1 ELSE 0 END,
+    \\ CASE WHEN c.collation_name IS NULL OR c.collation_name LIKE 'Turkish%' OR c.collation_name LIKE 'Azeri%' THEN 0 ELSE 1 END
 ;
 
 const pg_cols =
@@ -193,7 +199,13 @@ const pg_cols =
     \\      ELSE 0 END,
     \\ format_type(a.atttypid, a.atttypmod),
     \\ CAST(co.collname AS text),
-    \\ 1
+    \\ 1,
+    \\ CASE WHEN t.typcategory <> 'S' OR t.typname = 'citext'
+    \\        OR NOT coalesce((to_jsonb(co) ->> 'collisdeterministic')::boolean, true)
+    \\        OR lower(ctype) LIKE 'tr%' OR lower(ctype) LIKE 'az%' THEN 0
+    \\      WHEN prov = 'c' AND ctype NOT IN ('C', 'POSIX') AND ctype NOT LIKE 'C.%'
+    \\        AND pg_encoding_to_char(d.encoding) = 'UTF8' THEN 2
+    \\      ELSE 1 END
 ;
 
 const pg_joins =
@@ -203,7 +215,9 @@ const pg_joins =
     \\CROSS JOIN LATERAL (SELECT
     \\   CASE WHEN co.collname = 'default' THEN coalesce(to_jsonb(d) ->> 'datlocprovider', 'c')
     \\        ELSE coalesce(to_jsonb(co) ->> 'collprovider', 'c') END AS prov,
-    \\   CASE WHEN co.collname = 'default' THEN d.datcollate ELSE to_jsonb(co) ->> 'collcollate' END AS locale) x
+    \\   CASE WHEN co.collname = 'default' THEN d.datcollate ELSE to_jsonb(co) ->> 'collcollate' END AS locale,
+    \\   CASE WHEN co.collname = 'default' THEN coalesce(to_jsonb(d) ->> 'datlocale', to_jsonb(d) ->> 'daticulocale', d.datctype)
+    \\        ELSE coalesce(to_jsonb(co) ->> 'colllocale', to_jsonb(co) ->> 'colliculocale', to_jsonb(co) ->> 'collctype', '') END AS ctype) x
 ;
 
 const mysql_cols =
@@ -219,6 +233,11 @@ const mysql_cols =
     \\      WHEN CAST(SUBSTRING_INDEX(VERSION(), '.', 1) AS UNSIGNED) * 10000
     \\         + CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 2), '.', -1) AS UNSIGNED) * 100
     \\         + CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(VERSION(), '.', 3), '.', -1) AS UNSIGNED) >= 80017 THEN 1
+    \\      ELSE 0 END,
+    \\ CASE WHEN VERSION() LIKE '%MariaDB%' OR c.COLLATION_NAME IS NULL OR LOCATE('turkish', c.COLLATION_NAME) > 0
+    \\        OR LOCATE('_tr_', c.COLLATION_NAME) > 0 OR LOCATE('_az_', c.COLLATION_NAME) > 0 THEN 0
+    \\      WHEN c.CHARACTER_SET_NAME IN ('utf8mb4', 'utf8mb3', 'utf8') THEN 2
+    \\      WHEN c.CHARACTER_SET_NAME = 'latin1' THEN 1
     \\      ELSE 0 END
 ;
 
@@ -226,9 +245,16 @@ const mysql_from = "FROM information_schema.COLUMNS c LEFT JOIN information_sche
 
 /// One row per column: name, is text, compares by byte, ignores trailing spaces,
 /// multi-byte, equal only by bytes, its declared type as the catalog spells it, its
-/// collation's name, and whether the server holds the form `trim` descends as (by
+/// collation's name, whether the server holds the form `trim` descends as (by
 /// its version: SQL Server 2017 on or Azure SQL, MySQL 8.0.17 on and no MariaDB;
-/// every PostgreSQL, StarRocks and Doris).
+/// every PostgreSQL, StarRocks and Doris), and how far its case-insensitive match
+/// folds what `lower()` folds (`pushdown.Fold`: 0, 1 ASCII, 2 all): on PostgreSQL
+/// all under a libc locale other than C or POSIX on a UTF-8 database, which lowers
+/// a character at a time, and ASCII under any other deterministic collation (ICU
+/// lowers by context, a final `Σ` to `ς`); on MySQL all under a utf8mb4 or utf8mb3
+/// collation, ASCII under a latin1 one (whose `_ci` leaves `Œ`, `Š`, `Ž`, `Ÿ`
+/// unfolded), none on MariaDB; on SQL Server ASCII, the only text a pattern is
+/// sent there as; none under a Turkish or Azeri locale, or on StarRocks and Doris.
 /// Byte order is judged from the server's own collation data (C/POSIX,
 /// builtin, `_bin`/`_BIN2`), never a locale's name; musl libc locales compare bytes.
 fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []const u8) ![]const u8 {
@@ -249,12 +275,19 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\ CASE WHEN LOWER(DATA_TYPE) IN ('varchar', 'string') THEN 1 ELSE 0 END,
                 \\ COLUMN_TYPE,
                 \\ '',
-                \\ 1
+                \\ 1,
+                \\ 0
                 \\FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {s}
             , .{ schema, try split.catalogNameLit(arena, dialect, table) });
         },
     }
 }
+
+/// The number of `factsQuery`'s columns, a column's name and its facts.
+const fact_cols = 10;
+
+/// A batch's statistic row's NULL name and facts, one for each of `factsQuery`'s columns.
+const no_facts = "NULL" ++ ", NULL" ** (fact_cols - 1);
 
 /// One query answering `factsQuery` and `estimate.statsQuery` for each of `tables`,
 /// in one round trip and one plan: a row per column, its table's index in `tables`
@@ -274,15 +307,15 @@ pub fn batchQuery(arena: std.mem.Allocator, dialect: sql.Dialect, tables: []cons
             }
             const ids = list.items;
             if (dialect == .sqlserver) return try msgfmt.allocPrint(arena, "SELECT o.k, " ++ mssql_cols ++ ", CAST(NULL AS bigint)\nFROM (VALUES {s}) o(k, id) JOIN sys.columns c ON c.object_id = o.id" ++
-                "\nUNION ALL\nSELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES {s}) o(k, id)", .{ ids, ids });
+                "\nUNION ALL\nSELECT o.k, " ++ no_facts ++ ", (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES {s}) o(k, id)", .{ ids, ids });
             return try msgfmt.allocPrint(arena, "SELECT o.k, " ++ pg_cols ++ ", CAST(NULL AS bigint)\nFROM (VALUES {s}) o(k, id) JOIN pg_attribute a ON a.attrelid = o.id " ++ pg_joins ++
                 "\nWHERE a.attnum > 0 AND NOT a.attisdropped AND d.datname = current_database()" ++
-                "\nUNION ALL\nSELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, CAST(c.reltuples AS BIGINT)\nFROM (VALUES {s}) o(k, id) JOIN pg_class c ON c.oid = o.id", .{ ids, ids });
+                "\nUNION ALL\nSELECT o.k, " ++ no_facts ++ ", CAST(c.reltuples AS BIGINT)\nFROM (VALUES {s}) o(k, id) JOIN pg_class c ON c.oid = o.id", .{ ids, ids });
         },
         .mysql => {
             const lits = try arena.alloc([2][]const u8, tables.len);
             for (tables, lits) |parts, *l| l.* = .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, parts[parts.len - 1]) };
-            return try msgfmt.allocPrint(arena, "SELECT {s}, " ++ mysql_cols ++ ", NULL\n" ++ mysql_from ++ "\nWHERE {s}\nUNION ALL\nSELECT {s}, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE {s}", .{
+            return try msgfmt.allocPrint(arena, "SELECT {s}, " ++ mysql_cols ++ ", NULL\n" ++ mysql_from ++ "\nWHERE {s}\nUNION ALL\nSELECT {s}, " ++ no_facts ++ ", t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE {s}", .{
                 try tableIndex(arena, lits, "c"), try anyTable(arena, lits, "c"),
                 try tableIndex(arena, lits, "t"), try anyTable(arena, lits, "t"),
             });
@@ -322,7 +355,8 @@ test "facts: the SQL Server catalog query names the table with an N literal, so 
     const a = ar.allocator();
     const q = try factsQuery(a, .sqlserver, &.{ "dbo", "Ação" });
     try std.testing.expect(std.mem.startsWith(u8, q, "SELECT c.name,\n CASE WHEN c.collation_name IS NULL THEN 0 ELSE 1 END,\n"));
-    try std.testing.expect(std.mem.endsWith(u8, q, " c.collation_name,\n CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 14 OR CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 1 ELSE 0 END\nFROM sys.columns c WHERE c.object_id = OBJECT_ID(N'[dbo].[Ação]')"));
+    try std.testing.expect(std.mem.endsWith(u8, q, " c.collation_name,\n CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 14 OR CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 1 ELSE 0 END,\n" ++
+        " CASE WHEN c.collation_name IS NULL OR c.collation_name LIKE 'Turkish%' OR c.collation_name LIKE 'Azeri%' THEN 0 ELSE 1 END\nFROM sys.columns c WHERE c.object_id = OBJECT_ID(N'[dbo].[Ação]')"));
     const pg = try factsQuery(a, .postgres, &.{ "s", "Ação" });
     try std.testing.expect(std.mem.indexOf(u8, pg, "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid\nLEFT JOIN pg_collation co") != null);
     try std.testing.expect(std.mem.indexOf(u8, pg, "a.attrelid = '\"s\".\"Ação\"'::regclass") != null);
@@ -337,8 +371,8 @@ test "facts: one catalog query asks the facts and row statistic of several table
     const tables = [_][]const []const u8{ &.{ "dbo", "SRA010" }, &.{ "dbo", "a]b" } };
     const ms = (try batchQuery(a, .sqlserver, &tables)).?;
     try std.testing.expect(std.mem.startsWith(u8, ms, "SELECT o.k, c.name,\n"));
-    try std.testing.expect(std.mem.indexOf(u8, ms, " IN (5, 8) THEN 1 ELSE 0 END, CAST(NULL AS bigint)\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id) JOIN sys.columns c ON c.object_id = o.id\nUNION ALL\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, ms, "SELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id)"));
+    try std.testing.expect(std.mem.indexOf(u8, ms, " LIKE 'Azeri%' THEN 0 ELSE 1 END, CAST(NULL AS bigint)\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id) JOIN sys.columns c ON c.object_id = o.id\nUNION ALL\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, ms, "SELECT o.k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.id AND p.index_id IN (0, 1))\nFROM (VALUES (0, OBJECT_ID(N'[dbo].[SRA010]')), (1, OBJECT_ID(N'[dbo].[a]]b]'))) o(k, id)"));
 
     const pg = (try batchQuery(a, .postgres, &.{ &.{ "public", "o'k" }, &.{"t"} })).?;
     try std.testing.expect(std.mem.indexOf(u8, pg, "FROM (VALUES (0, to_regclass('\"public\".\"o''k\"')), (1, to_regclass('\"t\"'))) o(k, id) JOIN pg_attribute a ON a.attrelid = o.id JOIN pg_type t") != null);
@@ -348,7 +382,7 @@ test "facts: one catalog query asks the facts and row statistic of several table
     const my = (try batchQuery(a, .mysql, &.{ &.{ "erp", "t" }, &.{"u"} })).?;
     try std.testing.expect(std.mem.startsWith(u8, my, "SELECT CASE WHEN c.TABLE_SCHEMA = 'erp' AND c.TABLE_NAME = 't' THEN 0 WHEN c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = 'u' THEN 1 END, c.COLUMN_NAME,\n"));
     try std.testing.expect(std.mem.indexOf(u8, my, "\nWHERE (c.TABLE_SCHEMA = 'erp' AND c.TABLE_NAME = 't') OR (c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = 'u')\nUNION ALL\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, my, "SELECT CASE WHEN t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't' THEN 0 WHEN t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u' THEN 1 END, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE (t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't') OR (t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u')"));
+    try std.testing.expect(std.mem.endsWith(u8, my, "SELECT CASE WHEN t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't' THEN 0 WHEN t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u' THEN 1 END, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE (t.TABLE_SCHEMA = 'erp' AND t.TABLE_NAME = 't') OR (t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'u')"));
 
     try std.testing.expect((try batchQuery(a, .starrocks, &tables)) == null);
     try std.testing.expect((try batchQuery(a, .doris, &tables)) == null);
@@ -362,16 +396,16 @@ test "facts: a batch's rows land on their tables, a column's facts by its name a
     const Batch = @import("../../exec/batch.zig").Batch;
     const int = types.Type.init(.int).asNullable();
     const str = types.Type.init(.string).asNullable();
-    const tys = [_]types.Type{ int, str, int, int, int, int, int, str, str, int, int };
-    const rows = [_][11]Value{
-        .{ .{ .int = 1 }, .{ .string = "RJ_DESC" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "char(20,0,0)" }, .{ .string = "Latin1_General_CI_AS" }, .{ .int = 1 }, .null },
-        .{ .{ .int = 0 }, .{ .string = "RA_SALARIO" }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "float(8,53,0)" }, .null, .{ .int = 0 }, .null },
-        .{ .{ .int = 0 }, .null, .null, .null, .null, .null, .null, .null, .null, .null, .{ .int = 3000 } },
-        .{ .{ .int = 1 }, .null, .null, .null, .null, .null, .null, .null, .null, .null, .null },
-        .{ .{ .int = 7 }, .{ .string = "stray" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .null, .null, .null, .null },
+    const tys = [_]types.Type{ int, str, int, int, int, int, int, str, str, int, int, int };
+    const rows = [_][12]Value{
+        .{ .{ .int = 1 }, .{ .string = "RJ_DESC" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "char(20,0,0)" }, .{ .string = "Latin1_General_CI_AS" }, .{ .int = 1 }, .{ .int = 1 }, .null },
+        .{ .{ .int = 0 }, .{ .string = "RA_SALARIO" }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .{ .string = "float(8,53,0)" }, .null, .{ .int = 0 }, .{ .int = 0 }, .null },
+        .{ .{ .int = 0 }, .null, .null, .null, .null, .null, .null, .null, .null, .null, .null, .{ .int = 3000 } },
+        .{ .{ .int = 1 }, .null, .null, .null, .null, .null, .null, .null, .null, .null, .null, .null },
+        .{ .{ .int = 7 }, .{ .string = "stray" }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 0 }, .null, .null, .null, .{ .int = 2 }, .null },
     };
-    var fields: [11]types.Schema.Field = undefined;
-    var cols: [11]column.Column = undefined;
+    var fields: [12]types.Schema.Field = undefined;
+    var cols: [12]column.Column = undefined;
     for (&fields, &cols, tys, 0..) |*f, *c, ty, i| {
         f.* = .{ .name = "x", .ty = ty };
         var b = column.Builder.init(a, ty);
@@ -392,5 +426,7 @@ test "facts: a batch's rows land on their tables, a column's facts by its name a
     try std.testing.expect(desc.text and !desc.byte_order and desc.pads and desc.trims);
     try std.testing.expect(!f0.get("RA_SALARIO").?.trims);
     try std.testing.expectEqualStrings("Latin1_General_CI_AS", desc.collation);
+    try std.testing.expectEqual(pushdown.Fold.ascii, desc.fold);
+    try std.testing.expectEqual(pushdown.Fold.none, f0.get("RA_SALARIO").?.fold);
     try std.testing.expect(f1.get("stray") == null);
 }

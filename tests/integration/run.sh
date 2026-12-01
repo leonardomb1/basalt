@@ -513,6 +513,55 @@ CALL execute_on('db', \$\$UPDATE it_trim SET v = code, b = code\$\$);" || { repo
   if [ $bad = 0 ]; then report "$1-trim" ok; else report "$1-trim" bad; fi
 }
 
+# ILIKE folds case as lower() does, one character to one; it descends only where the
+# column's collation folds every letter of its pattern so, as a filter the engine
+# applies again. Every query must answer what the engine alone answers from a
+# parquet copy; each `col|pattern|form` line of $5 must reach the source holding
+# `form`, or with `-` not reach it at all; NOT ILIKE and random() never reach it.
+ilikert() { # $1 label, $2 CREATE CONNECTION db ..., $3 statement adding column b ('' for none), $4 its UPDATE, $5 col|pattern|form lines
+  local decl=$2 pq="$out/ilike_$1.parquet" bad=0 q c cols=code col pat form reads
+  if ! brun run -c "$decl
+CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_ilike\$\$);
+LOAD INTO db.it_ilike REPLACE AS SELECT CAST(n AS INT) AS n, CAST(code AS STRING) AS code FROM (VALUES (1, 'ÁRVORE'), (2, 'árvore'), (3, 'Arvore'), (4, 'arvore'), (5, 'ΟΔΟΣ'), (6, 'οδοσ'), (7, 'ЖУК'), (8, 'İstanbul'), (9, 'istanbul'), (10, 'Straße'), (11, 'ABC'), (12, 'abc'), (13, 'xAbCx'), (14, NULL), (15, 'Œuvre'), (16, 'œuvre'), (17, 'ISTANBUL')) AS v(n, code);"; then
+    report "$1-ilike (setup error)" bad
+    return
+  fi
+  if [ -n "$3" ]; then
+    cols="code b"
+    brun run -c "$decl CALL execute_on('db', \$\$$3\$\$);
+CALL execute_on('db', \$\$$4\$\$);" || { report "$1-ilike (setup error)" bad; return; }
+  fi
+  brun run -c "$decl LOAD INTO '$pq' AS SELECT * FROM db.it_ilike;" || { report "$1-ilike (setup error)" bad; return; }
+  for c in $cols; do
+    for q in "$c ILIKE 'ab%'" "$c ILIKE '%B%'" "$c ILIKE 'á%'" "$c ILIKE '%δοσ'" "$c ILIKE 'ж%'" "$c ILIKE 'œ%'" "$c ILIKE 'i%'" "$c ILIKE 'a_c'" "$c NOT ILIKE 'a%'" "$c ILIKE 'ab%' AND random() < 2"; do
+      $B run --format csv -q -c "$decl SELECT n FROM db.it_ilike WHERE $q ORDER BY n;" >"$out/ilike_got.csv" 2>&1 || true
+      $B run --format csv -q -c "SELECT n FROM '$pq' WHERE $q ORDER BY n;" >"$out/ilike_want.csv" 2>&1 || true
+      if ! cmp -s "$out/ilike_got.csv" "$out/ilike_want.csv"; then
+        bad=1; echo "  $1: WHERE $q"; diff "$out/ilike_want.csv" "$out/ilike_got.csv" | head -4 || true
+      fi
+    done
+  done
+  while IFS='|' read -r col pat form; do
+    [ -n "$col" ] || continue
+    $B run --format csv --log-level debug -c "$decl SELECT n FROM db.it_ilike WHERE $col ILIKE '$pat';" >/dev/null 2>"$out/ilike_log.txt" || true
+    reads=$(grep "sql read" "$out/ilike_log.txt" | grep -v "1 = 0" || true)
+    if [ "$form" = - ]; then
+      if printf '%s\n' "$reads" | grep -qF "'$pat'"; then bad=1; echo "  $1: $col ILIKE '$pat' reached the source"; printf '%s\n' "$reads" | head -1 | cut -c1-240; fi
+    elif ! printf '%s\n' "$reads" | grep -qF "$form"; then
+      bad=1; echo "  $1: $col ILIKE '$pat' did not reach the source as $form"; printf '%s\n' "$reads" | head -1 | cut -c1-240
+    fi
+  done <<<"$5"
+  $B run --format csv --log-level debug -c "$decl SELECT n FROM db.it_ilike WHERE code NOT ILIKE 'ab%' AND random() < 2 AND n > 0;" >/dev/null 2>"$out/ilike_log.txt" || true
+  reads=$(grep "sql read" "$out/ilike_log.txt" | grep -v "1 = 0" || true)
+  if printf '%s\n' "$reads" | grep -qiE "'ab%'|random"; then
+    bad=1; echo "  $1: NOT ILIKE or random() reached the source"; printf '%s\n' "$reads" | head -1 | cut -c1-240
+  elif ! printf '%s\n' "$reads" | grep -qE '> 0'; then
+    bad=1; echo "  $1: n > 0 beside NOT ILIKE and random() did not reach the source"; printf '%s\n' "$reads" | head -1 | cut -c1-240
+  fi
+  $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_ilike\$\$);" >/dev/null 2>&1 || true
+  if [ $bad = 0 ]; then report "$1-ilike" ok; else report "$1-ilike" bad; fi
+}
+
 # The pushdown contract: each query asks the source for no more rows than its
 # pushdown allows (`max`, against 3000 in the table), answers what the engine alone
 # answers from a parquet copy, never sends the columns `never` matches, and opens no
@@ -661,6 +710,12 @@ LOAD INTO '$pq' AS SELECT n, b FROM db.it_bool;"; then
 
 runs mysql     && collrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_coll
 runs mysql     && trimrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_trim "REGEXP_REPLACE("
+runs mysql     && ilikert mysql    "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);" \
+  'ALTER TABLE it_ilike ADD b VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin' 'UPDATE it_ilike SET b = code' \
+  "code|ab%|LIKE 'ab%'
+code|á%|LIKE 'á%'
+b|ab%|LOWER(\`b\`) LIKE LOWER('ab%')
+b|ж%|LOWER(\`b\`) LIKE LOWER('ж%')"
 runs mysql     && pushrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_push
 runs mysql     && upsertkeyrt mysql "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"
 runs mysql     && boolrt mysql     "CREATE CONNECTION db TYPE mysql OPTIONS ($MYSQL_OPTS);"      db.it_bool lossy
@@ -712,8 +767,20 @@ LOAD INTO db.it_fsp REPLACE AS SELECT CAST(ts AS TIMESTAMP) AS ts, CAST(t AS TIM
 fi
 runs postgres  && collrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_coll descends  # 16-alpine: musl, byte order
 runs postgres  && trimrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_trim "BTRIM("
+runs postgres  && ilikert postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);" \
+  'ALTER TABLE it_ilike ADD b TEXT COLLATE "C"' 'UPDATE it_ilike SET b = code' \
+  "code|ab%|ILIKE 'ab%'
+code|á%|ILIKE 'á%'
+code|%δοσ|ILIKE '%δοσ'
+b|ab%|ILIKE 'ab%'
+b|á%|-"
 runs sqlserver && collrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_coll
 runs sqlserver && trimrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_trim "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM"
+runs sqlserver && ilikert sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" \
+  'ALTER TABLE it_ilike ADD b NVARCHAR(40) COLLATE Latin1_General_BIN2' 'UPDATE it_ilike SET b = code' \
+  "code|ab%|[code] LIKE 'ab%'
+code|á%|-
+b|ab%|LOWER([b]) LIKE LOWER('ab%')"
 runs postgres  && pushrt postgres  "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"      db.it_push
 runs postgres  && upsertkeyrt postgres "CREATE CONNECTION db TYPE postgres OPTIONS ($PG_OPTS);"
 runs sqlserver && pushrt sqlserver "CREATE CONNECTION db TYPE sqlserver OPTIONS ($MSSQL_OPTS);" db.it_push
