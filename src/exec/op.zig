@@ -98,10 +98,12 @@
 //! against a build side holding a null. Duplicate keys fan out in build order.
 //! A join whose ON has no key is an `NLJoin` (`nljoin.zig`): the build side held
 //! in memory under the same cap, never spilled, each probe row paired with its
-//! rows and the ON evaluated over the pairs.
+//! rows and the ON evaluated over the pairs. An ASOF join is an `AsofJoin`
+//! (`asof.zig`): the build side keyed by the same index, each key's rows sorted by
+//! the inequality's value, and each probe row's match one binary search.
 //!
 //! The operators with more than a page of logic each live in op/: `aggregate.zig`,
-//! `join.zig`, `nljoin.zig`, `sort.zig`, `topk.zig`, `topn.zig`, `window.zig`, `distinct.zig` and
+//! `join.zig`, `nljoin.zig`, `asof.zig`, `sort.zig`, `topk.zig`, `topn.zig`, `window.zig`, `distinct.zig` and
 //! `explode.zig`. This file keeps the `Op` union and its dispatch, the simple
 //! operators (scan, filter, project, limit, union) and the error labels. Each part
 //! carries the tests of its own code; `testing_util.zig` holds the shared helpers.
@@ -193,6 +195,7 @@ pub const Op = union(enum) {
     top_n: *TopN,
     join: *Join,
     nl_join: *NLJoin,
+    asof_join: *AsofJoin,
     explode: *Explode,
     union_: *Union,
     runtime_filter: *RuntimeFilter,
@@ -221,6 +224,10 @@ pub const Op = union(enum) {
                 j.probe.stampNew(at);
                 if (j.build) |b| b.stampNew(at);
             },
+            .asof_join => |j| {
+                j.probe.stampNew(at);
+                if (j.build) |b| b.stampNew(at);
+            },
             .union_ => |u| for (u.children) |c| c.stampNew(at),
             inline else => |o| o.child.stampNew(at),
         }
@@ -241,6 +248,12 @@ pub const Op = union(enum) {
                     buf[n] = .{ .name = "spilled, partition levels", .value = @as(u64, g.deepest) + 1, .fold = .max };
                     n += 1;
                 }
+            },
+            .asof_join => |j| if (j.index) |ix| {
+                buf[0] = .{ .name = "build rows", .value = ix.keys.rows() };
+                buf[1] = .{ .name = "build size", .value = ix.keys.build_batch.heapBytes(), .unit = .bytes };
+                buf[2] = .{ .name = "key groups", .value = ix.groups() };
+                n = 3;
             },
             .aggregate => |a| if (a.spilled > 0) {
                 buf[0] = .{ .name = "spilled, partition levels", .value = a.spilled, .fold = .max };
@@ -316,6 +329,11 @@ pub const Op = union(enum) {
                 j.probe.release();
                 if (j.build) |b| b.release();
             },
+            .asof_join => |j| {
+                j.release();
+                j.probe.release();
+                if (j.build) |b| b.release();
+            },
             .union_ => |u| for (u.children) |c| c.release(),
             .distinct => |d| {
                 d.release();
@@ -363,6 +381,7 @@ pub const Op = union(enum) {
             .top_n => |t| t.next(arena),
             .join => |j| j.next(arena),
             .nl_join => |j| j.next(arena),
+            .asof_join => |j| j.next(arena),
             .explode => |e| e.next(arena),
             .union_ => |u| u.next(arena),
             .runtime_filter => |f| f.next(arena),
@@ -456,6 +475,7 @@ pub const JoinIndex = @import("op/join.zig").JoinIndex;
 pub const Join = @import("op/join.zig").Join;
 pub const notInTooLarge = @import("op/join.zig").notInTooLarge;
 pub const NLJoin = @import("op/nljoin.zig").NLJoin;
+pub const AsofJoin = @import("op/asof.zig").AsofJoin;
 pub const RuntimeFilter = @import("op/runtime_filter.zig").RuntimeFilter;
 pub const nlRangeOf = @import("op/nljoin.zig").rangeOf;
 pub const KeyValues = @import("op/keyset.zig").KeyValues;
@@ -961,6 +981,7 @@ test {
     _ = @import("op/bloom.zig");
     _ = @import("op/runtime_filter.zig");
     _ = @import("op/nljoin.zig");
+    _ = @import("op/asof.zig");
     _ = @import("op/sort.zig");
     _ = @import("op/topk.zig");
     _ = @import("op/topn.zig");

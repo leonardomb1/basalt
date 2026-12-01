@@ -1127,6 +1127,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
         .filter => |e| try ast.fieldsOf(e, &quals),
         .join => |j| {
             try quals.appendSlice(j.left_keys);
+            if (j.asof) |a| try quals.append(a.left);
             for (j.deferred) |d| {
                 try ast.fieldsOf(d.a, &quals);
                 try ast.fieldsOf(d.b, &quals);

@@ -531,6 +531,7 @@ pub const Profile = struct {
             .scan => 0,
             .join => |j| 1 + @as(usize, @intFromBool(j.build != null)),
             .nl_join => |j| 1 + @as(usize, @intFromBool(j.build != null)),
+            .asof_join => |j| 1 + @as(usize, @intFromBool(j.build != null)),
             .union_ => |u| u.children.len,
             else => 1,
         };
@@ -543,6 +544,10 @@ pub const Profile = struct {
                 if (j.build) |b| kids[1] = .{ .id = try self.walk(b, lane, childPath(id, 1), count), .role = .build };
             },
             .nl_join => |j| {
+                kids[0] = .{ .id = try self.walk(j.probe, lane, childPath(id, 0), count), .role = .probe };
+                if (j.build) |b| kids[1] = .{ .id = try self.walk(b, lane, childPath(id, 1), count), .role = .build };
+            },
+            .asof_join => |j| {
                 kids[0] = .{ .id = try self.walk(j.probe, lane, childPath(id, 0), count), .role = .probe };
                 if (j.build) |b| kids[1] = .{ .id = try self.walk(b, lane, childPath(id, 1), count), .role = .build };
             },
@@ -614,7 +619,7 @@ pub fn kindsOf(node: std.meta.Tag(ast.Stage.Node)) []const Kind {
         .sort => &.{ .sort, .top_n },
         .window => &.{.window},
         .aggregate => &.{.aggregate},
-        .join => &.{ .join, .nl_join },
+        .join => &.{ .join, .nl_join, .asof_join },
         .explode => &.{.explode},
         .lookup => &.{.lookup},
         .ref, .write => &.{},
@@ -669,15 +674,25 @@ pub fn stageText(arena: std.mem.Allocator, st: ast.Stage) ![]const u8 {
             }
         },
         .join => |j| {
-            try w.print("{s}", .{@tagName(j.kind)});
+            try w.writeAll(switch (j.kind) {
+                .asof => "inner",
+                .asof_left => "left",
+                else => @tagName(j.kind),
+            });
             for (j.left_keys, j.right_keys, 0..) |l, r, i| {
                 try w.writeAll(if (i == 0) " on " else " and ");
                 try print.name(w, l);
                 try w.writeAll(" = ");
                 try print.name(w, r);
             }
-            if (j.right_filter) |f| {
+            if (j.asof) |a| {
                 try w.writeAll(if (j.left_keys.len == 0) " on " else " and ");
+                try print.name(w, a.left);
+                try w.print(" {s} ", .{ast.Asof.text(a.op)});
+                try print.name(w, a.right);
+            }
+            if (j.right_filter) |f| {
+                try w.writeAll(if (j.left_keys.len == 0 and j.asof == null) " on " else " and ");
                 try print.expr(w, f);
             }
         },

@@ -72,7 +72,7 @@ const Role = enum { input, probe, build };
 fn stageNode(w: anytype, o: Output, i: usize, role: Role, prefix: []const u8, last: bool, num: *usize) !void {
     if (i == 0) return sourceNode(w, o.source, role, prefix, last, num);
     const st = o.stages[i - 1];
-    const name = if (std.mem.eql(u8, st.kind, "select")) "project" else if (st.how.len > 0) "nested-loop join" else st.kind;
+    const name = if (std.mem.eql(u8, st.kind, "select")) "project" else if (st.asof) "asof join" else if (st.how.len > 0) "nested-loop join" else st.kind;
     try header(w, prefix, last, role, name, st.sql, num);
 
     var kid_buf: [512]u8 = undefined;
@@ -80,6 +80,7 @@ fn stageNode(w: anytype, o: Output, i: usize, role: Role, prefix: []const u8, la
     var line_buf: [520]u8 = undefined;
     const line = std.fmt.bufPrint(&line_buf, "{s}│  ", .{kid_prefix}) catch kid_prefix;
     if (st.how.len > 0) try w.print("{s}strategy: {s}\n", .{ line, st.how });
+    if (st.asof) try w.print("{s}strategy: the right side's rows by key, each key's sorted by the inequality; a binary search per left row\n", .{line});
     if (st.key_pushdown.len > 0) try w.print("{s}key pushdown: {s}\n", .{ line, st.key_pushdown });
     if (st.join_order.len > 0) try w.print("{s}join order: {s}\n", .{ line, st.join_order });
     try printSchema(w, line, st.out_schema);
@@ -242,4 +243,20 @@ test "analyze: EXPLAIN shows the WHERE a join's right side sends, under the join
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "<build> scan (#") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "postgres table customers (via binding __tvf") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "pushdown: (\"active\" = 1)") != null);
+}
+
+test "analyze: EXPLAIN names an ASOF join with its keys and its inequality, the left value first" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag = Diag{};
+    const plan = try analyze(a, try parse(a,
+        \\CREATE CONNECTION pg TYPE postgres OPTIONS (host = 'h', user = 'u', password = 'p', database = 'd');
+        \\LOAD INTO '/tmp/x.csv' AS WITH s AS (SELECT emp, since, salary FROM pg.salaries)
+        \\SELECT e.emp, s.salary FROM pg.employees e ASOF LEFT JOIN s ON e.emp = s.emp AND s.since <= e.admitted;
+    ), &diag);
+    var out = std.Io.Writer.Allocating.init(a);
+    try render(plan, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "asof join (#2)  left on emp = emp and admitted >= since") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "strategy: the right side's rows by key") != null);
 }

@@ -366,6 +366,7 @@ fn renderStage(arena: std.mem.Allocator, src: ast.Stage, lr: LoopRow) anyerror!a
             r.left_keys = try renderQuals(arena, j.left_keys, lr);
             r.right_keys = try renderQuals(arena, j.right_keys, lr);
             r.own_cols = try renderQuals(arena, j.own_cols, lr);
+            if (j.asof) |a| r.asof = .{ .op = a.op, .left = try renderQual(arena, a.left, lr), .right = try renderQual(arena, a.right, lr) };
             if (j.right_filter) |e| r.right_filter = try renderExpr(arena, e, lr);
             if (j.residual) |e| r.residual = try renderExpr(arena, e, lr);
             if (j.deferred.len > 0) {

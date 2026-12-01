@@ -169,6 +169,7 @@ pub fn readProjection(env: *Env, rd: ast.Read, hints: []const ast.Hint, after: [
 pub fn rightNeeds(env: *Env, j: ast.Join, after: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env, if (j.alias.len > 0) j.alias else j.binding);
     for (j.right_keys) |q| try w.key(q);
+    if (j.asof) |a| try w.key(a.right);
     for (j.deferred) |d| {
         try w.expr(d.a);
         try w.expr(d.b);
@@ -252,6 +253,7 @@ const Needs = struct {
                 },
                 .join => |j| {
                     for (j.left_keys) |q| try self.key(q);
+                    if (j.asof) |a| try self.key(a.left);
                     for (j.deferred) |d| {
                         try self.expr(d.a);
                         try self.expr(d.b);
@@ -426,6 +428,7 @@ fn stageReads(arena: std.mem.Allocator, st: ast.Stage, set: *std.StringHashMap(v
         },
         .join => |j| {
             for (j.left_keys) |q| try qualNames(q, set);
+            if (j.asof) |a| try qualNames(a.left, set);
             for (j.own_cols) |q| try qualNames(q, set);
             for (j.deferred) |d| {
                 if (!try exprNames(arena, d.a, set)) return .opaque_;
@@ -1163,7 +1166,7 @@ fn hashJoinCap(env: *Env, j: ast.Join, hints: []const ast.Hint) !usize {
 
 fn buildJoin(env: *Env, j: ast.Join, hints: []const ast.Hint, left_schema: types.Schema, probe: op.Op, take: ?ProbeTake) anyerror!PipeRes {
     const a = try assembleJoin(env, j, hints, try joinSide(env, j, hints, null), left_schema, probe, take);
-    if (a.nl) |r| return r;
+    if (a.other) |r| return r;
     return .{ .op = .{ .join = a.o }, .schema = a.schema };
 }
 
@@ -1232,8 +1235,9 @@ pub fn joinBindingStages(env: *Env, j: ast.Join) !?[]const ast.Stage {
     return one;
 }
 
-/// A hash join (`o`), or for a join with no key the nested-loop plan (`nl`).
-pub const Assembled = struct { o: *op.Join = undefined, schema: types.Schema, nl: ?PipeRes = null };
+/// A hash join (`o`), or the plan of one the hash join does not run (`other`): a
+/// nested loop for a join with no key, an ASOF join.
+pub const Assembled = struct { o: *op.Join = undefined, schema: types.Schema, other: ?PipeRes = null };
 
 /// The join as written over a planned right side: `probe` streams, the right side
 /// is indexed, and the output is the left columns then the right.
@@ -1249,7 +1253,8 @@ pub fn assembleJoin(env: *Env, j: ast.Join, hints: []const ast.Hint, side: JoinS
     const out = try schemaPtr(arena, jr.plan.schema);
     const probe_chain = try chainOps(arena, env.errctx, jr.left.recs, probe);
     const build_chain = try chainOps(arena, env.errctx, jr.right.recs, build.op);
-    if (prep.join.keyless()) return .{ .schema = out.*, .nl = try buildNLJoin(env, jr, hints, out, probe_chain, build_chain) };
+    if (jr.plan.asof) |ap| return .{ .schema = out.*, .other = try buildAsofJoin(env, jr, ap, hints, out, probe_chain, build_chain) };
+    if (prep.join.keyless()) return .{ .schema = out.*, .other = try buildNLJoin(env, jr, hints, out, probe_chain, build_chain) };
     const o = try arena.create(op.Join);
     o.* = .{
         .probe = probe_chain,
@@ -1293,6 +1298,32 @@ pub fn assembleJoin(env: *Env, j: ast.Join, hints: []const ast.Hint, side: JoinS
         }
     }
     return .{ .o = o, .schema = out.* };
+}
+
+/// An ASOF join: its right side indexed by its `=` keys, each key's rows sorted by
+/// the inequality, under the join's build cap; it takes no key pushdown and never
+/// spills.
+fn buildAsofJoin(env: *Env, jr: analyze.JoinResolved, ap: analyze.AsofPlan, hints: []const ast.Hint, out: *const types.Schema, probe: op.Op, build: op.Op) anyerror!PipeRes {
+    const o = try env.arena.create(op.AsofJoin);
+    o.* = .{
+        .probe = probe,
+        .build = build,
+        .left_keys = jr.plan.lks,
+        .right_keys = jr.plan.rks,
+        .left_on = ap.l,
+        .right_on = ap.r,
+        .op = ap.op,
+        .outer = jr.keys.join.kind == .asof_left,
+        .gate = jr.gate,
+        .left_schema = jr.left.out,
+        .right_schema = jr.right.out,
+        .out_schema = out,
+        .state = env.arena,
+        .err = env.errctx,
+        .build_cap = try joinBuildCap(env, hints),
+        .threads = env.pipe.threads,
+    };
+    return .{ .op = .{ .asof_join = o }, .schema = out.* };
 }
 
 /// A join with no key: a nested loop over its ON, with the range path when the ON

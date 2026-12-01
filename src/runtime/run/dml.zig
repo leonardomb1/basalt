@@ -391,6 +391,7 @@ fn variantRead(a: std.mem.Allocator, w: ast.Write, between: []const ast.Stage, v
         .filter => |f| try exprs.append(f),
         .join => |j| {
             try names.appendSlice(j.left_keys);
+            if (j.asof) |as| try names.append(as.left);
             if (j.residual) |r| try exprs.append(r);
         },
         else => {},

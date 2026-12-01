@@ -38,7 +38,7 @@ const writeStage = @import("testing_util.zig").writeStage;
 
 fn hoistableKind(k: ast.JoinKind) bool {
     return switch (k) {
-        .inner, .cross, .left, .semi, .anti => true,
+        .inner, .cross, .left, .semi, .anti, .asof, .asof_left => true,
         .right, .full => false,
     };
 }

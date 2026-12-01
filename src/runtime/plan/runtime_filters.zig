@@ -63,6 +63,10 @@ pub fn wire(arena: std.mem.Allocator, root: *op.Op) !void {
             try wire(arena, &j.probe);
             if (j.build != null) try wire(arena, &j.build.?);
         },
+        .asof_join => |j| {
+            try wire(arena, &j.probe);
+            if (j.build != null) try wire(arena, &j.build.?);
+        },
         .union_ => |u| for (@constCast(u.children)) |*c| try wire(arena, c),
         inline else => |o| try wire(arena, &o.child),
     }

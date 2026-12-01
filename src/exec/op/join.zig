@@ -387,6 +387,9 @@ pub const JoinIndex = struct {
     /// has a null: what `filter` is built from.
     hashes: []const u64 = &.{},
     null_keys: []const bool = &.{},
+    /// Each build row whose key no probe key can equal (`keytable.Encoded.absent`),
+    /// left out of every chain; empty when none is.
+    absent: []const bool = &.{},
     /// The allocator the index lives in; `filter` takes its Bloom filter from it under
     /// `bloom_mtx`, as the lanes allocate nothing else from it while they run.
     state: std.mem.Allocator = undefined,
@@ -539,7 +542,14 @@ pub const JoinIndex = struct {
         self.unique = std.mem.allEqual(u32, chain, 0);
         self.hashes = b.hashes;
         self.null_keys = b.nulls;
+        if (b.enc) |e| self.absent = e.absent;
         return self;
+    }
+
+    /// Whether build row `r` is in its key's chain: its key has no null and some
+    /// probe key can equal it.
+    pub fn indexed(self: *const JoinIndex, r: usize) bool {
+        return !self.null_keys[r] and !(self.absent.len > 0 and self.absent[r]);
     }
 
     /// A Bloom filter of the build side's non-null keys, made on the first call; the
@@ -1666,7 +1676,7 @@ pub fn gatherRows(
 }
 
 /// `slot`'s arena, made over `state` on first use and reset for this use.
-fn fresh(state: std.mem.Allocator, slot: *?std.heap.ArenaAllocator) std.mem.Allocator {
+pub fn fresh(state: std.mem.Allocator, slot: *?std.heap.ArenaAllocator) std.mem.Allocator {
     if (slot.* == null) slot.* = std.heap.ArenaAllocator.init(state);
     _ = slot.*.?.reset(.retain_capacity);
     return slot.*.?.allocator();

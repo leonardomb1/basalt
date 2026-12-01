@@ -37,7 +37,7 @@ pub const keywords = [_][]const u8{
     "delete",   "update",    "set",        "begin",     "describe",   "exists",     "fetch",      "first",
     "groups",   "include",   "intersect",  "last",      "lateral",    "natural",    "next",       "no",
     "only",     "others",    "resource",   "returns",   "show",       "stdin",      "tables",     "ties",
-    "values",
+    "values",   "asof",
 };
 
 fn isKeyword(word: []const u8) bool {

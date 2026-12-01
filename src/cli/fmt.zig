@@ -57,7 +57,7 @@ const clause_words = [_][]const u8{
     "select",   "from",  "where",   "group",     "having", "qualify", "window", "order",   "limit", "offset",
     "fetch",    "union", "except",  "intersect", "join",   "inner",   "left",   "right",   "full",  "cross",
     "semi",     "anti",  "natural", "with",      "load",   "values",  "pivot",  "unpivot", "split", "jobs",
-    "paginate", "retry", "upsert",  "append",    "as",
+    "paginate", "retry", "upsert",  "append",    "as",     "asof",
 };
 
 fn isIdentByte(c: u8) bool {

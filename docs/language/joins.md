@@ -5,7 +5,8 @@ once, the other streams through — the right side is indexed unless the left is
 estimated much smaller ([Which side is held in memory](#which-side-is-held-in-memory)).
 One whose `ON` has no `=` between a left and a right value is a nested-loop or
 range join ([Joins without a key](#joins-without-a-key)), which holds the right
-side in memory. The right side is a CTE, a `(SELECT ...)`, a table
+side in memory; an `ASOF JOIN` pairs each left row with the right row in effect
+at its time ([ASOF JOIN](#asof-join)). The right side is a CTE, a `(SELECT ...)`, a table
 function, or any source a `FROM` reads — a path (`JOIN 'smb://fs/x.xlsx' x`, its
 `WITH (...)` after the alias) or a connection's table (`JOIN sr.db.t AS t`),
 read as `(SELECT * FROM it)` would be. A key is an `=` between a value of each
@@ -122,6 +123,88 @@ the join. Such a join never spills, never
 runs in parallel lanes and takes no key pushdown: its right side must fit in
 memory, up to the join's `WITH (max_build = '…')` or 4 GiB, past which it fails
 with the build-too-large error.
+
+## ASOF JOIN
+
+`ASOF JOIN` answers "the value in effect at that time": for each left row, the
+one right row whose `=` keys equal the left row's and whose time is the nearest
+on the side the inequality says — the salary in effect on an admission date, a
+balance on a day, the price a trade met. It is DuckDB's join, of the same syntax
+and results:
+
+```sql
+WITH hires AS (
+  SELECT emp, name, CAST(admitted AS DATE) AS admitted FROM 'employees.csv'
+), salaries AS (
+  SELECT emp, CAST(since AS DATE) AS since, salary FROM 'salary_changes.csv'
+)
+SELECT h.emp, h.name, h.admitted, s.salary
+FROM hires h
+ASOF LEFT JOIN salaries s ON h.emp = s.emp AND h.admitted >= s.since;
+```
+
+The `ON` holds zero or more `=` keys and exactly one inequality between a left
+value and a right one, the right one written with its table (`s.since`); either
+value may be computed (`h.admitted - INTERVAL 30 DAY >= s.since`), and either may
+come first (`s.since <= h.admitted` is `h.admitted >= s.since`). With
+the left value first:
+
+| Inequality | The right row picked |
+|---|---|
+| `l.t >= r.t` | the one with the greatest `r.t` at most `l.t`: the row in effect at `l.t` |
+| `l.t > r.t` | the greatest `r.t` strictly below `l.t` |
+| `l.t <= r.t` | the least `r.t` at least `l.t`: the next one from `l.t` on |
+| `l.t < r.t` | the least `r.t` strictly above `l.t` |
+
+`ASOF JOIN` keeps the left rows that found one; `ASOF LEFT [OUTER] JOIN` keeps
+every left row, the right columns null where none was found. `ASOF INNER JOIN`
+is `ASOF JOIN`. `USING (emp, since)` keys on every column it names but the last,
+which is the inequality as `>=`, and lists the left side's value. A null in a key
+or in either time never matches, so a right row without a time is never picked.
+When several right rows of a key share the time picked, `>=` and `>` take the
+last of them in the right side's order and `<=` and `<` the first, as if their
+order broke the tie the way a later time would; DuckDB picks any of them, so on
+such ties the two engines may name different rows of the same time.
+
+The times compare as a comparison does: any two numbers (an integer against a
+float or a decimal), two dates, two timestamps, two times or two texts, and a
+`DATE` against a `TIMESTAMP` as that day's midnight — the balance on a day is the
+last one stamped at or before its midnight:
+
+```sql
+WITH asks AS (
+  SELECT acct, CAST(day AS DATE) AS day FROM 'asks.csv'
+), balances AS (
+  SELECT acct, CAST(stamp AS TIMESTAMP) AS stamp, balance FROM 'balances.csv'
+)
+SELECT a.acct, a.day, b.balance
+FROM asks a
+ASOF LEFT JOIN balances b ON a.acct = b.acct AND a.day >= b.stamp;
+```
+
+Any other pair (a text against a date) is refused: `CAST` one side. Other `ON`
+conditions name one side alone: one on the right side's columns (`s.salary <
+4000`, or a bare name only that side has) narrows that side before the join, so
+the row picked is the nearest of those that meet it, and descends into a SQL
+source as a joined side's filter does; one on the left side's columns
+(`h.name <> 'Ana'`) is a condition a left row must meet to find a row at all,
+which a left join keeps without one. A condition reading both sides (`h.x <> s.y`)
+is refused — filter by it after the join, in a `WHERE`, where it drops the row
+picked rather than picking another. So are an `ON` with no inequality or with
+two (`BETWEEN` is two), an inequality between two values of one side, and `ASOF
+RIGHT` or `ASOF FULL`.
+
+The right side is read into memory and indexed by its keys as a hash join's,
+each key's rows sorted by their time once, and each left row's match is found by
+one binary search among its key's rows; the left side streams, its rows taken in
+rounds of up to 131,072 and joined on up to `-j` threads at once. The join
+itself stays in the engine — it never descends into a database — never spills,
+and the pipeline around it runs serially, not in parallel lanes. Its right side
+must fit in memory, up to the join's `WITH (max_build = '…')` or 4 GiB, past which
+it fails with the build-too-large error. `EXPLAIN` names it `asof join` with its
+keys and its inequality, left value first (`left on emp = emp and admitted >=
+since`), and `EXPLAIN ANALYZE` adds its build rows, build size and the number of
+key groups.
 
 ## Which side is held in memory
 

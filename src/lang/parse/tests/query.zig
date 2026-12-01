@@ -652,6 +652,74 @@ test "sql: multi-key ON, RIGHT/FULL/CROSS join kinds, and the plain-column rule"
     try testing.expect(std.mem.indexOf(u8, diag.msg, "expected `ON") != null);
 }
 
+test "sql: ASOF [LEFT] JOIN takes `=` keys and one inequality, either way round, computed or USING's last column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const p = try parseTest(a,
+        \\LOAD INTO 'out.csv' AS
+        \\WITH r AS (SELECT id, at, v FROM 'r.csv')
+        \\SELECT t.id, r.v FROM 'in.csv' t ASOF JOIN r ON t.id = r.id AND t.at >= r.at;
+    );
+    const j = p.stmts[2].output.stages[1].node.join;
+    try testing.expectEqual(ast.JoinKind.asof, j.kind);
+    try testing.expectEqual(@as(usize, 1), j.left_keys.len);
+    try testing.expectEqualStrings("id", j.right_keys[0].last());
+    try testing.expectEqual(ast.Asof.Op.ge, j.asof.?.op);
+    try testing.expectEqualStrings("at", j.asof.?.left.last());
+    try testing.expectEqualStrings("at", j.asof.?.right.last());
+    try testing.expect(!j.keyless());
+
+    const lp = try parseTest(a,
+        \\LOAD INTO 'out.csv' AS
+        \\WITH r AS (SELECT at FROM 'r.csv')
+        \\SELECT * FROM 'in.csv' t ASOF LEFT OUTER JOIN r ON r.at < t.at;
+    );
+    const lj = lp.stmts[2].output.stages[1].node.join;
+    try testing.expectEqual(ast.JoinKind.asof_left, lj.kind);
+    try testing.expectEqual(@as(usize, 0), lj.left_keys.len);
+    try testing.expectEqual(ast.Asof.Op.gt, lj.asof.?.op);
+
+    const up = try parseTest(a,
+        \\LOAD INTO 'out.csv' AS
+        \\WITH r AS (SELECT id, at FROM 'r.csv')
+        \\SELECT * FROM 'in.csv' t ASOF JOIN r USING (id, at);
+    );
+    const uj = up.stmts[up.stmts.len - 1].output.stages[1].node.join;
+    try testing.expectEqual(@as(usize, 1), uj.left_keys.len);
+    try testing.expectEqualStrings("id", uj.left_keys[0].last());
+    try testing.expectEqualStrings("at", uj.asof.?.left.last());
+    try testing.expectEqual(ast.Asof.Op.ge, uj.asof.?.op);
+
+    const cp = try parseTest(a,
+        \\LOAD INTO 'out.csv' AS
+        \\WITH r AS (SELECT id, at FROM 'r.csv')
+        \\SELECT t.id FROM 'in.csv' t ASOF JOIN r ON t.id = r.id AND t.at + 1 <= r.at;
+    );
+    const cst = cp.stmts[2].output.stages;
+    try testing.expect(cst[1].node == .select);
+    try testing.expect(std.mem.startsWith(u8, cst[2].node.join.asof.?.left.last(), "__jk"));
+    try testing.expectEqual(ast.Asof.Op.le, cst[2].node.join.asof.?.op);
+
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const refused = [_][2][]const u8{
+        .{ "SELECT * FROM 'in.csv' t ASOF JOIN 'r.csv' r ON t.id = r.id;", "ASOF JOIN needs one inequality" },
+        .{ "SELECT * FROM 'in.csv' t ASOF JOIN 'r.csv' r ON t.id = r.id AND t.at >= 3;", "ASOF JOIN needs one inequality" },
+        .{ "SELECT * FROM 'in.csv' t ASOF JOIN 'r.csv' r ON t.at >= r.at AND t.at < r.until;", "takes one inequality between its sides, and this ON has two" },
+        .{ "SELECT * FROM 'in.csv' t ASOF JOIN 'r.csv' r ON t.at BETWEEN r.lo AND r.hi;", "this ON has two" },
+        .{ "SELECT * FROM 'in.csv' t ASOF RIGHT JOIN 'r.csv' r ON t.at >= r.at;", "ASOF RIGHT JOIN is not supported" },
+        .{ "SELECT * FROM 'in.csv' t ASOF FULL JOIN 'r.csv' r ON t.at >= r.at;", "ASOF FULL JOIN is not supported" },
+    };
+    for (refused) |r| {
+        try testing.expectError(error.ParseFailed, parseSource(a, r[0], &diag));
+        if (std.mem.indexOf(u8, diag.msg, r[1]) == null) {
+            std.debug.print("want `{s}` in `{s}`\n", .{ r[1], diag.msg });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "sql: plain UNION [ALL] lines up by position; INTERSECT binds tighter than UNION and EXCEPT" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

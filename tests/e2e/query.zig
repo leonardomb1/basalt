@@ -1135,6 +1135,50 @@ test "join: an outer join's ON beyond its keys picks matching pairs and keeps th
     }
 }
 
+test "asof join: the salary in effect on the admission date, the balance on a day, each comparison, LEFT, ties, nulls, a date against a timestamp, at one lane and four" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "emp.csv", .data = "emp,name,admitted\n1,Ana,2021-03-15\n2,Bruno,2022-01-01\n3,Carla,2020-06-30\n4,Davi,2023-05-10\n5,Eva,\n,Zed,2022-01-01\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "sal.csv", .data = "emp,since,salary\n1,2020-01-01,3000\n1,2021-03-15,3500\n1,2022-01-01,4000\n2,2021-06-01,5000\n2,2022-01-01,5200\n2,2022-01-01,5300\n3,2019-01-01,2000\n3,,9999\n,2020-01-01,1\n4,2023-06-01,7000\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "bal.csv", .data = "acct,stamp,balance\nA,2024-01-01 09:00:00,100\nA,2024-01-02 00:00:00,150\nA,2024-01-02 18:30:00,120\nB,2024-01-03 12:00:00,50\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "ask.csv", .data = "acct,day\nA,2024-01-01\nA,2024-01-02\nA,2024-01-03\nB,2024-01-03\nB,2024-01-04\nC,2024-01-04\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+
+    const with = "WITH e AS (SELECT emp, name, CAST(admitted AS DATE) AS admitted FROM '$B/emp.csv'), s AS (SELECT emp, CAST(since AS DATE) AS since, salary FROM '$B/sal.csv') ";
+    const bal = "WITH k AS (SELECT acct, CAST(day AS DATE) AS day FROM '$B/ask.csv'), b AS (SELECT acct, CAST(stamp AS TIMESTAMP) AS stamp, balance FROM '$B/bal.csv') ";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF LEFT JOIN s ON e.emp = s.emp AND e.admitted >= s.since ORDER BY e.name", .want = "name,salary\nAna,3500\nBruno,5300\nCarla,2000\nDavi,\nEva,\nZed,\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF JOIN s ON e.emp = s.emp AND e.admitted >= s.since ORDER BY e.name", .want = "name,salary\nAna,3500\nBruno,5300\nCarla,2000\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF LEFT JOIN s ON e.emp = s.emp AND e.admitted > s.since ORDER BY e.name", .want = "name,salary\nAna,3000\nBruno,5000\nCarla,2000\nDavi,\nEva,\nZed,\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF LEFT JOIN s ON s.emp = e.emp AND s.since >= e.admitted ORDER BY e.name", .want = "name,salary\nAna,3500\nBruno,5200\nCarla,\nDavi,7000\nEva,\nZed,\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF JOIN s ON e.emp = s.emp AND e.admitted < s.since ORDER BY e.name", .want = "name,salary\nAna,4000\nDavi,7000\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF LEFT JOIN s ON e.emp = s.emp AND e.admitted >= s.since AND s.salary < 4000 ORDER BY e.name", .want = "name,salary\nAna,3500\nBruno,\nCarla,2000\nDavi,\nEva,\nZed,\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF LEFT JOIN s ON e.emp = s.emp AND e.admitted >= s.since AND e.name <> 'Ana' ORDER BY e.name", .want = "name,salary\nAna,\nBruno,5300\nCarla,2000\nDavi,\nEva,\nZed,\n" },
+        .{ .q = with ++ "SELECT e.name, s.salary FROM e ASOF JOIN s ON e.admitted >= s.since ORDER BY e.name", .want = "name,salary\nAna,3500\nBruno,5300\nCarla,1\nDavi,5300\nZed,5300\n" },
+        .{ .q = with ++ "SELECT name, salary FROM e ASOF JOIN (SELECT emp, since AS admitted, salary FROM s) x USING (emp, admitted) ORDER BY name", .want = "name,salary\nAna,3500\nBruno,5300\nCarla,2000\n" },
+        .{ .q = with ++ "SELECT count(*) AS n, count(s.salary) AS m, sum(s.salary) AS total FROM e ASOF LEFT JOIN s ON e.emp = s.emp AND e.admitted >= s.since", .want = "n,m,total\n6,3,10800\n" },
+        .{ .q = bal ++ "SELECT k.acct, k.day, b.balance FROM k ASOF LEFT JOIN b ON k.acct = b.acct AND k.day >= b.stamp ORDER BY k.acct, k.day", .want = "acct,day,balance\nA,2024-01-01,\nA,2024-01-02,150\nA,2024-01-03,120\nB,2024-01-03,\nB,2024-01-04,50\nC,2024-01-04,\n" },
+        .{ .q = bal ++ "SELECT k.acct, k.day, b.balance FROM k ASOF JOIN b ON b.acct = k.acct AND b.stamp > k.day ORDER BY k.acct, k.day", .want = "acct,day,balance\nA,2024-01-01,100\nA,2024-01-02,120\nB,2024-01-03,50\n" },
+    };
+    for ([_]usize{ 1, 4 }) |threads| for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, alloc, c.q, "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        const out = try runScriptOpts(alloc, &tmp, script, .{ .threads = threads });
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(c.want, out) catch |e| {
+            std.debug.print("query: {s}\n", .{c.q});
+            return e;
+        };
+    };
+
+    try expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ with ++ "SELECT e.name FROM e ASOF JOIN s ON e.emp = s.emp AND e.admitted >= s.since AND e.emp <> s.salary;", "reads the right side's `salary` beside the left row");
+    try expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ with ++ "SELECT e.name FROM e ASOF JOIN s ON e.emp = s.emp AND e.name >= s.since;", "the ASOF JOIN's inequality compares `name` (string) with `since` (date)");
+}
+
 test "join: an ON with no `=` key runs as a nested-loop or range join, of any kind" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

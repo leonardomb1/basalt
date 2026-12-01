@@ -23,6 +23,7 @@ const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const substExpr = @import("../analyze.zig").substExpr;
 const coerceLits = @import("../analyze.zig").coerceLits;
+const exprText = @import("update.zig").exprText;
 const types = @import("../../lang/types.zig");
 const tfld = @import("testing_util.zig").tfld;
 
@@ -539,7 +540,44 @@ pub const JoinPlan = struct {
     emit_right: bool,
     right_nullable: bool,
     left_nullable: bool,
+    /// An ASOF join's inequality: its left column, its right one, and the comparison.
+    asof: ?AsofPlan = null,
 };
+
+pub const AsofPlan = struct { l: usize, r: usize, op: ast.Asof.Op };
+
+/// Whether an ASOF join's inequality orders a left value of `a` against a right one
+/// of `b`, as a comparison of the two would: any two numbers, a date with a
+/// timestamp (the date as its midnight), or two of one kind among date, timestamp,
+/// time and text. A type known only at run time is left to the run.
+pub fn asofOrders(a: types.Type, b: types.Type) bool {
+    if (a.unknown or b.unknown) return true;
+    if (isNumeric(a.kind) and isNumeric(b.kind)) return true;
+    if ((a.kind == .date and b.kind == .timestamp) or (a.kind == .timestamp and b.kind == .date)) return true;
+    if (a.kind != b.kind) return false;
+    return switch (a.kind) {
+        .date, .timestamp, .time, .string => true,
+        else => false,
+    };
+}
+
+/// An ASOF join's inequality placed as written, its left value a column of `left`
+/// and its right one of `right`, of types it orders.
+fn asofPair(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, a: ast.Asof, diag: *Diag) Error!AsofPlan {
+    const ln = lastPart(a.left);
+    const rn = lastPart(a.right);
+    try single(left, a.left, diag);
+    if (a.right.parts.len == 1 and right.ambiguous(rn)) return failAt(diag, a.right.span, "column reference `{s}` is ambiguous", .{rn});
+    const li = left.resolve(a.left.parts) orelse
+        return failAt(diag, a.left.span, "unknown column `{s}` in the ASOF JOIN's inequality — the tables before the join have none of that name", .{ln});
+    const ri = right.indexOf(rn) orelse
+        return failAt(diag, a.right.span, "unknown column `{s}` in the ASOF JOIN's inequality — the joined side has none of that name", .{rn});
+    const lt = left.fields[li].ty;
+    const rt = right.fields[ri].ty;
+    if (!asofOrders(lt, rt))
+        return fail(diag, "the ASOF JOIN's inequality compares {s} ({s}) with {s} ({s}) — it orders numbers, dates against dates or timestamps, times or text; CAST one side to the other's type", .{ try keyLabel(arena, left.fields[li].name, ln), try lt.name(arena), try keyLabel(arena, right.fields[ri].name, rn), try rt.name(arena) });
+    return .{ .l = li, .r = ri, .op = a.op };
+}
 
 /// A pair the parser pinned by a qualifier binds as written. A loose one, its columns
 /// written without a table, is placed by where each name resolves; both readings
@@ -748,8 +786,9 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
             return fail(diag, "join keys {s} ({s}) and {s} ({s}) are not comparable — make them one type in the ON: `CAST(x AS string) = y`", .{ try keyLabel(arena, left.fields[pair[0]].name, lq.last()), @tagName(lt.kind), try keyLabel(arena, right.fields[pair[1]].name, lq.last()), @tagName(rt.kind) });
     }
 
+    const asof: ?AsofPlan = if (j.asof) |a| try asofPair(arena, left, right, a, diag) else null;
     const emit_right = (j.kind != .semi and j.kind != .anti);
-    const right_nullable = (j.kind == .left or j.kind == .full);
+    const right_nullable = (j.kind == .left or j.kind == .full or j.kind == .asof_left);
     const left_nullable = (j.kind == .right or j.kind == .full);
 
     const rel = if (j.alias.len != 0) j.alias else j.binding;
@@ -782,6 +821,7 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
         .emit_right = emit_right,
         .right_nullable = right_nullable,
         .left_nullable = left_nullable,
+        .asof = asof,
     };
 }
 
@@ -952,14 +992,71 @@ pub const JoinResolved = struct {
     right: Chain,
     plan: JoinPlan,
     residual: ?Residual,
+    /// An ASOF join's ON conditions on the left row alone, which it must meet to
+    /// match at all; typed over the left side.
+    gate: ?*const ast.Expr = null,
 };
 
 pub fn resolveJoin(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, j: ast.Join, params: *const ParamMap, diag: *Diag) Error!JoinResolved {
-    const keys = try orientKeys(arena, left, right, j, diag);
+    const keys = try asofRight(arena, left, right, try orientKeys(arena, left, right, j, diag));
     const l = try resolveChain(arena, left, keys.left, params, diag);
     const r = try resolveChain(arena, right, keys.right, params, diag);
     const plan = try joinPlan(arena, l.out.*, r.out.*, keys.join, diag);
+    if (keys.join.asof != null)
+        return .{ .keys = keys, .left = l, .right = r, .plan = plan, .residual = null, .gate = try asofGate(arena, l.out.*, r.out.*, keys.join, params, diag) };
     return .{ .keys = keys, .left = l, .right = r, .plan = plan, .residual = try residualPlan(arena, l.out.*, r.out.*, keys.join, params, diag) };
+}
+
+/// An ASOF join's ON conditions on the right side's columns alone, written without
+/// its table (`v <> 'c'`, a `v` the left side lacks), moved out of its residual to
+/// narrow that side before the join, as the parser moves one written with it: the
+/// join picks the nearest of the rows that meet them.
+fn asofRight(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, kp: KeyPrep) Error!KeyPrep {
+    if (kp.join.asof == null) return kp;
+    const res = kp.join.residual orelse return kp;
+    var conj = std.array_list.Managed(*ast.Expr).init(arena);
+    try ast.splitAnd(*ast.Expr, res, &conj);
+    var keep = std.array_list.Managed(*ast.Expr).init(arena);
+    var rstages = std.array_list.Managed(ast.Stage).init(arena);
+    try rstages.appendSlice(kp.right);
+    for (conj.items) |c| {
+        var quals = std.array_list.Managed(ast.QualName).init(arena);
+        try ast.fieldsOf(c, &quals);
+        var any = false;
+        const right_only = for (quals.items) |q| {
+            if (q.dollar) continue;
+            if (q.parts.len != 1 or right.indexOf(q.parts[0]) == null or left.resolve(q.parts) != null) break false;
+            any = true;
+        } else true;
+        if (right_only and any) {
+            try rstages.append(.{ .node = .{ .filter = c }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } });
+        } else try keep.append(c);
+    }
+    if (keep.items.len == conj.items.len) return kp;
+    var out = kp;
+    out.right = try rstages.toOwnedSlice();
+    out.join.residual = if (keep.items.len == 0) null else keep.items[0];
+    for (keep.items[@min(1, keep.items.len)..]) |c| out.join.residual = try ast.mk(arena, .{ .binary = .{ .op = .@"and", .l = out.join.residual.?, .r = c } });
+    return out;
+}
+
+/// An ASOF join's ON past its `=` keys and its inequality, and past the conditions
+/// on the right side's columns, which narrow that side before the join: what is
+/// left must read the left row alone. One reading the right side's columns as well
+/// (`a.x <> b.y`), or one of them written without its table, is refused.
+fn asofGate(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, j: ast.Join, params: *const ParamMap, diag: *Diag) Error!?*const ast.Expr {
+    const res = j.residual orelse return null;
+    const rname = if (j.alias.len > 0) j.alias else j.binding;
+    var quals = std.array_list.Managed(ast.QualName).init(arena);
+    try ast.fieldsOf(res, &quals);
+    for (quals.items) |q| {
+        if (q.dollar) continue;
+        const named = q.parts.len > 1 and std.mem.eql(u8, q.parts[0], rname);
+        const bare = q.parts.len == 1 and right.indexOf(q.parts[0]) != null and left.resolve(q.parts) == null;
+        if (named or bare)
+            return fail(diag, "an ASOF JOIN's ON takes `=` keys, one inequality, and conditions on one side's columns alone, the right side's written with its table (`{s}.x`); `{s}` reads the right side's `{s}` beside the left row — filter by it after the join, in a WHERE", .{ rname, try exprText(arena, res), q.last() });
+    }
+    return try checkFilter(arena, left, res, params, diag);
 }
 
 /// A join key for a message: its column; a USING side's copy by the key's name

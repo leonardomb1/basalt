@@ -110,6 +110,10 @@ const Outer = struct {
             .join => |j| {
                 for (j.left_keys) |q| if (self.isQ(q)) return q;
                 for (j.right_keys) |q| if (self.isQ(q)) return q;
+                if (j.asof) |a| {
+                    if (self.isQ(a.left)) return a.left;
+                    if (self.isQ(a.right)) return a.right;
+                }
                 if (j.residual) |r| if (self.first(r)) |q| return q;
                 for (j.deferred) |d| {
                     if (self.first(d.a)) |q| return q;

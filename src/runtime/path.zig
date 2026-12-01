@@ -180,7 +180,7 @@ fn sqlAgg(stages: []const ast.Stage) ?lanes.SinkShape {
 /// A SQL source's map+join: one join, its key ranges' lanes probing one index.
 fn mapJoin(stages: []const ast.Stage) ?lanes.MapJoinShape {
     const shape = lanes.classifyLaneShape(stages) orelse return null;
-    if (shape != .map_join) return null;
+    if (shape != .map_join or !lanes.shapeLaneSafe(shape)) return null;
     for (shape.map_join.suffix) |st| if (st.node == .join) return null;
     return shape.map_join;
 }

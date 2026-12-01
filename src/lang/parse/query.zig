@@ -1659,6 +1659,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (self.isKw("semi")) break :blk .semi;
             if (self.isKw("anti")) break :blk .anti;
             if (self.isKw("cross")) break :blk .cross;
+            if (self.isKw("asof")) break :blk .asof;
             if (self.isKw("join")) break :blk .inner;
             break :blk null;
         };
@@ -1667,6 +1668,15 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var kind = jk orelse break;
         if (comma) {
             _ = self.advance();
+        } else if (kind == .asof) {
+            _ = self.advance();
+            if (self.isKw("right") or self.isKw("full"))
+                return self.fail(self.curPos(), "ASOF {s} JOIN is not supported — an ASOF join keeps its left rows: ASOF JOIN, or ASOF LEFT JOIN to keep those without a match", .{self.cur().text});
+            if (self.eatKw("left")) {
+                kind = .asof_left;
+                _ = self.eatKw("outer");
+            } else _ = self.eatKw("inner");
+            try self.expectKw("join");
         } else {
             if (!self.isKw("join")) _ = self.advance();
             _ = self.eatKw("outer");
@@ -1753,6 +1763,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (self.at(.lparen)) {
                 binding = try self.scopedFn(binding, bpos);
                 const call = try self.callTableFn(binding, bpos, if (lateral) .lateral else .join);
+                if (call.lookup != null and (kind == .asof or kind == .asof_left))
+                    return self.fail(bpos, "an ASOF JOIN's right side is a table, a CTE or a subquery, not the lookup `{s}(...)`", .{written});
                 if (call.lookup) |lk| {
                     self.eatAliasAs();
                     try lookupJoin(self, &stages, &aliases, lk, if (self.atAlias()) self.advance().text else written, kind == .left, jpos);
@@ -1785,6 +1797,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var deferred = std.array_list.Managed(ast.DeferredKey).init(self.arena);
         var residual = std.array_list.Managed(*ast.Expr).init(self.arena);
         var using_sel: ?[]const ast.SelectItem = null;
+        const is_asof = kind == .asof or kind == .asof_left;
+        var asof: ?ast.Asof = null;
         for (lateral_keys) |lk| {
             try left_keys.append(stripQual(lk.left, &aliases));
             try right_keys.append(try self.singleName(lk.right));
@@ -1803,6 +1817,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (jalias == null) jalias = binding;
             aliases.setUsing(jalias.?, u.keys);
             binding = u.binding;
+            if (is_asof) asof = .{ .op = .ge, .left = left_keys.pop().?, .right = right_keys.pop().? };
         } else {
             if (!self.isKw("on"))
                 return self.fail(self.curPos(), "expected `ON <column> = <column>` or `USING (<column>, ...)` after JOIN {s}", .{binding});
@@ -1822,6 +1837,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     }
                     continue;
                 }
+                if (is_asof and try asofIneq(self, c, rname, &aliases, &asof, &left_computed, &right_computed, &key_cols, .{ .line = opos.line, .col = opos.col, .file = opos.file })) continue;
                 if (c.* == .binary and c.binary.op == .eq and c.binary.l.* == .field and c.binary.r.* == .field and
                     !c.binary.l.field.dollar and !c.binary.r.field.dollar and
                     !structish(c.binary.l.field, &aliases) and !structish(c.binary.r.field, &aliases))
@@ -1889,17 +1905,19 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     }
                 }
                 const right_only = !sidesOf(c, rname).other;
-                if (right_only and (kind == .inner or kind == .left)) {
+                if (right_only and (kind == .inner or kind == .left or is_asof)) {
                     const e = try self.stripRightExpr(c, rname);
                     try narrow_l.append(e);
-                } else if (kind == .inner) {
+                } else if (kind == .inner or (kind == .asof and !sidesOf(c, rname).right and !hasFieldOf(c, false))) {
                     try post_filters.append(c);
                 } else {
                     const e = try self.stripExpr(c, &aliases);
                     try residual.append(e);
                 }
             }
-            if (left_keys.items.len == 0 and deferred.items.len == 0) {
+            if (is_asof and asof == null)
+                return self.fail(.{ .line = opos.line, .col = opos.col, .file = opos.file }, "ASOF JOIN needs one inequality between a left and a right value in its ON, the right one written with its table: `ON a.k = {s}.k AND a.t >= {s}.t`", .{ rname, rname });
+            if (!is_asof and left_keys.items.len == 0 and deferred.items.len == 0) {
                 for (post_filters.items) |c| {
                     const e = try self.stripExpr(c, &aliases);
                     try residual.append(e);
@@ -1941,6 +1959,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 .pins = try pins.toOwnedSlice(),
                 .deferred = try deferred.toOwnedSlice(),
                 .residual = try self.andAll(residual.items),
+                .asof = asof,
             } },
             .hints = try jhints.toOwnedSlice(),
             .pos = jpos,
@@ -2982,6 +3001,60 @@ fn qualEql(a: ast.QualName, b: ast.QualName) bool {
 }
 
 const KeySide = enum { left, right, loose };
+
+/// Whether conjunct `c` of an ASOF join's ON is its inequality, a left value against
+/// one of the right side's written with its table (`e.t >= s.t`, either way round),
+/// and if so sets `asof` to it, the left value first: a value that is no plain
+/// column is computed under a hidden name by its side, as a computed `=` key is. A
+/// second inequality fails.
+fn asofIneq(
+    self: *Parser,
+    c: *ast.Expr,
+    rname: []const u8,
+    aliases: *const AliasSet,
+    asof: *?ast.Asof,
+    left_computed: *std.array_list.Managed(ast.SelectItem),
+    right_computed: *std.array_list.Managed(ast.SelectItem),
+    key_cols: *std.array_list.Managed([]const u8),
+    pos: Pos,
+) Error!bool {
+    if (c.* != .binary) return false;
+    const op: ast.Asof.Op = switch (c.binary.op) {
+        .ge => .ge,
+        .gt => .gt,
+        .le => .le,
+        .lt => .lt,
+        else => return false,
+    };
+    const sl = sidesOf(c.binary.l, rname);
+    const sr = sidesOf(c.binary.r, rname);
+    const flip = sl.right and !sl.other and sr.other and !sr.right;
+    if (!flip and !(sl.other and !sl.right and sr.right and !sr.other)) return false;
+    if (asof.* != null)
+        return self.fail(pos, "an ASOF JOIN takes one inequality between its sides, and this ON has two — keep the one that picks the row and filter by the other after the join (WHERE)", .{});
+    const le = if (flip) c.binary.r else c.binary.l;
+    const re = if (flip) c.binary.l else c.binary.r;
+    const lq = if (le.* == .field and !le.field.dollar and !structish(le.field, aliases)) stripQual(le.field, aliases) else blk: {
+        const k = try self.freshName("__jk{d}");
+        try left_computed.append(.{ .computed = .{ .name = k, .expr = try self.stripExpr(le, aliases) } });
+        try key_cols.append(k);
+        break :blk try self.singleName(k);
+    };
+    const rq = if (re.* == .field and !re.field.dollar and !structish(re.field, aliases)) stripPrefix(re.field, rname) else blk: {
+        const k = try self.freshName("__jk{d}");
+        try right_computed.append(.{ .computed = .{ .name = k, .expr = try self.stripRightExpr(re, rname) } });
+        try key_cols.append(k);
+        break :blk try self.singleName(k);
+    };
+    const written: ast.Asof.Op = if (!flip) op else switch (op) {
+        .ge => .le,
+        .gt => .lt,
+        .le => .ge,
+        .lt => .gt,
+    };
+    asof.* = .{ .op = written, .left = lq, .right = rq };
+    return true;
+}
 
 /// The side an ON key column names by its qualifier: the joined table's (`rname.x`),
 /// any other table's, or none written.

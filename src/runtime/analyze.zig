@@ -369,6 +369,7 @@ pub const Resolved = @import("analyze/schema.zig").Resolved;
 pub const LookupPlan = @import("analyze/schema.zig").LookupPlan;
 pub const Chain = @import("analyze/schema.zig").Chain;
 pub const JoinResolved = @import("analyze/schema.zig").JoinResolved;
+pub const AsofPlan = @import("analyze/schema.zig").AsofPlan;
 pub const isMap = @import("analyze/schema.zig").isMap;
 pub const resolve = @import("analyze/schema.zig").resolve;
 pub const resolveChain = @import("analyze/schema.zig").resolveChain;
@@ -446,6 +447,8 @@ pub const Stage = struct {
     sql: []const u8 = "",
     /// How a join with no key runs, `range` or `nested-loop`; empty for a hash join.
     how: []const u8 = "",
+    /// An ASOF join, which a binary search in each key's right rows runs.
+    asof: bool = false,
     right_scan: ?[]const u8 = null,
     right_pushdown: []const u8 = "",
     /// Which side's SQL read a join narrows by the other side's keys, if either.
@@ -1242,6 +1245,7 @@ fn hasDynamicName(node: ast.Stage.Node) bool {
             if (a.arg) |e| if (exprHasDynamicName(e)) break true;
         } else false,
         .join => |j| anyDynamicName(j.left_keys) or anyDynamicName(j.right_keys) or anyDynamicName(j.own_cols) or
+            (if (j.asof) |a| isDynamicName(a.left) or isDynamicName(a.right) else false) or
             (if (j.residual) |e| exprHasDynamicName(e) else false) or
             (if (j.right_filter) |e| exprHasDynamicName(e) else false) or
             for (j.deferred) |d| {
@@ -2224,7 +2228,7 @@ const Ctx = struct {
         if (self.bindings.get(j.binding) == null and self.knownTable(j.binding) == null)
             return fail(self.diag, "unknown binding `{s}` in join", .{j.binding});
         const d = try msgfmt.allocPrint(self.arena, "{s} {s}", .{ @tagName(j.kind), j.binding });
-        var st = Stage{ .kind = "join", .detail = d, .breaker = true };
+        var st = Stage{ .kind = "join", .detail = d, .breaker = true, .asof = j.asof != null };
         const b = self.bindings.get(j.binding) orelse {
             if (self.knownTable(j.binding)) |k| if (k.table_let) {
                 st.right_scan = try msgfmt.allocPrint(self.arena, "memory {s}", .{try heldDetail(self.arena, k)});

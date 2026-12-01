@@ -450,7 +450,30 @@ pub const AggFunc = enum {
 pub const AggItem = struct { name: []const u8, func: AggFunc, arg: ?*Expr, distinct: bool = false };
 pub const Aggregate = struct { aggs: []const AggItem, by: []const QualName, by_rest: ?[]const []const u8 = null, on_empty: []const []const u8 = &.{} };
 
-pub const JoinKind = enum { inner, left, semi, anti, right, full, cross };
+/// `asof` and `asof_left` are `ASOF [LEFT] JOIN`: each left row with the one right
+/// row of equal keys nearest it by `Join.asof`'s inequality, or none.
+pub const JoinKind = enum { inner, left, semi, anti, right, full, cross, asof, asof_left };
+
+/// An ASOF join's inequality, `left op right`: the left side's column and the right
+/// side's (a computed value under its hidden name), `op` as written with the left
+/// value first. `ge` takes the right row of the greatest value at most the left one,
+/// `gt` strictly below it, `le` the least at least it, `lt` strictly above.
+pub const Asof = struct {
+    op: Op,
+    left: QualName,
+    right: QualName,
+
+    pub const Op = enum { ge, gt, le, lt };
+
+    pub fn text(op: Op) []const u8 {
+        return switch (op) {
+            .ge => ">=",
+            .gt => ">",
+            .le => "<=",
+            .lt => "<",
+        };
+    }
+};
 
 /// Whether `n` is one of `names`, byte for byte.
 pub fn nameIn(names: []const []const u8, n: []const u8) bool {
@@ -652,10 +675,13 @@ pub const Join = struct {
     /// Columns written with the FROM table's alias (`l.x`), which that table, this
     /// join's left input, must have.
     own_cols: []const QualName = &.{},
+    /// An ASOF join's inequality, set exactly for the `asof` kinds; its `=` keys are
+    /// `left_keys` and `right_keys`, none at all for one over the whole right side.
+    asof: ?Asof = null,
 
     /// An ON with no `=` key, run as a nested-loop join.
     pub fn keyless(self: Join) bool {
-        return self.kind != .cross and self.left_keys.len == 0 and self.deferred.len == 0;
+        return self.kind != .cross and self.asof == null and self.left_keys.len == 0 and self.deferred.len == 0;
     }
 
     pub fn rightStages(self: Join, arena: std.mem.Allocator, stages: []const Stage) ![]const Stage {

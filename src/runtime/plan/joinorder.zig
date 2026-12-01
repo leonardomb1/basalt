@@ -218,7 +218,7 @@ fn buildOne(env: *Env, stages: []const ast.Stage, si: usize, side: plan.JoinSide
     const st = stages[si];
     const j = st.node.join;
     const a = try plan.assembleJoin(env, j, st.hints, side, schema, probe, take);
-    if (a.nl) |r| return r;
+    if (a.other) |r| return r;
     const plain: PipeRes = .{ .op = .{ .join = a.o }, .schema = a.schema };
     if (a.o.residual != null) return plain;
     const c = (try choose(env, stages[0..si], st, side.rstages, stages[si + 1 ..], try plan.joinSpillAt(env, st.hints), null)) orelse return plain;

@@ -340,7 +340,7 @@ pub const reserved_after_source = [_][]const u8{
     "append", "replace", "split",  "jobs",      "offset", "paginate", "retry",
     "create", "param",   "having", "and",       "or",     "not",      "explain",
     "costs",  "analyze", "except", "intersect", "window", "fetch",    "qualify",
-    "pivot",  "unpivot",
+    "pivot",  "unpivot", "asof",
 };
 
 fn isKwIn(name: []const u8, kws: []const []const u8) bool {

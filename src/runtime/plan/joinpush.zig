@@ -85,6 +85,7 @@ pub fn joinWhy(j: ast.Join, hints: []const ast.Hint) ?[]const u8 {
         .right, .full => return "a RIGHT or FULL join stays in the engine for now",
         .semi, .anti => return "an IN, EXISTS or their negation stays in the engine for now",
         .cross => return "a CROSS join stays in the engine",
+        .asof, .asof_left => return "an ASOF join stays in the engine",
     }
     if (j.null_aware) return "a NOT IN stays in the engine for now";
     if (j.deferred.len > 0) return "a key computed from an expression, or written in the WHERE, stays in the engine for now";
