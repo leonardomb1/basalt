@@ -236,6 +236,18 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   between one connection's tables that stays in the engine says why in an
   `info` line of the run log (``join with `i` runs in the engine, not in mysql:
   …``).
+- **Key pushdown** — a join that runs in the engine hands one side's key values to
+  the other side's SQL read, as `IN (…)` or a range ([Key
+  pushdown](joins.md#key-pushdown)). A key computed from that side's columns goes
+  as its expression, translated as a value the database computes exactly as the
+  engine does (the rules above), so `FROM erp.sd1 d JOIN erp.sb1 b ON
+  trim(b.b1_cod) = trim(d.d1_cod)` reads `sb1` as
+  `… WHERE BTRIM("b1_cod", E' \t\r\n') IN ('A1', 'C3')` on PostgreSQL,
+  `TRIM(CHAR(32) + … FROM …) IN (…)` on SQL Server 2017 and later; a key whose
+  expression does not translate exactly
+  (a number cast to text, `trim` on an older SQL Server) narrows nothing, and the
+  side is read whole as before. The catalog is asked for the column facts the
+  expression needs (the server's version for `trim`) as for a `WHERE`.
 - **Whole-aggregate pushdown** — `read <sql> | filters | GROUP BY` descends as
   one grouped query when every filter translates, the group keys are bare
   columns, and the aggregates are `COUNT SUM AVG MIN MAX` of bare columns,

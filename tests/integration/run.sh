@@ -865,6 +865,50 @@ runs mysql     && joinrt mysql     "$MYSQL_OPTS"
 runs postgres  && joinrt postgres  "$PG_OPTS"
 runs sqlserver && joinrt sqlserver "$MSSQL_OPTS"
 
+# A join on computed keys (`ON trim(b.k) = trim(d.k)`) runs in the engine, and the
+# side it would read whole takes the other side's keys as its key's own expression
+# `IN (…)`, translated exactly. Each case runs as is and under WITH (key_pushdown =
+# false): the answers must match, the first must read fewer rows, and its query
+# must hold that expression's IN list ($3 the dialect's trim, @F below). A WHERE on
+# the FROM side by its alias reaches that side's read too.
+keyexprrt() { # $1 mysql|postgres|sqlserver, $2 OPTIONS(...) body, $3 the trim form sent
+  local d=$1 bad=0 name words q ron roff
+  local decl="CREATE CONNECTION db TYPE $1 OPTIONS ($2);"
+  if ! brun run -c "$decl
+LOAD INTO db.it_kx_d REPLACE AS SELECT CAST(range AS INT) AS id, CASE range % 4 WHEN 0 THEN concat('k', CAST(range % 7 AS STRING)) WHEN 1 THEN concat(' k', CAST(range % 7 AS STRING)) WHEN 2 THEN concat('k', CAST(range % 7 AS STRING), chr(9)) ELSE concat(chr(10), 'K', CAST(range % 7 AS STRING), '  ') END AS k, CAST(range AS INT) AS n FROM RANGE(20);
+LOAD INTO db.it_kx_b REPLACE AS SELECT CAST(range AS INT) AS id, CASE range % 3 WHEN 0 THEN concat('k', CAST(range AS STRING)) WHEN 1 THEN concat('k', CAST(range AS STRING), ' ') ELSE concat(chr(13), chr(10), 'k', CAST(range AS STRING)) END AS k, CAST(range AS INT) AS n FROM RANGE(3000);"; then
+    report "$d-key-pushdown-computed (setup error)" bad
+    return
+  fi
+  while IFS='|' read -r name words q; do
+    words=${words//@F/$3}
+    $B run --log-format json --log-level info --format csv -c "$decl ${q//@W/}" >"$out/kx_on.csv" 2>"$out/kx_on.log" || { bad=1; echo "  $d $name: failed"; tail -2 "$out/kx_on.log"; continue; }
+    $B run --log-format json --log-level info --format csv -c "$decl ${q//@W/WITH (key_pushdown = false)}" >"$out/kx_off.csv" 2>"$out/kx_off.log" || { bad=1; echo "  $d $name: failed off"; tail -2 "$out/kx_off.log"; continue; }
+    if ! cmp -s <(head -1 "$out/kx_on.csv"; tail -n +2 "$out/kx_on.csv" | LC_ALL=C sort) <(head -1 "$out/kx_off.csv"; tail -n +2 "$out/kx_off.csv" | LC_ALL=C sort); then
+      bad=1; echo "  $d $name: answer differs"; diff "$out/kx_off.csv" "$out/kx_on.csv" | head -6 || true
+    fi
+    ron=$(grep -o '"rows_read":[0-9]*' "$out/kx_on.log" | tail -1 | cut -d: -f2)
+    roff=$(grep -o '"rows_read":[0-9]*' "$out/kx_off.log" | tail -1 | cut -d: -f2)
+    [ "${ron:-0}" -lt "${roff:-0}" ] || { bad=1; echo "  $d $name: read $ron rows, not fewer than $roff"; }
+    $B run -c "$decl EXPLAIN ANALYZE ${q//@W/}" >"$out/kx_x.txt" 2>&1 || true
+    grep "sent:" "$out/kx_x.txt" | grep "it_kx_b" | grep -F "$words" | grep -qF " IN (" || { bad=1; echo "  $d $name: it_kx_b was not read with $words… IN (…)"; grep "sent:" "$out/kx_x.txt" | grep "it_kx_b" | head -2 | cut -c1-240; }
+    if [ "$name" = where_alias ] && ! grep "sent:" "$out/kx_x.txt" | grep "it_kx_d" | grep -qF ">= 10"; then
+      bad=1; echo "  $d $name: the WHERE on d did not reach its read"; grep "sent:" "$out/kx_x.txt" | grep "it_kx_d" | head -2 | cut -c1-240
+    fi
+  done <<'CASES'
+trim|@F|SELECT d.id, b.id AS bid FROM db.it_kx_d d JOIN db.it_kx_b b ON trim(b.k) = trim(d.k) @W;
+upper_trim|UPPER(@F|SELECT d.id, b.id AS bid FROM db.it_kx_d d JOIN db.it_kx_b b ON upper(trim(b.k)) = upper(trim(d.k)) @W;
+cast|CAST(|SELECT d.id, b.id AS bid FROM db.it_kx_d d JOIN db.it_kx_b b ON CAST(b.n AS BIGINT) = d.n * 100 @W;
+where_alias|@F|SELECT d.id, b.id AS bid FROM db.it_kx_d d JOIN db.it_kx_b b ON trim(b.k) = trim(d.k) @W WHERE d.id >= 10;
+CASES
+  $B run -q -c "$decl CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_kx_d; DROP TABLE IF EXISTS it_kx_b\$\$);" >/dev/null 2>&1 || true
+  if [ $bad = 0 ]; then report "$d-key-pushdown-computed" ok; else report "$d-key-pushdown-computed" bad; fi
+}
+
+runs mysql     && keyexprrt mysql     "$MYSQL_OPTS" "REGEXP_REPLACE("
+runs postgres  && keyexprrt postgres  "$PG_OPTS" "BTRIM("
+runs sqlserver && keyexprrt sqlserver "$MSSQL_OPTS" "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM"
+
 # A watermark over a source that is not there fails in the source's own words, with
 # no warning first that its aggregate runs engine-side: the schema probe that failed
 # was swallowed, and the warning gave a stock reason that was not why.

@@ -17,7 +17,10 @@
 //! keys AND-ed into its `WHERE`. A join key is traced back through the side's
 //! filters and selects to an expression over the read's own columns (`traceKey`);
 //! a side with anything else between its read and the join, or a key that is no
-//! function of the read's columns, takes nothing.
+//! function of the read's columns, takes nothing. A computed key (`trim(code)`)
+//! goes as its expression translated as a value the source computes exactly as the
+//! engine (`render`), the catalog asked for the facts that takes (`wantsFacts`),
+//! and as nothing where no exact translation exists.
 //!
 //! The predicate may only ever keep more rows than match, never fewer, so a
 //! value the dialect cannot spell drops that key's predicate rather than the
@@ -213,16 +216,24 @@ fn fieldOf(arena: std.mem.Allocator, name: []const u8) !*ast.Expr {
     return e;
 }
 
+/// How a key's expression over the read's columns is translated: as a value the
+/// source computes exactly as the engine does, the IN list or range then comparing
+/// it, as a computed key the source computed otherwise (a `trim` stripping spaces
+/// alone) would miss rows the engine matches.
+fn keyOpts(schema: types.Schema, facts: ?*const translate.Facts, wants: ?*bool) translate.Opts {
+    return .{ .schema = schema, .check_fields = true, .need = .exact, .facts = facts, .wants_facts = wants };
+}
+
 /// The `WHERE` that keeps every row of a read whose key `exprs[i]` (null: not
-/// traceable) could equal one of `keys[i]`, or null for no narrowing at all;
-/// `facts` the catalog's facts of a SQL Server read's columns (`msKey`).
+/// traceable) could equal one of `keys[i]`, or null for no narrowing at all; a
+/// computed key goes as its translation `IN (…)` where that is exact, else as
+/// nothing. `facts` the catalog's facts of the read's columns (`factsFor`).
 pub fn render(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema, facts: ?*const translate.Facts, exprs: []const ?*ast.Expr, keys: []const op.KeyValues) !?[]const u8 {
     var parts = std.array_list.Managed([]const u8).init(arena);
     for (exprs, keys) |maybe, kv| {
         const e = maybe orelse continue;
         if (kv.values.len == 0 and !kv.overflow) return "1 = 0";
-        const opts = translate.Opts{ .schema = schema, .check_fields = true, .need = .superset, .facts = facts };
-        const key_sql = (try translate.translatePred(arena, e, dialect, opts)) orelse continue;
+        const key_sql = (try translate.translateValue(arena, e, dialect, keyOpts(schema, facts, null))) orelse continue;
         if (dialect == .sqlserver) if (try msKey(arena, schema, facts, e, kv, key_sql)) |k| {
             if (k.len > 0) try parts.append(k);
             continue;
@@ -316,21 +327,38 @@ fn microsOf(v: Value) ?i64 {
     };
 }
 
-/// The catalog's facts `render` needs of SQL Server read `rd` (of `schema`) to take
-/// keys `exprs`: a text key may be a legacy `text`, and a date-time or time key's
-/// type says how its values meet. Null for any other read, or keys of no such type.
+/// The catalog's facts `render` needs of read `rd` (of `schema`) to take keys
+/// `exprs` (`wantsFacts`); null where it needs none.
 pub fn factsFor(env: *Env, rd: ast.Read, dialect: Dialect, schema: types.Schema, exprs: []const ?*ast.Expr) !?*const translate.Facts {
-    if (dialect != .sqlserver) return null;
+    if (!try wantsFacts(env.arena, dialect, schema, exprs)) return null;
+    return connect.columnFacts(env, rd);
+}
+
+/// Whether `render` needs the catalog's facts of the read's columns for keys
+/// `exprs`: on SQL Server for any key reading a text column, which may be a legacy
+/// `text` no function or `=` takes, or a date-time or time one, whose type says how
+/// its values meet; anywhere for a computed key whose translation asks for them
+/// (`trim` on SQL Server and MySQL, where the server's version decides).
+pub fn wantsFacts(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema, exprs: []const ?*ast.Expr) !bool {
     for (exprs) |maybe| {
         const e = maybe orelse continue;
-        if (e.* != .field or e.field.parts.len != 1) continue;
-        const i = schema.indexOf(e.field.parts[0]) orelse continue;
-        switch (schema.fields[i].ty.kind) {
-            .string, .timestamp, .time => return connect.columnFacts(env, rd),
-            else => {},
+        if (dialect == .sqlserver) {
+            var refs = std.array_list.Managed(ast.QualName).init(arena);
+            try ast.fieldsOf(e, &refs);
+            for (refs.items) |q| {
+                const i = schema.indexOf(q.last()) orelse continue;
+                switch (schema.fields[i].ty.kind) {
+                    .string, .timestamp, .time => return true,
+                    else => {},
+                }
+            }
         }
+        if (e.* == .field) continue;
+        var wants = false;
+        _ = try translate.translateValue(arena, e, dialect, keyOpts(schema, null, &wants));
+        if (wants) return true;
     }
-    return null;
+    return false;
 }
 
 /// Per key, the column of the read it is unchanged, or null for a computed key.
@@ -569,6 +597,54 @@ test "render: IN lists per dialect, a range past the cap, nothing for what canno
     try testing.expect((try render(a, .postgres, sch, null, &.{null}, &.{.{ .values = &ints }})) == null);
     const accented = [_]Value{.{ .string = "ação" }};
     try testing.expect((try render(a, .sqlserver, sch, null, &.{code}, &.{.{ .values = &accented }})) == null);
+}
+
+test "render: a computed key goes as its exact translation, a trim on MySQL and SQL Server once the catalog's facts tell the server's form, which it asks for" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const sch = types.Schema{ .fields = &.{
+        .{ .name = "code", .ty = types.Type.init(.string) },
+        .{ .name = "n", .ty = types.Type.init(.int) },
+    } };
+    const code = try ast.mk(a, .{ .field = .{ .parts = &.{"code"} } });
+    const n = try ast.mk(a, .{ .field = .{ .parts = &.{"n"} } });
+    const trimmed = try ast.mk(a, .{ .call = .{ .name = "trim", .args = &.{code} } });
+    const upper = try ast.mk(a, .{ .call = .{ .name = "upper", .args = &.{code} } });
+    const wide = try ast.mk(a, .{ .cast = .{ .e = n, .ty = types.Type.init(.int) } });
+    const strs = [_]Value{ .{ .string = "A1" }, .{ .string = "C3" } };
+    const keys = [_]op.KeyValues{.{ .values = &strs }};
+
+    try testing.expectEqualStrings("BTRIM(\"code\", E' \\t\\r\\n') IN ('A1', 'C3')", (try render(a, .postgres, sch, null, &.{trimmed}, &keys)).?);
+    try testing.expect(!try wantsFacts(a, .postgres, sch, &.{trimmed}));
+    for ([_]Dialect{ .mysql, .sqlserver }) |d| {
+        try testing.expect(try wantsFacts(a, d, sch, &.{trimmed}));
+        try testing.expect((try render(a, d, sch, null, &.{trimmed}, &keys)) == null);
+    }
+    var facts = translate.Facts.init(a);
+    try facts.put("code", .{ .text = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .trims = true });
+    try testing.expectEqualStrings(
+        "REGEXP_REPLACE(`code`, '\\\\A[ \\t\\r\\n]+|(?<![ \\t\\r\\n])[ \\t\\r\\n]++\\\\z', '') IN ('A1', 'C3')",
+        (try render(a, .mysql, sch, &facts, &.{trimmed}, &keys)).?,
+    );
+    try testing.expectEqualStrings(
+        "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM CAST([code] AS NVARCHAR(MAX)) COLLATE Latin1_General_BIN2) IN ('A1', 'C3')",
+        (try render(a, .sqlserver, sch, &facts, &.{trimmed}, &keys)).?,
+    );
+
+    try testing.expect(!try wantsFacts(a, .mysql, sch, &.{upper}));
+    try testing.expectEqualStrings("UPPER(`code`) IN ('A1', 'C3')", (try render(a, .mysql, sch, null, &.{upper}, &keys)).?);
+    try testing.expect(try wantsFacts(a, .sqlserver, sch, &.{upper}));
+    var legacy = translate.Facts.init(a);
+    try legacy.put("code", .{ .text = true, .collation = "SQL_Latin1_General_CP1_CI_AS", .declared = "text(16,0,0)" });
+    try testing.expectEqualStrings("UPPER(CAST([code] AS VARCHAR(MAX))) IN ('A1', 'C3')", (try render(a, .sqlserver, sch, &legacy, &.{upper}, &keys)).?);
+
+    const ints = [_]Value{ .{ .int = 3 }, .{ .int = 9 } };
+    try testing.expect(!try wantsFacts(a, .sqlserver, sch, &.{wide}));
+    try testing.expectEqualStrings("CAST(\"n\" AS BIGINT) >= 3 AND CAST(\"n\" AS BIGINT) <= 9", (try render(a, .postgres, sch, null, &.{wide}, &.{.{ .values = &ints, .overflow = true, .min = ints[0], .max = ints[1] }})).?);
+    const as_text = try ast.mk(a, .{ .cast = .{ .e = n, .ty = types.Type.init(.string) } });
+    try testing.expect((try render(a, .postgres, sch, null, &.{as_text}, &keys)) == null);
 }
 
 test "render on SQL Server: a datetime key as the ticks the engine reads, a 7th place or an unknown type as a range, sent exact where the type holds what the engine reads, a text one as its VARCHAR(MAX)" {

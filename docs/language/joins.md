@@ -252,7 +252,11 @@ with them. A side takes keys only where the join never outputs its unmatched
 rows — the right side of an inner, left, semi or anti join, the left side of an
 inner, right or semi one — and not under `NOT IN`. A side with anything but
 filters and selects between its read and the join, or a key that is no
-function of the read's columns, takes nothing.
+function of the read's columns, takes nothing. A key computed from the read's
+columns (`trim(c.code)` above) goes as its expression, which must translate
+exactly ([Pushdown](pushdown.md)): the database computes it as the engine does,
+or the key narrows nothing, as a database's own `TRIM`, stripping spaces alone,
+would leave out rows the engine matches.
 
 A SQL read that heads a chain of joins takes the keys of every later join too,
 AND-ed into the one query it sends, so files or other databases joined further
