@@ -503,7 +503,11 @@ pub fn run(gpa: std.mem.Allocator, g: Grid, rerun: bool) !Exit {
     try v.rearrange();
     var before = std.array_list.Managed(u8).init(gpa);
     defer before.deinit();
+    return loop(&v, gpa, out, out_file, in_fd, &before, rerun);
+}
 
+/// `run`'s key loop, apart from it so the restores it defers stay one copy.
+fn loop(v: *View, gpa: std.mem.Allocator, out: *std.Io.Writer, out_file: std.fs.File, in_fd: std.posix.fd_t, before: *std.array_list.Managed(u8), rerun: bool) !Exit {
     while (true) {
         const size = table.termSize(out_file);
         const body = if (size.rows > 4) size.rows - 4 else 1;

@@ -295,39 +295,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     defer if (opts.summary_out) |so| {
         so.* = runSummary(&env, run_id, stats.rows_out, rows_read.load(.monotonic), @intCast(@max(0, std.time.milliTimestamp() - t0)), lanes_used, &loads, &scan, runnable == 1);
     };
-    for (program.stmts[1..], 2..) |s, after| {
-        diag.pos = null;
-        errdefer |e| placeFailure(&env, s, e);
-        switch (s) {
-            .binding => |b| try bindings.put(b.name, try renderScriptScope(&env, b.pipeline)),
-            .output => |p| {
-                env.noteResult(if (p.show) "show" else "select", p.pos);
-                try runOutput(&env, try renderScriptScope(&env, p), opts, &stats, &lanes_used, &batch_arena);
-            },
-            .explain => |e| {
-                env.noteResult(if (e.mode == .describe) "describe" else "explain", e.pos);
-                try runExplain(&env, .{ .mode = e.mode, .pipeline = try renderScriptScope(&env, e.pipeline), .pos = e.pos }, opts, &stats, &lanes_used, &batch_arena);
-            },
-            .for_each => |fe| try runForEach(&env, try renderForSource(arena, fe, env.script_scope), opts, &stats, &lanes_used, &batch_arena, runForBody, &env.script_scope),
-            .match => |m| try runStmtMatch(&env, m, opts, &stats, &lanes_used, &batch_arena),
-            .print => |p| try runPrint(&env, p, no_loop_vars),
-            .call => |c| try runCall(&env, c, no_loop_vars, opts, &stats, &lanes_used, &batch_arena, runForBody),
-            .throw => |t| try runThrow(&env, t, no_loop_vars),
-            .let_const => |l| if (l.query != null) {
-                const of_explain = partOfExplain(l, program.stmts[after..]);
-                if (!of_explain and opts.lanes() > 1) try shareWithNext(&env, l, program.stmts[after..], opts, &lanes_used, &batch_arena, &let_held);
-                try runScalarLet(&env, l, of_explain, opts, &lanes_used, &batch_arena);
-            },
-            .let_table => |l| try runTableLet(&env, l, opts, &lanes_used, &batch_arena),
-            else => {},
-        }
-        env.endStatement(env.wrote_sink);
-        if (s != .let_const and s != .binding) {
-            for (let_held.items) |name| _ = env.materialized.remove(name);
-            let_held.clearRetainingCapacity();
-        }
-        try endsStatement(&env, s);
-    }
+    try runStmts(&env, program.stmts, opts, &stats, &lanes_used, &batch_arena, &let_held);
 
     stats.rows_read = rows_read.load(.monotonic);
     stats.elapsed_ms = @intCast(@max(0, std.time.milliTimestamp() - t0));
@@ -347,6 +315,44 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
         .none => {},
     }
     return stats;
+}
+
+/// The script's statements after its kind, in order: kept apart from `run` so the
+/// cleanups `run` defers are emitted once, not at each statement's exits.
+fn runStmts(env: *Env, stmts: []const ast.Stmt, opts: RunOptions, stats: *Stats, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, let_held: *std.array_list.Managed([]const u8)) !void {
+    for (stmts[1..], 2..) |s, after| {
+        env.diag.pos = null;
+        errdefer |e| placeFailure(env, s, e);
+        switch (s) {
+            .binding => |b| try env.bindings.put(b.name, try renderScriptScope(env, b.pipeline)),
+            .output => |p| {
+                env.noteResult(if (p.show) "show" else "select", p.pos);
+                try runOutput(env, try renderScriptScope(env, p), opts, stats, lanes_used, batch_arena);
+            },
+            .explain => |e| {
+                env.noteResult(if (e.mode == .describe) "describe" else "explain", e.pos);
+                try runExplain(env, .{ .mode = e.mode, .pipeline = try renderScriptScope(env, e.pipeline), .pos = e.pos }, opts, stats, lanes_used, batch_arena);
+            },
+            .for_each => |fe| try runForEach(env, try renderForSource(env.arena, fe, env.script_scope), opts, stats, lanes_used, batch_arena, runForBody, &env.script_scope),
+            .match => |m| try runStmtMatch(env, m, opts, stats, lanes_used, batch_arena),
+            .print => |p| try runPrint(env, p, no_loop_vars),
+            .call => |c| try runCall(env, c, no_loop_vars, opts, stats, lanes_used, batch_arena, runForBody),
+            .throw => |t| try runThrow(env, t, no_loop_vars),
+            .let_const => |l| if (l.query != null) {
+                const of_explain = partOfExplain(l, stmts[after..]);
+                if (!of_explain and opts.lanes() > 1) try shareWithNext(env, l, stmts[after..], opts, lanes_used, batch_arena, let_held);
+                try runScalarLet(env, l, of_explain, opts, lanes_used, batch_arena);
+            },
+            .let_table => |l| try runTableLet(env, l, opts, lanes_used, batch_arena),
+            else => {},
+        }
+        env.endStatement(env.wrote_sink);
+        if (s != .let_const and s != .binding) {
+            for (let_held.items) |name| _ = env.materialized.remove(name);
+            let_held.clearRetainingCapacity();
+        }
+        try endsStatement(env, s);
+    }
 }
 
 /// The whole script through `check`'s analysis before anything runs, so a run

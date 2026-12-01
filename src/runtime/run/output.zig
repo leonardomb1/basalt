@@ -1216,7 +1216,6 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     const api = callsApi(env, stages_in, 0);
     if (api) opts.threads = 1;
     const arena = env.arena;
-    const gpa = env.gpa;
     var stages = try analyze.limitFalseFilters(arena, stages_in, env.params_expr);
     const outer_pipe = env.pipe;
     env.pipe = .{ .threads = opts.lanes() };
@@ -1224,7 +1223,6 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         if (env.pipe.pq_held) |h| h.src.close();
         env.pipe = outer_pipe;
     }
-    const pipe = &env.pipe;
     const outer_stop = env.stop;
     defer env.stop = outer_stop;
     env.stop = if (env.union_sink != null) outer_stop else if (env.max_rows != null and last == .write and std.mem.eql(u8, last.write.connector, "stdout")) blk: {
@@ -1266,6 +1264,17 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         _ = env.materialized.remove(window_topk);
     };
     if (wtk) |w| stages = w;
+    return runPlanned(env, opts, stages, last, stats, lanes_used, batch_arena);
+}
+
+/// The body of `runOutputBody` past its bindings: kept apart so the restores that
+/// function defers are emitted once, not at each of this body's exits.
+fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last: @FieldType(ast.Stage, "node"), stats: *Stats, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!void {
+    var opts = opts_in;
+    var stages = stages_in;
+    const arena = env.arena;
+    const gpa = env.gpa;
+    const pipe = &env.pipe;
     if (stages[0].node == .read and stages[0].node.read.form == .path and ftp.isUrl(stages[0].node.read.form.path)) {
         const copy = try env.arena.dupe(ast.Stage, stages);
         copy[0].node.read = try localRead(env, copy[0].node.read);

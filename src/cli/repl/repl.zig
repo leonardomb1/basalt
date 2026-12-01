@@ -238,7 +238,11 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
 
     var block = std.array_list.Managed(u8).init(alloc);
     defer block.deinit();
+    return replLoop(alloc, &sess, &editor, in, msg, &block);
+}
 
+/// `cmdRepl`'s read-run loop, apart from it so the cleanups it defers stay one copy.
+fn replLoop(alloc: std.mem.Allocator, sess: *Session, editor: *?Editor, in: *std.Io.Reader, msg: *std.Io.Writer, block: *std.array_list.Managed(u8)) !u8 {
     var quit = false;
     while (!quit) {
         runtime.resetAbort();
@@ -246,8 +250,8 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
         block.clearRetainingCapacity();
         while (true) {
             var line: []const u8 = undefined;
-            if (editor) |*ed| {
-                switch (ed.readEntry(.{ .complete = entryComplete, .complete_ctx = &sess, .suggest = suggest, .suggest_ctx = &sess }) catch |e| blk: {
+            if (editor.*) |*ed| {
+                switch (ed.readEntry(.{ .complete = entryComplete, .complete_ctx = sess, .suggest = suggest, .suggest_ctx = sess }) catch |e| blk: {
                     try msg.print("input error: {s}\n", .{@errorName(e)});
                     try msg.flush();
                     break :blk LineResult.eof;
@@ -261,9 +265,9 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
                         if (t.len > 0 and (t[0] == '\\' or isQuit(t) or isHelp(t) or isClear(t))) {
                             if (isQuit(t)) quit = true else {
                                 const framed = !isClear(t) and !isViewCmd(t);
-                                if (framed) try entryGap(&sess, msg);
-                                try metaCommand(t, &sess, msg);
-                                if (framed) try separator(&sess, msg);
+                                if (framed) try entryGap(sess, msg);
+                                try metaCommand(t, sess, msg);
+                                if (framed) try separator(sess, msg);
                             }
                         } else {
                             try block.appendSlice(l);
@@ -294,21 +298,21 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
                     quit = true;
                     break;
                 }
-                try metaCommand(t, &sess, msg);
+                try metaCommand(t, sess, msg);
                 continue;
             }
             try block.appendSlice(line);
             try block.append('\n');
-            if (entryComplete(&sess, block.items)) break;
+            if (entryComplete(sess, block.items)) break;
         }
 
         const trimmed = std.mem.trim(u8, block.items, " \t\r\n");
         if (trimmed.len == 0) continue;
         if (sess.last_entry) |l| alloc.free(l);
         sess.last_entry = try alloc.dupe(u8, trimmed);
-        try entryGap(&sess, msg);
-        try runBlock(alloc, trimmed, &sess, msg);
-        try separator(&sess, msg);
+        try entryGap(sess, msg);
+        try runBlock(alloc, trimmed, sess, msg);
+        try separator(sess, msg);
     }
     if (sess.tty) {
         try msg.writeAll("bye\n");
