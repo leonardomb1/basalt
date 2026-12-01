@@ -155,6 +155,33 @@ pub fn inType(comptime In: type, out: types.Type) types.Type {
     };
 }
 
+/// `c`, of a kind `In` is not read from directly (`Lane.slow`), cast once into a
+/// column of the kind that holds `In` as it is: each valid row as `fromValue` reads
+/// it, so a loop reads it in `In`'s own lane.
+pub noinline fn asNative(comptime In: type, c: column.Column, n: usize, cx: Ctx) !column.Column {
+    const kind: types.TypeKind = switch (In) {
+        i64 => .int,
+        f64 => .float,
+        i32 => .date,
+        bool => .bool,
+        Decimal => .decimal,
+        []const u8 => .string,
+        else => unreachable,
+    };
+    const ty = types.Type.init(kind).withNull(c.ty.nullable);
+    if (In == []const u8) {
+        var app = try column.BytesAppender.init(cx.scratch, n);
+        for (0..n) |i| {
+            if (c.validity.get(i)) try app.append(try fromValue(In, c.getValue(i), cx));
+            try app.endRow();
+        }
+        return .{ .ty = ty, .len = n, .validity = c.validity, .data = .{ .bytes = try app.finish() } };
+    }
+    const xs = try cx.scratch.alloc(In, n);
+    for (xs, 0..) |*x, i| x.* = if (c.validity.get(i)) try fromValue(In, c.getValue(i), cx) else std.mem.zeroes(In);
+    return .{ .ty = ty, .len = n, .validity = c.validity, .data = column.dataOf(comptime column.storageOf(kind), xs) };
+}
+
 /// The code `atValid` runs reading `In` from a column of a kind: kinds of one lane
 /// read alike, so an aggregate loop is generated once per lane, not per kind.
 pub const Lane = enum { none, nested, value, slow, b, i32, i64, f64, dec, bytes };

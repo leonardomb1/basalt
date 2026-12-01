@@ -50,6 +50,8 @@ pub const Ctx = struct {
     /// A percentile's fraction, and whether its WITHIN GROUP order is descending.
     frac: f64 = 0.5,
     desc: bool = false,
+    /// The order a MIN (`.lt`) or MAX (`.gt`) keeps a value by.
+    want: std.math.Order = .lt,
 };
 
 pub const Count = struct {
@@ -238,13 +240,13 @@ pub fn toValue(comptime T: type, x: T, out: types.Type) Value {
 
 /// MIN (`want` .lt) or MAX (.gt) over one physical type; the result takes its tag
 /// from the declared type, so a TIMESTAMP and an INT share the i64 state.
-pub fn Extreme(comptime T: type, comptime want: std.math.Order) type {
+pub fn Extreme(comptime T: type) type {
     return struct {
         pub const In = T;
         pub const needs_alloc = T == []const u8;
         pub const State = struct { has: bool = false, v: T = undefined, cap: if (T == []const u8) usize else void = if (T == []const u8) 0 else {} };
         pub fn add(s: *State, x: T, cx: Ctx) !void {
-            if (s.has and order(T, x, s.v) != want) return;
+            if (s.has and order(T, x, s.v) != cx.want) return;
             if (T == []const u8) try keep(s, x, cx) else s.v = x;
             s.has = true;
         }
@@ -276,19 +278,19 @@ pub fn Extreme(comptime T: type, comptime want: std.math.Order) type {
         }
         pub const addAll = if (T == f64) addAllF else {};
         fn addAllF(s: *State, xs: []const f64, cx: Ctx) !void {
-            if (xs.len > 0) try add(s, if (want == .lt) simd.minF(xs) else simd.maxF(xs), cx);
+            if (xs.len > 0) try add(s, if (cx.want == .lt) simd.minF(xs) else simd.maxF(xs), cx);
         }
     };
 }
 
 /// MIN or MAX over values of no single physical type, in `compareValues` order.
-pub fn ExtremeValue(comptime want: std.math.Order) type {
+pub fn ExtremeValue() type {
     return struct {
         pub const In = Value;
         pub const needs_alloc = true;
         pub const State = struct { v: Value = .null, buf: []u8 = &.{} };
         pub fn add(s: *State, x: Value, cx: Ctx) !void {
-            if (!s.v.isNull() and order(Value, x, s.v) != want) return;
+            if (!s.v.isNull() and order(Value, x, s.v) != cx.want) return;
             s.v = switch (x) {
                 .string => |b| .{ .string = try keep(s, b, cx) },
                 .bytes => |b| .{ .bytes = try keep(s, b, cx) },
@@ -925,25 +927,25 @@ pub fn selectBy(comptime T: type, xs: []T, k: usize) T {
 test "string MAX over ascending input keeps one buffer, not a copy per improvement" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    const cx = Ctx{ .out = types.Type.init(.string), .ty = types.Type.init(.string), .alloc = ar.allocator(), .scratch = ar.allocator() };
-    const M = Extreme([]const u8, .gt);
+    var cx = Ctx{ .out = types.Type.init(.string), .ty = types.Type.init(.string), .alloc = ar.allocator(), .scratch = ar.allocator(), .want = .gt };
+    const M = Extreme([]const u8);
     var st: M.State = .{};
     var buf: [64]u8 = undefined;
     for (0..20_000) |i| try M.add(&st, try std.fmt.bufPrint(&buf, "row-{d:0>40}-{d}", .{ i, i % 7 }), cx);
     try std.testing.expectEqualStrings("row-0000000000000000000000000000000000019999-0", st.v);
     try std.testing.expect(ar.queryCapacity() < 16 * 1024);
 
-    const N = Extreme([]const u8, .lt);
-    var mn: N.State = .{};
-    for ([_][]const u8{ "m", "", "zz", "" }) |x| try N.add(&mn, x, cx);
+    cx.want = .lt;
+    var mn: M.State = .{};
+    for ([_][]const u8{ "m", "", "zz", "" }) |x| try M.add(&mn, x, cx);
     try std.testing.expectEqualStrings("", mn.v);
 }
 
 test "untyped string MAX over ascending input keeps one buffer; an owned copy stays apart" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    const cx = Ctx{ .out = types.Type.init(.string), .ty = types.Type.init(.string), .alloc = ar.allocator(), .scratch = ar.allocator() };
-    const M = ExtremeValue(.gt);
+    const cx = Ctx{ .out = types.Type.init(.string), .ty = types.Type.init(.string), .alloc = ar.allocator(), .scratch = ar.allocator(), .want = .gt };
+    const M = ExtremeValue();
     var st: M.State = .{};
     var buf: [64]u8 = undefined;
     for (0..20_000) |i| try M.add(&st, .{ .string = try std.fmt.bufPrint(&buf, "row-{d:0>40}-{d}", .{ i, i % 7 }) }, cx);

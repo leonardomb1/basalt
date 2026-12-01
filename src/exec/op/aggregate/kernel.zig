@@ -104,10 +104,10 @@ pub fn make(comptime Op: type) Kernel {
         fn fold(p: [*]u8, col: ?column.Column, n: usize, cx: Ctx) anyerror!void {
             const s = st(p);
             if (Op.In == void) return Op.addN(s, if (col) |c| simd.popcountValid(c.validity.bits, n) else n);
-            const c = col.?;
+            const c = try native(col.?, n, cx);
             const all = c.validity.allSet(n);
             switch (lanes(Op.In)[@intFromEnum(c.ty.kind)]) {
-                inline else => |l| if (comptime read.laneKind(Op.In, l)) |kind| {
+                inline else => |l| if (comptime l == .slow) unreachable else if (comptime read.laneKind(Op.In, l)) |kind| {
                     if (comptime read.Phys(kind)) |S| if (comptime S == Op.In and hasAddAll(Op)) if (all) return Op.addAll(s, read.slice(S, c, n), cx);
                     if (comptime kind != .decimal) return foldLoop(kind, .any, s, c, n, all, cx);
                     return switch (read.layoutOf(c)) {
@@ -124,15 +124,22 @@ pub fn make(comptime Op: type) Kernel {
             } else for (0..n) |i| if (try read.atIn(Op.In, kind, lay, c, i, cx)) |x| try Op.add(s, x, cx);
         }
 
+        /// A column of a kind `Op` cannot read directly, cast once to its own.
+        fn native(c: column.Column, n: usize, cx: Ctx) !column.Column {
+            if (comptime std.mem.indexOfScalar(read.Lane, lanes(Op.In), .slow) == null) return c;
+            if (lanes(Op.In)[@intFromEnum(c.ty.kind)] != .slow) return c;
+            return read.asNative(Op.In, c, n, cx);
+        }
+
         fn foldRows(tails: []const ?[*]u8, off: usize, col: ?column.Column, rows: Rows) anyerror!void {
-            const c = col orelse {
+            const c = try native(col orelse {
                 if (Op.In != void) unreachable;
                 for (tails) |t| if (t) |tp| try Op.add(st(tp + off), {}, rows.cx);
                 return;
-            };
+            }, tails.len, rows.cx);
             const all = c.validity.allSet(tails.len);
             switch (lanes(Op.In)[@intFromEnum(c.ty.kind)]) {
-                inline else => |l| if (comptime read.laneKind(Op.In, l)) |kind| {
+                inline else => |l| if (comptime l == .slow) unreachable else if (comptime read.laneKind(Op.In, l)) |kind| {
                     if (comptime kind != .decimal) return foldRowsLoop(kind, .any, tails, off, c, rows, all);
                     return switch (read.layoutOf(c)) {
                         inline .wide, .narrow => |lay| foldRowsLoop(kind, lay, tails, off, c, rows, all),
@@ -213,9 +220,9 @@ fn kernelOf(comptime Op: type) *const Kernel {
     return &S.k;
 }
 
-fn extreme(comptime want: std.math.Order, kind: types.TypeKind) *const Kernel {
+fn extreme(kind: types.TypeKind) *const Kernel {
     return switch (kind) {
-        inline else => |k| if (comptime read.Phys(k)) |T| kernelOf(funcs.Extreme(T, want)) else kernelOf(funcs.ExtremeValue(want)),
+        inline else => |k| if (comptime read.Phys(k)) |T| kernelOf(funcs.Extreme(T)) else kernelOf(funcs.ExtremeValue()),
     };
 }
 
@@ -237,8 +244,7 @@ pub fn kernelFor(agg: Agg) struct { k: *const Kernel, ty: types.Type } {
             .decimal => .{ .k = kernelOf(funcs.AvgDecimal), .ty = arg },
             else => .{ .k = kernelOf(funcs.AvgFloat), .ty = float },
         },
-        .min => .{ .k = if (agg.ty.unknown) kernelOf(funcs.ExtremeValue(.lt)) else extreme(.lt, agg.ty.kind), .ty = agg.ty },
-        .max => .{ .k = if (agg.ty.unknown) kernelOf(funcs.ExtremeValue(.gt)) else extreme(.gt, agg.ty.kind), .ty = agg.ty },
+        .min, .max => .{ .k = if (agg.ty.unknown) kernelOf(funcs.ExtremeValue()) else extreme(agg.ty.kind), .ty = agg.ty },
         .median, .percentile_cont => .{ .k = kernelOf(funcs.Quantile), .ty = float },
         .count_if => .{ .k = kernelOf(funcs.CountIf), .ty = types.Type.init(.bool) },
         .bool_and => .{ .k = kernelOf(funcs.BoolFold(true)), .ty = types.Type.init(.bool) },
@@ -297,7 +303,7 @@ pub const Layout = struct {
         for (aggs, kernels, ctxs, offs) |agg, *k, *cx, *o| {
             const kf = kernelFor(agg);
             k.* = kf.k;
-            cx.* = .{ .out = agg.ty, .ty = kf.ty, .alloc = a, .scratch = a };
+            cx.* = .{ .out = agg.ty, .ty = kf.ty, .alloc = a, .scratch = a, .want = if (agg.func == .max) .gt else .lt };
             if (percentileOf(agg.arg)) |pc| {
                 cx.frac = pc.frac;
                 cx.desc = pc.desc;

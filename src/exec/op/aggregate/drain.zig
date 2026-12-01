@@ -245,7 +245,7 @@ noinline fn freeArena(a: *std.heap.ArenaAllocator) void {
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
 /// past it a batch is walked a partition at a time so probes share a table.
-pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, comptime counts_only: bool) anyerror![]GroupSet {
+pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) anyerror![]GroupSet {
     var scratch = std.heap.ArenaAllocator.init(self.gpa);
     defer freeArena(&scratch);
     const pull = scratch.allocator();
@@ -319,7 +319,7 @@ pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
         for (self.aggs) |a| {
             if (a.func != .count or a.arg != null or a.distinct) counts_only = false;
         }
-        return if (counts_only) self.drainFixed(kinds, true) else self.drainFixed(kinds, false);
+        return self.drainFixed(kinds, counts_only);
     }
 
     if (self.by.len == 0) {
