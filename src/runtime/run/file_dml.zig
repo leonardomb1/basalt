@@ -101,15 +101,15 @@ pub fn run(env: *Env, w: ast.Write, read: ast.Stage, between_in: []const ast.Sta
         .whole => try setProjection(env, w, data, ids),
         .csv, .ndjson => try textProjection(env, w, data, ids),
         .sheet => try projection(env, w, data, ids),
-    } }, .hints = &.{}, .pos = at });
-    if (which == .delete and kind != .sheet) try stages.append(.{ .node = .{ .select = try idsOnly(a, ids) }, .hints = &.{}, .pos = at });
+    } }, .pos = at });
+    if (which == .delete and kind != .sheet) try stages.append(.{ .node = .{ .select = try idsOnly(a, ids) }, .pos = at });
     if (kind == .sheet) if (try xlsxedit.problem(a, path, first.loc.?, if (which == .delete) .delete else .update)) |why| {
         first.src.close();
         return planErr(env.diag, try msgfmt.allocPrint(a, "{s}: {s}", .{ what, why }));
     };
     const key = try a.alloc(ast.SortKey, 1);
     key[0] = .{ .field = .{ .parts = try a.dupe([]const u8, &.{ids[0]}) }, .desc = false, .nulls_first = false };
-    try stages.append(.{ .node = .{ .sort = .{ .keys = key } }, .hints = &.{}, .pos = at });
+    try stages.append(.{ .node = .{ .sort = .{ .keys = key } }, .pos = at });
 
     if (kind != .sheet) if (try plan.projectedColumns(env, stages.items)) |cols| {
         var keep = std.array_list.Managed([]const u8).init(a);

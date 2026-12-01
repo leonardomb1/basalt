@@ -129,7 +129,7 @@ pub fn parseDescribe(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
         if (node == .read and (node.read.form == .table or node.read.form == .query)) node.read.where = "1 = 0";
         try stages.append(.{ .node = node, .hints = try hints.toOwnedSlice(), .pos = pos });
     }
-    try stages.append(.{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = pos });
     try self.endStmt();
     try out.append(.{ .explain = .{ .mode = .describe, .pipeline = .{ .stages = try stages.toOwnedSlice(), .pos = pos }, .pos = pos } });
 }
@@ -167,8 +167,8 @@ pub fn parseShow(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!vo
     try q.appendSlice(" ORDER BY 1, 2");
 
     const stages = try self.arena.alloc(ast.Stage, 2);
-    stages[0] = .{ .node = .{ .read = .{ .connector = conn, .form = .{ .query = try q.toOwnedSlice() } } }, .hints = &.{}, .pos = pos };
-    stages[1] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = pos };
+    stages[0] = .{ .node = .{ .read = .{ .connector = conn, .form = .{ .query = try q.toOwnedSlice() } } }, .pos = pos };
+    stages[1] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = pos };
     try out.append(.{ .output = .{ .stages = stages, .pos = pos, .show = true } });
 }
 

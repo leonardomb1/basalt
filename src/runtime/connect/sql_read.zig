@@ -173,7 +173,7 @@ pub fn projectJoinedSqlRead(env: *Env, stages: []const ast.Stage, needs: []const
         parts[0] = n;
         it.* = .{ .field = .{ .parts = parts } };
     }
-    const tail = [_]ast.Stage{.{ .node = .{ .select = items }, .hints = &.{}, .pos = stages[0].pos }};
+    const tail = [_]ast.Stage{.{ .node = .{ .select = items }, .pos = stages[0].pos }};
     const cols = (try projectedColumns(env, try std.mem.concat(env.arena, ast.Stage, &.{ stages[1..], &tail }))) orelse return stages;
     if (cols.len == 0) return stages;
     const own = (try tableColumnsAmong(env, rd, stages[0].hints, try plainNames(env.arena, cols))) orelse return stages;

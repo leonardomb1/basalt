@@ -688,7 +688,7 @@ pub const Join = struct {
         const f = self.right_filter orelse return stages;
         const out = try arena.alloc(Stage, stages.len + 1);
         @memcpy(out[0..stages.len], stages);
-        out[stages.len] = .{ .node = .{ .filter = f }, .hints = &.{}, .pos = if (stages.len > 0) stages[0].pos else .{ .line = 0, .col = 0 } };
+        out[stages.len] = .{ .node = .{ .filter = f }, .pos = if (stages.len > 0) stages[0].pos else .{ .line = 0, .col = 0 } };
         return out;
     }
 };
@@ -789,7 +789,7 @@ pub const SetOp = enum { union_all, intersect, except };
 
 pub const Stage = struct {
     node: Node,
-    hints: []const Hint,
+    hints: []const Hint = &.{},
     pos: Pos,
 
     pub const Node = union(enum) {

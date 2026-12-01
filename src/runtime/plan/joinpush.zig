@@ -179,8 +179,8 @@ pub fn pushJoins(env: *Env, stages: []const ast.Stage) !?[]const ast.Stage {
     if (c.links.items.len == 0) return null;
 
     var tail = std.array_list.Managed(ast.Stage).init(env.arena);
-    for (c.recheck.items) |pair| try tail.append(.{ .node = .{ .filter = try eqOf(env.arena, pair[0], pair[1]) }, .hints = &.{}, .pos = stages[first].pos });
-    for (c.post.items) |f| try tail.append(.{ .node = .{ .filter = @constCast(f) }, .hints = &.{}, .pos = stages[first].pos });
+    for (c.recheck.items) |pair| try tail.append(.{ .node = .{ .filter = try eqOf(env.arena, pair[0], pair[1]) }, .pos = stages[first].pos });
+    for (c.post.items) |f| try tail.append(.{ .node = .{ .filter = @constCast(f) }, .pos = stages[first].pos });
     try tail.appendSlice(c.kept);
     try tail.appendSlice(between.items);
     try tail.appendSlice(stages[end..]);

@@ -559,14 +559,14 @@ test "traceKey: through filters, selects, renames and computed keys to the read'
     const cc = try ast.mk(a, .{ .field = .{ .parts = &.{"cc"} } });
     const trimmed = try ast.mk(a, .{ .call = .{ .name = "trim", .args = &.{cc} } });
     const with_key = [_]ast.Stage{
-        bst[0],                                                                                                                     bst[1],
-        .{ .node = .{ .select = &.{ .star, .{ .computed = .{ .name = "__jk1", .expr = trimmed } } } }, .hints = &.{}, .pos = pos },
+        bst[0],                                                                                                      bst[1],
+        .{ .node = .{ .select = &.{ .star, .{ .computed = .{ .name = "__jk1", .expr = trimmed } } } }, .pos = pos },
     };
     const k = (try traceKey(a, &with_key, "__jk1")).?;
     try testing.expectEqualStrings("trim", k.call.name);
     try testing.expectEqualStrings("code", k.call.args[0].field.parts[0]);
 
-    const limited = [_]ast.Stage{ .{ .node = .{ .limit = .{ .count = 5 } }, .hints = &.{}, .pos = pos }, bst[1] };
+    const limited = [_]ast.Stage{ .{ .node = .{ .limit = .{ .count = 5 } }, .pos = pos }, bst[1] };
     try testing.expect((try traceKey(a, &limited, "code")) == null);
 }
 

@@ -1060,7 +1060,7 @@ test "now() and today() read their own statement's clock on every row and batch,
                 .{ .computed = .{ .name = "t", .expr = try parser.parseExprStr(a, "CASE WHEN x > 0 THEN coalesce(now(), now()) ELSE now() END", &diag) } },
                 .{ .computed = .{ .name = "d", .expr = try parser.parseExprStr(a, "today()", &diag) } },
             };
-            const stages = [_]ast.Stage{.{ .node = .{ .select = &items }, .hints = &.{}, .pos = .{ .line = 1, .col = 1 } }};
+            const stages = [_]ast.Stage{.{ .node = .{ .select = &items }, .pos = .{ .line = 1, .col = 1 } }};
             const out = try ast.stampClock(a, &stages, at);
             try std.testing.expect(items[1].computed.expr.call.now_us == null);
             const sel = out[0].node.select;

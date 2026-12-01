@@ -183,7 +183,7 @@ pub fn parseDeleteFrom(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Er
     const write = ast.Write{ .connector = rd.connector, .form = null, .target = target, .mode = .default, .delete = .{ .alias = alias } };
     var all = std.array_list.Managed(ast.Stage).init(self.arena);
     try all.appendSlice(stages);
-    try all.append(.{ .node = .{ .write = write }, .hints = &.{}, .pos = pos });
+    try all.append(.{ .node = .{ .write = write }, .pos = pos });
     try self.endStmt();
     try out.append(.{ .output = .{ .stages = try all.toOwnedSlice(), .pos = pos } });
 }
@@ -314,7 +314,7 @@ pub fn parseUpdate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
     const write = ast.Write{ .connector = rd.connector, .form = null, .target = target, .mode = .default, .update = .{ .alias = alias, .from = from, .sets = try sets.toOwnedSlice() } };
     var all = std.array_list.Managed(ast.Stage).init(self.arena);
     try all.appendSlice(stages);
-    try all.append(.{ .node = .{ .write = write }, .hints = &.{}, .pos = pos });
+    try all.append(.{ .node = .{ .write = write }, .pos = pos });
     try self.endStmt();
     try out.append(.{ .output = .{ .stages = try all.toOwnedSlice(), .pos = pos } });
 }
@@ -484,8 +484,8 @@ fn lookupJoin(self: *Parser, stages: *std.array_list.Managed(ast.Stage), aliases
     lk.args = args;
     lk.outer = outer;
     lk.hidden = try std.fmt.allocPrint(self.arena, "\x00lookup{d}", .{stages.items.len});
-    try stages.append(.{ .node = .{ .lookup = lk }, .hints = &.{}, .pos = pos });
-    try stages.append(.{ .node = .{ .explode = .{ .field = lk.hidden, .as_name = alias } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .lookup = lk }, .pos = pos });
+    try stages.append(.{ .node = .{ .explode = .{ .field = lk.hidden, .as_name = alias } }, .pos = pos });
 }
 
 /// The WHERE filters and the semi and anti joins it became from `from` on, each
@@ -524,7 +524,7 @@ fn sinkPastUnnests(self: *Parser, stages: *std.array_list.Managed(ast.Stage), fr
                 var here = std.array_list.Managed(*ast.Expr).init(self.arena);
                 for (conj.items, at_of) |c, at| if (at == k) try here.append(c);
                 if (try self.andAll(here.items)) |e| {
-                    try conds.append(.{ .node = .{ .filter = e }, .hints = &.{}, .pos = pos });
+                    try conds.append(.{ .node = .{ .filter = e }, .pos = pos });
                     try ats.append(k);
                 }
             }
@@ -618,7 +618,7 @@ pub fn changeNeed(self: *Parser, e: *ast.Expr, what: []const u8, target: []const
 /// row takes the position and `_deleted` too, or the table would not move on.
 pub fn changeStages(self: *Parser, stages: *std.array_list.Managed(ast.Stage), write: *ast.Write, items: []const ast.SelectItem, pos: ast.Pos) Error!void {
     if (write.mode != .upsert or write.mode.upsert.keys.len == 0)
-        return stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = pos });
+        return stages.append(.{ .node = .{ .select = items }, .pos = pos });
     const keys = write.mode.upsert.keys;
     if (write.mode.upsert.partial) |cols| {
         var with = std.array_list.Managed([]const u8).init(self.arena);
@@ -652,14 +652,14 @@ pub fn changeStages(self: *Parser, stages: *std.array_list.Managed(ast.Stage), w
     try drop.appendSlice(&.{ ast.Changes.seq_col, ast.Changes.del_col, ast.Changes.rank_col, ast.Changes.next_col, ast.Changes.pos_col, ast.Changes.top_col, ch.position, ast.Changes.deleted_col });
     for (ch.drop) |d| if (!ast.nameIn(keys, d)) try drop.append(d);
     try stages.appendSlice(&.{
-        .{ .node = .{ .select = items }, .hints = &.{}, .pos = pos },
-        .{ .node = .{ .window = .{ .funcs = funcs, .partition_by = part, .order_by = order } }, .hints = &.{}, .pos = pos },
-        .{ .node = .{ .filter = try self.mk(.{ .call = .{ .name = ast.Changes.last_fn, .args = args } }) }, .hints = &.{}, .pos = pos },
+        .{ .node = .{ .select = items }, .pos = pos },
+        .{ .node = .{ .window = .{ .funcs = funcs, .partition_by = part, .order_by = order } }, .pos = pos },
+        .{ .node = .{ .filter = try self.mk(.{ .call = .{ .name = ast.Changes.last_fn, .args = args } }) }, .pos = pos },
         .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{
             .{ .star_except = try drop.toOwnedSlice() },
             .{ .computed = .{ .name = ch.position, .expr = try field(self, ast.Changes.top_col) } },
             .{ .computed = .{ .name = ast.Changes.deleted_col, .expr = try field(self, ast.Changes.del_col) } },
-        }) }, .hints = &.{}, .pos = pos },
+        }) }, .pos = pos },
     });
 }
 
@@ -918,12 +918,12 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                     try ext.append(c);
                     try names.append(c.computed.name);
                 }
-                try stages.append(.{ .node = .{ .select = try ext.toOwnedSlice() }, .hints = &.{}, .pos = self.curPos() });
+                try stages.append(.{ .node = .{ .select = try ext.toOwnedSlice() }, .pos = self.curPos() });
             }
             hidden_drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = try names.toOwnedSlice() }});
         }
         if (hidden_drop == null) hidden_drop = visible;
-        const sort_stage: ast.Stage = .{ .node = .{ .sort = .{ .keys = sort_keys } }, .hints = &.{}, .pos = self.curPos() };
+        const sort_stage: ast.Stage = .{ .node = .{ .sort = .{ .keys = sort_keys } }, .pos = self.curPos() };
         const last = stages.items.len - 1;
         if (stages.items[last].node == .distinct and stages.items[last].node.distinct.on != null)
             try stages.insert(last, sort_stage)
@@ -933,13 +933,13 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
 
     const lpos = self.curPos();
     if (try parseLimit(self)) |lim| {
-        if (lim.with_ties) try withTies(self, stages, lim, lpos) else try stages.append(.{ .node = .{ .limit = lim }, .hints = &.{}, .pos = lpos });
+        if (lim.with_ties) try withTies(self, stages, lim, lpos) else try stages.append(.{ .node = .{ .limit = lim }, .pos = lpos });
     }
 
     if (hidden_drop) |keep|
-        try stages.append(.{ .node = .{ .select = keep }, .hints = &.{}, .pos = self.curPos() });
+        try stages.append(.{ .node = .{ .select = keep }, .pos = self.curPos() });
     if (first.final_names) |fin|
-        try stages.append(.{ .node = .{ .select = fin }, .hints = &.{}, .pos = self.curPos() });
+        try stages.append(.{ .node = .{ .select = fin }, .pos = self.curPos() });
     self.query_where_end = if (set_op) null else first.where_end;
     self.query_out_names = if (first.final_names != null) null else first.out_keys;
     if (stages.items.len > 0 and stages.items[0].node == .read) {
@@ -972,7 +972,7 @@ pub fn renameColumns(self: *Parser, stages: *std.array_list.Managed(ast.Stage), 
     }
     if (renames.items.len == 0) return;
     const items = try self.arena.dupe(ast.SelectItem, &.{.{ .star_rename = try renames.toOwnedSlice() }});
-    try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = items }, .pos = pos });
 }
 
 /// A CTE named as table LET `name` is: inside its own body `name` is still the table
@@ -1439,14 +1439,14 @@ fn parseValuesCore(self: *Parser) Error!Core {
         for (items.items, row) |it, *e| e.* = it.computed.expr;
         try exprs.append(row);
         const st = try self.arena.dupe(ast.Stage, &.{
-            .{ .node = .{ .read = .{ .connector = "unit", .form = .unit } }, .hints = &.{}, .pos = rpos },
-            .{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = rpos },
+            .{ .node = .{ .read = .{ .connector = "unit", .form = .unit } }, .pos = rpos },
+            .{ .node = .{ .select = try items.toOwnedSlice() }, .pos = rpos },
         });
         try rows.append(.{ .stages = st, .aliases = .{}, .union_branch = null, .out_keys = names.items });
         if (!self.eat(.comma)) break;
     }
     if (self.pending_bindings.items.len == bindings_before) {
-        const st = try self.arena.dupe(ast.Stage, &.{.{ .node = .{ .read = .{ .connector = "unit", .form = .{ .values = try exprs.toOwnedSlice() } } }, .hints = &.{}, .pos = pos }});
+        const st = try self.arena.dupe(ast.Stage, &.{.{ .node = .{ .read = .{ .connector = "unit", .form = .{ .values = try exprs.toOwnedSlice() } } }, .pos = pos }});
         return .{ .stages = st, .aliases = .{}, .union_branch = null, .out_keys = names.items };
     }
     if (rows.items.len == 1) return rows.items[0];
@@ -1720,10 +1720,10 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (arg) |e| if (!unnestsColumn(e)) {
                 const hidden = try std.fmt.allocPrint(self.arena, "\x00unnest{d}", .{stages.items.len});
                 const items = try self.arena.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = hidden, .expr = try self.stripExpr(e, &aliases) } } });
-                try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = jpos });
+                try stages.append(.{ .node = .{ .select = items }, .pos = jpos });
                 _ = try self.expect(.rparen);
                 const as_name = try unnestAlias(self, &aliases) orelse "unnest";
-                try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = as_name, .delim = delim, .json = json } }, .hints = &.{}, .pos = jpos });
+                try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = as_name, .delim = delim, .json = json } }, .pos = jpos });
                 continue;
             } else {
                 col = e.field;
@@ -1928,11 +1928,11 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (narrow != null or right_computed.items.len > 0) {
                 const name = try self.freshName("__derived{d}_on");
                 var st = std.array_list.Managed(ast.Stage).init(self.arena);
-                try st.append(.{ .node = .{ .ref = binding }, .hints = &.{}, .pos = jpos });
-                if (narrow) |n| try st.append(.{ .node = .{ .filter = n }, .hints = &.{}, .pos = jpos });
+                try st.append(.{ .node = .{ .ref = binding }, .pos = jpos });
+                if (narrow) |n| try st.append(.{ .node = .{ .filter = n }, .pos = jpos });
                 if (right_computed.items.len > 0) {
                     try right_computed.insert(0, .star);
-                    try st.append(.{ .node = .{ .select = try right_computed.toOwnedSlice() }, .hints = &.{}, .pos = jpos });
+                    try st.append(.{ .node = .{ .select = try right_computed.toOwnedSlice() }, .pos = jpos });
                 }
                 try self.bindHidden(name, try st.toOwnedSlice(), jpos);
                 if (jalias == null) jalias = binding;
@@ -1940,7 +1940,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             }
             if (left_computed.items.len > 0) {
                 try left_computed.insert(0, .star);
-                try stages.append(.{ .node = .{ .select = try left_computed.toOwnedSlice() }, .hints = &.{}, .pos = jpos });
+                try stages.append(.{ .node = .{ .select = try left_computed.toOwnedSlice() }, .pos = jpos });
             }
         }
         var jhints = std.array_list.Managed(ast.Hint).init(self.arena);
@@ -1966,10 +1966,10 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         });
         for (post_filters.items) |c| {
             const e = try self.stripExpr(c, &aliases);
-            try stages.append(.{ .node = .{ .filter = e }, .hints = &.{}, .pos = jpos });
+            try stages.append(.{ .node = .{ .filter = e }, .pos = jpos });
         }
         post_filters.clearRetainingCapacity();
-        if (using_sel) |items| try stages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = jpos });
+        if (using_sel) |items| try stages.append(.{ .node = .{ .select = items }, .pos = jpos });
     }
 
     while (self.isKw("pivot") or self.isKw("unpivot")) {
@@ -2000,7 +2000,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     const where_end = stages.items.len + @intFromBool(key_cols.items.len > 0);
     if (key_cols.items.len > 0) {
         const drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = try key_cols.toOwnedSlice() }});
-        try stages.append(.{ .node = .{ .select = drop }, .hints = &.{}, .pos = pos });
+        try stages.append(.{ .node = .{ .select = drop }, .pos = pos });
     }
 
     self.key_aliases = &aliases;
@@ -2250,7 +2250,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 .star_rename, .star_replace, .star_of => {
                     if (it == .star_rename and copy_names.len > 0) {
                         const drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = copy_names }});
-                        try stages.append(.{ .node = .{ .select = drop }, .hints = &.{}, .pos = pos });
+                        try stages.append(.{ .node = .{ .select = drop }, .pos = pos });
                     }
                     try items.append(it);
                     try post.append(it);
@@ -2430,7 +2430,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 } else false;
                 if (!have) try kept.append(.{ .field = q });
             }
-            try stages.append(.{ .node = .{ .select = try kept.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+            try stages.append(.{ .node = .{ .select = try kept.toOwnedSlice() }, .pos = pos });
         }
         var aggs_out: []const ast.AggItem = try aggs.toOwnedSlice();
         var agg_by = group;
@@ -2456,12 +2456,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         if (grouping_sets != null) {
             const back = try self.arena.alloc(ast.SelectItem, 1);
             back[0] = .{ .star_rename = key_names };
-            try stages.append(.{ .node = .{ .select = back }, .hints = &.{}, .pos = pos });
-            if (zero_counts.len > 0) try stages.append(.{ .node = .{ .select = try zeroedCounts(self, zero_counts) }, .hints = &.{}, .pos = pos });
+            try stages.append(.{ .node = .{ .select = back }, .pos = pos });
+            if (zero_counts.len > 0) try stages.append(.{ .node = .{ .select = try zeroedCounts(self, zero_counts) }, .pos = pos });
         }
         if (having_filter) |hf| {
             try self.groupedOnly(hf, group, aggs_out, &.{}, pos);
-            try stages.append(.{ .node = .{ .filter = hf }, .hints = &.{}, .pos = pos });
+            try stages.append(.{ .node = .{ .filter = hf }, .pos = pos });
         }
         if (!lifted and aggOrderDiffers(post.items, group, aggs_out)) lifted = true;
         if (lifted and win_calls.items.len == 0) {
@@ -2469,13 +2469,13 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 if (it == .star or it == .star_except or it == .star_rename)
                     return self.fail(pos, "`*` cannot be combined with an aggregate inside an expression", .{});
             }
-            try stages.append(.{ .node = .{ .select = try post.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+            try stages.append(.{ .node = .{ .select = try post.toOwnedSlice() }, .pos = pos });
         }
     } else if (win_calls.items.len == 0) {
         const lone_star = items.items.len == 1 and items.items[0] == .star;
         if (!lone_star) {
             if (distinct_on) |on| distinct_drop = try distinctOnOutputs(self, &items, on, on_stripped);
-            try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+            try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .pos = pos });
             if (distinct_on) |on| if (distinct_drop == null) {
                 const ks = try self.arena.alloc(ast.SortKey, on.len);
                 for (on, ks) |k, *sk| sk.* = .{ .field = k, .desc = false, .nulls_first = false };
@@ -2485,14 +2485,14 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         }
     }
     const put_back: ?ast.Stage = if (replaces.items.len > 0)
-        .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_replace = replaces.items }}) }, .hints = &.{}, .pos = pos }
+        .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_replace = replaces.items }}) }, .pos = pos }
     else
         null;
     if (put_back) |st| if (!agg_mode and win_calls.items.len == 0) try stages.append(st);
 
     if (distinct and win_calls.items.len == 0) {
-        try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .hints = &.{}, .pos = pos });
-        if (distinct_drop) |outs| try stages.append(.{ .node = .{ .select = outs }, .hints = &.{}, .pos = pos });
+        try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .pos = pos });
+        if (distinct_drop) |outs| try stages.append(.{ .node = .{ .select = outs }, .pos = pos });
     }
 
     if (win_calls.items.len > 0) {
@@ -2509,7 +2509,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         if (agg_mode) {
             if (low.pre.items.len > 0) {
                 try low.pre.insert(0, .star);
-                try stages.append(.{ .node = .{ .select = try low.pre.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+                try stages.append(.{ .node = .{ .select = try low.pre.toOwnedSlice() }, .pos = pos });
             }
         } else {
             for (items.items) |it| if (it == .computed) try drop.append(it.computed.name);
@@ -2518,11 +2518,11 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             }
             try items.appendSlice(low.pre.items);
             if (items.items.len > 0) {
-                try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+                try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .pos = pos });
             }
         }
         try stages.appendSlice(wstages);
-        if (qualify) |q| try stages.append(.{ .node = .{ .filter = q }, .hints = &.{}, .pos = pos });
+        if (qualify) |q| try stages.append(.{ .node = .{ .filter = q }, .pos = pos });
         try drop.appendSlice(low.hidden.items);
         for (win_calls.items) |c| if (c.out) |o| try drop.append(o);
         var out_items = std.array_list.Managed(ast.SelectItem).init(self.arena);
@@ -2532,9 +2532,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             .star_except => |ex| .{ .star_except = try std.mem.concat(self.arena, []const u8, &.{ ex, drop.items }) },
             else => it,
         });
-        try stages.append(.{ .node = .{ .select = try out_items.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+        try stages.append(.{ .node = .{ .select = try out_items.toOwnedSlice() }, .pos = pos });
         if (put_back) |st| if (!agg_mode) try stages.append(st);
-        if (distinct) try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .hints = &.{}, .pos = pos });
+        if (distinct) try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .pos = pos });
     }
 
     var union_branch: ?BranchInfo = null;
@@ -2577,14 +2577,14 @@ fn withTies(self: *Parser, stages: *std.array_list.Managed(ast.Stage), lim: ast.
     const sort = stages.items[last];
     const bound = lim.count_expr orelse try self.mk(.{ .int_lit = std.math.cast(i64, lim.count) orelse std.math.maxInt(i64) });
     const keep = try self.mk(.{ .binary = .{ .op = .le, .l = try self.mk(.{ .field = try self.singleName(rank_col) }), .r = bound } });
-    stages.items[last] = .{ .node = .{ .window = .{ .funcs = funcs, .order_by = sort.node.sort.keys } }, .hints = &.{}, .pos = pos };
-    try stages.append(.{ .node = .{ .filter = keep }, .hints = &.{}, .pos = pos });
+    stages.items[last] = .{ .node = .{ .window = .{ .funcs = funcs, .order_by = sort.node.sort.keys } }, .pos = pos };
+    try stages.append(.{ .node = .{ .filter = keep }, .pos = pos });
     try stages.append(sort);
     const drop = try self.arena.alloc([]const u8, 1);
     drop[0] = rank_col;
     const rest = try self.arena.alloc(ast.SelectItem, 1);
     rest[0] = .{ .star_except = drop };
-    try stages.append(.{ .node = .{ .select = rest }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = rest }, .pos = pos });
 }
 
 /// A PIVOT value's column name: what it is written as, or its AS.
@@ -2649,7 +2649,7 @@ fn parsePivot(self: *Parser, stages: *std.array_list.Managed(ast.Stage), aliases
     var rest = std.array_list.Managed([]const u8).init(self.arena);
     try rest.append(col.last());
     for (fields.items) |q| if (!q.dollar and !ast.nameIn(rest.items, q.last())) try rest.append(q.last());
-    try stages.append(.{ .node = .{ .aggregate = .{ .aggs = try items.toOwnedSlice(), .by = &.{}, .by_rest = try rest.toOwnedSlice() } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .aggregate = .{ .aggs = try items.toOwnedSlice(), .by = &.{}, .by_rest = try rest.toOwnedSlice() } }, .pos = pos });
     try pivotAlias(self, aliases);
 }
 
@@ -2691,8 +2691,8 @@ fn parseUnpivot(self: *Parser, stages: *std.array_list.Managed(ast.Stage), alias
     const with_id = try self.arena.alloc(ast.SelectItem, 2);
     with_id[0] = .star;
     with_id[1] = .{ .computed = .{ .name = hidden, .expr = try self.mk(.{ .str_lit = ids.items }) } };
-    try stages.append(.{ .node = .{ .select = with_id }, .hints = &.{}, .pos = pos });
-    try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = null, .delim = "," } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = with_id }, .pos = pos });
+    try stages.append(.{ .node = .{ .explode = .{ .field = hidden, .as_name = null, .delim = "," } }, .pos = pos });
 
     var label_e = try self.mk(.null_lit);
     var value_e = try self.mk(.null_lit);
@@ -2711,10 +2711,10 @@ fn parseUnpivot(self: *Parser, stages: *std.array_list.Managed(ast.Stage), alias
     out[0] = .{ .star_except = try dropped.toOwnedSlice() };
     out[1] = .{ .computed = .{ .name = label, .expr = label_e } };
     out[2] = .{ .computed = .{ .name = value, .expr = value_e } };
-    try stages.append(.{ .node = .{ .select = out }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = out }, .pos = pos });
     if (!keep_nulls) {
         const present = try self.mk(.{ .is_null = .{ .e = try self.mk(.{ .field = try self.singleName(value) }), .negated = true } });
-        try stages.append(.{ .node = .{ .filter = present }, .hints = &.{}, .pos = pos });
+        try stages.append(.{ .node = .{ .filter = present }, .pos = pos });
     }
     try pivotAlias(self, aliases);
 }
@@ -2901,7 +2901,7 @@ fn preAggregate(self: *Parser, stages: *std.array_list.Managed(ast.Stage), keys:
         o.* = .{ .name = a.name, .func = combine, .arg = try self.mk(.{ .field = try self.singleName(name) }) };
         if (a.func == .count) try counts.append(a.name);
     }
-    try stages.append(.{ .node = .{ .aggregate = .{ .aggs = partial, .by = keys } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .aggregate = .{ .aggs = partial, .by = keys } }, .pos = pos });
     return .{ .aggs = outer, .counts = try counts.toOwnedSlice() };
 }
 
@@ -2934,8 +2934,8 @@ fn expandGroupingSets(self: *Parser, stages: *std.array_list.Managed(ast.Stage),
     const with_id = try self.arena.alloc(ast.SelectItem, 2);
     with_id[0] = .star;
     with_id[1] = .{ .computed = .{ .name = set_col, .expr = try self.mk(.{ .str_lit = ids.items }) } };
-    try stages.append(.{ .node = .{ .select = with_id }, .hints = &.{}, .pos = pos });
-    try stages.append(.{ .node = .{ .explode = .{ .field = set_col, .as_name = null, .delim = "," } }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = with_id }, .pos = pos });
+    try stages.append(.{ .node = .{ .explode = .{ .field = set_col, .as_name = null, .delim = "," } }, .pos = pos });
 
     var items = std.array_list.Managed(ast.SelectItem).init(self.arena);
     try items.append(.star);
@@ -2965,7 +2965,7 @@ fn expandGroupingSets(self: *Parser, stages: *std.array_list.Managed(ast.Stage),
         }
     }
     try by.append(try self.singleName(set_col));
-    try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = pos });
+    try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .pos = pos });
     var totals = std.array_list.Managed([]const u8).init(self.arena);
     for (sets, 0..) |set, i| if (set.len == 0) try totals.append(try std.fmt.allocPrint(self.arena, "{d}", .{i}));
     return .{ .by = try by.toOwnedSlice(), .names = try names.toOwnedSlice(), .on_empty = try totals.toOwnedSlice() };
@@ -3090,7 +3090,7 @@ pub fn unionBranchFromStages(self: *Parser, branch_stages: []const ast.Stage) Er
     const name = try self.freshName("__union{d}");
     try self.bindHidden(name, branch_stages, self.curPos());
     const ref = try self.arena.alloc(ast.Stage, 1);
-    ref[0] = .{ .node = .{ .ref = name }, .hints = &.{}, .pos = self.curPos() };
+    ref[0] = .{ .node = .{ .ref = name }, .pos = self.curPos() };
     return .{
         .read = .{ .connector = "csv", .form = .{ .path = "" } },
         .tag = null,
@@ -3191,8 +3191,8 @@ pub fn setOpStages(self: *Parser, left: []const ast.Stage, right: []const ast.St
     branches[0] = try self.unionBranchFromStages(left);
     branches[1] = try self.unionBranchFromStages(right);
     var out = std.array_list.Managed(ast.Stage).init(self.arena);
-    try out.append(.{ .node = .{ .union_ = .{ .branches = branches, .positional = true, .set = set, .set_all = all, .pos = pos } }, .hints = &.{}, .pos = pos });
-    if (distinct) try out.append(.{ .node = .{ .distinct = .{ .on = null } }, .hints = &.{}, .pos = pos });
+    try out.append(.{ .node = .{ .union_ = .{ .branches = branches, .positional = true, .set = set, .set_all = all, .pos = pos } }, .pos = pos });
+    if (distinct) try out.append(.{ .node = .{ .distinct = .{ .on = null } }, .pos = pos });
     return out.toOwnedSlice();
 }
 
@@ -3225,7 +3225,7 @@ pub fn appendUnion(self: *Parser, cores_in: []const Core, distinct: bool, positi
         .hints = try hints.toOwnedSlice(),
         .pos = pos,
     });
-    if (distinct) try stages.append(.{ .node = .{ .distinct = .{ .on = null } }, .hints = &.{}, .pos = pos });
+    if (distinct) try stages.append(.{ .node = .{ .distinct = .{ .on = null } }, .pos = pos });
 }
 
 /// `cores` with a `WITH (schema_from = ...)` written after the last branch taken
@@ -3293,8 +3293,8 @@ pub fn parseUsing(
 
     const name = try self.freshName("__derived{d}_using");
     const st = try self.arena.alloc(ast.Stage, 2);
-    st[0] = .{ .node = .{ .ref = binding }, .hints = &.{}, .pos = jpos };
-    st[1] = .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_rename = try renames.toOwnedSlice() }}) }, .hints = &.{}, .pos = jpos };
+    st[0] = .{ .node = .{ .ref = binding }, .pos = jpos };
+    st[1] = .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_rename = try renames.toOwnedSlice() }}) }, .pos = jpos };
     try self.bindHidden(name, st, jpos);
     return .{ .binding = name, .select = try items.toOwnedSlice(), .keys = try keys.toOwnedSlice() };
 }

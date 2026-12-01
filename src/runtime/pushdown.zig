@@ -554,7 +554,7 @@ test "planAgg: projects only referenced columns and pushes the filter" {
         .{ .name = "a", .ty = I }, .{ .name = "b", .ty = S }, .{ .name = "c", .ty = I }, .{ .name = "d", .ty = I },
     } };
     const lit5 = try ast.mk(a, .{ .int_lit = 5 });
-    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .ge, try fld(a, "a"), lit5) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .ge, try fld(a, "a"), lit5) }, .pos = .{ .line = 0, .col = 0 } };
     const by = try a.alloc(ast.QualName, 1);
     by[0] = .{ .parts = &.{"b"} };
     const aggs = try a.alloc(ast.AggItem, 1);
@@ -598,7 +598,7 @@ test "planMap: a downstream filter through the reconcile keeps its column live" 
     recon[2] = try fieldItem(a, "c");
     recon[3] = try fieldItem(a, "d");
     const litc = try ast.mk(a, .{ .int_lit = 1 });
-    const fc = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "c"), litc) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const fc = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "c"), litc) }, .pos = .{ .line = 0, .col = 0 } };
     const down = try a.alloc(ast.SelectItem, 1);
     down[0] = try fieldItem(a, "b");
     const middle = [_]ast.Stage{ selectStage(a, recon), fc, selectStage(a, down) };
@@ -614,7 +614,7 @@ test "planMap: a leading filter is pushed as a predicate" {
     defer ar.deinit();
     const a = ar.allocator();
     const lit0 = try ast.mk(a, .{ .int_lit = 0 });
-    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "a"), lit0) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "a"), lit0) }, .pos = .{ .line = 0, .col = 0 } };
     const down = try a.alloc(ast.SelectItem, 1);
     down[0] = try fieldItem(a, "a");
     const middle = [_]ast.Stage{ filt, selectStage(a, down) };
@@ -657,7 +657,7 @@ test "planAgg: an untranslatable filter is not pushed but its columns stay proje
     defer ar.deinit();
     const a = ar.allocator();
     const nowc = try ast.mk(a, .{ .call = .{ .name = "now", .args = &.{} } });
-    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "b"), nowc) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "b"), nowc) }, .pos = .{ .line = 0, .col = 0 } };
     const by = try a.alloc(ast.QualName, 1);
     by[0] = .{ .parts = &.{"a"} };
     const aggs = try a.alloc(ast.AggItem, 1);
@@ -688,10 +688,10 @@ test "planAgg: a select in the prefix disables projection (filter still pushed)"
     defer ar.deinit();
     const a = ar.allocator();
     const lit5 = try ast.mk(a, .{ .int_lit = 5 });
-    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .ge, try fld(a, "a"), lit5) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const filt = ast.Stage{ .node = .{ .filter = try bin(a, .ge, try fld(a, "a"), lit5) }, .pos = .{ .line = 0, .col = 0 } };
     const items = try a.alloc(ast.SelectItem, 1);
     items[0] = .star;
-    const sel = ast.Stage{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const sel = ast.Stage{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     const by = try a.alloc(ast.QualName, 1);
     by[0] = .{ .parts = &.{"b"} };
     const aggs = try a.alloc(ast.AggItem, 1);
@@ -727,10 +727,10 @@ test "serialWhere: contiguous filter prefix, partial translation, stops at non-f
     const f1 = try sqlp.parseExprStr(a, "v > 0", &diag);
     const f2 = try sqlp.parseExprStr(a, "v + 1 > 2", &diag);
     const f3 = try sqlp.parseExprStr(a, "status = 'ok'", &diag);
-    const rd = ast.Stage{ .node = .{ .read = .{ .connector = "erp", .form = .{ .table = .{ .parts = &.{"T"} } } } }, .hints = &.{}, .pos = .{ .line = 1, .col = 1 } };
+    const rd = ast.Stage{ .node = .{ .read = .{ .connector = "erp", .form = .{ .table = .{ .parts = &.{"T"} } } } }, .pos = .{ .line = 1, .col = 1 } };
     const mk = struct {
         fn f(e: *ast.Expr) ast.Stage {
-            return .{ .node = .{ .filter = e }, .hints = &.{}, .pos = .{ .line = 1, .col = 1 } };
+            return .{ .node = .{ .filter = e }, .pos = .{ .line = 1, .col = 1 } };
         }
     }.f;
 
@@ -738,7 +738,7 @@ test "serialWhere: contiguous filter prefix, partial translation, stops at non-f
     const w = (try serialWhere(a, .sqlserver, &stages)).?;
     try std.testing.expectEqualStrings("([v] > 0) AND ([status] = 'ok')", w);
 
-    const sel = ast.Stage{ .node = .{ .select = &.{.star} }, .hints = &.{}, .pos = .{ .line = 1, .col = 1 } };
+    const sel = ast.Stage{ .node = .{ .select = &.{.star} }, .pos = .{ .line = 1, .col = 1 } };
     const stages2 = [_]ast.Stage{ rd, sel, mk(f1) };
     try std.testing.expect((try serialWhere(a, .sqlserver, &stages2)) == null);
 }
@@ -1035,7 +1035,7 @@ test "planWholeAggWhy: a refusal names the gate that refused" {
     var why: []const u8 = "";
 
     const nowc = try ast.mk(a, .{ .call = .{ .name = "now", .args = &.{} } });
-    const bad = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "t"), nowc) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const bad = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "t"), nowc) }, .pos = .{ .line = 0, .col = 0 } };
     const ag = ast.Aggregate{ .aggs = aggs, .by = try byList(a, &.{"b"}) };
     try testing.expect((try planWholeAggWhy(a, .mysql, base_t, wholeSchema(), &.{bad}, ag, plan_schema, null, &why)) == null);
     try testing.expectEqualStrings("the WHERE predicate does not translate exactly to mysql SQL (a text comparison the column's collation decides differently, or an untranslatable piece)", why);
@@ -1056,7 +1056,7 @@ test "planWholeAgg: an untranslatable filter falls back instead of pushing a sup
     defer ar.deinit();
     const a = ar.allocator();
     const nowc = try ast.mk(a, .{ .call = .{ .name = "now", .args = &.{} } });
-    const bad = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "t"), nowc) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const bad = ast.Stage{ .node = .{ .filter = try bin(a, .gt, try fld(a, "t"), nowc) }, .pos = .{ .line = 0, .col = 0 } };
     const ok = try geFilter(a, "a", 5);
 
     const aggs = try a.alloc(ast.AggItem, 1);
@@ -1072,7 +1072,7 @@ test "planWholeAgg: an untranslatable filter falls back instead of pushing a sup
 
     const items = try a.alloc(ast.SelectItem, 1);
     items[0] = .star;
-    const sel = ast.Stage{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const sel = ast.Stage{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     try testing.expect((try planWholeAgg(a, .mysql, base_t, wholeSchema(), &.{sel}, ag, plan_schema)) == null);
 }
 
@@ -1115,7 +1115,7 @@ test "planWholeAgg: a text WHERE the collation may decide otherwise keeps the ag
     const a = ar.allocator();
     const sqlp = @import("../lang/sql_parser.zig");
     var diag: sqlp.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
-    const f = ast.Stage{ .node = .{ .filter = try sqlp.parseExprStr(a, "b >= 'K' AND b LIKE 'K%'", &diag) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const f = ast.Stage{ .node = .{ .filter = try sqlp.parseExprStr(a, "b >= 'K' AND b LIKE 'K%'", &diag) }, .pos = .{ .line = 0, .col = 0 } };
     const aggs = try a.alloc(ast.AggItem, 1);
     aggs[0] = .{ .name = "n", .func = .count, .arg = null };
     const ps = types.Schema{ .fields = &.{.{ .name = "n", .ty = types.Type.init(.int) }} };

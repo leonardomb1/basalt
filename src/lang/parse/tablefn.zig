@@ -227,7 +227,7 @@ pub fn decorrelate(self: *Parser, name: []const u8, pos: Pos, stages: *std.array
         };
         key.* = .{ .left = cor[q.cor].arg.field, .right = out };
     }
-    const sel = ast.Stage{ .node = .{ .select = try items.toOwnedSlice() }, .hints = &.{}, .pos = pos };
+    const sel = ast.Stage{ .node = .{ .select = try items.toOwnedSlice() }, .pos = pos };
     if (sel_at) |si| stages.items[si] = sel else try stages.append(sel);
     return keys;
 }
@@ -311,10 +311,10 @@ fn oneRowCall(self: *Parser, name: []const u8, pos: Pos, found: ast.Lookup) Erro
     const out = try self.arena.alloc(ast.SelectItem, lk.items.len);
     for (lk.items, out) |it, *o| o.* = .{ .computed = .{ .name = it.computed.name, .expr = try self.mk(.{ .field = .{ .parts = try self.arena.dupe([]const u8, &.{ row, it.computed.name }) } }) } };
     const stages = try self.arena.dupe(ast.Stage, &.{
-        .{ .node = .{ .read = .{ .connector = "range", .form = .{ .builtin = .{ .name = "range", .args = one } } } }, .hints = &.{}, .pos = pos },
-        .{ .node = .{ .lookup = lk }, .hints = &.{}, .pos = pos },
-        .{ .node = .{ .explode = .{ .field = lk.hidden, .as_name = row } }, .hints = &.{}, .pos = pos },
-        .{ .node = .{ .select = out }, .hints = &.{}, .pos = pos },
+        .{ .node = .{ .read = .{ .connector = "range", .form = .{ .builtin = .{ .name = "range", .args = one } } } }, .pos = pos },
+        .{ .node = .{ .lookup = lk }, .pos = pos },
+        .{ .node = .{ .explode = .{ .field = lk.hidden, .as_name = row } }, .pos = pos },
+        .{ .node = .{ .select = out }, .pos = pos },
     });
     const bname = try msgfmt.allocPrint(self.arena, "__tvf{d}_{s}", .{ self.derived_n, name });
     try self.let_names.append(bname);

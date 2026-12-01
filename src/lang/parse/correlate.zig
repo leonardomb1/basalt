@@ -344,7 +344,7 @@ fn carryHidden(self: *Parser, w: *Work, to: usize) Error!void {
     const items = try self.arena.alloc(ast.SelectItem, w.proj.items.len + 1);
     items[0] = .star;
     @memcpy(items[1..], w.proj.items);
-    try w.stages.insert(w.where_end, .{ .node = .{ .select = items }, .hints = &.{}, .pos = w.pos });
+    try w.stages.insert(w.where_end, .{ .node = .{ .select = items }, .pos = w.pos });
     const names = try w.hidden(self);
     for (w.stages.items[w.where_end + 1 .. to + 1]) |*st| if (st.node == .select) {
         var ext = std.array_list.Managed(ast.SelectItem).init(self.arena);
@@ -406,9 +406,9 @@ pub fn existsSubquery(self: *Parser, negated: bool, pos: Pos) Error!*ast.Expr {
         const aggs = try self.arena.dupe(ast.AggItem, &.{.{ .name = n, .func = .count, .arg = null }});
         const zero = try self.mk(.{ .int_lit = 0 });
         const test_ = try self.mk(.{ .binary = .{ .op = .gt, .l = try fieldExpr(self, n), .r = zero } });
-        stages[k] = .{ .node = .{ .limit = .{ .count = 1 } }, .hints = &.{}, .pos = pos };
-        stages[k + 1] = .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{} } }, .hints = &.{}, .pos = pos };
-        stages[k + 2] = .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .computed = .{ .name = "exists", .expr = test_ } }}) }, .hints = &.{}, .pos = pos };
+        stages[k] = .{ .node = .{ .limit = .{ .count = 1 } }, .pos = pos };
+        stages[k + 1] = .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{} } }, .pos = pos };
+        stages[k + 2] = .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .computed = .{ .name = "exists", .expr = test_ } }}) }, .pos = pos };
         const name = try self.freshName("__scalar{d}");
         try self.pending_bindings.append(.{ .let_const = .{ .name = name, .expr = null, .query = .{ .stages = stages, .pos = cap.pipe.pos }, .pos = pos } });
         var q = try self.singleName(name);
@@ -428,7 +428,7 @@ pub fn existsSubquery(self: *Parser, negated: bool, pos: Pos) Error!*ast.Expr {
     };
     w.stages.shrinkRetainingCapacity(w.where_end);
     if (w.proj.items.len == 0) try w.proj.append(.{ .computed = .{ .name = try w.name(self, "x", 0), .expr = try self.mk(.{ .bool_lit = true }) } });
-    try w.stages.append(.{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, w.proj.items) }, .hints = &.{}, .pos = w.pos });
+    try w.stages.append(.{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, w.proj.items) }, .pos = w.pos });
     return sentinelFor(self, &w, null, negated, what, pos);
 }
 
@@ -452,7 +452,7 @@ pub fn correlatedIn(self: *Parser, lhs: *ast.Expr, cap: Captured, negated: bool,
     var fin = std.array_list.Managed(ast.SelectItem).init(self.arena);
     try fin.append(.{ .computed = .{ .name = vn, .expr = try fieldExpr(self, col) } });
     for (try w.hidden(self)) |n| try fin.append(.{ .field = try self.singleName(n) });
-    try w.stages.append(.{ .node = .{ .select = try fin.toOwnedSlice() }, .hints = &.{}, .pos = w.pos });
+    try w.stages.append(.{ .node = .{ .select = try fin.toOwnedSlice() }, .pos = w.pos });
     const v = try fieldExpr(self, vn);
     if (!negated) {
         try w.outer_keys.append(lhs.field);
@@ -531,7 +531,7 @@ pub fn correlatedScalar(self: *Parser, cap: Captured, pos: Pos) Error!*ast.Expr 
         var fin = std.array_list.Managed(ast.SelectItem).init(self.arena);
         for (w.right_keys.items) |k| try fin.append(.{ .field = k });
         try fin.append(.{ .computed = .{ .name = vn, .expr = out } });
-        try w.stages.append(.{ .node = .{ .select = try fin.toOwnedSlice() }, .hints = &.{}, .pos = w.pos });
+        try w.stages.append(.{ .node = .{ .select = try fin.toOwnedSlice() }, .pos = w.pos });
 
         const empty = try emptyValue(self, v, ag.aggs);
         empty_out = if (having) |h| try self.mk(.{ .cond = .{ .cond = try emptyValue(self, h, ag.aggs), .then = empty, .els = nul } }) else empty;
@@ -556,7 +556,7 @@ pub fn correlatedScalar(self: *Parser, cap: Captured, pos: Pos) Error!*ast.Expr 
             .{ .name = nn, .func = .count, .arg = null },
             .{ .name = vn, .func = .min, .arg = try fieldExpr(self, col) },
         });
-        try w.stages.append(.{ .node = .{ .aggregate = .{ .aggs = aggs, .by = try self.arena.dupe(ast.QualName, w.right_keys.items) } }, .hints = &.{}, .pos = w.pos });
+        try w.stages.append(.{ .node = .{ .aggregate = .{ .aggs = aggs, .by = try self.arena.dupe(ast.QualName, w.right_keys.items) } }, .pos = w.pos });
         const args = try self.arena.dupe(*ast.Expr, &.{ try fieldExpr(self, nn), try fieldExpr(self, vn) });
         value = try self.mk(.{ .call = .{ .name = "__one_row", .args = args } });
     }
@@ -720,13 +720,13 @@ pub fn lowerWhere(
         post = try self.andAll(after.items);
     }
     pre = try whereJoinKeys(self, stages.items, aliases, pre, fpos, key_cols);
-    if (pre) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .hints = &.{}, .pos = fpos });
+    if (pre) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .pos = fpos });
     for (scalars) |s| {
         try self.claimAlias(aliases, s.binding, s.pos, .reserved);
         try hidden.appendSlice(s.hidden);
-        try stages.append(.{ .node = .{ .join = try corrJoin(self, .left, s.binding, s.corr, aliases) }, .hints = &.{}, .pos = s.pos });
+        try stages.append(.{ .node = .{ .join = try corrJoin(self, .left, s.binding, s.corr, aliases) }, .pos = s.pos });
     }
-    if (post) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .hints = &.{}, .pos = fpos });
+    if (post) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .pos = fpos });
     for (self.pending_semijoins.items[sj_base..]) |sj| {
         const kind: ast.JoinKind = if (sj.negated) .anti else .semi;
         const j: ast.Join = if (sj.corr) |c| try corrJoin(self, kind, sj.binding, c, aliases) else if (isColumn(sj.lhs.?, aliases)) .{
@@ -737,7 +737,7 @@ pub fn lowerWhere(
             .pins = &.{.{ .left = true, .right = true }},
             .null_aware = sj.negated,
         } else try computedIn(self, kind, sj, aliases, hidden);
-        try stages.append(.{ .node = .{ .join = j }, .hints = &.{}, .pos = sj.pos });
+        try stages.append(.{ .node = .{ .join = j }, .pos = sj.pos });
     }
     self.pending_semijoins.shrinkRetainingCapacity(sj_base);
 }

@@ -360,7 +360,7 @@ fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     }
     sets[t.width] = .{ .field = .{ .parts = try a.dupe([]const u8, &.{lake_dml.tag_name}) } };
     sets[t.width + 1] = .{ .field = .{ .parts = try a.dupe([]const u8, &.{lake_dml.pos_name}) } };
-    const project = ast.Stage{ .node = .{ .select = sets }, .hints = &.{}, .pos = if (between.len > 0) between[between.len - 1].pos else u.sets[0].pos };
+    const project = ast.Stage{ .node = .{ .select = sets }, .pos = if (between.len > 0) between[between.len - 1].pos else u.sets[0].pos };
     const stages = try std.mem.concat(a, ast.Stage, &.{ between, &.{project} });
 
     const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
@@ -452,7 +452,7 @@ fn warnNullKeyEngine(env: *Env, what: []const u8, done: []const u8, j: ast.Join)
     const rk = j.right_keys[0];
     const key = try ast.mk(env.arena, .{ .field = .{ .parts = try env.arena.dupe([]const u8, &.{rk.last()}), .span = rk.span } });
     const test_null = try ast.mk(env.arena, .{ .is_null = .{ .e = key, .negated = false } });
-    const stages = try std.mem.concat(env.arena, ast.Stage, &.{ b.stages, &.{.{ .node = .{ .filter = test_null }, .hints = &.{}, .pos = b.pos }} });
+    const stages = try std.mem.concat(env.arena, ast.Stage, &.{ b.stages, &.{.{ .node = .{ .filter = test_null }, .pos = b.pos }} });
     const pipe = try plan.buildPipeline(env, stages);
     defer pipe.op.release();
     var scratch = std.heap.ArenaAllocator.init(env.gpa);
@@ -469,7 +469,7 @@ fn warnNullKeyEngine(env: *Env, what: []const u8, done: []const u8, j: ast.Join)
 /// skips files and row groups by.
 fn boundsOf(env: *Env, conds: []const *const ast.Expr) ![]const @import("../../format/parquet/stats.zig").Bound {
     const stages = try env.arena.alloc(ast.Stage, conds.len);
-    for (stages, conds) |*st, c| st.* = .{ .node = .{ .filter = @constCast(c) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    for (stages, conds) |*st, c| st.* = .{ .node = .{ .filter = @constCast(c) }, .pos = .{ .line = 0, .col = 0 } };
     return plan.filterBounds(env, stages);
 }
 
@@ -519,8 +519,8 @@ fn stageRows(env: *Env, w: ast.Write, binding: []const u8, items: []const ast.Se
     const b = (try stampedBinding(env, binding)) orelse return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s}: unknown subquery `{s}`", .{ w.target, binding }));
     var st = std.array_list.Managed(ast.Stage).init(env.arena);
     try st.appendSlice(b.stages);
-    try st.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = b.pos });
-    try st.append(.{ .node = .{ .write = .{ .connector = w.connector, .form = null, .target = staging, .mode = .append } }, .hints = &.{}, .pos = b.pos });
+    try st.append(.{ .node = .{ .select = items }, .pos = b.pos });
+    try st.append(.{ .node = .{ .write = .{ .connector = w.connector, .form = null, .target = staging, .mode = .append } }, .pos = b.pos });
     var scratch: Stats = .{};
     const outer_target = env.last_target;
     const outer_loads = env.loads;

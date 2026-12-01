@@ -92,7 +92,7 @@ pub fn fieldItem(arena: std.mem.Allocator, name: []const u8) !ast.SelectItem {
 
 pub fn selectStage(arena: std.mem.Allocator, items: []const ast.SelectItem) ast.Stage {
     _ = arena;
-    return .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn schema4() types.Schema {
@@ -118,7 +118,7 @@ pub fn callExpr(arena: std.mem.Allocator, name: []const u8, args: []const *ast.E
 
 pub fn geFilter(arena: std.mem.Allocator, col: []const u8, v: i64) !ast.Stage {
     const lit = try ast.mk(arena, .{ .int_lit = v });
-    return .{ .node = .{ .filter = try bin(arena, .ge, try fld(arena, col), lit) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .filter = try bin(arena, .ge, try fld(arena, col), lit) }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn byList(arena: std.mem.Allocator, names: []const []const u8) ![]ast.QualName {
@@ -142,7 +142,7 @@ pub fn expectWholeAggRefused(a: std.mem.Allocator, d: Dialect, ag: ast.Aggregate
 
 pub fn eqFilter(arena: std.mem.Allocator, parts: []const []const u8, v: i64) !ast.Stage {
     const lit = try ast.mk(arena, .{ .int_lit = v });
-    return .{ .node = .{ .filter = try bin(arena, .eq, try qfld(arena, parts), lit) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .filter = try bin(arena, .eq, try qfld(arena, parts), lit) }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn joinStage(arena: std.mem.Allocator, kind: ast.JoinKind, binding: []const u8, lk: []const u8, rk: []const u8) !ast.Stage {
@@ -150,7 +150,7 @@ pub fn joinStage(arena: std.mem.Allocator, kind: ast.JoinKind, binding: []const 
     lefts[0] = try qual(arena, &.{lk});
     const rights = try arena.alloc(ast.QualName, 1);
     rights[0] = try qual(arena, &.{rk});
-    return .{ .node = .{ .join = .{ .kind = kind, .binding = binding, .left_keys = lefts, .right_keys = rights } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .join = .{ .kind = kind, .binding = binding, .left_keys = lefts, .right_keys = rights } }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn dimBindings(arena: std.mem.Allocator) !std.StringHashMap(ast.Pipeline) {
@@ -159,26 +159,26 @@ pub fn dimBindings(arena: std.mem.Allocator) !std.StringHashMap(ast.Pipeline) {
     items[0] = .{ .field = try qual(arena, &.{"rk"}) };
     items[1] = .{ .field = try qual(arena, &.{"name"}) };
     const stages = try arena.alloc(ast.Stage, 2);
-    stages[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = "dim.csv" } } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
-    stages[1] = .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    stages[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = "dim.csv" } } }, .pos = .{ .line = 0, .col = 0 } };
+    stages[1] = .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     try m.put("r", .{ .stages = stages, .pos = .{ .line = 0, .col = 0 } });
     return m;
 }
 
 pub fn readStage() ast.Stage {
-    return .{ .node = .{ .read = .{ .connector = "mysql", .form = .{ .table = .{ .parts = &.{"t"} } } } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .read = .{ .connector = "mysql", .form = .{ .table = .{ .parts = &.{"t"} } } } }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn writeStage() ast.Stage {
-    return .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn projStage(items: []const ast.SelectItem) ast.Stage {
-    return .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn filterStage(e: *ast.Expr) ast.Stage {
-    return .{ .node = .{ .filter = e }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    return .{ .node = .{ .filter = e }, .pos = .{ .line = 0, .col = 0 } };
 }
 
 pub fn topNOf(arena: std.mem.Allocator, sql: []const u8, why: *[]const u8) !?TopN {

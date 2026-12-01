@@ -392,7 +392,7 @@ pub fn hoistThroughJoins(
         while (m < list.items.len and list.items[m].node == .filter) : (m += 1) {
             if (ast.hasSearch(list.items[m].node.filter) or mayRaise(list.items[m].node.filter)) continue;
             const derived = (try deriveProbePredicate(arena, gpa, list.items[m].node.filter, j)) orelse continue;
-            try list.insert(k, .{ .node = .{ .filter = derived }, .hints = &.{}, .pos = list.items[m].pos });
+            try list.insert(k, .{ .node = .{ .filter = derived }, .pos = list.items[m].pos });
             inserted += 1;
             m += 1;
             changed = true;
@@ -849,7 +849,7 @@ test "push: a filter of bare names goes into the one joined side that has them, 
     both[0] = readStage();
     both[1] = projStage(&.{ .{ .field = try qual(a, &.{"sk"}) }, .{ .field = try qual(a, &.{"name"}) } });
     try binds.put("s", .{ .stages = both, .pos = .{ .line = 0, .col = 0 } });
-    const head: ast.Stage = .{ .node = .{ .ref = "f" }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const head: ast.Stage = .{ .node = .{ .ref = "f" }, .pos = .{ .line = 0, .col = 0 } };
     const name = try bin(a, .eq, try fld(a, "name"), try intLit(a, 1));
 
     const st = [_]ast.Stage{ head, try joinStage(a, .inner, "r", "k", "rk"), filterStage(try bin(a, .@"and", name, try bin(a, .gt, try fld(a, "v"), try intLit(a, 0)))), writeStage() };
@@ -955,7 +955,7 @@ test "hoist: a name written with the FROM table's alias goes below though the ri
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(.{ .sub_path = "fact.csv", .data = "k,name\n1,x\n" });
-    const fact: ast.Stage = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = try tmp.dir.realpathAlloc(a, "fact.csv") } } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    const fact: ast.Stage = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = try tmp.dir.realpathAlloc(a, "fact.csv") } } }, .pos = .{ .line = 0, .col = 0 } };
     var j = try joinStage(a, .inner, "r", "k", "rk");
     j.node.join.own_cols = &.{ try qual(a, &.{"name"}), try qual(a, &.{"zz"}) };
     const own = [_]ast.Stage{ fact, j, try eqFilter(a, &.{"name"}, 1), writeStage() };
@@ -1016,14 +1016,14 @@ test "hoist: a projection that only adds a computed join key's hidden column is 
     j.node.join.own_cols = &.{try qual(a, &.{ "i", "pedido_id" })};
     const key = try a.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = "__jk2", .expr = try qfld(a, &.{"produto_id"}) } } });
     const own_c = try bin(a, .lt, try qfld(a, &.{"pedido_id"}), try intLit(a, 1000));
-    const stages = [_]ast.Stage{ readStage(), .{ .node = .{ .select = key }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
+    const stages = [_]ast.Stage{ readStage(), .{ .node = .{ .select = key }, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
     const out = (try hoistFilters(a, a, &stages, &binds, null)).?;
     try std.testing.expect(out[1].node == .filter);
     try std.testing.expect(out[2].node == .select);
     try std.testing.expect(out[3].node == .join);
 
     const named = try a.dupe(ast.SelectItem, &.{ .star, .{ .computed = .{ .name = "pedido_id", .expr = try qfld(a, &.{"produto_id"}) } } });
-    const shadowing = [_]ast.Stage{ readStage(), .{ .node = .{ .select = named }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
+    const shadowing = [_]ast.Stage{ readStage(), .{ .node = .{ .select = named }, .pos = .{ .line = 0, .col = 0 } }, j, filterStage(own_c), writeStage() };
     try std.testing.expect((try hoistThroughJoins(a, a, &shadowing, &binds, null)) == null);
 }
 
@@ -1038,7 +1038,7 @@ test "hoist: a right side read from a local file is asked its names" {
     var binds = std.StringHashMap(ast.Pipeline).init(a);
     defer binds.deinit();
     const rs = try a.alloc(ast.Stage, 1);
-    rs[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = path } } }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    rs[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = path } } }, .pos = .{ .line = 0, .col = 0 } };
     try binds.put("r", .{ .stages = rs, .pos = .{ .line = 0, .col = 0 } });
 
     const left = [_]ast.Stage{ readStage(), try joinStage(a, .inner, "r", "k", "rk"), try eqFilter(a, &.{"v"}, 1), writeStage() };
@@ -1127,7 +1127,7 @@ test "hoist: a binding with an open name set is left alone" {
     items[0] = .star;
     const bs = try a.alloc(ast.Stage, 2);
     bs[0] = readStage();
-    bs[1] = .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    bs[1] = .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     try binds.put("r", .{ .stages = bs, .pos = .{ .line = 0, .col = 0 } });
 
     const stages = try a.alloc(ast.Stage, 4);

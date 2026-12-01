@@ -284,7 +284,7 @@ fn reduceJoinSides(env: *Env, stages: []const ast.Stage, added: *std.array_list.
                 .left_keys = try env.arena.dupe(ast.QualName, &.{point.key}),
                 .right_keys = rks,
                 .right_filter = side.right_filter,
-            } }, .hints = &.{}, .pos = st.pos };
+            } }, .pos = st.pos };
             const name = try msgfmt.allocPrint(env.arena, "{s}" ++ keys_tag ++ "{x}", .{ j.binding, tag });
             const cut = try std.mem.concat(env.arena, ast.Stage, &.{ b.stages[0..point.at], &.{semi}, b.stages[point.at..] });
             try env.bindings.put(name, .{ .stages = cut, .pos = b.pos });
@@ -496,7 +496,7 @@ fn runToMemoryCapped(env: *Env, opts: RunOptions, stages: []const ast.Stage, wha
 pub fn runInto(env: *Env, opts: RunOptions, stages: []const ast.Stage, what: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, ms: *env_mod.MemSink) anyerror!void {
     const inner = try env.arena.alloc(ast.Stage, stages.len + 1);
     @memcpy(inner[0..stages.len], stages);
-    inner[stages.len] = .{ .node = .{ .write = .{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite } }, .hints = &.{}, .pos = stages[0].pos };
+    inner[stages.len] = .{ .node = .{ .write = .{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite } }, .pos = stages[0].pos };
     const outer_sink = env.mem_sink;
     const outer_name = env.sink_name;
     const outer_free = env.out_order_free;
@@ -539,7 +539,7 @@ pub fn materializeNamed(env: *Env, opts: RunOptions, name: []const u8, lanes_use
     const inner = try env.arena.alloc(ast.Stage, stages.len + 1);
     @memcpy(inner[0..stages.len], stages);
     const w = ast.Write{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite };
-    inner[stages.len] = .{ .node = .{ .write = w }, .hints = &.{}, .pos = b.pos };
+    inner[stages.len] = .{ .node = .{ .write = w }, .pos = b.pos };
     var ms = env_mod.MemSink{ .arena = env.shared orelse env.arena, .batches = std.array_list.Managed(Batch).init(env.shared orelse env.arena) };
     const outer_sink = env.mem_sink;
     const outer_name = env.sink_name;
@@ -610,7 +610,7 @@ fn unionToMemory(env: *Env, opts: RunOptions, stages_in: []const ast.Stage, lane
         try env.materialized.put(env.arena, name, .{ .schema = ms.schema, .batches = ms.batches.items });
         try held.append(name);
         const ref = try env.arena.alloc(ast.Stage, 1);
-        ref[0] = .{ .node = .{ .ref = name }, .hints = &.{}, .pos = p.pos };
+        ref[0] = .{ .node = .{ .ref = name }, .pos = p.pos };
         br.pipeline = .{ .stages = ref, .pos = p.pos };
     }
     var nu = u;
@@ -628,7 +628,7 @@ fn unionToMemory(env: *Env, opts: RunOptions, stages_in: []const ast.Stage, lane
     try held.append(name);
     if (env.profile) |p| p.path = analyze.union_branches_text;
     try notePrelude(env, "the union", stages[0].pos);
-    const ref = ast.Stage{ .node = .{ .ref = name }, .hints = &.{}, .pos = stages[0].pos };
+    const ref = ast.Stage{ .node = .{ .ref = name }, .pos = stages[0].pos };
     const set_stages: []const ast.Stage = if (lowered) try union_plan.setOpStages(env.arena, u.set, stages[0].pos) else &.{};
     return try std.mem.concat(env.arena, ast.Stage, &.{ &.{ref}, set_stages, stages[1..] });
 }
@@ -737,7 +737,7 @@ fn windowTopKLanes(env: *Env, opts: RunOptions, stages_in: []const ast.Stage, la
     try env.materialized.put(env.arena, window_topk, mat);
 
     const outer = try env.arena.alloc(ast.Stage, stages.len - wi);
-    outer[0] = .{ .node = .{ .ref = window_topk }, .hints = &.{}, .pos = stages[0].pos };
+    outer[0] = .{ .node = .{ .ref = window_topk }, .pos = stages[0].pos };
     @memcpy(outer[1..], stages[wi + 1 ..]);
     return outer;
 }
@@ -917,9 +917,9 @@ fn flipLaterJoin(env: *Env, stages: []const ast.Stage, shape: Turn, w: ast.Write
     const inner = try env.arena.alloc(ast.Stage, pre_len + 2);
     @memcpy(inner[0..pre_len], stages[0..pre_len]);
     const pos = st.pos;
-    inner[pre_len] = .{ .node = .{ .select = keep }, .hints = &.{}, .pos = pos };
+    inner[pre_len] = .{ .node = .{ .select = keep }, .pos = pos };
     const mw = ast.Write{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite };
-    inner[pre_len + 1] = .{ .node = .{ .write = mw }, .hints = &.{}, .pos = pos };
+    inner[pre_len + 1] = .{ .node = .{ .write = mw }, .pos = pos };
     if (ji == 0 and try passingRows(env, inner[0 .. pre_len + 1], mw, opts, head_rows, std.math.maxInt(u64)) > cap) return false;
     var ms = env_mod.MemSink{ .arena = env.shared orelse env.arena, .batches = std.array_list.Managed(Batch).init(env.shared orelse env.arena), .cap_rows = cap, .keep_rels = true };
     const before = if (ji == 0) "the filtered rows before" else "the joins before";
@@ -943,7 +943,7 @@ fn flipLaterJoin(env: *Env, stages: []const ast.Stage, shape: Turn, w: ast.Write
     }
     try env.materialized.put(env.arena, held_name, .{ .schema = ms.schema, .batches = ms.batches.items });
     defer _ = env.materialized.remove(held_name);
-    const head = ast.Stage{ .node = .{ .ref = held_name }, .hints = &.{}, .pos = pos };
+    const head = ast.Stage{ .node = .{ .ref = held_name }, .pos = pos };
     const joins = try env.arena.dupe(ast.Stage, shape.joins[ji..]);
     joins[0].node.join.own_cols = &.{};
     if (shape.agg) |a| {
@@ -1011,9 +1011,9 @@ fn holdBeforeSemis(env: *Env, stages: []const ast.Stage, shape: SinkShape, w: as
     const pos = shape.joins[si].pos;
     const inner = try env.arena.alloc(ast.Stage, pre_len + 2);
     @memcpy(inner[0..pre_len], stages[0..pre_len]);
-    inner[pre_len] = .{ .node = .{ .select = keep }, .hints = &.{}, .pos = pos };
+    inner[pre_len] = .{ .node = .{ .select = keep }, .pos = pos };
     const mw = ast.Write{ .connector = mem_connector, .form = null, .target = "", .mode = .overwrite };
-    inner[pre_len + 1] = .{ .node = .{ .write = mw }, .hints = &.{}, .pos = pos };
+    inner[pre_len + 1] = .{ .node = .{ .write = mw }, .pos = pos };
     if (!before) {
         const head_rows = estimate.ofSide(env, stages[0..1]).rows orelse return false;
         if (try passingRows(env, inner[0 .. pre_len + 1], mw, opts, head_rows, std.math.maxInt(u64)) > cap) return false;
@@ -1653,7 +1653,7 @@ fn runUnionSplit(env: *Env, u: ast.Union, hints: []const ast.Hint, downstream: [
         const items = try synthReconcile(arena, sch, canon, tag_col, s.tag);
         var bstages = std.array_list.Managed(ast.Stage).init(arena);
         try bstages.append(.{ .node = .{ .read = s.read }, .hints = branch_hints, .pos = u.pos });
-        try bstages.append(.{ .node = .{ .select = items }, .hints = &.{}, .pos = u.pos });
+        try bstages.append(.{ .node = .{ .select = items }, .pos = u.pos });
         try bstages.appendSlice(downstream);
         const bmode: ast.WriteMode = if (i == 0 or w.mode != .overwrite) w.mode else .append;
         var bw = w;

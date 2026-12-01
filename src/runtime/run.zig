@@ -550,7 +550,7 @@ fn runTableLet(env: *Env, l: ast.LetTable, opts: RunOptions, lanes_used: *usize,
     const held = try ast.heldName(env.arena, l.name);
     try env.materialized.put(env.arena, held, .{ .schema = t.schema, .batches = t.batches });
     const one = try env.arena.alloc(ast.Stage, 1);
-    one[0] = .{ .node = .{ .ref = held }, .hints = &.{}, .pos = l.pos };
+    one[0] = .{ .node = .{ .ref = held }, .pos = l.pos };
     const reads = ast.Pipeline{ .stages = one, .pos = l.pos };
     try env.table_lets.put(env.arena, l.name, reads);
     try env.bindings.put(l.name, reads);

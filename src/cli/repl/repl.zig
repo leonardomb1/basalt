@@ -675,7 +675,7 @@ pub fn searchProgram(a: std.mem.Allocator, prog: ast.Program, text: []const u8, 
     const body = if (p.stages[p.stages.len - 1].node == .write) p.stages.len - 1 else p.stages.len;
     const stages = try a.alloc(ast.Stage, p.stages.len + 1);
     @memcpy(stages[0..body], p.stages[0..body]);
-    stages[body] = .{ .node = .{ .filter = found }, .hints = &.{}, .pos = p.pos };
+    stages[body] = .{ .node = .{ .filter = found }, .pos = p.pos };
     @memcpy(stages[body + 1 ..], p.stages[body..]);
     var narrowed = p;
     narrowed.stages = stages;

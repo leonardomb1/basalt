@@ -765,7 +765,7 @@ pub const Lower = struct {
         if (ordinal) |q| {
             const f = try self.p.arena.alloc(ast.WindowFunc, 1);
             f[0] = .{ .func = .{ .win = .row_number }, .out = q.last() };
-            out[0] = .{ .node = .{ .window = .{ .funcs = f } }, .hints = &.{}, .pos = pos };
+            out[0] = .{ .node = .{ .window = .{ .funcs = f } }, .pos = pos };
         }
         for (plan.items, out[lead..]) |*g, *st| st.* = .{
             .node = .{ .window = .{ .funcs = try g.funcs.toOwnedSlice(), .partition_by = g.part, .order_by = g.ord, .key_label = g.label } },

@@ -183,7 +183,7 @@ pub fn parseEachTableOf(self: *Parser, hints: *std.array_list.Managed(ast.Hint))
     } else if (self.at(.string)) {
         const spos = self.curPos();
         const stages = try self.arena.alloc(ast.Stage, 1);
-        stages[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = self.advance().text } } }, .hints = &.{}, .pos = spos };
+        stages[0] = .{ .node = .{ .read = .{ .connector = "csv", .form = .{ .path = self.advance().text } } }, .pos = spos };
         u.discover_pipeline = .{ .stages = stages, .pos = spos };
     } else if (self.isKw("select")) {
         const pipe = try self.parseSubQuery(pos);

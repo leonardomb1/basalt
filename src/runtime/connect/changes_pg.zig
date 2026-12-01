@@ -257,7 +257,7 @@ pub fn materialize(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
     const batches = try env.arena.dupe(Batch, &.{f.batch});
     try env.materialized.put(env.arena, name, .{ .schema = f.schema, .batches = batches });
     const out = try env.arena.dupe(ast.Stage, stages);
-    out[0] = .{ .node = .{ .ref = name }, .hints = &.{}, .pos = st.pos };
+    out[0] = .{ .node = .{ .ref = name }, .pos = st.pos };
     return out;
 }
 

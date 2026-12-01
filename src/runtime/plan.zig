@@ -519,7 +519,7 @@ fn needsTail(arena: std.mem.Allocator, needs: []const []const u8) ![]const ast.S
     const items = try arena.alloc(ast.SelectItem, needs.len);
     for (needs, items) |n, *it| it.* = .{ .field = .{ .parts = try arena.dupe([]const u8, &.{n}) } };
     const tail = try arena.alloc(ast.Stage, 1);
-    tail[0] = .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+    tail[0] = .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     return tail;
 }
 
@@ -1025,7 +1025,7 @@ fn heldInput(child: op.Op) bool {
 }
 
 pub fn buildProject(env: *Env, items: []const ast.SelectItem, in_schema: types.Schema, child: op.Op) anyerror!PipeRes {
-    const r = try resolveAt(env, in_schema, .{ .node = .{ .select = items }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } });
+    const r = try resolveAt(env, in_schema, .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } });
     return .{ .op = try mapOp(env.arena, env.errctx, r, child), .schema = r.out.* };
 }
 
@@ -1231,7 +1231,7 @@ pub fn joinBindingStages(env: *Env, j: ast.Join) !?[]const ast.Stage {
     const b = (try stampedBinding(env, j.binding)) orelse return null;
     if (!env.materialized.contains(j.binding)) return b.stages;
     const one = try env.arena.alloc(ast.Stage, 1);
-    one[0] = .{ .node = .{ .ref = j.binding }, .hints = &.{}, .pos = b.pos };
+    one[0] = .{ .node = .{ .ref = j.binding }, .pos = b.pos };
     return one;
 }
 
@@ -1416,7 +1416,7 @@ test "prepareJoinSide: a CTE joined in reads its table with its own WHERE, its c
     const fns = std.StringHashMap(ast.FnDecl).init(a);
     var env = Env{ .arena = a, .gpa = a, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = &diag, .log = &log, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows, .json_params = &json, .fns = &fns };
 
-    const side = [_]ast.Stage{.{ .node = .{ .ref = "c" }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } }};
+    const side = [_]ast.Stage{.{ .node = .{ .ref = "c" }, .pos = .{ .line = 0, .col = 0 } }};
     const out = try prepareJoinSide(&env, &side);
     const rd = out[0].node.read;
     try std.testing.expectEqualStrings("(\"active\" = 1)", rd.where);
@@ -1668,10 +1668,10 @@ test "filterBounds: a filter past a LIMIT prunes no row group, one past a sort s
     const parser = @import("../lang/sql_parser.zig");
     var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
     const pos = ast.Pos{ .line = 0, .col = 0 };
-    const gt = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(a, "x > 5", &pd) }, .hints = &.{}, .pos = pos };
-    const lt = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(a, "x < 9", &pd) }, .hints = &.{}, .pos = pos };
-    const lim = ast.Stage{ .node = .{ .limit = .{ .count = 5 } }, .hints = &.{}, .pos = pos };
-    const srt = ast.Stage{ .node = .{ .sort = .{ .keys = &.{} } }, .hints = &.{}, .pos = pos };
+    const gt = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(a, "x > 5", &pd) }, .pos = pos };
+    const lt = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(a, "x < 9", &pd) }, .pos = pos };
+    const lim = ast.Stage{ .node = .{ .limit = .{ .count = 5 } }, .pos = pos };
+    const srt = ast.Stage{ .node = .{ .sort = .{ .keys = &.{} } }, .pos = pos };
     var env: Env = undefined;
     env.arena = a;
     try std.testing.expectEqual(@as(usize, 2), (try filterBounds(&env, &.{ gt, srt, lt })).len);
@@ -1688,7 +1688,7 @@ test "filterBounds: a column on either side of a value that folds bounds it; ran
         fn of(env: *Env, src: []const u8) ![]pqdecode.Bound {
             const parser = @import("../lang/sql_parser.zig");
             var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
-            const st = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(env.arena, src, &pd) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } };
+            const st = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(env.arena, src, &pd) }, .pos = .{ .line = 0, .col = 0 } };
             return filterBounds(env, &.{st});
         }
     };

@@ -703,9 +703,9 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
             try rk.append(try qualOne(arena, d.right_name));
             try pins.append(.{});
         } else if (fa.left and fb.left and j.kind == .inner) {
-            try lfilt.append(.{ .node = .{ .filter = eq }, .hints = &.{}, .pos = d.pos });
+            try lfilt.append(.{ .node = .{ .filter = eq }, .pos = d.pos });
         } else if (fa.right and fb.right and j.kind != .right and j.kind != .full) {
-            try rfilt.append(.{ .node = .{ .filter = eq }, .hints = &.{}, .pos = d.pos });
+            try rfilt.append(.{ .node = .{ .filter = eq }, .pos = d.pos });
         } else if ((fa.left and fb.left) or (fa.right and fb.right)) {
             residual = if (residual) |r| blk: {
                 const both = try ast.mk(arena, .{ .binary = .{ .op = .@"and", .l = r, .r = eq } });
@@ -715,11 +715,11 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
     }
     if (lcomp.items.len > 0) {
         try lcomp.insert(0, .star);
-        try lfilt.append(.{ .node = .{ .select = try lcomp.toOwnedSlice() }, .hints = &.{}, .pos = j.deferred[0].pos });
+        try lfilt.append(.{ .node = .{ .select = try lcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
     }
     if (rcomp.items.len > 0) {
         try rcomp.insert(0, .star);
-        try rfilt.append(.{ .node = .{ .select = try rcomp.toOwnedSlice() }, .hints = &.{}, .pos = j.deferred[0].pos });
+        try rfilt.append(.{ .node = .{ .select = try rcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
     }
     var out = j;
     out.left_keys = try lk.toOwnedSlice();
@@ -1029,7 +1029,7 @@ fn asofRight(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, 
             any = true;
         } else true;
         if (right_only and any) {
-            try rstages.append(.{ .node = .{ .filter = c }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } });
+            try rstages.append(.{ .node = .{ .filter = c }, .pos = .{ .line = 0, .col = 0 } });
         } else try keep.append(c);
     }
     if (keep.items.len == conj.items.len) return kp;

@@ -465,7 +465,7 @@ pub fn branchWhere(env: *Env, rd: ast.Read, after: []const ast.Stage, tag_col: ?
 fn narrowed(arena: std.mem.Allocator, d: pushdown.Dialect, rd: ast.Read, conj: []const *const ast.Expr, tag_col: ?[]const u8, facts: *const pushdown.Facts, canon: Canon) ![]const u8 {
     if (facts.count() == 0) return rd.where;
     var stages = std.array_list.Managed(ast.Stage).init(arena);
-    try stages.append(.{ .node = .{ .read = rd }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } });
+    try stages.append(.{ .node = .{ .read = rd }, .pos = .{ .line = 0, .col = 0 } });
     for (conj) |e| {
         var cols = std.StringHashMap(void).init(arena);
         try pushdown.collectFields(e, &cols);
@@ -481,7 +481,7 @@ fn narrowed(arena: std.mem.Allocator, d: pushdown.Dialect, rd: ast.Read, conj: [
                 },
             }
         } else true;
-        if (fits) try stages.append(.{ .node = .{ .filter = @constCast(e) }, .hints = &.{}, .pos = .{ .line = 0, .col = 0 } });
+        if (fits) try stages.append(.{ .node = .{ .filter = @constCast(e) }, .pos = .{ .line = 0, .col = 0 } });
     }
     if (stages.items.len == 1) return rd.where;
     const extra = (try pushdown.serialWhereWith(arena, d, stages.items, facts, null)) orelse return rd.where;
@@ -512,9 +512,9 @@ pub fn setOpStages(arena: std.mem.Allocator, set: ast.SetOp, pos: ast.Pos) ![]co
     const keep = try arena.alloc(ast.SelectItem, 1);
     keep[0] = .{ .star_except = drop };
     const out = try arena.alloc(ast.Stage, 3);
-    out[0] = .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{}, .by_rest = drop } }, .hints = &.{}, .pos = pos };
-    out[1] = .{ .node = .{ .filter = pred }, .hints = &.{}, .pos = pos };
-    out[2] = .{ .node = .{ .select = keep }, .hints = &.{}, .pos = pos };
+    out[0] = .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{}, .by_rest = drop } }, .pos = pos };
+    out[1] = .{ .node = .{ .filter = pred }, .pos = pos };
+    out[2] = .{ .node = .{ .select = keep }, .pos = pos };
     return out;
 }
 
@@ -552,13 +552,13 @@ fn buildSetOp(env: *Env, set: ast.SetOp, all: bool, canon: types.Schema, child: 
     const pred = try mk(arena, .{ .binary = .{ .op = .@"and", .l = left_has, .r = right_has } });
 
     const at: ast.Pos = .{ .line = 0, .col = 0 };
-    var r = try buildStage(env, .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = by } }, .hints = &.{}, .pos = at }, child, schema);
+    var r = try buildStage(env, .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = by } }, .pos = at }, child, schema);
     if (all) {
         r = try repeatRows(env, set, counted, r);
     } else {
-        r = try buildStage(env, .{ .node = .{ .filter = pred }, .hints = &.{}, .pos = at }, r.op, r.schema);
+        r = try buildStage(env, .{ .node = .{ .filter = pred }, .pos = at }, r.op, r.schema);
     }
-    return buildStage(env, .{ .node = .{ .select = keep }, .hints = &.{}, .pos = at }, r.op, r.schema);
+    return buildStage(env, .{ .node = .{ .select = keep }, .pos = at }, r.op, r.schema);
 }
 
 /// `INTERSECT ALL` or `EXCEPT ALL` over the counted rows of `r`: each distinct row as
@@ -584,18 +584,18 @@ fn repeatRows(env: *Env, set: ast.SetOp, counted: [2]*ast.Expr, r0: PipeRes) any
     const with_times = try arena.alloc(ast.SelectItem, 2);
     with_times[0] = .star;
     with_times[1] = .{ .computed = .{ .name = times_col, .expr = times } };
-    var r = try buildStage(env, .{ .node = .{ .select = with_times }, .hints = &.{}, .pos = at }, r0.op, r0.schema);
+    var r = try buildStage(env, .{ .node = .{ .select = with_times }, .pos = at }, r0.op, r0.schema);
     const zero = try mk(arena, .{ .int_lit = 0 });
     const any = try mk(arena, .{ .binary = .{ .op = .gt, .l = try field(arena, times_col), .r = zero } });
-    r = try buildStage(env, .{ .node = .{ .filter = any }, .hints = &.{}, .pos = at }, r.op, r.schema);
+    r = try buildStage(env, .{ .node = .{ .filter = any }, .pos = at }, r.op, r.schema);
     const args = try arena.alloc(*ast.Expr, 2);
     args[0] = try mk(arena, .{ .str_lit = "," });
     args[1] = try mk(arena, .{ .binary = .{ .op = .sub, .l = try field(arena, times_col), .r = try mk(arena, .{ .int_lit = 1 }) } });
     const with_marks = try arena.alloc(ast.SelectItem, 2);
     with_marks[0] = .star;
     with_marks[1] = .{ .computed = .{ .name = marks_col, .expr = try mk(arena, .{ .call = .{ .name = "repeat", .args = args } }) } };
-    r = try buildStage(env, .{ .node = .{ .select = with_marks }, .hints = &.{}, .pos = at }, r.op, r.schema);
-    return buildStage(env, .{ .node = .{ .explode = .{ .field = marks_col, .as_name = null, .delim = "," } }, .hints = &.{}, .pos = at }, r.op, r.schema);
+    r = try buildStage(env, .{ .node = .{ .select = with_marks }, .pos = at }, r.op, r.schema);
+    return buildStage(env, .{ .node = .{ .explode = .{ .field = marks_col, .as_name = null, .delim = "," } }, .pos = at }, r.op, r.schema);
 }
 
 test "windowTopK: a whole-item ROW_NUMBER, filtered by its alias, gets top_k; one inside an expression does not" {

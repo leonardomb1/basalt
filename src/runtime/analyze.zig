@@ -268,7 +268,7 @@ pub fn limitFalseFilters(arena: std.mem.Allocator, stages: []const ast.Stage, pa
             try out.?.appendSlice(stages[0 .. i + 1]);
             break :blk &out.?;
         };
-        try o.append(.{ .node = .{ .limit = .{ .count = 0 } }, .hints = &.{}, .pos = st.pos });
+        try o.append(.{ .node = .{ .limit = .{ .count = 0 } }, .pos = st.pos });
     }
     return if (out) |*o| o.toOwnedSlice() else stages;
 }
@@ -1464,7 +1464,7 @@ const Ctx = struct {
         };
         const stages = try self.arena.alloc(ast.Stage, tc.pipeline.stages.len + 1);
         @memcpy(stages[0..tc.pipeline.stages.len], tc.pipeline.stages);
-        stages[tc.pipeline.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = tc.pipeline.pos };
+        stages[tc.pipeline.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = tc.pipeline.pos };
         _ = self.analyzeOutput(.{ .stages = stages, .pos = tc.pipeline.pos }) catch |e| {
             if (e == error.OutOfMemory) return e;
             if (self.issues) |list| for (list.items) |is| {
@@ -1483,7 +1483,7 @@ const Ctx = struct {
         const q = l.query orelse return;
         const stages = try self.arena.alloc(ast.Stage, q.stages.len + 1);
         @memcpy(stages[0..q.stages.len], q.stages);
-        stages[q.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = q.pos };
+        stages[q.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = q.pos };
         const o = self.analyzeOutput(.{ .stages = stages, .pos = q.pos }) catch |e| {
             if (e != error.OutOfMemory and isScalarSubquery(l)) try subqueryHint(self.arena, self.diag);
             return self.note(e);
@@ -1539,7 +1539,7 @@ const Ctx = struct {
         } else if (l.pipeline.stages.len > 0) {
             const stages = try self.arena.alloc(ast.Stage, l.pipeline.stages.len + 1);
             @memcpy(stages[0..l.pipeline.stages.len], l.pipeline.stages);
-            stages[l.pipeline.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = l.pipeline.pos };
+            stages[l.pipeline.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = l.pipeline.pos };
             if (try self.attempt(self.analyzeOutput(.{ .stages = stages, .pos = l.pipeline.pos }))) |o|
                 k.schema = if (o.stages.len > 0) o.stages[o.stages.len - 1].out_schema else o.source.schema;
         }
@@ -1720,7 +1720,7 @@ const Ctx = struct {
                 if (p.stages.len == 0) return;
                 const stages = try self.arena.alloc(ast.Stage, p.stages.len + 1);
                 @memcpy(stages[0..p.stages.len], p.stages);
-                stages[p.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .hints = &.{}, .pos = p.pos };
+                stages[p.stages.len] = .{ .node = .{ .write = .{ .connector = "stdout", .form = null, .target = "", .mode = .default } }, .pos = p.pos };
                 const o = try self.attempt(self.analyzeOutput(.{ .stages = stages, .pos = p.pos })) orelse return;
                 const schema = (if (o.stages.len > 0) o.stages[o.stages.len - 1].out_schema else o.source.schema) orelse return;
                 if (try loopColumnsProblem(self.arena, schema.fields.len, fe.var_names.len)) |why|
@@ -1842,7 +1842,7 @@ const Ctx = struct {
                 for (items, u.sets) |*it, st| it.* = .{ .computed = .{ .name = st.column, .expr = @constCast(try dmlOwn(self.arena, w, st.expr)) } };
                 for (u.sets, 0..) |st, i| {
                     errdefer self.diag.stamp(st.pos);
-                    _ = try self.propagate(c, .{ .node = .{ .select = items[i .. i + 1] }, .hints = &.{}, .pos = st.pos });
+                    _ = try self.propagate(c, .{ .node = .{ .select = items[i .. i + 1] }, .pos = st.pos });
                 }
             }
         }
@@ -1971,7 +1971,7 @@ const Ctx = struct {
         } else false;
         if (!broken) return null;
         const set_stages: []const ast.Stage = if (lowered) try union_plan.setOpStages(self.arena, u.set, stages[0].pos) else &.{};
-        const held = ast.Stage{ .node = .{ .ref = "" }, .hints = &.{}, .pos = stages[0].pos };
+        const held = ast.Stage{ .node = .{ .ref = "" }, .pos = stages[0].pos };
         const outer = try std.mem.concat(self.arena, ast.Stage, &.{ &.{held}, set_stages, stages[1..] });
         const inner = try self.arena.create(Physical);
         inner.* = .{ .path = .serial, .text = union_branches_text };
@@ -1981,7 +1981,7 @@ const Ctx = struct {
     fn prelude(self: *Ctx, what: []const u8, stages: []const ast.Stage, n: usize) Error!Physical {
         const inner = try self.arena.alloc(ast.Stage, n + 1);
         @memcpy(inner[0..n], stages[0..n]);
-        inner[n] = .{ .node = .{ .write = .{ .connector = connect.mem_connector, .form = null, .target = "", .mode = .overwrite } }, .hints = &.{}, .pos = stages[0].pos };
+        inner[n] = .{ .node = .{ .write = .{ .connector = connect.mem_connector, .form = null, .target = "", .mode = .overwrite } }, .pos = stages[0].pos };
         const ph = try self.arena.create(Physical);
         ph.* = try self.physicalOf(inner, (try self.inlineHead(inner)).stages);
         return .{ .path = .serial, .prelude = .{ .what = what, .inner = ph } };

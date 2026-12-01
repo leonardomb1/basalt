@@ -136,12 +136,12 @@ fn largest(env: *Env, w: ast.Write, pos: ast.Pos, col: []const u8, opts: RunOpti
         const dialect = sqlConnInfo(env.connections.get(w.connector).?).?.dialect;
         const table = try sql.quoteParts(a, dialect, rd.form.table.parts);
         rd.form = .{ .query = try msgfmt.allocPrint(a, "SELECT MAX({s}) AS since FROM {s}", .{ try sql.quoteName(a, dialect, col), table }) };
-        break :blk try a.dupe(ast.Stage, &.{.{ .node = .{ .read = rd }, .hints = &.{}, .pos = pos }});
+        break :blk try a.dupe(ast.Stage, &.{.{ .node = .{ .read = rd }, .pos = pos }});
     } else blk: {
         const aggs = try a.dupe(ast.AggItem, &.{.{ .name = "since", .func = .max, .arg = try field(a, col) }});
         break :blk try a.dupe(ast.Stage, &.{
             .{ .node = .{ .read = rd }, .hints = try targetHints(a, w, pos), .pos = pos },
-            .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{} } }, .hints = &.{}, .pos = pos },
+            .{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{} } }, .pos = pos },
         });
     };
     const ms = try runToMemory(env, opts, stages, "$since", lanes_used, batch_arena);
@@ -187,23 +187,23 @@ fn tombstones(env: *Env, out: ast.Pipeline, w: ast.Write, cols: []const []const 
         const flag = try expr(a, .{ .cast = .{ .e = try field(a, ast.Changes.deleted_col), .ty = types.Type.init(.bool) } });
         const known = try expr(a, .{ .call = .{ .name = "coalesce", .args = try a.dupe(*ast.Expr, &.{ flag, try expr(a, .{ .bool_lit = false }) }) } });
         const not = try expr(a, .{ .unary = .{ .op = .not, .e = known } });
-        try live.append(.{ .node = .{ .filter = not }, .hints = &.{}, .pos = out.pos });
+        try live.append(.{ .node = .{ .filter = not }, .pos = out.pos });
     }
     try live.append(.{ .node = .{ .select = try a.dupe(ast.SelectItem, &.{
         .star,
         .{ .computed = .{ .name = ast.Changes.seq_col, .expr = try expr(a, .null_lit) } },
         .{ .computed = .{ .name = ast.Changes.del_col, .expr = try expr(a, .{ .bool_lit = true }) } },
         .{ .computed = .{ .name = ast.Changes.pos_col, .expr = if (ast.nameIn(cols, ch.position)) try field(a, ch.position) else try expr(a, .null_lit) } },
-    }) }, .hints = &.{}, .pos = out.pos });
+    }) }, .pos = out.pos });
     const feed_name = "__changes_feed";
     const live_name = "__changes_live";
     try env.bindings.put(feed_name, .{ .stages = stages[0..wi], .pos = out.pos });
     try env.bindings.put(live_name, .{ .stages = live.items, .pos = out.pos });
     const branch = struct {
         fn of(al: std.mem.Allocator, name: []const u8, pos: ast.Pos) !ast.UnionBranch {
-            return .{ .read = .{ .connector = "csv", .form = .{ .path = "" } }, .tag = null, .pipeline = .{ .stages = try al.dupe(ast.Stage, &.{.{ .node = .{ .ref = name }, .hints = &.{}, .pos = pos }}), .pos = pos } };
+            return .{ .read = .{ .connector = "csv", .form = .{ .path = "" } }, .tag = null, .pipeline = .{ .stages = try al.dupe(ast.Stage, &.{.{ .node = .{ .ref = name }, .pos = pos }}), .pos = pos } };
         }
     }.of;
     const un = ast.Union{ .branches = try a.dupe(ast.UnionBranch, &.{ try branch(a, feed_name, out.pos), try branch(a, live_name, out.pos) }), .pos = out.pos };
-    return std.mem.concat(a, ast.Stage, &.{ &.{.{ .node = .{ .union_ = un }, .hints = &.{}, .pos = out.pos }}, stages[wi..] });
+    return std.mem.concat(a, ast.Stage, &.{ &.{.{ .node = .{ .union_ = un }, .pos = out.pos }}, stages[wi..] });
 }

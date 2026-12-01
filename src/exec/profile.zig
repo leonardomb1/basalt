@@ -930,6 +930,6 @@ test "profile: a stage's text is its SQL" {
     var g = [_][]const u8{"pais"};
     const by = [_]ast.QualName{.{ .parts = &g }};
     const aggs = [_]ast.AggItem{.{ .name = "n", .func = .count, .arg = null }};
-    const st = ast.Stage{ .node = .{ .aggregate = .{ .aggs = &aggs, .by = &by } }, .hints = &.{}, .pos = .{ .line = 1, .col = 1 } };
+    const st = ast.Stage{ .node = .{ .aggregate = .{ .aggs = &aggs, .by = &by } }, .pos = .{ .line = 1, .col = 1 } };
     try testing.expectEqualStrings("by pais; count(*)", try stageText(a, st));
 }

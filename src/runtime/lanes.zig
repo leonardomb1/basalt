@@ -305,13 +305,13 @@ test "classifyWholeAgg: filters-only prefix, unrestricted tail, no hint but a ke
     const items = try a.alloc(ast.SelectItem, 1);
     items[0] = .star;
 
-    const rd = ast.Stage{ .node = .{ .read = .{ .connector = "db", .form = .{ .table = .{ .parts = &.{"t"} } } } }, .hints = &.{}, .pos = p };
-    const flt = ast.Stage{ .node = .{ .filter = pred }, .hints = &.{}, .pos = p };
-    const sel = ast.Stage{ .node = .{ .select = items }, .hints = &.{}, .pos = p };
+    const rd = ast.Stage{ .node = .{ .read = .{ .connector = "db", .form = .{ .table = .{ .parts = &.{"t"} } } } }, .pos = p };
+    const flt = ast.Stage{ .node = .{ .filter = pred }, .pos = p };
+    const sel = ast.Stage{ .node = .{ .select = items }, .pos = p };
     const by = try a.alloc(ast.QualName, 1);
     by[0] = .{ .parts = &.{"b"} };
-    const agg = ast.Stage{ .node = .{ .aggregate = .{ .aggs = &.{}, .by = by } }, .hints = &.{}, .pos = p };
-    const wrt = ast.Stage{ .node = .{ .write = .{ .connector = "csv", .form = null, .target = "o.csv", .mode = .default } }, .hints = &.{}, .pos = p };
+    const agg = ast.Stage{ .node = .{ .aggregate = .{ .aggs = &.{}, .by = by } }, .pos = p };
+    const wrt = ast.Stage{ .node = .{ .write = .{ .connector = "csv", .form = null, .target = "o.csv", .mode = .default } }, .pos = p };
 
     const simple = [_]ast.Stage{ rd, flt, agg, wrt };
     const s1 = classifyWholeAgg(&simple).?;
@@ -335,7 +335,7 @@ test "classifyWholeAgg: filters-only prefix, unrestricted tail, no hint but a ke
     const arg = try ast.mk(a, .{ .field = .{ .parts = &.{"c"} } });
     const med = try a.alloc(ast.AggItem, 1);
     med[0] = .{ .name = "m", .func = .median, .arg = arg };
-    const med_agg = ast.Stage{ .node = .{ .aggregate = .{ .aggs = med, .by = by } }, .hints = &.{}, .pos = p };
+    const med_agg = ast.Stage{ .node = .{ .aggregate = .{ .aggs = med, .by = by } }, .pos = p };
     const median = [_]ast.Stage{ rd, med_agg, wrt };
     try std.testing.expect(classifyWholeAgg(&median) == null);
 
