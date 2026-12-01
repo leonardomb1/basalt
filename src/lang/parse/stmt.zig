@@ -23,7 +23,7 @@ pub fn parseProgram(self: *Parser) Error!ast.Program {
     self.table_fns = std.array_list.Managed(ast.FnDecl).init(self.arena);
     try self.table_fns.appendSlice(self.known_fns);
     self.let_names = std.array_list.Managed([]const u8).init(self.arena);
-    self.table_lets = std.array_list.Managed([]const u8).init(self.arena);
+    self.table_lets = .empty;
     self.pending_bindings = std.array_list.Managed(ast.Stmt).init(self.arena);
     self.pending_semijoins = std.array_list.Managed(PendingSemiJoin).init(self.arena);
 
@@ -275,7 +275,7 @@ pub fn parseLetTable(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
     _ = try self.expect(.rparen);
     try self.endStmt();
     try self.let_names.append(name);
-    try self.table_lets.append(name);
+    try self.table_lets.append(self.arena, name);
     try out.append(.{ .let_table = .{ .name = name, .pipeline = .{ .stages = try stages.toOwnedSlice(), .pos = qpos }, .pos = pos } });
 }
 

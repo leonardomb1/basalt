@@ -537,7 +537,7 @@ pub const Parser = struct {
     let_names: std.array_list.Managed([]const u8) = undefined,
     /// The table LETs declared so far (`LET t = TABLE (...)`), whose names are
     /// tables (in `let_names` too) and never `$` values.
-    table_lets: std.array_list.Managed([]const u8) = undefined,
+    table_lets: std.ArrayList([]const u8) = .empty,
     /// The names local to a block anywhere in the script (FOR EACH variables, function
     /// parameters), found once when first asked (`blockLocal`).
     block_locals: ?[]const []const u8 = null,
