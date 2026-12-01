@@ -228,19 +228,33 @@ fn Fold(comptime Store: type) type {
     };
 }
 
+/// Error-path cleanups, out of line so each exit of the folds below calls them
+/// instead of carrying its own copy.
+noinline fn dropTables(parts: anytype) void {
+    for (parts) |*p| p.table.deinit();
+}
+
+noinline fn dropPairs(pairs: []Pairs) void {
+    for (pairs) |*pp| pp.deinit();
+}
+
+noinline fn freeArena(a: *std.heap.ArenaAllocator) void {
+    a.deinit();
+}
+
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
 /// past it a batch is walked a partition at a time so probes share a table.
 pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, comptime counts_only: bool) anyerror![]GroupSet {
     var scratch = std.heap.ArenaAllocator.init(self.gpa);
-    defer scratch.deinit();
+    defer freeArena(&scratch);
     const pull = scratch.allocator();
 
     const layout = try newIn(self.state, try Layout.init(self.state, self.aggs));
     const parts = try self.foldParts(FixedStore, layout);
-    errdefer for (parts) |*p| p.table.deinit();
+    errdefer dropTables(parts);
     try initPairs(self, true);
-    errdefer for (self.pairs) |*pp| pp.deinit();
+    errdefer dropPairs(self.pairs);
     var direct: ?Direct = if (Direct.serves(kinds)) try Direct.init(self.gpa, kinds.len) else null;
     defer if (direct) |d| d.deinit(self.gpa);
     const enc = try Encoder.init(self.state, self.by, kinds);
@@ -295,7 +309,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, comptime counts_only
 /// behind a prefetch, each argument evaluated once per batch, rows walked by partition.
 pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
     var scratch = std.heap.ArenaAllocator.init(self.gpa);
-    defer scratch.deinit();
+    defer freeArena(&scratch);
     const pull = scratch.allocator();
 
     if (self.by.len != 0 and self.by.len <= keyhash.max_fixed_keys) fixed: {
@@ -313,7 +327,7 @@ pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
         const tail = try self.state.alignedAlloc(u8, .of(Value), @max(layout.size, 1));
         layout.clear(tail.ptr);
         try initPairs(self, false);
-        errdefer for (self.pairs) |*pp| pp.deinit();
+        errdefer dropPairs(self.pairs);
         while (try self.child.next(pull)) |b| {
             if (b.len != 0) try self.foldSingle(pull, b, layout, tail.ptr);
             _ = scratch.reset(.retain_capacity);
@@ -326,9 +340,9 @@ pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
 
     const layout = try newIn(self.state, try Layout.init(self.state, self.aggs));
     const parts = try self.foldParts(GroupStore, layout);
-    errdefer for (parts) |*p| p.table.deinit();
+    errdefer dropTables(parts);
     try initPairs(self, true);
-    errdefer for (self.pairs) |*pp| pp.deinit();
+    errdefer dropPairs(self.pairs);
     while (try self.child.next(pull)) |b| {
         if (self.past) |p| try p.check();
         const frozen = self.overBudget(parts);
