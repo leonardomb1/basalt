@@ -1810,6 +1810,25 @@ test "extract's dow, isodow, doy, quarter and isoyear and their spellings, and s
     try expectRefusedAlike(alloc, &tmp, "SELECT date_trunc('quarter', CAST(d AS DATE)) AS q FROM '$B/d.csv';", "unknown time unit `quarter`");
 }
 
+test "width_bucket: PostgreSQL's buckets over INTs, DECIMALs and FLOATs, counted down when low is above high, and its refusals" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "v.csv", .data = "id,x,n\n1,-5,4\n2,0,4\n3,2.5,4\n4,9.99,4\n5,10,4\n6,,4\n7,7.5,\n" });
+    try checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/b.csv' AS SELECT id, width_bucket(x, 0, 10, n) AS up, width_bucket(x, 10, 0, n) AS down,
+        \\  width_bucket(CAST(x AS DOUBLE), 0, 10, n) AS f, width_bucket(CAST(floor(x) AS INT), 0, 10, n) AS i
+        \\FROM (SELECT id, CAST(x AS DECIMAL(10, 2)) AS x, CAST(n AS INT) AS n FROM '$B/v.csv') ORDER BY id;
+    , 1, &.{});
+    try expectFile(&tmp, "b.csv", "id,up,down,f,i\n1,0,5,0,0\n2,1,5,1,1\n3,2,4,2,1\n4,4,1,4,4\n5,5,1,5,5\n6,,,,\n7,,,,\n");
+    try checkAndRun(alloc, &tmp, "LOAD INTO '$B/e.csv' AS SELECT width_bucket(1, 0, 49, 49) AS f8, width_bucket(1, 0.0, 49, 49) AS num;", 1, &.{});
+    try expectFile(&tmp, "e.csv", "f8,num\n1,2\n");
+    try expectRefusedAlike(alloc, &tmp, "SELECT width_bucket(CAST(x AS DOUBLE), 0, 10, 0) AS b FROM '$B/v.csv';", "`width_bucket` count must be greater than zero, got 0");
+    try expectRefusedAlike(alloc, &tmp, "SELECT width_bucket(x, 0, 10) AS b FROM '$B/v.csv';", "`width_bucket` takes (x, low, high, count)");
+    try expectRunRefuses(alloc, &tmp, "SELECT width_bucket(CAST(x AS DOUBLE), 0, 10, CAST(n AS INT) - 4) AS b FROM '$B/v.csv';", 1, "width_bucket: count must be greater than zero, got 0");
+    try expectRunRefuses(alloc, &tmp, "SELECT width_bucket(CAST(x AS DOUBLE), CAST(n AS INT), 4, 2) AS b FROM '$B/v.csv';", 1, "width_bucket: the lower bound cannot equal the upper bound");
+}
+
 test "last_day: the last day of a date's or a timestamp's month, as a DATE, leap Februaries included" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

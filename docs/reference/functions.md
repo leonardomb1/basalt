@@ -188,6 +188,7 @@ The hashes are over the value's text. For a row's change key, write
 | `gcd(a, b)`, `lcm(a, b)` | INTs, never negative; `gcd(0, 0)` is `0`, `lcm` with a `0` is `0`, and one past the INT range fails the run |
 | `factorial(n)` | an INT; a negative `n` is null, past `20!` fails the run |
 | `isnan(x)`, `isinf(x)`, `isfinite(x)` | BOOLs, for a FLOAT that came in as `NaN` or `inf` |
+| `width_bucket(x, low, high, count)` | the bucket `x` falls in, of `count` equal ones from `low` to `high`, as PostgreSQL numbers them: `1` to `count`, `0` below `low` and `count + 1` at or past `high`, counting down from `low` when it is above `high`. It computes as PostgreSQL resolves the call: exactly when a DECIMAL is among `x`, `low` and `high` and no FLOAT is (`width_bucket(0.3, 0.1, 0.5, 2)` is `2`), else in a float's arithmetic, INTs alone included (`width_bucket(1, 0, 49, 49)` is `1`, where `width_bucket(1, 0.0, 49, 49)` is `2`); a `count` not above 0, equal bounds, a NaN or an infinite bound fail the run, naming `width_bucket` |
 
 Outside its domain a function answers null, as `sqrt(-1)` does; a FLOAT that
 overflows is `inf` (`exp(1000)`), as `power` gives. `exp`, `sin`, `cos`, `tan`,

@@ -80,7 +80,7 @@ const math = [_]Builtin{
     auto("cos", m.Cos),           auto("tan", m.Tan),           auto("cot", m.Cot),                 auto("asin", m.Asin),
     auto("acos", m.Acos),         auto("atan", m.Atan),         auto("atan2", m.Atan2),             auto("degrees", m.Degrees),
     auto("radians", m.Radians),   auto("gcd", m.Gcd),           auto("lcm", m.Lcm),                 auto("factorial", m.Factorial),
-    auto("isnan", m.Class(.nan)), auto("isinf", m.Class(.inf)), auto("isfinite", m.Class(.finite)),
+    auto("isnan", m.Class(.nan)), auto("isinf", m.Class(.inf)), auto("isfinite", m.Class(.finite)), .{ .name = "width_bucket", .type_fn = m.WidthBucket.typing, .eval_fn = m.WidthBucket.eval, .vec_fn = m.WidthBucket.vec, .sig = "width_bucket" ++ m.WidthBucket.signature },
 };
 
 const z = @import("fn_fuzzy.zig");
@@ -320,6 +320,56 @@ test "numeric builtins: the kernels give the row forms' values, nulls, scales an
         "greatest(i, f)",                       "greatest(i, d)",            "nullif(f, i)",              "round(d, 40)",
         "if(z = 0, 0, mod(i, z))",              "if(m > 0, round(d, m), d)", "if(m > 0, round(f, m), f)", "if(m > 0, date_add('month', m, dt), dt)",
         "if(m > 0, date_add('year', m, t), t)",
+    }, false);
+}
+
+test "width_bucket: PostgreSQL's buckets, numeric's exact where a DECIMAL meets no FLOAT and float8's otherwise, INTs alone included, and its errors" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]struct { []const u8, i64 }{
+        .{ "width_bucket(5.35, 0.024, 10.06, 5)", 3 },
+        .{ "width_bucket(0.3, 0.1, 0.5, 2)", 2 },
+        .{ "width_bucket(1, 0, 49, 49)", 1 },
+        .{ "width_bucket(1, 0.0, 49, 49)", 2 },
+        .{ "width_bucket(1.0, 0, 49e0, 49)", 1 },
+        .{ "width_bucket(0.3e0, 0.1, 0.5, 2)", 1 },
+        .{ "width_bucket(-1, 0, 10, 5)", 0 },
+        .{ "width_bucket(10, 0, 10, 5)", 6 },
+        .{ "width_bucket(9.999, 0, 10, 5)", 5 },
+        .{ "width_bucket(5, 10, 0, 5)", 3 },
+        .{ "width_bucket(10, 10, 0, 5)", 1 },
+        .{ "width_bucket(0, 10, 0, 5)", 6 },
+        .{ "width_bucket(11, 10, 0, 5)", 0 },
+        .{ "width_bucket(CAST('inf' AS FLOAT), 0, 1, 3)", 4 },
+        .{ "width_bucket(1e308, -1e308, 1.5e308, 4)", 4 },
+        .{ "width_bucket(CAST(9223372036854775806 AS DECIMAL(19, 0)), -9223372036854775807, 9223372036854775807, 9223372036854775807)", 9223372036854775807 },
+        .{ "width_bucket(0.00000000000000000000000000000000000001, 0, 0.00000000000000000000000000000000000003, 3)", 2 },
+    }) |c| {
+        errdefer std.debug.print("`{s}`\n", .{c[0]});
+        try std.testing.expectEqual(c[1], (try testing_util.evalLit(a, c[0])).int);
+    }
+    try std.testing.expect((try testing_util.evalLit(a, "width_bucket(NULL, 0, 1, 0)")) == .null);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "width_bucket(1, 0, 10, 1 - 1)", "width_bucket: count must be greater than zero, got 0" },
+        .{ "width_bucket(1, 5, 5.0, 3)", "width_bucket: the lower bound cannot equal the upper bound" },
+        .{ "width_bucket(1e0, 5, 5, 3)", "width_bucket: the lower bound cannot equal the upper bound" },
+        .{ "width_bucket(CAST('nan' AS FLOAT), 0, 1, 3)", "width_bucket: the operand and the bounds cannot be NaN" },
+        .{ "width_bucket(1, 0, CAST('inf' AS FLOAT), 3)", "width_bucket: the lower and upper bounds must be finite" },
+    }) |c| {
+        errdefer std.debug.print("`{s}`\n", .{c[0]});
+        try std.testing.expectError(error.CastFailed, testing_util.evalLit(a, c[0]));
+        try std.testing.expectEqualStrings(c[1], @import("../eval.zig").takeFailure(error.CastFailed).?);
+    }
+    try std.testing.expectError(error.IntOverflow, testing_util.evalLit(a, "width_bucket(5, 0, 1, 9223372036854775807)"));
+    const batch = try testBatch(a);
+    try testing_util.expectVecMatchesRows(a, batch, &.{
+        "width_bucket(i, -10, 10, 4)", "width_bucket(d, 0, 10, 5)",                 "width_bucket(d, 10.0, -1.5, 3)",
+        "width_bucket(i, 0, 1000, 7)", "width_bucket(1000 - i, 0, 1000, 7)",        "width_bucket(if(isnan(f), 0e0, f), -10e0, 10e0, 3)",
+        "width_bucket(i, d, 1000, 2)", "width_bucket(i, if(z > 0, z, 1), 1000, 9)",
+    }, true);
+    try testing_util.expectVecMatchesRows(a, batch, &.{
+        "width_bucket(f, 0e0, 1e0, 2)", "width_bucket(i, 0, 10, z)", "width_bucket(i, z, z, 2)", "width_bucket(d, -1, 1e0, 6)",
     }, false);
 }
 
