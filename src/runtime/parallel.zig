@@ -20,6 +20,7 @@
 //! the last write error.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const trace = @import("../exec/trace.zig");
 const obs = @import("../exec/obs.zig");
@@ -99,11 +100,18 @@ pub const PipelinedSink = struct {
     note: ThreadNote = .{},
     thread: ?std.Thread = null,
 
+    /// The writer thread; a build without threads writes each batch as it comes.
     pub fn start(self: *PipelinedSink) !void {
-        self.thread = try std.Thread.spawn(.{}, workerFn, .{self});
+        if (comptime !platform.threads) return;
+        self.thread = try platform.spawn(.{}, workerFn, .{self});
     }
 
     pub fn submit(self: *PipelinedSink, b: Batch) !void {
+        if (comptime !platform.threads) {
+            var scratch = std.heap.ArenaAllocator.init(self.gpa);
+            defer scratch.deinit();
+            return self.snk.writeBatch(scratch.allocator(), b);
+        }
         self.mtx.lock();
         defer self.mtx.unlock();
         while ((self.slot != null or self.busy) and self.err == null) self.cv.wait(&self.mtx);
@@ -224,7 +232,7 @@ pub fn spawnJoin(alloc: std.mem.Allocator, n: usize, comptime worker: anytype, c
     };
     var spawned: usize = 0;
     while (spawned < n) : (spawned += 1) {
-        threads[spawned] = std.Thread.spawn(.{}, Lane.go, .{ ctx, spawned, spans.current }) catch break;
+        threads[spawned] = platform.spawn(.{}, Lane.go, .{ ctx, spawned, spans.current }) catch break;
     }
     if (spawned == 0) worker(ctx, 0) else for (threads[0..spawned]) |t| t.join();
     return @max(spawned, 1);

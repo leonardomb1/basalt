@@ -8,6 +8,7 @@
 //! to build on.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 
 pub const Space = struct {
     ctx: *anyopaque,
@@ -46,9 +47,9 @@ pub const Space = struct {
 pub const DirSpace = struct {
     dir: []const u8,
     cap: u64,
-    used: std.atomic.Value(u64) = .init(0),
-    peak: std.atomic.Value(u64) = .init(0),
-    seq: std.atomic.Value(u64) = .init(0),
+    used: platform.Atomic(u64) = .init(0),
+    peak: platform.Atomic(u64) = .init(0),
+    seq: platform.Atomic(u64) = .init(0),
 
     pub fn space(self: *DirSpace) Space {
         return .{ .ctx = self, .createFn = createImpl, .chargeFn = chargeImpl, .releaseFn = releaseImpl, .peakFn = peakImpl, .restartPeakFn = restartPeakImpl };

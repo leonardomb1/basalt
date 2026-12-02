@@ -1252,7 +1252,7 @@ pub fn sameLayout(arena: std.mem.Allocator, cols: []const Column) ![]const Colum
 pub const Builder = struct {
     arena: std.mem.Allocator,
     ty: types.Type,
-    dict_src: ?usize = null,
+    dict_src: ?u64 = null,
     dict_vals: ?[]const []const u8 = null,
     dict_codes: std.ArrayListUnmanaged(u32) = .empty,
     bits: std.array_list.Managed(u8),
@@ -1766,7 +1766,7 @@ pub const Builder = struct {
 
     /// Whether the rows of dictionary `src` can stay codes: the builder is codes-only
     /// and they extend the one dictionary it holds codes of.
-    pub fn takesCodes(self: *const Builder, src: usize) bool {
+    pub fn takesCodes(self: *const Builder, src: u64) bool {
         if (!self.codes_only) return false;
         if (self.dict_src) |prev| return prev == src and self.dict_vals != null;
         return self.rows == 0;
@@ -1837,7 +1837,7 @@ pub const Builder = struct {
     /// Records the dictionary the rows just appended came from (`src`, its process-wide
     /// id; `codes` for present rows, a null taking 0). Rows appended otherwise leave the
     /// count short and `finish` attaches none.
-    pub fn noteDict(self: *Builder, src: usize, vals: []const []const u8, codes: []const u32, defs: ?[]const u32, max_def: u32) !void {
+    pub fn noteDict(self: *Builder, src: u64, vals: []const []const u8, codes: []const u32, defs: ?[]const u32, max_def: u32) !void {
         if (self.dict_src) |prev| if (prev != src) {
             self.dict_vals = null;
             return;

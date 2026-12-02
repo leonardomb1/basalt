@@ -22,6 +22,7 @@
 //! compressor.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
@@ -122,8 +123,8 @@ fn typeJson(w: *std.Io.Writer, ty: types.Type, records: *usize) anyerror!void {
             records.* += 1;
             try w.print("{{\"type\":\"record\",\"name\":\"r{d}\",\"fields\":[", .{records.*});
             const fs = ty.fields orelse &.{};
-            const sf = try std.heap.smp_allocator.alloc(types.Schema.Field, fs.len);
-            defer std.heap.smp_allocator.free(sf);
+            const sf = try platform.gpa.alloc(types.Schema.Field, fs.len);
+            defer platform.gpa.free(sf);
             for (fs, sf) |f, *o| o.* = .{ .name = f.name, .ty = f.ty };
             try fieldsJson(w, sf, records);
             try w.writeAll("]}");

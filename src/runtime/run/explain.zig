@@ -29,6 +29,7 @@ const runOutput = @import("output.zig").runOutput;
 const resolveFolder = @import("../connect.zig").resolveFolder;
 const isFolderRead = @import("../connect.zig").isFolderRead;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const scope = @import("../../lang/scope.zig");
 const types = @import("../../lang/types.zig");
 
@@ -409,7 +410,7 @@ pub const LoopReport = struct {
         }
         for (groups.items) |*g| {
             try self.header(w, g.rows.items);
-            const color = std.posix.isatty(std.fs.File.stderr().handle) and !std.process.hasEnvVarConstant("NO_COLOR");
+            const color = std.posix.isatty(std.fs.File.stderr().handle) and !platform.hasEnv("NO_COLOR");
             if (g.elsewhere > 0) g.facts.sink = try msgfmt.allocPrint(arena, "{s} (the first row's; {d} of {d} write elsewhere)", .{ g.facts.sink, g.elsewhere, g.lead.prof.rows_merged });
             if (g.lead.steps) {
                 try stepTrees(g.lead.prof, try ordered(arena, g.lead.prof), @max(g.lead.prof.laneCount(), 1), color, w);
@@ -478,7 +479,7 @@ fn sumFacts(a: RunFacts, b: RunFacts) RunFacts {
 pub fn printProfile(env: *Env, prof: *Profile, facts: RunFacts) !void {
     var aw = std.Io.Writer.Allocating.init(env.gpa);
     defer aw.deinit();
-    const color = std.posix.isatty(std.fs.File.stderr().handle) and !std.process.hasEnvVarConstant("NO_COLOR");
+    const color = std.posix.isatty(std.fs.File.stderr().handle) and !platform.hasEnv("NO_COLOR");
     try renderProfile(env.arena, prof, facts, color, &aw.writer);
     toStderr(aw.writer.buffered());
 }
@@ -530,7 +531,7 @@ fn stepTrees(prof: *const Profile, o: Ordered, lanes: usize, color: bool, w: *st
 /// `openStep`'s report: its trees alone, as no statement's summary stands over them.
 fn renderSteps(arena: std.mem.Allocator, prof: *Profile, w: *std.Io.Writer) !void {
     try prof.settle();
-    const color = std.posix.isatty(std.fs.File.stderr().handle) and !std.process.hasEnvVarConstant("NO_COLOR");
+    const color = std.posix.isatty(std.fs.File.stderr().handle) and !platform.hasEnv("NO_COLOR");
     try stepTrees(prof, try ordered(arena, prof), @max(prof.laneCount(), 1), color, w);
 }
 

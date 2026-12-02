@@ -96,8 +96,8 @@ pub fn isTransient(e: anyerror) bool {
     };
 }
 pub const Stats = struct {
-    rows_out: usize = 0,
-    rows_read: usize = 0,
+    rows_out: u64 = 0,
+    rows_read: u64 = 0,
     run_id: u64 = 0,
     elapsed_ms: u64 = 0,
     source: []const u8 = "",

@@ -31,6 +31,7 @@
 //! batch at a time; `Written` is what `_last_checkpoint` records.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const sorting = @import("../../base/sorting.zig");
 const HttpClient = @import("../../net/http_std.zig");
 const delta = @import("delta.zig");
@@ -355,7 +356,7 @@ fn pointAt(arena: std.mem.Allocator, root: []const u8, c: Written) !void {
         defer file.close();
         errdefer std.fs.cwd().deleteFile(tmp) catch {};
         try file.writeAll(text);
-        try file.sync();
+        try platform.syncFile(file);
     }
     std.fs.cwd().rename(tmp, at) catch |e| {
         std.fs.cwd().deleteFile(tmp) catch {};

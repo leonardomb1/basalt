@@ -28,6 +28,7 @@
 //! domain's `domainMetadata` until one removes it.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -52,7 +53,7 @@ pub const log_dir = "_delta_log/";
 
 /// How many logs `snapshot` has replayed in this process, so a test can count a
 /// statement's replays.
-pub var replays = std.atomic.Value(u64).init(0);
+pub var replays = platform.Atomic(u64).init(0);
 
 const refuse = table.refuse;
 

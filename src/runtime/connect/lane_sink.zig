@@ -23,6 +23,7 @@ const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
 const catalogQuery = @import("../plan/estimate.zig").catalogQuery;
 const srOpenErr = @import("../env.zig").srOpenErr;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const retry = @import("../../net/retry.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const replace = @import("../../db/replace.zig");
@@ -352,6 +353,7 @@ pub fn buildParallelSink(env: *Env, w: ast.Write, schema_in: types.Schema) !?par
     const schema = try @import("sink.zig").insertSchema(env, w, schema_in);
     try @import("sink.zig").uniqueTargetColumns(env, w, schema);
     if (env.explain or env.union_sink != null) return null;
+    if (comptime !platform.net) return null;
     if (env.connections.get(w.connector)) |conn| try @import("sink.zig").checkUpsertTarget(env, conn, w, schema);
     if (try buildStreamLoadSpec(env, w, schema)) |spec|
         return parallel.SinkMode{ .per_lane = .{ .open = openLaneStreamLoadSink, .ctx = spec, .finish = finishLaneStreamInsert, .abort = abortLaneStreamInsert } };

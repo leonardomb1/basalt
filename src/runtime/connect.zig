@@ -29,6 +29,7 @@
 //! `register.zig` registers SFTP and SMB connections.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const ast = @import("../lang/ast.zig");
 const types = @import("../lang/types.zig");
@@ -67,14 +68,14 @@ pub const DiscardSink = struct {
     }
 
     fn countBatch(ptr: *anyopaque, _: std.mem.Allocator, b: Batch) anyerror!void {
-        const bytes: *std.atomic.Value(u64) = @ptrCast(@alignCast(ptr));
+        const bytes: *platform.Atomic(u64) = @ptrCast(@alignCast(ptr));
         _ = bytes.fetchAdd(b.heapBytes(), .monotonic);
     }
     const counting_vtable = driver.Sink.VTable{ .writeBatch = countBatch, .close = close, .abort = abort };
 
     /// A sink adding what it is handed to `bytes`, the rows' size before any encoding,
     /// for a report of what a run would have written.
-    pub fn counting(bytes: *std.atomic.Value(u64)) driver.Sink {
+    pub fn counting(bytes: *platform.Atomic(u64)) driver.Sink {
         return .{ .ptr = bytes, .vtable = &counting_vtable };
     }
 };
@@ -130,18 +131,21 @@ pub fn SqlDriver(comptime kind: SqlKind) type {
         .postgres => struct {
             pub const Bulk = postgres.CopySink;
             pub fn connect(gpa: std.mem.Allocator, cfg: DbConfig) !*postgres.Conn {
+                if (comptime !platform.net) return error.NetworkNotBuiltIn;
                 return postgres.Conn.connect(gpa, cfg.host, cfg.port, cfg.user, cfg.password, cfg.database, cfg.tls, cfg.timeouts()) catch |e| return sql.onWire(e);
             }
         },
         .mysql => struct {
             pub const Bulk = mysql.LoadDataSink;
             pub fn connect(gpa: std.mem.Allocator, cfg: DbConfig) !*mysql.Conn {
+                if (comptime !platform.net) return error.NetworkNotBuiltIn;
                 return mysql.Conn.connect(gpa, cfg.host, cfg.port, cfg.user, cfg.password, cfg.database, cfg.tls, cfg.timeouts()) catch |e| return sql.onWire(e);
             }
         },
         .sqlserver => struct {
             pub const Bulk = tds.BulkSink;
             pub fn connect(gpa: std.mem.Allocator, cfg: DbConfig) !*tds.Conn {
+                if (comptime !platform.net) return error.NetworkNotBuiltIn;
                 return tdsConnect(gpa, cfg) catch |e| return sql.onWire(e);
             }
         },

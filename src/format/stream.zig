@@ -13,6 +13,7 @@
 //! same buffers, so a folder of any length reads in constant memory.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const HttpClient = @import("../net/http_std.zig");
 const eval = @import("../exec/eval.zig");
 const http_client = @import("../net/http_client.zig");
@@ -103,10 +104,10 @@ pub const Stream = struct {
     const Backend = union(enum) {
         file: FileBackend,
         borrowed: FileBackend,
-        http: *HttpFetch,
+        http: platform.Net(*HttpFetch),
         member: *zipsrc.Member,
-        sftp: *sftp.Stream,
-        smb: *smb.Stream,
+        sftp: platform.Net(*sftp.Stream),
+        smb: platform.Net(*smb.Stream),
     };
     const FileBackend = struct {
         file: std.fs.File,
@@ -175,13 +176,8 @@ pub const Stream = struct {
         }
     }
 
-    fn attach(self: *Stream, path: []const u8) !void {
-        if (splitArchive(path)) |ar| {
-            const m = try zipsrc.openMember(self.arena, ar.archive, ar.member);
-            self.backend = .{ .member = m };
-            self.reader = m.reader;
-            self.name = m.name;
-        } else if (sftp.isUrl(path)) {
+    fn attachRemote(self: *Stream, path: []const u8) !void {
+        if (sftp.isUrl(path)) {
             const st = try sftp.Stream.open(self.arena, path);
             self.backend = .{ .sftp = st };
             self.reader = &st.interface;
@@ -195,6 +191,18 @@ pub const Stream = struct {
             const hf = try self.openHttp(path);
             self.backend = .{ .http = hf };
             self.name = path;
+        }
+    }
+
+    fn attach(self: *Stream, path: []const u8) !void {
+        if (splitArchive(path)) |ar| {
+            const m = try zipsrc.openMember(self.arena, ar.archive, ar.member);
+            self.backend = .{ .member = m };
+            self.reader = m.reader;
+            self.name = m.name;
+        } else if (sftp.isUrl(path) or smb.isUrl(path) or isUrl(path)) {
+            if (comptime !platform.net) return error.NetworkNotBuiltIn;
+            try self.attachRemote(path);
         } else {
             const file = try std.fs.cwd().openFile(path, .{});
             if ((try file.stat()).kind == .directory) {
@@ -227,7 +235,7 @@ pub const Stream = struct {
                 self.reader = &self.zstd_state.reader;
             },
         }
-        if (self.codec != .none and self.backend == .file) {
+        if (platform.threads and self.codec != .none and self.backend == .file) {
             if (self.ahead) |a| {
                 try a.restart(self.reader);
             } else {

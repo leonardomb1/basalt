@@ -52,6 +52,7 @@
 //! one that cannot be written is a warning, as the commit stands.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const textconv = @import("../../exec/textconv.zig");
@@ -1293,7 +1294,7 @@ pub const Sink = struct {
             const f = try std.fs.cwd().createFile(full, .{});
             defer f.close();
             try f.writeAll(out.bytes.items);
-            try f.sync();
+            try platform.syncFile(f);
             const dir = dlog.trimDir(p.root);
             if (!self.dirs.contains(dir)) try self.dirs.put(a, try a.dupe(u8, dir), {});
         }
@@ -1385,7 +1386,7 @@ pub const Sink = struct {
         if (!objstore.isUrl(o.full)) {
             const f = try std.fs.cwd().openFile(o.full, .{});
             defer f.close();
-            try f.sync();
+            try platform.syncFile(f);
             const top = dlog.trimDir(self.plan.root);
             var d = std.fs.path.dirname(o.full);
             while (d) |x| : (d = std.fs.path.dirname(x)) {

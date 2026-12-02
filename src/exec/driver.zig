@@ -27,6 +27,7 @@
 //! run. Dialing a server and explaining a failed login live in `net/conn.zig`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const types = @import("../lang/types.zig");
 const Batch = @import("batch.zig").Batch;
 
@@ -121,13 +122,13 @@ pub fn slicesBy(lo: usize, hi: usize, steps: usize) Slices {
 }
 
 pub const ScanTally = struct {
-    row_groups: std.atomic.Value(u64) = .init(0),
-    row_groups_skipped: std.atomic.Value(u64) = .init(0),
-    columns_read: std.atomic.Value(u64) = .init(0),
-    columns_total: std.atomic.Value(u64) = .init(0),
-    sql_filters: std.atomic.Value(u64) = .init(0),
+    row_groups: platform.Atomic(u64) = .init(0),
+    row_groups_skipped: platform.Atomic(u64) = .init(0),
+    columns_read: platform.Atomic(u64) = .init(0),
+    columns_total: platform.Atomic(u64) = .init(0),
+    sql_filters: platform.Atomic(u64) = .init(0),
 
-    pub fn add(v: *std.atomic.Value(u64), n: u64) void {
+    pub fn add(v: *platform.Atomic(u64), n: u64) void {
         _ = v.fetchAdd(n, .monotonic);
     }
 };

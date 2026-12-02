@@ -26,6 +26,7 @@
 //! the rows it names first, read or loaded, so it never contradicts its words.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const scope = @import("../lang/scope.zig");
 const builtin = @import("builtin");
 const driver = @import("driver.zig");
@@ -247,8 +248,8 @@ pub const Progress = struct {
     const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
     pub fn start(self: *Progress) void {
-        self.color = !std.process.hasEnvVarConstant("NO_COLOR");
-        self.thread = std.Thread.spawn(.{}, ticker, .{self}) catch null;
+        self.color = !platform.hasEnv("NO_COLOR");
+        self.thread = platform.spawn(.{}, ticker, .{self}) catch null;
     }
 
     /// Signals the ticker's wait rather than letting it finish a sleep, which once
@@ -504,7 +505,7 @@ fn writeRate(w: anytype, r: u64) !void {
 }
 
 pub const RowCounter = struct {
-    n: std.atomic.Value(u64) = .init(0),
+    n: platform.Atomic(u64) = .init(0),
     up: ?*RowCounter = null,
 
     pub fn init(v: u64) RowCounter {
@@ -521,10 +522,10 @@ pub const RowCounter = struct {
 };
 
 pub const LoadTally = struct {
-    ok: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    failed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    rows: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    seq: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ok: platform.Atomic(u64) = platform.Atomic(u64).init(0),
+    failed: platform.Atomic(u64) = platform.Atomic(u64).init(0),
+    rows: platform.Atomic(u64) = platform.Atomic(u64).init(0),
+    seq: platform.Atomic(u64) = platform.Atomic(u64).init(0),
 };
 
 pub const Item = struct {

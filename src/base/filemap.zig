@@ -5,23 +5,34 @@
 //! `dropPages` lets a reader that walks a mapping once give back what it passed.
 
 const std = @import("std");
+const platform = @import("platform.zig");
 
 pub const Map = []align(std.heap.page_size_min) const u8;
 
+/// Without memory maps (`platform.mmap`), the file read whole into a buffer.
 pub fn whole(file: std.fs.File) !Map {
     const size = (try file.stat()).size;
     if (size == 0) return &.{};
+    if (comptime !platform.mmap) {
+        const buf = try std.heap.wasm_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(size));
+        errdefer std.heap.wasm_allocator.free(buf);
+        if (try file.preadAll(buf, 0) != buf.len) return error.EndOfStream;
+        return buf;
+    }
     return std.posix.mmap(null, size, std.posix.PROT.READ, .{ .TYPE = .PRIVATE }, file.handle, 0);
 }
 
 pub fn release(m: Map) void {
-    if (m.len > 0) std.posix.munmap(m);
+    if (m.len == 0) return;
+    if (comptime !platform.mmap) return std.heap.wasm_allocator.free(m);
+    std.posix.munmap(m);
 }
 
 /// Drops the pages wholly inside `bytes`, which must lie in a file mapping, from the
 /// process, so what was read once stops counting as resident; touched again, they
 /// fault back in from the file (anonymous memory would come back zeroed).
 pub fn dropPages(bytes: []const u8) void {
+    if (comptime !platform.mmap) return;
     const page = std.heap.page_size_min;
     const lo = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), page);
     const hi = std.mem.alignBackward(usize, @intFromPtr(bytes.ptr) + bytes.len, page);

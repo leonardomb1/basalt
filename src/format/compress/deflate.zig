@@ -118,7 +118,7 @@ pub const Deflate = struct {
     }
 
     fn drainFn(w: *std.Io.Writer, chunks: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *Deflate = @fieldParentPtr("interface", w);
+        const self: *Deflate = @alignCast(@fieldParentPtr("interface", w));
         self.feed(w.buffered()) catch return error.WriteFailed;
         _ = w.consumeAll();
         var total: usize = 0;

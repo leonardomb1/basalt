@@ -490,7 +490,7 @@ pub const Inflate = struct {
         var i: usize = 0;
         while (i < total) {
             try self.need(pre_bits);
-            const e = pre[self.bitbuf & ((1 << pre_bits) - 1)];
+            const e = pre[@intCast(self.bitbuf & ((1 << pre_bits) - 1))];
             if (e.kind != .sym or e.n > self.bitsleft) return error.InvalidCode;
             self.drop(e.n);
             const sym = e.val;
@@ -542,9 +542,9 @@ pub const Inflate = struct {
     }
 
     inline fn lookup(table: []const Entry, bb: u64, comptime tb: u4) Entry {
-        const e = table[bb & ((1 << tb) - 1)];
+        const e = table[@intCast(bb & ((1 << tb) - 1))];
         if (e.kind != .link) return e;
-        return table[e.val + ((bb >> tb) & ((@as(u64, 1) << e.extra) - 1))];
+        return table[e.val + @as(usize, @intCast((bb >> tb) & ((@as(u64, 1) << e.extra) - 1)))];
     }
 
     /// Symbols until the block ends or the output nears full. The bit buffer, its
@@ -580,7 +580,7 @@ pub const Inflate = struct {
             }
             while (op < op_end and in.len - ip >= 16) {
                 fb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(fl);
-                ip += (63 - fl) >> 3;
+                ip += @intCast((63 - fl) >> 3);
                 fl |= 56;
                 var e = lookup(&self.litlen, fb, litlen_bits);
                 fb >>= e.n;
@@ -606,7 +606,7 @@ pub const Inflate = struct {
                 fb >>= e.extra;
                 fl -= e.extra;
                 fb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(fl);
-                ip += (63 - fl) >> 3;
+                ip += @intCast((63 - fl) >> 3);
                 fl |= 56;
                 e = lookup(&self.dist, fb, dist_bits);
                 if (e.kind != .length) return error.InvalidCode;
@@ -731,7 +731,7 @@ pub const Gunzip = struct {
     }
 
     fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *Gunzip = @fieldParentPtr("interface", r);
+        const self: *Gunzip = @alignCast(@fieldParentPtr("interface", r));
         while (true) {
             return self.dec.reader.stream(w, limit) catch |e| switch (e) {
                 error.EndOfStream => {

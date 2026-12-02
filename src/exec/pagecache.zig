@@ -22,7 +22,7 @@
 //! such buffers want it, since a huge page is zeroed whole on its first touch (as
 //! the process allocator, the advice slowed CSV runs 3-8%). `large` gives the
 //! same blocks without the advice. `process` is the release build's allocator:
-//! requests under `min_block` go to `std.heap.smp_allocator`, the rest here.
+//! requests under `min_block` go to `platform.gpa`, the rest here.
 //!
 //! A block's size alone says which side owns it: a resize never moves a block
 //! across `min_block`, nor out of its class except through `remap`, which moves
@@ -30,6 +30,7 @@
 //! the page allocator.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const builtin = @import("builtin");
 
 pub const min_block: usize = 64 << 10;
@@ -58,7 +59,7 @@ pub const process: std.mem.Allocator = .{ .ptr = undefined, .vtable = &process_v
 
 const block_vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
 const process_vtable = std.mem.Allocator.VTable{ .alloc = pAlloc, .resize = pResize, .remap = pRemap, .free = pFree };
-const small = std.heap.smp_allocator;
+const small = platform.gpa;
 
 const Free = struct { next: ?*Free };
 
@@ -163,7 +164,7 @@ fn map(len: usize, alignment: usize, advise: bool) ?[*]u8 {
 }
 
 fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-    if (!linux) return std.heap.page_allocator.rawAlloc(len, alignment, ra);
+    if (!linux) return platform.pages.rawAlloc(len, alignment, ra);
     const n = classLen(len);
     const advise = advised(ctx) and n >= huge_len;
     const want = @max(alignment.toByteUnits(), if (advise) huge_len else std.heap.pageSize());
@@ -176,12 +177,12 @@ fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?
 }
 
 fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-    if (!linux) return std.heap.page_allocator.rawResize(memory, alignment, new_len, ra);
+    if (!linux) return platform.pages.rawResize(memory, alignment, new_len, ra);
     return classLen(new_len) == classLen(memory.len);
 }
 
 fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-    if (!linux) return std.heap.page_allocator.rawRemap(memory, alignment, new_len, ra);
+    if (!linux) return platform.pages.rawRemap(memory, alignment, new_len, ra);
     if (resize(ctx, memory, alignment, new_len, ra)) return memory.ptr;
     if (alignment.toByteUnits() > std.heap.pageSize()) return null;
     const old: []align(std.heap.page_size_min) u8 = @alignCast(memory.ptr[0..classLen(memory.len)]);
@@ -190,7 +191,7 @@ fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: u
 }
 
 fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-    if (!linux) return std.heap.page_allocator.rawFree(memory, alignment, ra);
+    if (!linux) return platform.pages.rawFree(memory, alignment, ra);
     if (keep(memory.ptr, classOf(memory.len))) return;
     std.posix.munmap(@alignCast(memory.ptr[0..classLen(memory.len)]));
 }

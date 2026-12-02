@@ -26,6 +26,7 @@
 //! the server's disconnect message or a fingerprint, never a secret.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const builtin = @import("builtin");
 const driver = @import("../exec/driver.zig");
@@ -838,7 +839,7 @@ pub const Session = struct {
 
     fn knownHostsText(self: *Session) ![]const u8 {
         const path = self.cfg.known_hosts orelse blk: {
-            const home = std.posix.getenv("HOME") orelse return "";
+            const home = platform.getenv("HOME") orelse return "";
             break :blk try msgfmt.allocPrint(self.gpa, "{s}/.ssh/known_hosts", .{home});
         };
         defer if (self.cfg.known_hosts == null) self.gpa.free(path);

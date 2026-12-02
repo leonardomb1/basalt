@@ -398,18 +398,18 @@ inline fn padded(out: []u8, x: u64, comptime width: usize) usize {
             out[0] = @intCast('0' + x);
             return 1;
         }
-        out[0..2].* = digit_pairs[x];
+        out[0..2].* = digit_pairs[@intCast(x)];
         return 2;
     }
     if (width >= 3 and width <= 4 and x < 10000) {
         const hi = x / 100;
         if (width == 3 and hi < 10) {
             out[0] = @intCast('0' + hi);
-            out[1..3].* = digit_pairs[x % 100];
+            out[1..3].* = digit_pairs[@intCast(x % 100)];
             return 3;
         }
-        out[0..2].* = digit_pairs[hi];
-        out[2..4].* = digit_pairs[x % 100];
+        out[0..2].* = digit_pairs[@intCast(hi)];
+        out[2..4].* = digit_pairs[@intCast(x % 100)];
         return 4;
     }
     return paddedAny(out, x, width);

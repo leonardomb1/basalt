@@ -26,6 +26,7 @@
 //! their tables, so their cached answers go as the statement ends.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const Env = @import("../env.zig").Env;
 const DbConfig = @import("../env.zig").DbConfig;
 const SqlKind = @import("../env.zig").SqlKind;
@@ -137,7 +138,7 @@ pub fn start(env: *Env, stages: []const ast.Stage) !Prefetch {
         const want = @min(pool_mod.max_idle, g.jobs.len);
         var k: usize = 0;
         while (k < want) : (k += 1) {
-            out.threads[out.n] = std.Thread.spawn(.{}, worker, .{g}) catch break;
+            out.threads[out.n] = platform.spawn(.{}, worker, .{g}) catch break;
             out.n += 1;
         }
         if (k == 0) worker(g);
@@ -241,7 +242,7 @@ fn askBatch(g: *Group, query: []const u8, members: []Member) void {
     made = 0;
 }
 
-const empty_facts = pushdown.Facts.init(std.heap.page_allocator);
+const empty_facts = pushdown.Facts.init(platform.pages);
 
 fn giveUp(g: *Group, members: []Member) void {
     for (members) |m| {

@@ -25,6 +25,7 @@ const int96Wrapping = @import("encoding.zig").int96Wrapping;
 const civil = @import("../../base/civil.zig");
 const parquet = @import("footer.zig");
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const temporalTick = @import("logical.zig").temporalTick;
 const types = @import("../../lang/types.zig");
 const unsignedBits = @import("logical.zig").unsignedBits;
@@ -188,7 +189,7 @@ const Dict = struct {
     offs: []const i32 = &.{},
 };
 
-var dict_ids = std.atomic.Value(u64).init(1);
+var dict_ids = platform.Atomic(u64).init(1);
 
 /// The dictionary page is PLAIN, so it goes through the same kernel as a data page.
 fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement, cast: Cast) Error!Dict {

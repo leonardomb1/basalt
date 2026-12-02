@@ -41,6 +41,7 @@
 //! the consumer-facing interface) lives in `objstore.zig`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const objstore = @import("objstore.zig");
@@ -910,7 +911,7 @@ test "parseUrl: virtual-host style for the real service" {
     const o = try parseUrl(a, "s3://mybucket/dir/f.parquet", null);
     try std.testing.expectEqualStrings("/dir/f.parquet", o.uri_path);
     try std.testing.expectEqualStrings("/", o.bucket_uri_path);
-    if (std.process.hasEnvVarConstant(env_region)) {
+    if (platform.hasEnv(env_region)) {
         const host = try msgfmt.allocPrint(a, "mybucket.s3.{s}.amazonaws.com", .{regionFromEnv(a)});
         try std.testing.expectEqualStrings(host, o.host);
     } else {

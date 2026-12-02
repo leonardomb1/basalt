@@ -20,6 +20,7 @@
 //! `netconn.LoginNote`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const driver = @import("../exec/driver.zig");
 const netconn = @import("../net/conn.zig");
@@ -113,6 +114,7 @@ pub const Session = struct {
     text_buf: [256]u8 = undefined,
 
     pub fn open(gpa: std.mem.Allocator, u: Url) !*Session {
+        if (comptime !platform.net) return error.NetworkNotBuiltIn;
         const stream = try netconn.dial(gpa, u.host, u.port, .{ .io_timeout_s = timeout_s });
         errdefer stream.close();
         const self = try gpa.create(Session);
@@ -332,7 +334,7 @@ pub fn localize(arena: std.mem.Allocator, url: []const u8) anyerror![]const u8 {
 }
 
 fn fetch(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const gpa = std.heap.page_allocator;
+    const gpa = platform.pages;
     netconn.clearNote();
     const u = try parseUrl(arena, url);
     if (local.dir == null) {
@@ -451,7 +453,7 @@ pub fn cleanup() void {
 }
 
 fn clear() void {
-    const gpa = std.heap.page_allocator;
+    const gpa = platform.pages;
     if (local.dir) |d| {
         std.fs.cwd().deleteTree(d) catch {};
         gpa.free(d);

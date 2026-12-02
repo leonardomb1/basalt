@@ -13,6 +13,7 @@
 //! in size (a chunk of rows, a partition, a sort range) so that holds within one item.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const trace = @import("trace.zig");
 const driver = @import("driver.zig");
 
@@ -70,7 +71,7 @@ pub fn Started(comptime Ctx: type, comptime f: fn (Ctx, usize) void) type {
         pub fn start(self: *Self, threads: usize) void {
             self.workers = @min(@min(threads, self.count), max_workers);
             if (self.workers < 2) return;
-            for (self.handles[1..self.workers]) |*h| h.* = std.Thread.spawn(.{}, work, .{self}) catch null;
+            for (self.handles[1..self.workers]) |*h| h.* = platform.spawn(.{}, work, .{self}) catch null;
         }
 
         pub fn finish(self: *Self) error{Aborted}!void {

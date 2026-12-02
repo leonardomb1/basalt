@@ -41,6 +41,7 @@
 //! EXPLAIN. Whole-program tests are in `analyze/tests.zig`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const builtins = @import("../exec/builtins.zig");
 const pagecache = @import("../exec/pagecache.zig");
 const ast = @import("../lang/ast.zig");
@@ -2612,7 +2613,7 @@ pub fn checkFileSink(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!v
         return;
     }
     if (w.insert != null) {
-        var fa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var fa = std.heap.ArenaAllocator.init(platform.pages);
         defer fa.deinit();
         if (try fileDmlProblem(fa.allocator(), w, hints)) |why| return fail(diag, "{s}", .{why});
         return;

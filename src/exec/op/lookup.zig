@@ -21,6 +21,7 @@
 //! NULL.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const types = @import("../../lang/types.zig");
 const ast = @import("../../lang/ast.zig");
 const Batch = @import("../batch.zig").Batch;
@@ -215,7 +216,7 @@ pub const Lookup = struct {
             try st.flights.ensureUnusedCapacity(1);
             try st.replies.ensureUnusedCapacity(1);
             const f = try self.gpa.create(Flight);
-            f.* = .{ .arena = .init(std.heap.page_allocator), .ri = st.base + st.replies.items.len };
+            f.* = .{ .arena = .init(platform.pages), .ri = st.base + st.replies.items.len };
             errdefer {
                 f.arena.deinit();
                 self.gpa.destroy(f);
@@ -235,9 +236,9 @@ pub const Lookup = struct {
             }
             f.rows = rows.items;
             f.args = args;
-            st.replies.appendAssumeCapacity(.{ .batch = .{ .schema = self.item_schema, .columns = &.{}, .len = 0 }, .arena = .init(std.heap.page_allocator), .left = rows.items.len });
+            st.replies.appendAssumeCapacity(.{ .batch = .{ .schema = self.item_schema, .columns = &.{}, .len = 0 }, .arena = .init(platform.pages), .left = rows.items.len });
             st.flights.appendAssumeCapacity(f);
-            f.thread = std.Thread.spawn(.{}, run, .{ self, st, f }) catch blk: {
+            f.thread = platform.spawn(.{}, run, .{ self, st, f }) catch blk: {
                 run(self, st, f);
                 break :blk null;
             };

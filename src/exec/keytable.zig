@@ -17,6 +17,7 @@ const driver = @import("driver.zig");
 const textconv = @import("textconv.zig");
 const types = @import("../lang/types.zig");
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const stats = @import("build_options").stats;
 
 pub const prefetch_ahead = 8;
@@ -28,8 +29,8 @@ pub const prefetch_ahead = 8;
 pub const Count = enum { lookups, steps, false_hits, inserts, rehashes, moved, scattered, clears, skipped };
 
 const ncounts = if (stats) @typeInfo(Count).@"enum".fields.len else 0;
-const Counters = [ncounts]std.atomic.Value(u64);
-var totals: Counters = [_]std.atomic.Value(u64){.init(0)} ** ncounts;
+const Counters = [ncounts]platform.Atomic(u64);
+var totals: Counters = [_]platform.Atomic(u64){.init(0)} ** ncounts;
 
 inline fn tally(counters: *const Counters, comptime c: Count, n: u64) void {
     if (stats) _ = @constCast(&counters[@intFromEnum(c)]).fetchAdd(n, .monotonic);
@@ -98,7 +99,7 @@ pub const Direct = struct {
         for (keys[0..self.nk], self.base[0..self.nk]) |k, b| {
             const off = k -% b;
             if (off < 0 or off >= span) return null;
-            at = (at << self.bits) | @as(usize, @intCast(off));
+            at = (at << @intCast(self.bits)) | @as(usize, @intCast(off));
         }
         return at;
     }
@@ -476,7 +477,7 @@ pub const GroupTable = struct {
     len: usize = 0,
     mask: u64,
     alloc: std.mem.Allocator,
-    counts: Counters = [_]std.atomic.Value(u64){.init(0)} ** ncounts,
+    counts: Counters = [_]platform.Atomic(u64){.init(0)} ** ncounts,
     bounded: bool = false,
     max: usize = 0,
     from: usize = 0,
@@ -530,13 +531,13 @@ pub const GroupTable = struct {
     }
 
     pub fn prefetch(self: *const GroupTable, h: u64) void {
-        @prefetch(&self.entries[h & self.mask], .{ .rw = .read, .locality = 3 });
+        @prefetch(&self.entries[@intCast(h & self.mask)], .{ .rw = .read, .locality = 3 });
     }
 
     /// Prefetches the record `h`'s first slot points to, when its salt matches: a
     /// second stage behind `prefetch`, once the slot itself is likely in cache.
     pub fn prefetchRecord(self: *const GroupTable, h: u64, store: anytype) void {
-        const e = self.entries[h & self.mask];
+        const e = self.entries[@intCast(h & self.mask)];
         if (e == 0 or (e >> idx_bits) != saltOf(h)) return;
         @prefetch(store.recs.base((e & max_groups) - 1), .{ .rw = .read, .locality = 3 });
     }
@@ -587,7 +588,7 @@ pub const GroupTable = struct {
             }
             if (e == 0) continue;
             const h = store.hashAt((e & max_groups) - 1);
-            var i = h & nmask;
+            var i: usize = @intCast(h & nmask);
             while (ne[i] != 0) i = (i + 1) & nmask;
             ne[i] = e;
         };
@@ -602,8 +603,8 @@ pub const GroupTable = struct {
     pub fn find(self: *const GroupTable, h: u64, key: anytype, store: anytype) ?u32 {
         tally(&self.counts, .lookups, 1);
         const want = saltOf(h) << idx_bits;
-        var i = h & self.mask;
-        while (true) : (i = (i + 1) & self.mask) {
+        var i: usize = @intCast(h & self.mask);
+        while (true) : (i = (i + 1) & @as(usize, @intCast(self.mask))) {
             const e = self.entries[i];
             if (e == 0) return null;
             if ((e >> idx_bits) << idx_bits != want) {
@@ -648,8 +649,8 @@ pub const GroupTable = struct {
         } else if (self.full()) try self.grow(store);
         tally(&self.counts, .lookups, 1);
         const want = saltOf(h) << idx_bits;
-        var i = h & self.mask;
-        while (true) : (i = (i + 1) & self.mask) {
+        var i: usize = @intCast(h & self.mask);
+        while (true) : (i = (i + 1) & @as(usize, @intCast(self.mask))) {
             const e = self.entries[i];
             if (e == 0) {
                 self.entries[i] = pack(h, new_slot);

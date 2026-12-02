@@ -34,6 +34,7 @@
 //! link, a failure there being `DeltaCommitUnsynced`, as the version is visible.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const delta = @import("delta.zig");
 const eval = @import("../../exec/eval.zig");
@@ -157,14 +158,14 @@ fn createLocal(arena: std.mem.Allocator, root: []const u8, at: []const u8, versi
         const f = try dir.createFile(tmp, .{ .exclusive = true });
         defer f.close();
         try f.writeAll(bytes);
-        try f.sync();
+        try platform.syncFile(f);
     }
     defer dir.deleteFile(tmp) catch {};
     std.posix.linkat(dir.fd, tmp, dir.fd, std.fs.path.basename(at), 0) catch |e| switch (e) {
         error.PathAlreadyExists => return false,
         else => return e,
     };
-    std.posix.fsync(dir.fd) catch |e| return unsynced(arena, at, e);
+    platform.syncDir(dir.fd) catch |e| return unsynced(arena, at, e);
     if (version == 0) for ([_][]const u8{ trimDir(root), std.fs.path.dirname(trimDir(root)) orelse "." }) |d|
         syncDir(d) catch |e| return unsynced(arena, at, e);
     return true;
@@ -184,7 +185,7 @@ pub fn trimDir(path: []const u8) []const u8 {
 pub fn syncDir(path: []const u8) !void {
     var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
     defer dir.close();
-    try std.posix.fsync(dir.fd);
+    try platform.syncDir(dir.fd);
 }
 
 /// One conditional PUT, then the same create again, which a store honouring the

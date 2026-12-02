@@ -96,6 +96,7 @@
 //! flat across pages.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const HttpClient = @import("http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const objstore = @import("../store/objstore.zig");
@@ -128,6 +129,7 @@ const max_retry_after_ms = 60_000;
 /// Adds to `bundle` each CA certificate the server presents that chains to one
 /// already there (`trust.grow`); true if the bundle grew.
 pub fn repairBundle(gpa: std.mem.Allocator, bundle: *std.crypto.Certificate.Bundle, host: []const u8, port: u16) bool {
+    if (comptime !platform.net) return false;
     var cap = ChainCapture{};
     harvestChain(gpa, host, port, &cap) catch return false;
     var ders: [cap.bufs.len][]const u8 = undefined;
@@ -951,7 +953,7 @@ pub const HttpSource = struct {
     }
 
     fn startSlot(slot: *Slot) !void {
-        var th = try std.Thread.spawn(.{}, workerMain, .{slot});
+        var th = try platform.spawn(.{}, workerMain, .{slot});
         th.detach();
     }
 

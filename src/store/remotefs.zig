@@ -15,6 +15,7 @@
 //! `closeHandle`, `freeHandle`, `commit`, `discard` and `listDir`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const objstore = @import("objstore.zig");
 
@@ -26,7 +27,7 @@ pub fn Registry(comptime Conn: type, comptime fold_case: bool) type {
         var map: std.StringHashMapUnmanaged(Conn) = .empty;
 
         pub fn put(name: []const u8, c: Conn) !void {
-            const gpa = std.heap.page_allocator;
+            const gpa = platform.pages;
             var owned = c;
             inline for (std.meta.fields(Conn)) |f| {
                 if (f.type == []const u8) @field(owned, f.name) = try gpa.dupe(u8, @field(c, f.name));
@@ -122,11 +123,12 @@ pub fn RemoteFs(comptime P: type) type {
 
         /// A pooled session for `cfg`'s login, else a new one.
         pub fn checkout(arena: std.mem.Allocator, cfg: P.Login) !Lease {
+            if (comptime !platform.net) return error.NetworkNotBuiltIn;
             P.clearNotes();
             var kb: [512]u8 = undefined;
             const key = try arena.dupe(u8, P.poolKey(&kb, cfg));
             while (takeIdle(key)) |p| {
-                std.heap.page_allocator.free(p.key);
+                platform.pages.free(p.key);
                 if (std.time.milliTimestamp() - p.since < 15_000 or P.ping(p.s)) return .{ .s = p.s, .key = key };
                 P.destroy(p.s);
             }
@@ -147,7 +149,7 @@ pub fn RemoteFs(comptime P: type) type {
         /// Hands a session back for the next opener; a broken one is closed instead.
         pub fn checkin(l: Lease, healthy: bool) void {
             if (!healthy) return P.destroy(l.s);
-            const gpa = std.heap.page_allocator;
+            const gpa = platform.pages;
             const key = gpa.dupe(u8, l.key) catch return P.destroy(l.s);
             pool_mtx.lock();
             defer pool_mtx.unlock();

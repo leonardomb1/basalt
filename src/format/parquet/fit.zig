@@ -18,6 +18,7 @@
 //! table deletes (`Deletes`), which its reader skips.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
 const Bound = @import("stats.zig").Bound;
@@ -102,7 +103,7 @@ pub const Layout = struct {
     /// bound keeps; a null constant fails every comparison.
     pub fn pruned(self: *const Layout, i: usize, bounds: []const Bound) bool {
         const file = self.files[i];
-        var mem = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var mem = std.heap.ArenaAllocator.init(platform.gpa);
         defer mem.deinit();
         var stats: ?std.json.ObjectMap = null;
         for (bounds) |b| {

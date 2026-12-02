@@ -51,6 +51,7 @@ const spill_parts = @import("spill_parts.zig");
 const Space = @import("../space.zig").Space;
 const eval = @import("../eval.zig");
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../pagecache.zig");
 const op_mod = @import("../op.zig");
 const types = @import("../../lang/types.zig");
@@ -397,8 +398,8 @@ pub const JoinIndex = struct {
     bloom_mtx: std.Thread.Mutex = .{},
     /// What the runtime filters standing for this join checked and dropped, over
     /// every lane and morsel, and whether they gave up (`exec/op/runtime_filter.zig`).
-    filter_checked: std.atomic.Value(u64) = .init(0),
-    filter_dropped: std.atomic.Value(u64) = .init(0),
+    filter_checked: platform.Atomic(u64) = .init(0),
+    filter_dropped: platform.Atomic(u64) = .init(0),
     filter_off: std.atomic.Value(bool) = .init(false),
     /// Made by `createNumbered`: every row a key indexes, part after part and
     /// ascending within a part (part p's at `part_starts[p]..part_starts[p + 1]`),
@@ -779,9 +780,9 @@ pub const JoinIndex = struct {
                 j -= 1;
                 try driver.atStep(j);
                 const r = rows_[j];
-                if (j >= 8) @prefetch(&t[b.hashes[rows_[j - 8]] & m], .{ .rw = .write, .locality = 3 });
+                if (j >= 8) @prefetch(&t[@intCast(b.hashes[rows_[j - 8]] & m)], .{ .rw = .write, .locality = 3 });
                 const k = keys[r];
-                var i = b.hashes[r] & m;
+                var i: usize = @intCast(b.hashes[r] & m);
                 while (true) : (i = (i + 1) & m) {
                     const sl = &t[i];
                     if (sl.row == 0) {
@@ -815,8 +816,8 @@ pub const JoinIndex = struct {
             var count: u32 = 0;
             for (rows_, b.laid_keys[lo..hi], hashes, b.ids[lo..hi], 0..) |r, k, h, *id, j| {
                 try driver.atStep(j);
-                if (j + 8 < hashes.len) @prefetch(&t[hashes[j + 8] & m], .{ .rw = .write, .locality = 3 });
-                var i = h & m;
+                if (j + 8 < hashes.len) @prefetch(&t[@intCast(hashes[j + 8] & m)], .{ .rw = .write, .locality = 3 });
+                var i: usize = @intCast(h & m);
                 id.* = while (true) : (i = (i + 1) & m) {
                     const sl = &t[i];
                     if (sl.row == 0) {
@@ -845,7 +846,7 @@ pub const JoinIndex = struct {
             const m = slots - 1;
             for (t) |s| {
                 if (s.row == 0) continue;
-                var i = b.hashes[s.row - 1] & m;
+                var i: usize = @intCast(b.hashes[s.row - 1] & m);
                 while (c[i].row != 0) i = (i + 1) & m;
                 c[i] = s;
             }
@@ -934,7 +935,7 @@ pub const JoinIndex = struct {
 
     pub fn prefetch(self: *const JoinIndex, h: u64) void {
         const pt = self.partOfHash(h);
-        if (pt.ints.len > 0) return @prefetch(&pt.ints[h & (pt.ints.len - 1)], .{ .rw = .read, .locality = 3 });
+        if (pt.ints.len > 0) return @prefetch(&pt.ints[@intCast(h & (pt.ints.len - 1))], .{ .rw = .read, .locality = 3 });
         pt.table.prefetch(h);
     }
 
@@ -954,7 +955,7 @@ pub const JoinIndex = struct {
             const k = p.enc.?.key(r);
             if (k.mask != 0) return null;
             const m = pt.ints.len - 1;
-            var i = h & m;
+            var i: usize = @intCast(h & m);
             while (true) : (i = (i + 1) & m) {
                 const sl = pt.ints[i];
                 if (sl.row == 0) return null;
@@ -982,7 +983,7 @@ pub const JoinIndex = struct {
             const k = p.enc.?.key(r);
             if (k.mask != 0) return null;
             const m = pt.ints.len - 1;
-            var i = h & m;
+            var i: usize = @intCast(h & m);
             while (true) : (i = (i + 1) & m) {
                 const sl = pt.ints[i];
                 if (sl.row == 0) return null;
@@ -1070,7 +1071,7 @@ pub const Join = struct {
     push_cap: usize = default_push_cap,
 
     matched: ?[]bool = null,
-    shared_matched: ?[]std.atomic.Value(u64) = null,
+    shared_matched: ?[]platform.Atomic(u64) = null,
     drain_pos: usize = 0,
     probe_done: bool = false,
     prefetched: bool = false,
@@ -1804,7 +1805,7 @@ pub const Outs = struct {
 
     /// Probe row `r` matched build row `br`: the pair out, unless the join keeps
     /// probe rows only, and `br` marked matched.
-    pub inline fn pair(o: *Outs, r: usize, br: usize, matched: ?[]bool, shared: ?[]std.atomic.Value(u64)) !void {
+    pub inline fn pair(o: *Outs, r: usize, br: usize, matched: ?[]bool, shared: ?[]platform.Atomic(u64)) !void {
         if (!o.emit_pairs) return;
         try o.lidx.append(r);
         try o.ridx.append(br);
@@ -1915,7 +1916,7 @@ pub fn nullColumn(arena: std.mem.Allocator, ty: types.Type, n: usize) !column.Co
 /// full join whose index several lanes probe: such a join drains nothing itself,
 /// its unmatched rows are drained once by whoever ran the lanes. The load first
 /// keeps a hot build row's word a shared read once its bit is set.
-fn markShared(words: []std.atomic.Value(u64), row: usize) void {
+fn markShared(words: []platform.Atomic(u64), row: usize) void {
     const w = &words[row >> 6];
     const bit = @as(u64, 1) << @intCast(row & 63);
     if (w.load(.monotonic) & bit == 0) _ = w.fetchOr(bit, .monotonic);

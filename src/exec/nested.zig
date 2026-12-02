@@ -14,6 +14,7 @@
 //! JSON spells them with, everything else cast from its text.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const json = @import("json.zig");
 const jsontext = @import("jsontext.zig");
 const types = @import("../lang/types.zig");
@@ -144,7 +145,7 @@ fn writeKey(w: *Writer, k: Value) Writer.Error!void {
             try w.writeByte('"');
         },
         .nested => |r| {
-            var inner = Writer.Allocating.init(std.heap.smp_allocator);
+            var inner = Writer.Allocating.init(platform.gpa);
             defer inner.deinit();
             try writeJson(&inner.writer, r.node, r.row);
             try jsontext.string(w, inner.written());

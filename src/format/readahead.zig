@@ -8,6 +8,7 @@
 //! the first error it raises ends the stream at the bytes read before it.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 
@@ -38,7 +39,7 @@ pub const ReadAhead = struct {
             .reader = .{ .vtable = &vtable, .buffer = try arena.alloc(u8, 64 << 10), .seek = 0, .end = 0 },
             .blocks = .{ try arena.alloc(u8, block_len), try arena.alloc(u8, block_len) },
         };
-        self.thread = try std.Thread.spawn(.{}, fillLoop, .{self});
+        self.thread = try platform.spawn(.{}, fillLoop, .{self});
     }
 
     /// `start` again over `inner`, a stopped reader's blocks reused, so a folder of
@@ -46,7 +47,7 @@ pub const ReadAhead = struct {
     pub fn restart(self: *ReadAhead, inner: *Reader) !void {
         std.debug.assert(self.thread == null);
         self.* = .{ .inner = inner, .reader = .{ .vtable = &vtable, .buffer = self.reader.buffer, .seek = 0, .end = 0 }, .blocks = self.blocks };
-        self.thread = try std.Thread.spawn(.{}, fillLoop, .{self});
+        self.thread = try platform.spawn(.{}, fillLoop, .{self});
     }
 
     /// Ends the thread, at once if it is waiting and after its current read if not.

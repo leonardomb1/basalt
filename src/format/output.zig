@@ -12,6 +12,7 @@
 //! the target, so a crash after the rename cannot leave the target torn.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const pagecache = @import("../exec/pagecache.zig");
 const deflate = @import("compress/deflate.zig");
 const driver = @import("../exec/driver.zig");
@@ -190,7 +191,7 @@ pub const Output = struct {
                     self.dropFile();
                     return e;
                 };
-                if (self.owns_file) {
+                if (platform.posix_fs and self.owns_file) {
                     f.sync() catch |e| {
                         self.dropFile();
                         return e;

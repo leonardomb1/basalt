@@ -8,6 +8,7 @@
 //! sits in a directory where the `.part` cannot be created is written in place.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 
 pub const Part = struct {
     buf: [std.fs.max_path_bytes]u8 = undefined,
@@ -33,7 +34,7 @@ pub const Part = struct {
             _ = std.fmt.bufPrint(self.buf[path.len..][0..tag_len], ".{x:0>8}", .{std.crypto.random.int(u32)}) catch unreachable;
             break cwd.createFile(self.buf[0..n], .{
                 .exclusive = true,
-                .mode = if (st) |s| s.mode & 0o777 else std.fs.File.default_mode,
+                .mode = if (platform.posix_fs) (if (st) |s| s.mode & 0o777 else std.fs.File.default_mode) else std.fs.File.default_mode,
             }) catch |e| switch (e) {
                 error.PathAlreadyExists => continue,
                 error.AccessDenied, error.PermissionDenied => return inPlace(path),
@@ -42,14 +43,14 @@ pub const Part = struct {
         };
         self.len = n;
         self.target = path.len;
-        if (st) |s| {
+        if (platform.posix_fs) if (st) |s| {
             file.chown(s.uid, s.gid) catch file.chown(null, s.gid) catch {};
             file.chmod(s.mode & 0o7777) catch |e| {
                 file.close();
                 self.discard();
                 return e;
             };
-        }
+        };
         return file;
     }
 
@@ -62,7 +63,7 @@ pub const Part = struct {
         try std.fs.cwd().rename(self.buf[0..self.len], target);
         var dir = try std.fs.cwd().openDir(std.fs.path.dirname(target) orelse ".", .{ .iterate = true });
         defer dir.close();
-        try std.posix.fsync(dir.fd);
+        try platform.syncDir(dir.fd);
     }
 
     pub fn discard(self: *Part) void {

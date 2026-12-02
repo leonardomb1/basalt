@@ -38,6 +38,7 @@
 //! unit-tested; the network paths need a live server.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const http_client = @import("../net/http_client.zig");
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
@@ -401,6 +402,7 @@ pub const StreamLoadSink = struct {
     };
 
     pub fn open(gpa: std.mem.Allocator, cfg: Config, table: []const u8, schema: types.Schema, mode: ast.WriteMode) !*StreamLoadSink {
+        if (comptime !platform.net) return error.NetworkNotBuiltIn;
         const self = try gpa.create(StreamLoadSink);
         errdefer gpa.destroy(self);
         const columns = try columnList(gpa, schema);
@@ -612,7 +614,7 @@ pub const StreamLoadSink = struct {
     /// The compressor's output, pushed; `push`'s error is kept for `teeErr`,
     /// since a writer can only fail with `WriteFailed`.
     fn teeDrain(w: *std.Io.Writer, chunks: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *StreamLoadSink = @fieldParentPtr("tee", w);
+        const self: *StreamLoadSink = @alignCast(@fieldParentPtr("tee", w));
         self.teePush(w.buffered()) catch return error.WriteFailed;
         _ = w.consumeAll();
         var total: usize = 0;

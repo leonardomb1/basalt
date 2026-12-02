@@ -15,6 +15,7 @@
 //! and may not climb out of it; it can never include a local path.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 
 pub const Spec = struct {
@@ -278,7 +279,7 @@ test "the GitLab token is sent only to gitlab.com or the host GITLAB_HOST names"
     defer ar.deinit();
     const a = ar.allocator();
     try std.testing.expect(Spec.gitlabHost(a, "GitLab.com"));
-    if (std.posix.getenv("GITLAB_HOST") == null) {
+    if (platform.getenv("GITLAB_HOST") == null) {
         try std.testing.expect(!Spec.gitlabHost(a, "evil.example"));
         const s = parse("evil.example/x/y.git/a.sql@v1").?;
         try std.testing.expect((try s.auth(a)) == null);

@@ -6,6 +6,7 @@
 //! lives in `exec/driver.zig`.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 
 /// Words held in `n` bytes and cut to fit; `set` takes text that may lie in the
@@ -85,6 +86,7 @@ pub const Dial = struct {
 /// ignores it there and gives up after its own SYN retries, about 75 s. Clears this
 /// thread's `LoginNote`.
 pub fn dial(gpa: std.mem.Allocator, host: []const u8, port: u16, opts: Dial) !std.net.Stream {
+    if (comptime !platform.net) return error.NetworkNotBuiltIn;
     clearNote();
     const list = try std.net.getAddressList(gpa, host, port);
     defer list.deinit();

@@ -61,6 +61,7 @@
 //! matches nothing ends the loop, so `(a*)*` cannot spin.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const simd = @import("simd.zig");
 const hex = @import("../base/hex.zig");
 
@@ -532,7 +533,7 @@ pub const Regex = struct {
     /// `find` on the backtracker alone, trying each start from `from` the
     /// prefilters leave.
     fn backtrack(self: Regex, s: []const u8, from: usize, caps: *Captures) Error!?[2]usize {
-        var sfa = std.heap.stackFallback(8 * 1024, std.heap.smp_allocator);
+        var sfa = std.heap.stackFallback(8 * 1024, platform.gpa);
         var m = Machine{ .s = s, .caps = caps, .gpa = sfa.get(), .steps = budget(s) };
         defer m.deinit();
         if (self.need.len > 0 and simd.find(s, self.need, from) == null) return null;
@@ -554,7 +555,7 @@ pub const Regex = struct {
     /// The match the backtracker finds starting at `start`, with its captures: the
     /// groups of the one the DFA found there.
     fn captureAt(self: Regex, s: []const u8, start: usize, caps: *Captures) Error!?[2]usize {
-        var sfa = std.heap.stackFallback(8 * 1024, std.heap.smp_allocator);
+        var sfa = std.heap.stackFallback(8 * 1024, platform.gpa);
         var m = Machine{ .s = s, .caps = caps, .gpa = sfa.get(), .steps = budget(s) };
         defer m.deinit();
         for (self.alt) |branch| {
@@ -765,7 +766,7 @@ const Prog = struct {
         var marks: [max_marks / 64]u64 = undefined;
         @memset(marks[0 .. (p.fwd.len * width + 63) / 64], 0);
         var slots: [2 * max_groups]usize = @splat(std.math.maxInt(usize));
-        var sfa = std.heap.stackFallback(4096, std.heap.smp_allocator);
+        var sfa = std.heap.stackFallback(4096, platform.gpa);
         const gpa = sfa.get();
         var jobs: std.ArrayList(Job) = .empty;
         defer jobs.deinit(gpa);
@@ -1012,7 +1013,7 @@ const Dfa = struct {
     fn intern(d: *Dfa, pcs: []const u16, flags: u8) error{DfaFull}!u32 {
         if (pcs.len == 0) return dead;
         const mask = d.table.len - 1;
-        var i = std.hash.Wyhash.hash(flags, std.mem.sliceAsBytes(pcs)) & mask;
+        var i: usize = @intCast(std.hash.Wyhash.hash(flags, std.mem.sliceAsBytes(pcs)) & mask);
         while (d.table[i] != 0) : (i = (i + 1) & mask) {
             const id = d.table[i] - 1;
             const st = d.states[id];

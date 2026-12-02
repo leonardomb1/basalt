@@ -25,6 +25,7 @@
 //! unknown host key's fingerprint) when it got that far.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const remotefs = @import("remotefs.zig");
 const scheme = @import("scheme.zig");
@@ -497,7 +498,7 @@ const Proto = struct {
         const info: ?scheme.Userinfo = if (a.userinfo) |s| try scheme.Userinfo.parse(arena, s, .{}) else null;
         const url_user = if (info) |i| i.user else null;
         const url_pass = if (info) |i| i.password else null;
-        const user = url_user orelse std.posix.getenv("USER") orelse "root";
+        const user = url_user orelse platform.getenv("USER") orelse "root";
         if (Names.get(a.host)) |c| return .{ .path = path, .cfg = .{
             .host = c.host,
             .port = a.port orelse c.port,
@@ -510,7 +511,7 @@ const Proto = struct {
             .timeouts = .{ .connect_s = c.connect_timeout, .query_s = c.query_timeout },
         } };
         var key_file: ?[]const u8 = null;
-        if (std.posix.getenv("HOME")) |home| {
+        if (platform.getenv("HOME")) |home| {
             const kf = try msgfmt.allocPrint(arena, "{s}/.ssh/id_ed25519", .{home});
             if (std.fs.cwd().access(kf, .{})) |_| key_file = kf else |_| {}
         }
@@ -518,7 +519,7 @@ const Proto = struct {
             .host = a.host,
             .port = a.port orelse 22,
             .user = user,
-            .password = url_pass orelse std.posix.getenv("SFTP_PASSWORD"),
+            .password = url_pass orelse platform.getenv("SFTP_PASSWORD"),
             .key_file = key_file,
         } };
     }
@@ -544,7 +545,7 @@ const Proto = struct {
     /// A failed connect leaves no session to ask, so without the server's words the
     /// note names the error and the login it tried.
     pub fn connect(cfg: ssh.Config) !*Client {
-        return Client.open(std.heap.page_allocator, cfg) catch |e| {
+        return Client.open(platform.pages, cfg) catch |e| {
             const said = netconn.lastNote();
             if (said.len > 0)
                 netconn.explain(e, said)

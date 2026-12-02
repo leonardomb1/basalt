@@ -32,6 +32,7 @@
 //! Not here: DFS referrals, oplocks and leases, multichannel.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const retry = @import("../net/retry.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const driver = @import("../exec/driver.zig");
@@ -1059,7 +1060,7 @@ const Proto = struct {
             cfg = .{
                 .host = c.host,
                 .port = a.port orelse c.port,
-                .user = user orelse c.user orelse std.posix.getenv("USER") orelse "",
+                .user = user orelse c.user orelse platform.getenv("USER") orelse "",
                 .password = pass orelse c.password orelse "",
                 .domain = domain orelse c.domain orelse "",
                 .realm = c.realm orelse "",
@@ -1073,12 +1074,12 @@ const Proto = struct {
             cfg = .{
                 .host = a.host,
                 .port = a.port orelse 445,
-                .user = user orelse std.posix.getenv("SMB_USER") orelse std.posix.getenv("USER") orelse "",
-                .password = pass orelse std.posix.getenv("SMB_PASSWORD") orelse "",
-                .domain = domain orelse std.posix.getenv("SMB_DOMAIN") orelse "",
-                .realm = std.posix.getenv("SMB_REALM") orelse "",
-                .kdc = std.posix.getenv("SMB_KDC") orelse "",
-                .auth = if (std.posix.getenv("SMB_REALM") != null) .kerberos else .ntlm,
+                .user = user orelse platform.getenv("SMB_USER") orelse platform.getenv("USER") orelse "",
+                .password = pass orelse platform.getenv("SMB_PASSWORD") orelse "",
+                .domain = domain orelse platform.getenv("SMB_DOMAIN") orelse "",
+                .realm = platform.getenv("SMB_REALM") orelse "",
+                .kdc = platform.getenv("SMB_KDC") orelse "",
+                .auth = if (platform.getenv("SMB_REALM") != null) .kerberos else .ntlm,
             };
             share = try splitShare(&path);
         }
@@ -1103,7 +1104,7 @@ const Proto = struct {
     }
 
     pub fn connect(cfg: Config) !*Session {
-        return Session.connect(std.heap.page_allocator, cfg);
+        return Session.connect(platform.pages, cfg);
     }
 
     pub fn ping(s: *Session) bool {

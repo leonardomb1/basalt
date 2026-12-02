@@ -49,7 +49,7 @@ pub fn run(env: *Env, stages: []const ast.Stage, w: ast.Write, stats: *Stats) !b
     };
 
     const rows: u64 = @intCast(@max(0, rd.md.num_rows));
-    _ = env.rows_read.fetchAdd(rows, .monotonic);
+    _ = env.rows_read.fetchAdd(@intCast(rows), .monotonic);
     stats.rows_out += rows;
     if (env.profile) |prof| {
         prof.path = try msgfmt.allocPrint(arena, "parquet chunk copy, {d} row groups, {d} of {d} columns", .{ rd.md.row_groups.len, p.slot.len, rd.outputs.len });

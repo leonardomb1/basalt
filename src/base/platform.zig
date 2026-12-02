@@ -1,0 +1,143 @@
+//! What the target can do, known when compiling: a branch on one of these that is
+//! false is never analyzed, so the WebAssembly build leaves out the network, the
+//! threads and the disk without the native build paying anything for the choice.
+//! The native build has every capability; the wasm build runs on one thread and
+//! reads and writes files through the host's WASI filesystem, without mapping them.
+const builtin = @import("builtin");
+const std = @import("std");
+
+pub const wasm = builtin.target.cpu.arch.isWasm();
+
+/// More than one thread: lanes, parallel sorts and joins, background writers.
+pub const threads = !builtin.single_threaded;
+
+/// Sockets: databases, HTTP, SFTP, SMB, object stores, Kerberos.
+pub const net = !wasm;
+
+/// Files mapped into memory; without it a file is read whole into a buffer.
+pub const mmap = !wasm;
+
+/// `std.Thread.spawn`, or `error.ThreadQuotaExceeded` without threads, which every
+/// caller already meets by doing the work on its own thread.
+pub fn spawn(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
+    if (comptime !threads) return error.ThreadQuotaExceeded;
+    return std.Thread.spawn(config, f, args);
+}
+
+/// `std.atomic.Value(T)`; where one thread runs and the target has no atomics as
+/// wide as `T` (64 bits on wasm32), a plain cell with the same calls.
+pub fn Atomic(comptime T: type) type {
+    if (threads or @bitSizeOf(T) <= @bitSizeOf(usize)) return std.atomic.Value(T);
+    return Cell(T);
+}
+
+/// A plain cell with `std.atomic.Value`'s calls, for one thread.
+pub fn Cell(comptime T: type) type {
+    return struct {
+        raw: T,
+
+        const Self = @This();
+        const Order = std.builtin.AtomicOrder;
+
+        pub fn init(v: T) Self {
+            return .{ .raw = v };
+        }
+        pub fn load(self: *const Self, comptime _: Order) T {
+            return self.raw;
+        }
+        pub fn store(self: *Self, v: T, comptime _: Order) void {
+            self.raw = v;
+        }
+        pub fn swap(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw = v;
+            return self.raw;
+        }
+        pub fn fetchAdd(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw = if (@typeInfo(T) == .int) self.raw +% v else self.raw + v;
+            return self.raw;
+        }
+        pub fn fetchSub(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw = if (@typeInfo(T) == .int) self.raw -% v else self.raw - v;
+            return self.raw;
+        }
+        pub fn fetchMax(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw = @max(self.raw, v);
+            return self.raw;
+        }
+        pub fn fetchMin(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw = @min(self.raw, v);
+            return self.raw;
+        }
+        pub fn fetchOr(self: *Self, v: T, comptime _: Order) T {
+            defer self.raw |= v;
+            return self.raw;
+        }
+        pub fn cmpxchgStrong(self: *Self, expected: T, new: T, comptime _: Order, comptime _: Order) ?T {
+            if (self.raw != expected) return self.raw;
+            self.raw = new;
+            return null;
+        }
+        pub fn cmpxchgWeak(self: *Self, expected: T, new: T, comptime s: Order, comptime f: Order) ?T {
+            return self.cmpxchgStrong(expected, new, s, f);
+        }
+    };
+}
+
+/// `T` where the network is built in, else `noreturn`: a union field of this type
+/// never holds a value in a build without it, so the compiler skips every switch
+/// prong on it and the code it calls stays out of the build.
+pub fn Net(comptime T: type) type {
+    return if (net) T else noreturn;
+}
+
+/// `std.posix.getenv`; null where the target has no process environment to read
+/// without an allocator (WASI).
+pub fn getenv(name: []const u8) ?[:0]const u8 {
+    if (comptime wasm) return null;
+    return std.posix.getenv(name);
+}
+
+/// Whether `name` is set; never where `getenv` reads nothing.
+pub fn hasEnv(comptime name: []const u8) bool {
+    if (comptime wasm) return false;
+    return std.process.hasEnvVarConstant(name);
+}
+
+/// The process's general-purpose allocator: `std.heap.smp_allocator`, or the wasm
+/// allocator in a build without threads.
+pub const gpa: std.mem.Allocator = if (wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
+
+/// `std.heap.page_allocator`, or the wasm allocator, which takes whole wasm pages.
+pub const pages: std.mem.Allocator = if (wasm) std.heap.wasm_allocator else std.heap.page_allocator;
+
+/// POSIX file semantics: modes and owners copied to a replacement, files and
+/// directories synced to disk. The wasm build's files are its host's memory.
+pub const posix_fs = !wasm;
+
+/// `f.sync()` where files are POSIX (`posix_fs`), else nothing to sync.
+pub fn syncFile(f: std.fs.File) std.fs.File.SyncError!void {
+    if (comptime !posix_fs) return;
+    return f.sync();
+}
+
+/// `std.posix.fsync` of a directory, so a rename in it survives a crash.
+pub fn syncDir(fd: std.posix.fd_t) std.posix.SyncError!void {
+    if (comptime !posix_fs) return;
+    return std.posix.fsync(fd);
+}
+
+test "a cell answers each call as std.atomic.Value does" {
+    var a = std.atomic.Value(u64).init(5);
+    var c = Cell(u64).init(5);
+    try std.testing.expectEqual(a.fetchAdd(3, .monotonic), c.fetchAdd(3, .monotonic));
+    try std.testing.expectEqual(a.fetchSub(1, .monotonic), c.fetchSub(1, .monotonic));
+    try std.testing.expectEqual(a.fetchMax(20, .monotonic), c.fetchMax(20, .monotonic));
+    try std.testing.expectEqual(a.fetchOr(1, .monotonic), c.fetchOr(1, .monotonic));
+    try std.testing.expectEqual(a.swap(9, .monotonic), c.swap(9, .monotonic));
+    try std.testing.expectEqual(a.cmpxchgStrong(1, 2, .monotonic, .monotonic), c.cmpxchgStrong(1, 2, .monotonic, .monotonic));
+    try std.testing.expectEqual(a.cmpxchgStrong(9, 2, .monotonic, .monotonic), c.cmpxchgStrong(9, 2, .monotonic, .monotonic));
+    try std.testing.expectEqual(a.load(.monotonic), c.load(.monotonic));
+    var w = Cell(u64).init(std.math.maxInt(u64));
+    try std.testing.expectEqual(std.math.maxInt(u64), w.fetchAdd(1, .monotonic));
+    try std.testing.expectEqual(@as(u64, 0), w.load(.monotonic));
+}

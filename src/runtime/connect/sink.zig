@@ -39,6 +39,7 @@ const sqlConnInfo = @import("../connect.zig").sqlConnInfo;
 const SqlConnInfo = @import("../connect.zig").SqlConnInfo;
 const srOpenErr = @import("../env.zig").srOpenErr;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const streamload = @import("../../db/streamload.zig");
 const types = @import("../../lang/types.zig");
@@ -97,7 +98,7 @@ const StdoutSink = struct {
     hook: ?env_mod.ResultHook,
     cap: ?*driver.RowCap,
     log: *obs.Logger,
-    rows: std.atomic.Value(u64) = .init(0),
+    rows: platform.Atomic(u64) = .init(0),
     mu: std.Thread.Mutex = .{},
 
     fn wrap(env: *Env, inner: driver.Sink, info: arrow.ResultInfo, cap: ?*driver.RowCap) !driver.Sink {
@@ -357,6 +358,7 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
     }
     const conn = env.connections.get(w.connector) orelse
         return planErr(env.diag, try options.unknownConnectionMsg(env.arena, w.connector, "write"));
+    if (comptime !platform.net) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "connection `{s}` writes over the network, which this build leaves out", .{w.connector}));
     try checkUpsertTarget(env, conn, w, schema);
     const listed = try checkPrimaryKeyTarget(env, conn, w, schema);
     if (streamload.Flavor.of(conn.connector)) |flavor| {

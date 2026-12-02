@@ -10,6 +10,7 @@ const http_fake = @import("../testing/http_fake.zig");
 const sftp = @import("../store/sftp.zig");
 const smb = @import("../store/smb.zig");
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const driver = @import("../exec/driver.zig");
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
@@ -54,9 +55,9 @@ fn rangedClose(p: *anyopaque) void {
 pub const Bytes = union(enum) {
     memory: []const u8,
     file: struct { f: std.fs.File, size: u64 },
-    remote: *Remote,
-    sftp: *sftp.File,
-    smb: *smb.File,
+    remote: platform.Net(*Remote),
+    sftp: platform.Net(*sftp.File),
+    smb: platform.Net(*smb.File),
 
     pub fn open(arena: std.mem.Allocator, path: []const u8) !Bytes {
         return openSized(arena, path, null);
@@ -65,9 +66,12 @@ pub const Bytes = union(enum) {
     /// `open`, with the size already known from an earlier open: a remote file is
     /// then not asked for it again.
     pub fn openSized(arena: std.mem.Allocator, path: []const u8, known: ?u64) !Bytes {
-        if (sftp.isUrl(path)) return .{ .sftp = try sftp.File.open(arena, path) };
-        if (smb.isUrl(path)) return .{ .smb = try smb.File.open(arena, path) };
-        if (isRemote(path)) return .{ .remote = try Remote.openSized(arena, path, known) };
+        if (sftp.isUrl(path) or smb.isUrl(path) or isRemote(path)) {
+            if (comptime !platform.net) return error.NetworkNotBuiltIn;
+            if (sftp.isUrl(path)) return .{ .sftp = try sftp.File.open(arena, path) };
+            if (smb.isUrl(path)) return .{ .smb = try smb.File.open(arena, path) };
+            return .{ .remote = try Remote.openSized(arena, path, known) };
+        }
         const f = try std.fs.cwd().openFile(path, .{});
         errdefer f.close();
         return .{ .file = .{ .f = f, .size = (try f.stat()).size } };

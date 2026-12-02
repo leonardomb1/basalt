@@ -601,7 +601,7 @@ pub const Held = struct {
             @memset(chunk_of[at..][0..b.len], @intCast(c));
             at += b.len;
         }
-        const refs: []Ref = @as([*]Ref, @ptrCast(idx.ptr))[0..idx.len];
+        const refs: []Ref = if (@sizeOf(Ref) == @sizeOf(usize)) @as([*]Ref, @ptrCast(idx.ptr))[0..idx.len] else try self.ar.allocator().alloc(Ref, idx.len);
         const ToRefs = struct {
             idx: []usize,
             refs: []Ref,

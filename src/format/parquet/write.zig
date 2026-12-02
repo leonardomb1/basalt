@@ -64,6 +64,7 @@
 //! a lane), and the next unit reuses those pages already faulted in.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const parquet = @import("footer.zig");
@@ -932,9 +933,9 @@ pub const Writer = struct {
         }
         for (self.pool.items) |cm| {
             cm.deinit();
-            std.heap.smp_allocator.destroy(cm);
+            platform.gpa.destroy(cm);
         }
-        self.pool.deinit(std.heap.smp_allocator);
+        self.pool.deinit(platform.gpa);
         self.pool = .empty;
     }
 
@@ -1059,7 +1060,7 @@ pub const Writer = struct {
         self.pool_mu.lock();
         defer self.pool_mu.unlock();
         if (self.pool.pop()) |cm| return cm;
-        const cm = try std.heap.smp_allocator.create(std.heap.ArenaAllocator);
+        const cm = try platform.gpa.create(std.heap.ArenaAllocator);
         cm.* = std.heap.ArenaAllocator.init(pagecache.process);
         return cm;
     }
@@ -1068,9 +1069,9 @@ pub const Writer = struct {
         _ = cm.reset(.retain_capacity);
         self.pool_mu.lock();
         defer self.pool_mu.unlock();
-        self.pool.append(std.heap.smp_allocator, cm) catch {
+        self.pool.append(platform.gpa, cm) catch {
             cm.deinit();
-            std.heap.smp_allocator.destroy(cm);
+            platform.gpa.destroy(cm);
         };
     }
 

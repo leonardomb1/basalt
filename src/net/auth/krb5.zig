@@ -23,6 +23,7 @@
 //! counts toward the account's lockout.
 
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const driver = @import("../../exec/driver.zig");
 const conn = @import("../conn.zig");
@@ -548,7 +549,7 @@ fn nearestKdc(realm: []const u8, hosts: []const []const u8) ?usize {
     defer nearest.mtx.unlock();
     if (nearest.by_realm.get(realm)) |h| for (hosts, 0..) |x, i| if (std.mem.eql(u8, x, h)) return i;
     const i = fastestKdc(hosts, race_wait_ms) orelse return null;
-    const pa = std.heap.page_allocator;
+    const pa = platform.pages;
     const key = pa.dupe(u8, realm) catch return i;
     const val = pa.dupe(u8, hosts[i]) catch return i;
     nearest.by_realm.put(pa, key, val) catch {};
@@ -569,7 +570,7 @@ const race_wait_ms: u64 = 5000;
 /// detached and share `Race`, which the last of them and the caller to let go frees:
 /// a far KDC's connect may outlast the call.
 fn fastestKdc(hosts: []const []const u8, wait_ms: u64) ?usize {
-    const pa = std.heap.page_allocator;
+    const pa = platform.pages;
     const r = pa.create(Race) catch return null;
     r.* = .{ .hosts = pa.alloc([]const u8, hosts.len) catch {
         pa.destroy(r);
@@ -587,7 +588,7 @@ fn fastestKdc(hosts: []const []const u8, wait_ms: u64) ?usize {
         return null;
     }
     for (0..hosts.len) |i| {
-        const t = std.Thread.spawn(.{}, Race.dial, .{ r, i }) catch {
+        const t = platform.spawn(.{}, Race.dial, .{ r, i }) catch {
             r.mtx.lock();
             r.pending -= 1;
             r.mtx.unlock();
@@ -625,7 +626,7 @@ const Race = struct {
             host = hp[0..c];
             port = std.fmt.parseInt(u16, hp[c + 1 ..], 10) catch 88;
         }
-        const ok = if (conn.dial(std.heap.page_allocator, host, port, .{ .tune = false, .io_timeout_s = kdc_timeout_s })) |stream| blk: {
+        const ok = if (conn.dial(platform.pages, host, port, .{ .tune = false, .io_timeout_s = kdc_timeout_s })) |stream| blk: {
             stream.close();
             break :blk true;
         } else |_| false;
@@ -643,7 +644,7 @@ const Race = struct {
         const last = self.refs == 0;
         self.mtx.unlock();
         if (!last) return;
-        const pa = std.heap.page_allocator;
+        const pa = platform.pages;
         for (self.hosts) |h| pa.free(h);
         pa.free(self.hosts);
         pa.destroy(self);
@@ -944,7 +945,7 @@ fn cached(key: []const u8) ?Ticket {
 }
 
 fn remember(key: []const u8, t: Ticket) void {
-    const gpa = std.heap.page_allocator;
+    const gpa = platform.pages;
     cache_mtx.lock();
     defer cache_mtx.unlock();
     const k = gpa.dupe(u8, key) catch return;
@@ -1234,7 +1235,7 @@ test "krb5: a live login and service ticket (BASALT_KRB_REALM, _USER, _PASS, _SP
         .realm = realm,
         .user = std.posix.getenv("BASALT_KRB_USER") orelse return error.SkipZigTest,
         .password = std.posix.getenv("BASALT_KRB_PASS") orelse return error.SkipZigTest,
-        .kdc = std.posix.getenv("BASALT_KRB_KDC") orelse "",
+        .kdc = platform.getenv("BASALT_KRB_KDC") orelse "",
     };
     const spn = std.posix.getenv("BASALT_KRB_SPN") orelse return error.SkipZigTest;
     const tgt = asExchange(gpa, cred) catch |e| {

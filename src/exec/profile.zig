@@ -24,6 +24,7 @@
 //! replay with what it read as its children, a Parquet footer.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const trace = @import("../base/iotrace.zig");
 const ast = @import("../lang/ast.zig");
 const op = @import("op.zig");
@@ -143,7 +144,7 @@ pub const Profile = struct {
     tree: []const u8 = outside_plan,
     settled: bool = false,
     rows_merged: usize = 1,
-    sink_bytes: std.atomic.Value(u64) = .init(0),
+    sink_bytes: platform.Atomic(u64) = .init(0),
     sent_at: std.AutoHashMapUnmanaged(Said, []const u8) = .empty,
     /// The stage an operator with no position of its own was built for, by kind: a
     /// lane's scan opens over a morsel of the pipeline's read, and its aggregate,

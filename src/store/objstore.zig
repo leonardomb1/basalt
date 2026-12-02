@@ -41,6 +41,7 @@
 //! always a typo.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const azure = @import("azure.zig");
@@ -139,6 +140,7 @@ pub const Call = struct {
 /// leave its connection pooled (std keeps a `.ready` one), so the replay would write
 /// into the dead socket; a failure always drops it.
 pub fn exchange(arena: std.mem.Allocator, client: *HttpClient, call: Call) !Response {
+    if (comptime !platform.net) return error.NetworkNotBuiltIn;
     var hop = call;
     var hops: u8 = 0;
     while (true) {
@@ -262,7 +264,7 @@ pub const Upload = struct {
     vtable: *const VTable,
     client: *HttpClient,
     owns_client: bool = false,
-    req: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    req: std.heap.ArenaAllocator = .init(platform.pages),
     part: []u8 = &.{},
     part_len: usize = 0,
     ids: std.ArrayListUnmanaged([]const u8) = .empty,
@@ -331,7 +333,7 @@ pub const Upload = struct {
             return up;
         }
         const c = try arena.create(HttpClient);
-        c.* = http_client.initClient(std.heap.smp_allocator);
+        c.* = http_client.initClient(platform.gpa);
         up.client = c;
         up.owns_client = true;
         return up;
@@ -442,7 +444,7 @@ pub const Upload = struct {
 pub fn drain(comptime T: type) *const fn (*std.Io.Writer, []const []const u8, usize) std.Io.Writer.Error!usize {
     return struct {
         fn f(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *T = @fieldParentPtr("interface", w);
+            const self: *T = @alignCast(@fieldParentPtr("interface", w));
             var total: usize = 0;
             total += try self.put(w.buffered());
             for (data[0 .. data.len - 1]) |d| total += try self.put(d);
@@ -705,7 +707,7 @@ pub fn writer(w: anytype) Writer {
 pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
     if (!isUrl(url)) return null;
     const obj = try parse(arena, url);
-    var client = http_client.initClient(std.heap.smp_allocator);
+    var client = http_client.initClient(platform.gpa);
     defer client.deinit();
     return obj.etag(arena, &client);
 }

@@ -59,6 +59,7 @@ const SinkGuard = @import("../../exec/guard.zig").SinkGuard;
 const schemaPtr = @import("../env.zig").schemaPtr;
 const sinkLabel = @import("../connect.zig").sinkLabel;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const trace = @import("../../exec/trace.zig");
@@ -255,7 +256,7 @@ const GroupWriteCtx = struct {
     errctx: ?*op.ErrCtx = null,
     queue: WorkQueue,
     ordered: ?*OrderedOut,
-    rows_out: std.atomic.Value(u64) = .init(0),
+    rows_out: platform.Atomic(u64) = .init(0),
     prof: ?*Profile = null,
     top: ?profile.Id = null,
     top_mtx: std.Thread.Mutex = .{},

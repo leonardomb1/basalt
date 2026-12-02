@@ -20,6 +20,7 @@
 //! read back must not be written in place.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const filemap = @import("../base/filemap.zig");
 const types = @import("../lang/types.zig");
 const value = @import("value.zig");
@@ -170,7 +171,7 @@ pub const Writer = struct {
     pub fn write(self: *Writer, b_in: Batch) !void {
         std.debug.assert(self.state == .open);
         if (b_in.columns.len != self.schema.fields.len) return error.SpillSchemaMismatch;
-        var tmp = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        var tmp = std.heap.ArenaAllocator.init(platform.gpa);
         defer tmp.deinit();
         const b = try compacted(tmp.allocator(), b_in);
         const total = batchLen(b);
@@ -341,7 +342,7 @@ pub const Reader = struct {
             const keep = self.live.items[self.live.items.len - 1];
             for (self.live.items[0 .. self.live.items.len - 1]) |a| {
                 _ = a.reset(.retain_capacity);
-                self.spare.append(std.heap.smp_allocator, a) catch freeArena(a);
+                self.spare.append(platform.gpa, a) catch freeArena(a);
             }
             self.live.items[0] = keep;
             self.live.items.len = 1;
@@ -412,8 +413,8 @@ pub const Reader = struct {
             },
             else => blk: {
                 const offsets = try self.takeSlice(i32, rows + 1);
-                if (offsets[0] != 0 or offsets[rows] < 0) return error.CorruptSpill;
-                break :blk .{ .list = .{ .offsets = offsets, .child = try self.readChild(arena, column.childType(ty), @intCast(offsets[rows])) } };
+                if (offsets[0] != 0 or offsets[@intCast(rows)] < 0) return error.CorruptSpill;
+                break :blk .{ .list = .{ .offsets = offsets, .child = try self.readChild(arena, column.childType(ty), @intCast(offsets[@intCast(rows)])) } };
             },
         } };
         return node;
@@ -447,11 +448,11 @@ pub const Reader = struct {
 
     fn nestArena(self: *Reader) !std.mem.Allocator {
         const a = self.spare.pop() orelse blk: {
-            const x = try std.heap.smp_allocator.create(std.heap.ArenaAllocator);
-            x.* = .init(std.heap.smp_allocator);
+            const x = try platform.gpa.create(std.heap.ArenaAllocator);
+            x.* = .init(platform.gpa);
             break :blk x;
         };
-        self.live.append(std.heap.smp_allocator, a) catch |e| {
+        self.live.append(platform.gpa, a) catch |e| {
             freeArena(a);
             return e;
         };
@@ -460,14 +461,14 @@ pub const Reader = struct {
 
     fn freeArena(a: *std.heap.ArenaAllocator) void {
         a.deinit();
-        std.heap.smp_allocator.destroy(a);
+        platform.gpa.destroy(a);
     }
 
     pub fn close(self: *Reader) void {
         for (self.live.items) |a| freeArena(a);
         for (self.spare.items) |a| freeArena(a);
-        self.live.deinit(std.heap.smp_allocator);
-        self.spare.deinit(std.heap.smp_allocator);
+        self.live.deinit(platform.gpa);
+        self.spare.deinit(platform.gpa);
         self.live = .empty;
         self.spare = .empty;
         filemap.release(self.map);

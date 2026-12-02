@@ -21,6 +21,7 @@ const joinBindingStages = @import("../plan.zig").joinBindingStages;
 const profile = @import("../../exec/profile.zig");
 const schemaPtr = @import("../env.zig").schemaPtr;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
@@ -261,7 +262,7 @@ pub const LaneJoin = struct {
     kind: ast.JoinKind,
     null_aware: bool,
     suffix: []const analyze.Resolved,
-    shared_matched: ?[]std.atomic.Value(u64) = null,
+    shared_matched: ?[]platform.Atomic(u64) = null,
     /// The join stage, for the profile; 0 takes the pipeline's one join.
     at: u64 = 0,
     /// The profile's node for the chain that built `index`, which the lanes' joins
@@ -479,9 +480,9 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op) anyerror!?LaneJoinPl
     if (env.profile) |p| if (pj.split == null) {
         build_root = try p.absorb(build);
     };
-    const shared_matched: ?[]std.atomic.Value(u64) = if (j.kind == .right or j.kind == .full) blk: {
-        const words = try arena.alloc(std.atomic.Value(u64), (index.rows() + 63) / 64);
-        @memset(words, std.atomic.Value(u64).init(0));
+    const shared_matched: ?[]platform.Atomic(u64) = if (j.kind == .right or j.kind == .full) blk: {
+        const words = try arena.alloc(platform.Atomic(u64), (index.rows() + 63) / 64);
+        @memset(words, platform.Atomic(u64).init(0));
         break :blk words;
     } else null;
 
@@ -664,9 +665,9 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
         .ty = written.fields[i].ty,
     };
     const kind = mirror(j.kind);
-    const shared_matched: ?[]std.atomic.Value(u64) = if (kind == .right or kind == .full) blk: {
-        const words = try arena.alloc(std.atomic.Value(u64), (index.rows() + 63) / 64);
-        @memset(words, std.atomic.Value(u64).init(0));
+    const shared_matched: ?[]platform.Atomic(u64) = if (kind == .right or kind == .full) blk: {
+        const words = try arena.alloc(platform.Atomic(u64), (index.rows() + 63) / 64);
+        @memset(words, platform.Atomic(u64).init(0));
         break :blk words;
     } else null;
     const after = try chainAt(env, written.*, suffix);
@@ -796,8 +797,8 @@ test "lane joins: right and full lanes mark one shared bitset, and one drain emi
     };
     for (cases) |case| {
         const index = try op.JoinIndex.fromBatches(a, &.{build}, &op_testing.join_right_schema, &.{0}, 0, std.math.maxInt(usize), 1);
-        const words = try a.alloc(std.atomic.Value(u64), (index.rows() + 63) / 64);
-        @memset(words, std.atomic.Value(u64).init(0));
+        const words = try a.alloc(platform.Atomic(u64), (index.rows() + 63) / 64);
+        @memset(words, platform.Atomic(u64).init(0));
         const lj = LaneJoin{
             .index = index,
             .left_keys = &.{0},

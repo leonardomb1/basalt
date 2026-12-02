@@ -14,6 +14,7 @@
 //!   in (else as a string), which JSON targets write as the JSON it is.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const types = @import("../lang/types.zig");
 const column = @import("column.zig");
 const format = @import("eval/format.zig");
@@ -173,7 +174,7 @@ threadlocal var nested_out: std.ArrayListUnmanaged(u8) = .empty;
 /// allocates nothing per cell once the buffer has grown to the widest cell.
 pub fn nestedText(c: *const Column, r: usize) []const u8 {
     nested_out.clearRetainingCapacity();
-    var out = std.Io.Writer.Allocating.fromArrayList(std.heap.smp_allocator, &nested_out);
+    var out = std.Io.Writer.Allocating.fromArrayList(platform.gpa, &nested_out);
     nestedJson.writeJson(&out.writer, c.data.nested, r) catch {};
     nested_out = out.toArrayList();
     return nested_out.items;

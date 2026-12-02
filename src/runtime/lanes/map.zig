@@ -43,6 +43,7 @@ const schemaPtr = @import("../env.zig").schemaPtr;
 const sinkLabel = @import("../connect.zig").sinkLabel;
 const sqlDescForStage = @import("../connect.zig").sqlDescForStage;
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const trace = @import("../../exec/trace.zig");
@@ -236,7 +237,7 @@ pub const UnitPipeline = struct {
         const threads = try arena.alloc(std.Thread, workers);
         var n: usize = 0;
         errdefer self.joinFirst(threads[0..n]);
-        while (n < workers) : (n += 1) threads[n] = try std.Thread.spawn(.{}, workerFn, .{self});
+        while (n < workers) : (n += 1) threads[n] = try platform.spawn(.{}, workerFn, .{self});
         self.threads = threads;
     }
 
@@ -413,7 +414,7 @@ const MapSink = struct {
     env: *Env,
     sink_mode: parallel.SinkMode,
     sink_mtx: std.Thread.Mutex = .{},
-    rows_out: std.atomic.Value(u64) = .init(0),
+    rows_out: platform.Atomic(u64) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
     ordered: ?*OrderedOut = null,
     join: ?LaneJoin = null,

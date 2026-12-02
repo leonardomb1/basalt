@@ -7,6 +7,7 @@ const s3 = @import("../../store/s3.zig");
 const sftp = @import("../../store/sftp.zig");
 const smb = @import("../../store/smb.zig");
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const scope = @import("../../lang/scope.zig");
 const types = @import("../../lang/types.zig");
 const targets = @import("targets.zig");
@@ -28,7 +29,7 @@ const parse = @import("../analyze.zig").parse;
 /// yields. The path is the one the run takes (`path.choose`); what only the source
 /// or the file can settle prints as the condition that would keep it serial.
 pub fn render(plan: Plan, w: anytype) !void {
-    var aw = std.Io.Writer.Allocating.init(std.heap.page_allocator);
+    var aw = std.Io.Writer.Allocating.init(platform.pages);
     defer aw.deinit();
     try renderRaw(plan, &aw.writer);
     try writeShown(w, aw.written());

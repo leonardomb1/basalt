@@ -147,7 +147,7 @@ pub fn rowsIn(arena: std.mem.Allocator, b: Bitmap) Error![]u64 {
                 while (i < c.data.len) : (i += 4) {
                     const s0: u64 = std.mem.readInt(u16, c.data[i..][0..2], .little);
                     const len: u64 = std.mem.readInt(u16, c.data[i + 2 ..][0..2], .little);
-                    for (0..len + 1) |k| {
+                    for (0..@as(usize, @intCast(len)) + 1) |k| {
                         if (n >= out.len) return error.DeletionVectorCorrupt;
                         out[n] = at + s0 + k;
                         n += 1;

@@ -14,6 +14,7 @@
 //! counters and the first-error buffer are shared, under atomics and a mutex.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const lake = @import("../format/lake/table.zig");
 const parser = @import("../lang/sql_parser.zig");
@@ -461,8 +462,8 @@ const ForCtx = struct {
     outer: *const LoopRow,
     counted: bool = false,
     next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    rows_out: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    failures: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    rows_out: platform.Atomic(u64) = platform.Atomic(u64).init(0),
+    failures: platform.Atomic(u64) = platform.Atomic(u64).init(0),
     wrote_sink: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     mu: std.Thread.Mutex = .{},

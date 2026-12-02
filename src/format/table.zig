@@ -13,6 +13,7 @@
 //! dark and light terminals alike.
 
 const std = @import("std");
+const platform = @import("../base/platform.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const types = @import("../lang/types.zig");
 const Batch = @import("../exec/batch.zig").Batch;
@@ -152,7 +153,7 @@ pub const TableWriter = struct {
         if (self.tty) {
             self.settleTail();
             const size = termSize(std.fs.File.stdout());
-            try renderFitted(out, self.grid(), .{ .width = size.cols, .color = !std.process.hasEnvVarConstant("NO_COLOR"), .hint = "\\view scrolls it" });
+            try renderFitted(out, self.grid(), .{ .width = size.cols, .color = !platform.hasEnv("NO_COLOR"), .hint = "\\view scrolls it" });
             try out.flush();
             dropLast();
             last_store = self;
@@ -272,6 +273,7 @@ fn bytesCell(into: std.mem.Allocator, b: []const u8) ![]const u8 {
 pub const TermSize = struct { cols: usize = 80, rows: usize = 24 };
 
 pub fn termSize(file: std.fs.File) TermSize {
+    if (comptime platform.wasm) return .{};
     var ws: std.posix.winsize = undefined;
     const rc = std.posix.system.ioctl(file.handle, std.posix.T.IOCGWINSZ, @intFromPtr(&ws));
     if (std.posix.errno(rc) != .SUCCESS or ws.col == 0) return .{};
