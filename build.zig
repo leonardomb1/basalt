@@ -24,7 +24,8 @@ const doc_pages = [_][]const u8{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Omit debug info from the binary") orelse false;
+    const strip_opt = b.option(bool, "strip", "Omit debug info from the binary (default: no for the CLI, yes for basalt.wasm)");
+    const strip = strip_opt orelse false;
 
     const fn_docs_gen = b.addRunArtifact(b.addExecutable(.{
         .name = "fn-docs",
@@ -64,6 +65,22 @@ pub fn build(b: *std.Build) void {
         .use_llvm = if (llvm) true else null,
     });
     b.installArtifact(exe);
+
+    const wasm_module = b.createModule(.{
+        .root_source_file = b.path("src/wasm.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi, .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .simd128, .sign_ext, .nontrapping_fptoint }) }),
+        .optimize = if (optimize == .Debug) .ReleaseSmall else optimize,
+        .strip = strip_opt orelse true,
+        .single_threaded = true,
+    });
+    wasm_module.addOptions("build_options", opts);
+    wasm_module.addAnonymousImport("fn_docs", .{ .root_source_file = fn_docs });
+    const wasm = b.addExecutable(.{ .name = "basalt", .root_module = wasm_module });
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    const wasm_step = b.step("wasm", "Build basalt.wasm, the engine over in-memory files, and its JavaScript glue");
+    wasm_step.dependOn(&b.addInstallArtifact(wasm, .{}).step);
+    wasm_step.dependOn(&b.addInstallFile(b.path("wasm/basalt.mjs"), "wasm/basalt.mjs").step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
