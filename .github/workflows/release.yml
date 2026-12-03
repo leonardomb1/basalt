@@ -2,8 +2,9 @@ name: Release
 
 # Releases only: a `v*` tag runs the full test gate on every CPU the release ships
 # for, builds the four release binaries, runs each through the integration suites
-# that need no database, and attaches them; the amd64 and arm64 container image
-# carries two of them.
+# that need no database, and attaches them, with basalt.wasm and its JavaScript
+# module once their smoke test passes; the amd64 and arm64 container image carries
+# two of the binaries.
 # Day-to-day checks are in ci.yml.
 on:
   push:
@@ -116,6 +117,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # basalt.wasm and wasm/basalt.mjs, the module that runs it, attached as built
+  # once the smoke test has run them under Node.
+  wasm:
+    name: wasm
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-zig
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        run: |
+          zig build wasm
+          mkdir -p dist
+          cp zig-out/bin/basalt.wasm zig-out/wasm/basalt.mjs dist/
+          (cd dist && sha256sum basalt.wasm > basalt.wasm.sha256 && sha256sum basalt.mjs > basalt.mjs.sha256)
+          ls -l dist
+
+      - name: Smoke test
+        run: node tests/wasm/smoke.mjs dist/basalt.wasm dist/basalt.mjs
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: binaries-wasm
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
   # The container image, for amd64 and arm64 under one name: the tested
   # basalt-x86_64-linux and basalt-aarch64-linux copied onto distroless, so the
   # image runs the bytes `binaries` ran and nothing is compiled again. With only a
@@ -183,7 +219,7 @@ jobs:
   # directly (e.g. downloaded + executed in a Windmill bash step — no container).
   # No rebuild: the assets are byte-identical to what `binaries` built and ran.
   release:
-    needs: binaries
+    needs: [binaries, wasm]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -211,3 +247,7 @@ jobs:
             basalt-x86_64-linux-avx512.sha256
             basalt-aarch64-linux
             basalt-aarch64-linux.sha256
+            basalt.wasm
+            basalt.wasm.sha256
+            basalt.mjs
+            basalt.mjs.sha256

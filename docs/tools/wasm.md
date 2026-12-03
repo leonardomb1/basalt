@@ -2,8 +2,10 @@
 
 `zig build wasm` builds `basalt.wasm`, the engine for a browser, Node, Bun, Deno or
 any embedded V8 or JavaScriptCore, and `wasm/basalt.mjs`, the module that runs it.
-They are installed under `zig-out/bin/` and `zig-out/wasm/`. The module needs no
-dependency: only the WebAssembly API and `crypto.getRandomValues`.
+They are installed under `zig-out/bin/` and `zig-out/wasm/`, and each release
+attaches both. The module needs no dependency: only the WebAssembly API and
+`crypto.getRandomValues`. `node tests/wasm/smoke.mjs` runs the build's smoke test,
+as CI does.
 
 ```js
 import { Basalt } from "./basalt.mjs";

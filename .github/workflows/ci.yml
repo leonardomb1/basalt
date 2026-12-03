@@ -4,8 +4,9 @@ name: CI
 # and the book's SQL examples (so docs/ is not ignored), on every CPU the release
 # ships for: x86-64 as the runner has it, x86-64 at its 2003 baseline (no AVX2,
 # no PCLMUL: the scalar fallbacks, two-wide float sums), x86-64-v4 (AVX-512,
-# eight-wide float sums) where the runner has it, and aarch64. Releases
-# (cross-build, image, assets) run from release.yml on tags.
+# eight-wide float sums) where the runner has it, and aarch64; and basalt.wasm,
+# built and run through wasm/basalt.mjs under Node. Releases (cross-build, image,
+# assets) run from release.yml on tags.
 on:
   push:
     branches: [main]
@@ -80,3 +81,22 @@ jobs:
       - name: Build only
         if: steps.cpu.outputs.runs != 'true'
         run: zig build -Dcpu=${{ matrix.cpu }}
+
+  wasm:
+    name: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-zig
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        run: zig build wasm
+
+      - name: Smoke test
+        run: node tests/wasm/smoke.mjs zig-out/bin/basalt.wasm zig-out/wasm/basalt.mjs
