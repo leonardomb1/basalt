@@ -42,7 +42,7 @@ for s in $SUITES; do
     smb)       services="$services smb" ;;
     azure)     services="$services azurite" ;;
     s3)        services="$services s3" ;;
-    parquet)   services="$services static static-norange" ;;  # local fixtures, plus HTTP
+    parquet)   services="$services static static-norange pqtls" ;;  # local fixtures, plus HTTP(S)
     kernel)    services="$services postgres" ;;  # the session catalog cache
   esac
 done
@@ -1796,8 +1796,9 @@ filedml() { # $1 label, $2 the remote folder, ending `/`, $3 a connection statem
 if runs sftp; then
   SC=it-sftp-1
   docker exec $SC sh -c 'cat /config/ssh_host_keys/*.pub' | awk '{print "[127.0.0.1]:42222 "$1" "$2}' >"$out/known_hosts"
-  # the server rekeys every megabyte, so the larger files cross several key exchanges
-  docker exec $SC sh -c 'printf "RekeyLimit 1M\n" | cat - /config/sshd/sshd_config > /tmp/c && cp /tmp/c /config/sshd/sshd_config'
+  # the server rekeys every megabyte, so the larger files cross several key exchanges,
+  # and takes only the post-quantum hybrid key exchange, so every case goes through it
+  docker exec $SC sh -c 'printf "RekeyLimit 1M\nKexAlgorithms mlkem768x25519-sha256\n" | cat - /config/sshd/sshd_config > /tmp/c && cp /tmp/c /config/sshd/sshd_config'
   docker restart $SC >/dev/null
   for _ in $(seq 1 30); do docker exec $SC pgrep -f sshd >/dev/null 2>&1 && break; sleep 1; done
   sleep 2
@@ -1901,6 +1902,15 @@ LOAD INTO '$out/sftp_ecdsa.csv' AS SELECT * FROM 'sftp://box/~/in/seed.csv' ORDE
   if brun run -c "$PW LOAD INTO '$out/sftp_kbd.csv' AS SELECT * FROM 'sftp://box/~/in/seed.csv' ORDER BY id;"; then
     check sftp-kbd-interactive-ctr-rsa "$out/sftp_kbd.csv" tests/integration/expected.csv
   else report "sftp-kbd-interactive-ctr-rsa (run error)" bad; fi
+
+  # a server without the post-quantum hybrid (OpenSSH before 9.9) gets classical curve25519
+  docker exec $SC sh -c 'printf "KexAlgorithms curve25519-sha256\n" | cat - /config/sshd/sshd_config > /tmp/c && cp /tmp/c /config/sshd/sshd_config'
+  docker restart $SC >/dev/null
+  for _ in $(seq 1 30); do docker exec $SC pgrep -f sshd >/dev/null 2>&1 && break; sleep 1; done
+  sleep 2
+  if brun run -c "$PW LOAD INTO '$out/sftp_classical.csv' AS SELECT * FROM 'sftp://box/~/in/seed.csv' ORDER BY id;"; then
+    check sftp-classical-kex-fallback "$out/sftp_classical.csv" tests/integration/expected.csv
+  else report "sftp-classical-kex-fallback (run error)" bad; fi
 fi
 
 # Samba with signing mandatory: a CSV and a 200k-row Parquet round trip, a folder,
@@ -2705,6 +2715,16 @@ SELECT id, name, amt, flag FROM 'http://127.0.0.1:38080/snappy.parquet' ORDER BY
     check parquet-http "$out/parquet_http.csv" tests/integration/parquet_expected.csv
   else
     report "parquet-http (run error)" bad
+  fi
+
+  # HTTPS whose server takes only the post-quantum hybrid group X25519MLKEM768:
+  # the TLS client must offer it, or the handshake fails.
+  docker cp it-pqtls-1:/pki/ca.pem "$out/pq_ca.pem" >/dev/null
+  if BASALT_CA_BUNDLE="$out/pq_ca.pem" brun run -c "LOAD INTO '$out/pq_https.csv' AS
+SELECT * FROM 'https://localhost:38443/seed.csv' ORDER BY id;"; then
+    check https-post-quantum-kex "$out/pq_https.csv" tests/integration/expected.csv
+  else
+    report "https-post-quantum-kex (run error)" bad
   fi
 
   # Projection over HTTP: two columns of four. Exercises the point of ranged

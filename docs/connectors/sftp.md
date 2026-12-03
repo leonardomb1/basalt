@@ -29,8 +29,10 @@ The server's host key is checked before anything is sent, against
 included) or a pinned `host_key = 'SHA256:…'`. An unknown key is refused with
 its fingerprint and the option that pins it, a changed or `@revoked` one is
 refused outright — never trusted on first use, as a transfer to the wrong host
-is a leak. Ciphers are chacha20-poly1305, AES-GCM and AES-CTR with HMAC-SHA2,
-with OpenSSH's strict key exchange.
+is a leak. The key exchange is the post-quantum hybrid `mlkem768x25519-sha256`
+(ML-KEM-768 with X25519, OpenSSH 9.9 and on) whenever the server offers it, and
+`curve25519-sha256` otherwise. Ciphers are chacha20-poly1305, AES-GCM and AES-CTR
+with HMAC-SHA2, with OpenSSH's strict key exchange.
 
 Reads are by offset, so a Parquet file or an Excel workbook on the server is
 read without fetching what the query does not need, and a parallel read gets a

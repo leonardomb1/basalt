@@ -35,6 +35,16 @@ const crypto = std.crypto;
 const Sha256 = crypto.hash.sha2.Sha256;
 const Sha512 = crypto.hash.sha2.Sha512;
 const X25519 = crypto.dh.X25519;
+const MLKem768 = crypto.kem.ml_kem.MLKem768;
+
+/// Key exchanges in preference order: the post-quantum hybrid first, then
+/// classical curve25519 for servers older than OpenSSH 9.9.
+const kex_prefs = [_][]const u8{ "mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org" };
+const kex_offer = blk: {
+    var list: []const u8 = "";
+    for (kex_prefs, 0..) |k, i| list = list ++ (if (i > 0) "," else "") ++ k;
+    break :blk list;
+};
 const Ed25519 = crypto.sign.Ed25519;
 const EcdsaP256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 const rsa = crypto.Certificate.rsa;
@@ -616,7 +626,7 @@ pub const Session = struct {
         var cookie: [16]u8 = undefined;
         crypto.random.bytes(&cookie);
         try out.list.appendSlice(&cookie);
-        try out.str("curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com");
+        try out.str(kex_offer ++ ",ext-info-c,kex-strict-c-v00@openssh.com");
         var hks: [128]u8 = undefined;
         var hw = std.Io.Writer.fixed(&hks);
         for (self.hk_order[0..self.hk_n], 0..) |a, i| hw.print("{s}{s}", .{ if (i > 0) "," else "", a }) catch unreachable;
@@ -673,8 +683,9 @@ pub const Session = struct {
             self.strict = true;
             if (self.rx.seq != 1) return self.fail(error.SshProtocol, "packets before the server's KEXINIT in a strict key exchange", .{});
         }
-        _ = pick(&.{ "curve25519-sha256", "curve25519-sha256@libssh.org" }, kex_algs) orelse
-            return self.fail(error.SshNoCommonAlgorithm, "the server offers no curve25519 key exchange (it offers {s})", .{kex_algs});
+        const kex_alg = pick(&kex_prefs, kex_algs) orelse
+            return self.fail(error.SshNoCommonAlgorithm, "the server offers no mlkem768x25519 or curve25519 key exchange (it offers {s})", .{kex_algs});
+        const hybrid = std.mem.eql(u8, kex_alg, "mlkem768x25519-sha256");
         const hk_alg = pick(self.hk_order[0..self.hk_n], hostkey_offer) orelse
             return self.fail(error.SshNoCommonAlgorithm, "no host key algorithm in common (the server offers {s})", .{hostkey_offer});
         for (self.hk_order[0..self.hk_n]) |a| {
@@ -687,10 +698,16 @@ pub const Session = struct {
         try self.chooseCiphers(&next_rx, enc_sc, mac_sc);
 
         const kp = X25519.KeyPair.generate();
+        const pq = MLKem768.KeyPair.generate();
+        var c_init_buf: [MLKem768.PublicKey.bytes_length + X25519.public_length]u8 = undefined;
+        const c_init: []const u8 = if (hybrid) blk: {
+            c_init_buf = pq.public_key.toBytes() ++ kp.public_key;
+            break :blk &c_init_buf;
+        } else &kp.public_key;
         var ecdh = Buf.init(self.gpa);
         defer ecdh.deinit();
         try ecdh.byte(msg.kex_ecdh_init);
-        try ecdh.str(&kp.public_key);
+        try ecdh.str(c_init);
         try self.sendPacket(ecdh.list.items);
 
         const reply = try self.nextKex(first);
@@ -699,10 +716,22 @@ pub const Session = struct {
         const k_s = try self.gpa.dupe(u8, try rc.prefixed(u32));
         defer self.gpa.free(k_s);
         const q_s = try rc.prefixed(u32);
-        if (q_s.len != 32) return error.SshProtocol;
+        const ct_len = if (hybrid) MLKem768.ciphertext_length else 0;
+        if (q_s.len != ct_len + X25519.public_length) return error.SshProtocol;
         const sig = try self.gpa.dupe(u8, try rc.prefixed(u32));
         defer self.gpa.free(sig);
-        const shared = X25519.scalarmult(kp.secret_key, q_s[0..32].*) catch return error.SshProtocol;
+        const k_cl = X25519.scalarmult(kp.secret_key, q_s[ct_len..][0..32].*) catch return error.SshProtocol;
+        var kmp = Buf.init(self.gpa);
+        defer kmp.deinit();
+        if (hybrid) {
+            const k_pq = pq.secret_key.decaps(q_s[0..MLKem768.ciphertext_length]) catch return error.SshProtocol;
+            var k: [32]u8 = undefined;
+            var kh = Sha256.init(.{});
+            kh.update(&k_pq);
+            kh.update(&k_cl);
+            kh.final(&k);
+            try kmp.str(&k);
+        } else try kmp.mpint(&k_cl);
 
         var hb = Buf.init(self.gpa);
         defer hb.deinit();
@@ -711,9 +740,9 @@ pub const Session = struct {
         try hb.str(ic.list.items);
         try hb.str(is);
         try hb.str(k_s);
-        try hb.str(&kp.public_key);
+        try hb.str(c_init);
         try hb.str(q_s);
-        try hb.mpint(&shared);
+        try hb.list.appendSlice(kmp.list.items);
         var h: [32]u8 = undefined;
         Sha256.hash(hb.list.items, &h, .{});
 
@@ -724,9 +753,6 @@ pub const Session = struct {
             self.have_session_id = true;
         }
 
-        var kmp = Buf.init(self.gpa);
-        defer kmp.deinit();
-        try kmp.mpint(&shared);
         self.deriveKey(kmp.list.items, &h, 'A', next_tx.iv[0..next_tx.cipher.ivLen()]);
         self.deriveKey(kmp.list.items, &h, 'B', next_rx.iv[0..next_rx.cipher.ivLen()]);
         self.deriveKey(kmp.list.items, &h, 'C', next_tx.key[0..next_tx.cipher.keyLen()]);

@@ -15,7 +15,9 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
   (`off`, `require` or `insecure`). `require` verifies the server's certificate
   against the system's roots and, when `BASALT_CA_BUNDLE` names a PEM file, its
   certificates too, as an internal CA needs; a file that cannot be read fails the
-  connection, naming it. `sqlserver` adds `auth` (`sql`, the default;
+  connection, naming it. TLS 1.3 offers the post-quantum hybrid group
+  X25519MLKEM768 first, as every HTTPS request does, and a server without it
+  gets X25519 or P-256. `sqlserver` adds `auth` (`sql`, the default;
   `aad` with `client_id` `resource` `token`; `ntlm`; `kerberos`) and, for
   Windows authentication, `domain realm kdc spn` (below).
 - `starrocks` and `doris`: `fe_host`/`host`, `fe_port`/`port`, `user`

@@ -136,6 +136,36 @@ services:
       timeout: 2s
       retries: 60
 
+  # HTTPS that takes only the post-quantum hybrid key exchange (X25519MLKEM768,
+  # OpenSSL 3.5), for the parquet suite: a client that falls back to a classical
+  # group cannot connect. Its CA is made at start; run.sh copies /pki/ca.pem out.
+  pqtls:
+    build:
+      dockerfile_inline: |
+        FROM alpine:3.22
+        RUN apk add --no-cache openssl
+    volumes:
+      - .:/srv:ro
+    working_dir: /srv
+    ports: ["38443:8443"]
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /pki && cd /pki
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=basalt-it-ca -keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE -addext keyUsage=keyCertSign
+        openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost -keyout leaf.key -out leaf.csr
+        printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > ext
+        openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out leaf.pem
+        cd /srv
+        exec openssl s_server -accept 8443 -cert /pki/leaf.pem -key /pki/leaf.key -tls1_3 -groups X25519MLKEM768 -WWW
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /pki/leaf.pem && pgrep -f s_server >/dev/null"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
   # Samba, for the smb suite: user basalt / it, no guest, signing mandatory as
   # Windows 11 24H2 and Server 2025 require it. `data` is a plain share; `secure`
   # is the same folder with encryption required.
