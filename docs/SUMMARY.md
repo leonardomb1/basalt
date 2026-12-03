@@ -44,6 +44,7 @@
 - [Command line](tools/cli.md)
 - [REPL](tools/repl.md)
 - [Kernel protocol](tools/kernel.md)
+- [WebAssembly](tools/wasm.md)
 
 # Appendix
 

@@ -176,6 +176,20 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/basalt help
 ```
 
+In a browser, Node, Deno or Bun: `basalt.wasm` and its module `basalt.mjs`, attached
+to each release, run scripts over files handed to them in memory: every format and
+Delta, without the network, on one thread
+([WebAssembly](docs/tools/wasm.md)).
+
+```js
+import { Basalt } from "./basalt.mjs";
+
+const db = await Basalt.load(await fetch("basalt.wasm"));
+db.writeFile("sales.csv", "region,amount\nnorth,10\nsouth,7\n");
+db.query("LOAD INTO 'sales.parquet' AS SELECT * FROM 'sales.csv';");
+const parquet = db.readFile("sales.parquet");
+```
+
 ## What it reads and writes
 
 | | read | write |
@@ -319,8 +333,8 @@ getting data out of the systems that hold it and into the ones that need it:
 - **Scripts, not just queries.** `PARAM`, `LET`, `FOR EACH` (a load per row, to a
   target named per row), `CASE`, functions and table functions (an API endpoint
   is one), libraries pinned by hash.
-- **Easy to run anywhere.** One static binary, no runtime, starting in a millisecond;
-  logins from environment variables; `EXPLAIN ANALYZE` shows every request each
+- **Easy to run anywhere.** One static binary, no runtime, starting in a millisecond,
+  or a WebAssembly module for the browser and JavaScript runtimes; logins from environment variables; `EXPLAIN ANALYZE` shows every request each
   source was sent.
 
 ## Development
@@ -328,6 +342,7 @@ getting data out of the systems that hold it and into the ones that need it:
 ```console
 zig build test          # unit, end-to-end and documentation tests
 zig build coverage      # line coverage of src/ (needs kcov)
+zig build wasm && node tests/wasm/smoke.mjs   # basalt.wasm and its smoke test
 zig fmt --check src tests tools build.zig
 ```
 
