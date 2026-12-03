@@ -235,9 +235,36 @@ jobs:
       - name: Verify checksums
         run: sha256sum -c *.sha256
 
+      # The notes are the commit subjects since the previous tag, grouped by area
+      # (`lang:`, `load:`, ...); a subject with `!:` or BREAKING is listed first.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Release notes
+        working-directory: src
+        run: |
+          prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          range=${prev:+$prev..}$GITHUB_REF_NAME
+          git log --no-merges --format=%s "$range" | grep -v '^chore:' > ../subjects.txt || true
+          {
+            echo "Changes since ${prev:-the first commit}:"
+            if grep -qE '^[a-z0-9/-]+!:|BREAKING' ../subjects.txt; then
+              echo; echo "### Breaking"
+              grep -E '^[a-z0-9/-]+!:|BREAKING' ../subjects.txt | sed 's/^/- /'
+            fi
+            grep -vE '^[a-z0-9/-]+!:|BREAKING' ../subjects.txt \
+              | sed -E 's#^([a-z0-9/-]+): #\1\t#; t; s#^#other\t#' \
+              | sort -s -t "$(printf '\t')" -k1,1 \
+              | awk -F '\t' '$1 != area { area = $1; printf "\n### %s\n", area } { print "- " $2 }'
+          } > ../NOTES.md
+          cat ../NOTES.md
+
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: NOTES.md
           files: |
             basalt-x86_64-linux
             basalt-x86_64-linux.sha256
