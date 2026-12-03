@@ -643,12 +643,14 @@ def main(binary):
         f.write("n\na\nb\nc\n")
     os.mkdir(os.path.join(ld, "a"))
     os.mkdir(os.path.join(ld, "c"))
+    for name in ("b", "none"):  # a file where a folder would go: the load cannot make it
+        open(os.path.join(ld, name), "w").close()
     _, st = k.run(f"LOAD INTO '{ld}/one.csv' AS SELECT range AS v FROM RANGE(7);\n"
                   f"LOAD INTO '{ld}/none/x.csv' AS SELECT 1 AS v;")
     fr = k.loads
     report("a load frame per LOAD, a failed one before writing too",
            [f["ok"] for f in fr] == [True, False] and fr[0]["rows_written"] == 7 and fr[0]["rows_read"] == 7
-           and fr[0]["target"] == f"{ld}/one.csv" and fr[1]["line"] == 2 and "/none` does not exist" in fr[1]["reason"]
+           and fr[0]["target"] == f"{ld}/one.csv" and fr[1]["line"] == 2 and "NotDir" in fr[1]["reason"]
            and fr[1]["transient"] is False, fr)
     report("the status lists the loads with the run's totals, failed run included",
            not st["ok"] and st.get("loads") == [{k2: v for k2, v in f.items() if k2 not in ("type", "id")} for f in fr]
