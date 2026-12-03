@@ -137,8 +137,8 @@ test "on_load: every LOAD reports as it finishes — written, failed before writ
         var log = LoadLog{ .arena = a, .list = .init(a) };
         const src = try std.fmt.allocPrint(a,
             \\LOAD INTO '{s}/one.csv' AS SELECT range AS v FROM RANGE(5);
-            \\LOAD INTO '/nonexistent/x.csv' AS SELECT 1 AS v;
-        , .{base});
+            \\LOAD INTO '{s}/names.csv/x.csv' AS SELECT 1 AS v;
+        , .{ base, base });
         var summary: basalt.obs.Summary = .{ .run_id = 0 };
         var rdiag: Diag = .{};
         try std.testing.expectError(error.PlanFailed, exec(alloc, src, .{ .on_load = .{ .ctx = &log, .f = LoadLog.f }, .summary_out = &summary }, &rdiag));
@@ -152,8 +152,8 @@ test "on_load: every LOAD reports as it finishes — written, failed before writ
         const bad = log.list.items[1];
         try std.testing.expect(!bad.ok);
         try std.testing.expectEqual(@as(u32, 2), bad.line);
-        try std.testing.expectEqualStrings("/nonexistent/x.csv", bad.target);
-        try std.testing.expect(std.mem.indexOf(u8, bad.reason, "the folder `/nonexistent` does not exist") != null);
+        try std.testing.expect(std.mem.endsWith(u8, bad.target, "/names.csv/x.csv"));
+        try std.testing.expect(std.mem.indexOf(u8, bad.reason, "NotDir") != null);
         try std.testing.expect(!bad.transient);
         try std.testing.expectEqual(@as(u64, 1), summary.loads);
         try std.testing.expectEqual(@as(u64, 1), summary.loads_failed);

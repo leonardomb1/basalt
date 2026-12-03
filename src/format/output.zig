@@ -2,7 +2,8 @@
 //! `stream.zig`: a local file written whole through a `.part` (`store/part.zig`) or
 //! appended to in place, an object, SFTP or SMB upload committed on `finish`, a
 //! file someone else owns (stdout), or memory. A `.gz` name gzips what is written.
-//! A format writer renders into `writer()` and never learns where its bytes go.
+//! A format writer renders into `writer()` and never learns where its bytes go. A
+//! local file's missing folders are made first.
 //!
 //! On failure a local file is left as it was: an append is cut back to where the
 //! file ended, a whole write's `.part` deleted, and an append whose file another run
@@ -66,6 +67,7 @@ pub const Output = struct {
             };
         } else {
             self.* = .{ .backend = undefined };
+            if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
             self.backend = .{ .file = if (mode == .append) try std.fs.cwd().createFile(path, .{ .truncate = false, .read = true }) else try self.part.create(path) };
             self.fw = self.backend.file.writer(&self.buf);
             if (mode == .append) {
@@ -273,4 +275,17 @@ test "an append that fails is cut back to where the file ended; one that finishe
     try tmp.dir.rename("new.csv", "t.csv");
     try std.testing.expectError(error.FileReplaced, lost.finish());
     try std.testing.expectEqualStrings("id\n9\n", try tmp.dir.readFileAlloc(a, "t.csv", 1 << 10));
+}
+
+test "a local file in folders that do not exist yet makes them" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const o = try Output.open(a, try std.fs.path.join(a, &.{ base, "out", "day=1", "t.csv" }), "text/csv", .truncate);
+    try o.writer().writeAll("id\n1\n");
+    try o.finish();
+    try std.testing.expectEqualStrings("id\n1\n", try tmp.dir.readFileAlloc(a, "out/day=1/t.csv", 1 << 10));
 }

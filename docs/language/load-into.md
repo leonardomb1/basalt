@@ -25,6 +25,8 @@ AS
 - A per-row dynamic target uses `IDENTIFIER(<string-expr>)` over loop vars
   ([FOR EACH](for-each.md)): `LOAD INTO sr.IDENTIFIER('crm_' || lower($name)) ...`. A file target
   built this way must end in a literal extension, which picks the writer.
+- A local file target's missing folders are made: `LOAD INTO 'out/2026/x.parquet'`
+  writes into `out/2026/` whether or not it exists yet.
 - `LOAD INTO '/out/x.xlsx'` writes an Excel workbook of one sheet, `WITH (sheet =
   'Name')` naming it ([Writing Excel](formats.md#writing-excel)); `REPLACE` only.
 - `LOAD INTO '/out/x.avro'` writes an Avro object container file, each column a

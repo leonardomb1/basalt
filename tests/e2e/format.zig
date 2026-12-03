@@ -796,7 +796,7 @@ test "a value past the sample that its column cannot read fails only a read that
     if (exec(alloc, script, .{ .threads = 1, .log = .{ .quiet = true } }, &diag)) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(std.mem.indexOf(u8, diag.msg, "JSON row 3") != null);
     try std.testing.expectEqual(@as(u32, 2), diag.pos.?.line);
-    try expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/nope/dir/o.csv' AS SELECT 1 AS a;", 1, "/nope` does not exist");
+    try expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/w.ndjson/o.csv' AS SELECT 1 AS a;", 1, "NotDir");
 
     var text = std.array_list.Managed(u8).init(a);
     try text.appendSlice("id,sku\n");
