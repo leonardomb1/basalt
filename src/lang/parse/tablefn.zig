@@ -64,6 +64,8 @@ pub fn checkTableBody(self: *Parser) Error!struct { toks: []const Token, check: 
 
 /// `f(args)` in FROM or JOIN: bind the arguments, re-parse the body, and lower it to a
 /// binding like a derived table, so a filter on the call still reaches the source.
+/// The bindings the query around the call has made so far (a derived table before
+/// it) are set aside while the body parses, so only the body's own count as its.
 pub fn callTableFn(self: *Parser, name: []const u8, pos: Pos, place: enum { from, join, lateral }) Error!TableCall {
     const fd = findTableFn(self, name) orelse {
         if (table_builtins.lookup(name) != null)
@@ -120,8 +122,11 @@ pub fn callTableFn(self: *Parser, name: []const u8, pos: Pos, place: enum { from
     }
     var inner = std.array_list.Managed(ast.Stmt).init(self.arena);
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);
+    const around = try self.arena.dupe(ast.Stmt, self.pending_bindings.items);
+    self.pending_bindings.clearRetainingCapacity();
     self.parseQuery(&inner, &stages) catch |e| return self.inTableFn(e, fd.name, pos);
     self.endStmt() catch |e| return self.inTableFn(e, fd.name, pos);
+    try self.pending_bindings.insertSlice(0, around);
     if (try httpCall(self, fd, pos, stages.items, inner.items, args.items, correlated.items)) |lk| {
         if (lateral) return .{ .lookup = lk };
         return .{ .binding = try oneRowCall(self, fd.name, pos, lk) };

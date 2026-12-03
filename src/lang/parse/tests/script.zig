@@ -307,6 +307,28 @@ test "sql: DESCRIBE lowers to a describe-mode EXPLAIN that asks a table for no r
     try testing.expect(std.mem.indexOf(u8, diag.msg, "not a connection") != null);
 }
 
+test "sql: an http function called per row from a derived table is a lookup, the derived table its input" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const prog = try parseSource(a,
+        \\CREATE CONNECTION rc TYPE http OPTIONS (base_url = 'https://x/v1');
+        \\CREATE FUNCTION chat(f) RETURNS TABLE AS SELECT CAST(id AS INT) AS id FROM rc.GET('/${f}');
+        \\SELECT t.f, x.id FROM (SELECT 'a' AS f) t CROSS JOIN LATERAL chat(t.f) x;
+    , &diag);
+    var derived = false;
+    var lookup = false;
+    for (prog.stmts) |st| switch (st) {
+        .binding => |b| derived = derived or std.mem.startsWith(u8, b.name, "__derived"),
+        .output => |o| for (o.stages) |sg| {
+            lookup = lookup or sg.node == .lookup;
+        },
+        else => {},
+    };
+    try testing.expect(derived and lookup);
+}
+
 test "sql: a path into an http item's nested object reads it with json_get, up to the first SELECT" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
