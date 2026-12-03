@@ -1481,12 +1481,14 @@ const Ctx = struct {
             if (e != error.OutOfMemory and isScalarSubquery(l)) try subqueryHint(self.arena, self.diag);
             return self.note(e);
         };
-        if (o.stages.len == 0) return;
-        const schema = o.stages[o.stages.len - 1].out_schema orelse return;
-        if (try queryLetColumnsProblem(self.arena, l.name, schema.fields.len)) |why|
-            return self.note(self.failNear(l.pos, "{s}", .{why}));
         const lets = self.lets orelse return;
         const nul = try mk(self.arena, .null_lit);
+        const schema = (if (o.stages.len == 0) null else o.stages[o.stages.len - 1].out_schema) orelse {
+            if (!lets.contains(l.name)) try lets.put(l.name, nul);
+            return;
+        };
+        if (try queryLetColumnsProblem(self.arena, l.name, schema.fields.len)) |why|
+            return self.note(self.failNear(l.pos, "{s}", .{why}));
         try lets.put(l.name, try mk(self.arena, .{ .cast = .{ .e = @constCast(nul), .ty = schema.fields[0].ty.asNullable() } }));
     }
 

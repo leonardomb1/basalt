@@ -446,6 +446,15 @@ test "analyze: an undeclared `$name` is refused by name, never read as the colum
         \\  LOAD INTO '/tmp/y.csv' AS SELECT id FROM pg.orders WHERE region = $r;
         \\END FOR;
     ), &ok);
+    var body = Diag{};
+    _ = try analyze(a, try parse(a, conn ++
+        \\FOR EACH ROW OF (SELECT 'a' AS r) AS (r)
+        \\  SELECT $r AS r, (SELECT count(*) FROM pg.orders) AS n;
+        \\END FOR;
+        \\CREATE FUNCTION f(r) AS BEGIN
+        \\  SELECT id FROM pg.orders WHERE id = (SELECT max(id) FROM pg.orders);
+        \\END;
+    ), &body);
 }
 
 test "analyze: a numeric aggregate refuses a non-numeric argument at plan time" {
