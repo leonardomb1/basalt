@@ -32,6 +32,12 @@ CREATE FUNCTION repos(org) RETURNS TABLE AS
 SELECT name, stargazers_count FROM repos('ziglang') WHERE NOT archived;
 ```
 
+An item's nested object arrives as JSON text. A path into it, in the `WHERE`,
+the aggregates and the `SELECT` of the read, is one value out of it, as
+`json_get` reads it: `CAST(message.content AS STRING)` is
+`CAST(json_get(message, 'content') AS STRING)`, and `message.meta.n` or
+`choices.0.text` reach deeper.
+
 An http connection has no tables: `SHOW TABLES FROM gh` and `FROM gh.repos` are
 errors that show the function form.
 
@@ -74,7 +80,8 @@ WHERE sha256(c.text) NOT IN (SELECT text_hash FROM pg.public.doc_chunks);
   the path to the reply's items.
 - Each column of the body's `SELECT` is a `CAST(... AS type)`, so the plan types it
   without calling the API; a field the reply lacks reads as NULL. The alias is the
-  item, a struct: `e.embedding`.
+  item, a struct: `e.embedding`. A path names a field inside a nested object:
+  `CAST(message.content AS STRING)`, as in any read of an http connection.
 - With `batch = n` up to n rows go in one request, `${input}` a JSON array of their
   values in input order, and the reply holds exactly one item per row, the k-th
   answering the k-th; a reply with another count fails the run. A parameter then

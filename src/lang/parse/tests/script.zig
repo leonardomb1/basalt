@@ -307,6 +307,29 @@ test "sql: DESCRIBE lowers to a describe-mode EXPLAIN that asks a table for no r
     try testing.expect(std.mem.indexOf(u8, diag.msg, "not a connection") != null);
 }
 
+test "sql: a path into an http item's nested object reads it with json_get, up to the first SELECT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const prog = try parseSource(a,
+        \\CREATE CONNECTION rc TYPE http OPTIONS (base_url = 'https://x/v1');
+        \\SELECT CAST(r.message.content AS STRING) AS c, CAST(id AS INT) AS id FROM rc.GET('/chat') r
+        \\  WHERE CAST(message.meta.n AS INT) > 1;
+    , &diag);
+    const stages = prog.stmts[2].output.stages;
+    const where = stages[1].node.filter.binary.l.cast.e.call;
+    try testing.expectEqualStrings("json_get", where.name);
+    try testing.expectEqualStrings("message", where.args[0].field.parts[0]);
+    try testing.expectEqualStrings("meta.n", where.args[1].str_lit);
+    const items = stages[2].node.select;
+    const c = items[0].computed.expr.cast.e.call;
+    try testing.expectEqualStrings("json_get", c.name);
+    try testing.expectEqualStrings("message", c.args[0].field.last());
+    try testing.expectEqualStrings("content", c.args[1].str_lit);
+    try testing.expect(items[1].computed.expr.cast.e.* == .field);
+}
+
 test "sql: http reads — GET/POST calls, connection clauses, an endpoint as a table function" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

@@ -278,6 +278,53 @@ fn httpCall(self: *Parser, fd: ast.FnDecl, pos: Pos, stages: []const ast.Stage, 
     return .{ .conn = rd.connector, .name = fd.name, .path = path, .hints = hints, .params = names, .args = call_args, .items = items, .hidden = "" };
 }
 
+/// A reply's item holds its nested objects as JSON text, so in the stages that read
+/// an http connection's items, up to its first SELECT, a path into one (`message.content`,
+/// `r.message.meta.n`) is `json_get(message, 'content')`: one value out of it, as
+/// text, which a CAST types.
+pub fn httpPaths(self: *Parser, stages: []ast.Stage, aliases: *const AliasSet) Error!void {
+    if (stages.len < 2 or stages[0].node != .read) return;
+    const rd = stages[0].node.read;
+    const kind = self.connType(rd.connector) orelse return;
+    if (!std.mem.eql(u8, kind, "http") or rd.form != .path) return;
+    const Ctx = struct {
+        p: *Parser,
+        aliases: *const AliasSet,
+        fn recur(c: @This(), e: *const ast.Expr) Error!*ast.Expr {
+            if (e.* != .field) return ast.rebuildExpr(c.p.arena, e, c, recur);
+            const q = e.field;
+            const k: usize = if (c.aliases.knows(q.parts[0])) 1 else 0;
+            if (q.dollar or q.parts.len < k + 2) return @constCast(e);
+            var base = q;
+            base.parts = q.parts[0 .. k + 1];
+            const args = try c.p.arena.alloc(*ast.Expr, 2);
+            args[0] = try c.p.mk(.{ .field = base });
+            args[1] = try c.p.mk(.{ .str_lit = try std.mem.join(c.p.arena, ".", q.parts[k + 1 ..]) });
+            return c.p.mk(.{ .call = .{ .name = "json_get", .args = args } });
+        }
+    };
+    const c = Ctx{ .p = self, .aliases = aliases };
+    for (stages[1..]) |*st| switch (st.node) {
+        .filter => |f| st.node = .{ .filter = try c.recur(f) },
+        .aggregate => |ag| {
+            const aggs = try self.arena.dupe(ast.AggItem, ag.aggs);
+            for (aggs) |*a| if (a.arg) |e| {
+                a.arg = try c.recur(e);
+            };
+            st.node.aggregate.aggs = aggs;
+        },
+        .select => |items| {
+            const out = try self.arena.dupe(ast.SelectItem, items);
+            for (out) |*it| if (it.* == .computed) {
+                it.computed.expr = try c.recur(it.computed.expr);
+            };
+            st.node = .{ .select = out };
+            return;
+        },
+        else => {},
+    };
+}
+
 /// The first `batch` or `concurrency` of `hints`, options of a function called per
 /// row, or null.
 pub fn perRowHint(hints: []const ast.Hint) ?ast.Hint {

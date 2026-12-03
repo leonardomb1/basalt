@@ -2545,6 +2545,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
 
     try self.settleQuals(quals.items, &aliases, outer_quals);
     try self.noteOwnCols(stages.items, quals.items, &aliases);
+    try @import("tablefn.zig").httpPaths(self, stages.items, &aliases);
     return .{
         .stages = try stages.toOwnedSlice(),
         .aliases = aliases,
