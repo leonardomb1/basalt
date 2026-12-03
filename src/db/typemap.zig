@@ -52,15 +52,23 @@ pub const Wire = struct {
     }
 };
 
-/// A type spelling: a fixed name, or `DECIMAL(p,s)` from the type's own precision and scale.
+/// A type spelling: a fixed name, `DECIMAL(p,s)` from the type's own precision and
+/// scale, or `ARRAY<e>` of the element's own spelling, one whose element is a struct
+/// or a map spelled `STRING`.
 pub const Spell = union(enum) {
     name: []const u8,
     decimal,
+    array,
 
-    fn render(self: Spell, arena: std.mem.Allocator, ty: types.Type) ![]const u8 {
+    fn render(self: Spell, d: Dialect, arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory}![]const u8 {
         return switch (self) {
             .name => |s| s,
             .decimal => try msgfmt.allocPrint(arena, "DECIMAL({d},{d})", .{ ty.precision, ty.scale }),
+            .array => {
+                const elem = ty.elem orelse return "STRING";
+                if (elem.kind == .@"struct" or elem.kind == .map) return "STRING";
+                return msgfmt.allocPrint(arena, "ARRAY<{s}>", .{try ddlType(d, arena, elem.*, false)});
+            },
         };
     }
 };
@@ -150,7 +158,7 @@ const starrocks_rows = [_]Row{
     .{ .kind = .date, .ddl = n("DATE"), .cast = n("DATE"), .echo = .{ .code = 0x0a }, .wire = my_date },
     .{ .kind = .time, .ddl = n("VARCHAR(32)"), .cast = n("TIME"), .echo = .{ .code = 0xfd } },
     .{ .kind = .timestamp, .ddl = n("DATETIME"), .cast = n("DATETIME"), .echo = .{ .code = 0x0c }, .wire = my_timestamp },
-    .{ .kind = .array, .ddl = n("STRING"), .cast = null, .echo = .{ .code = 0xfd } },
+    .{ .kind = .array, .ddl = .array, .cast = null, .echo = .{ .code = 0xfd } },
     .{ .kind = .@"struct", .ddl = n("JSON"), .cast = null, .echo = .{ .code = 0xf5 } },
     .{ .kind = .map, .ddl = n("JSON"), .cast = null, .echo = .{ .code = 0xf5 } },
 };
@@ -222,16 +230,16 @@ pub fn row(d: Dialect, k: TypeKind) Row {
 
 /// The column type a CREATE TABLE gets for an engine type. `is_key` shrinks
 /// unbounded text to something indexable where the database demands it.
-pub fn ddlType(d: Dialect, arena: std.mem.Allocator, ty: types.Type, is_key: bool) ![]const u8 {
+pub fn ddlType(d: Dialect, arena: std.mem.Allocator, ty: types.Type, is_key: bool) error{OutOfMemory}![]const u8 {
     const r = row(d, ty.kind);
     const s = if (is_key) r.key orelse r.ddl else r.ddl;
-    return s.render(arena, ty);
+    return s.render(d, arena, ty);
 }
 
 /// The type a pushed-down `CAST` uses, or null when the predicate stays in the engine.
-pub fn castType(d: Dialect, arena: std.mem.Allocator, ty: types.Type) !?[]const u8 {
+pub fn castType(d: Dialect, arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory}!?[]const u8 {
     const s = row(d, ty.kind).cast orelse return null;
-    return try s.render(arena, ty);
+    return try s.render(d, arena, ty);
 }
 
 /// The kind the driver reads a column reported as `w`, or null when SQL Server's
@@ -420,6 +428,22 @@ test "ddlType spells a decimal from the type's own precision and scale" {
         try testing.expectEqualStrings("DECIMAL(10,2)", try ddlType(d, a, types.Type.decimal(10, 2), true));
         try testing.expectEqualStrings("DECIMAL(38,0)", (try castType(d, a, types.Type.decimal(38, 0))).?);
     }
+}
+
+test "a StarRocks list column is a native ARRAY of its element's spelling; one of structs or maps stays text" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dbl = types.Type.init(.float);
+    const list = types.Type{ .kind = .array, .elem = &dbl };
+    try testing.expectEqualStrings("ARRAY<DOUBLE>", try ddlType(.starrocks, a, list, false));
+    const nested = types.Type{ .kind = .array, .elem = &list };
+    try testing.expectEqualStrings("ARRAY<ARRAY<DOUBLE>>", try ddlType(.starrocks, a, nested, false));
+    const dec = types.Type.decimal(12, 3);
+    try testing.expectEqualStrings("ARRAY<DECIMAL(12,3)>", try ddlType(.starrocks, a, .{ .kind = .array, .elem = &dec }, false));
+    const st = types.Type.init(.@"struct");
+    try testing.expectEqualStrings("STRING", try ddlType(.starrocks, a, .{ .kind = .array, .elem = &st }, false));
+    try testing.expectEqualStrings("STRING", try ddlType(.doris, a, list, false));
 }
 
 test "key spellings shrink text only where the dialect demands it" {

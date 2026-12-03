@@ -1751,6 +1751,20 @@ LOAD INTO sr.it_replace_nc REPLACE AS SELECT 7 AS range;"; then
   boolrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_bool" lossy
   catalogrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" it
   embrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" array_length
+
+  # A table basalt creates holds a list column as a native ARRAY of its element type.
+  SR_CONN="CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');"
+  $B run -q -c "$SR_CONN CALL execute_on('db', \$\$DROP TABLE IF EXISTS it_arr\$\$);" >/dev/null 2>&1 || true
+  printf 'id,k,v\n1,0,1.5\n1,1,2.5\n2,0,-1\n' >"$out/sr_arr.csv"
+  printf 'id,n,s,t\n1,2,4.0,ARRAY<DOUBLE>\n2,1,-1.0,ARRAY<DOUBLE>\n' >"$out/sr_arr_expected.csv"
+  if brun run -c "$SR_CONN
+LOAD INTO db.it_arr AS SELECT id, array_agg(CAST(v AS DOUBLE) ORDER BY k) AS emb FROM '$out/sr_arr.csv' GROUP BY id;" &&
+     brun run -c "$SR_CONN
+LOAD INTO '$out/sr_arr_out.csv' AS SELECT * FROM db.QUERY(\$\$SELECT a.id, array_length(a.emb) AS n, CAST(array_sum(a.emb) AS DECIMAL(10,1)) AS s, upper(c.COLUMN_TYPE) AS t FROM it_arr a, information_schema.columns c WHERE c.TABLE_SCHEMA = 'it' AND c.TABLE_NAME = 'it_arr' AND c.COLUMN_NAME = 'emb' ORDER BY a.id\$\$);"; then
+    check starrocks-array-ddl "$out/sr_arr_out.csv" "$out/sr_arr_expected.csv"
+  else
+    report "starrocks-array-ddl (run error)" bad
+  fi
 fi
 
 # DELETE, UPDATE and INSERT on a CSV, a Parquet and an Excel file under the remote

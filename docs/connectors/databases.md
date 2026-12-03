@@ -145,6 +145,10 @@ CREATE privilege; one that does lack a privilege it needs gets StarRocks' own
 message in the error (`starrocks refused 'CREATE TABLE …': Access denied; you
 need …`), not only in the log.
 
+A table basalt creates holds a list column as a native `ARRAY` of its element's
+type (`ARRAY<DOUBLE>` for an embedding, `ARRAY<ARRAY<BIGINT>>` nested); a struct
+or a map column, and a list of them, is `JSON` or text, as before.
+
 A load streams its rows into one stream-load transaction until the body reaches
 `load_size` (default `'128MB'`; a size like `'512MB'` or a byte count) or has
 been open five minutes, then commits it and starts the next, so rows become
