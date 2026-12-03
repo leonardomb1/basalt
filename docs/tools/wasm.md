@@ -22,11 +22,37 @@ making the path's folders. A script reads and writes these files by their paths,
 `basalt run` reads the disk, so a `LOAD INTO 'out.parquet'` leaves a file that
 `readFile("out.parquet")` returns. `files()` lists them and `removeFile` drops one.
 
-`query(script, { format })` runs a script and returns what it prints: text for
-`csv` (the default), `json`, `tsv` and `table`, and bytes for `arrow` (an Arrow IPC
-stream). A script may hold several statements, including LETs and loads. A
-failure throws an `Error` whose message is basalt's own, with its line and column
-for a parse error.
+`query(script, { format, params, maxRows })` runs a script and returns what it
+prints: text for `csv` (the default), `json`, `tsv` and `table`, and bytes for
+`arrow` (an Arrow IPC stream). A script may hold several statements, including LETs
+and loads. `params` binds the script's PARAMs for that call, as `-p` does:
+`query(sql, { params: { since: "2026-01-01" } })`. A failure throws an `Error` whose
+message is basalt's own, with `line` and `col` where the script went wrong.
+
+The engine is a session, as [`basalt kernel`](kernel.md) is. What a script declares
+(connections, functions, PARAMs and LETs) stays for the calls after it, and a table
+LET (`LET t = TABLE (SELECT ...)`) holds its rows in memory, so a later query reads
+them without reading its files again. `reset()` forgets it all.
+
+```js
+db.query("LET hot = TABLE (SELECT * FROM 'sales.parquet' WHERE amount > 90);");
+db.query("SELECT region, count(*) AS n FROM hot GROUP BY region;");
+```
+
+The editor's requests answer from the session without running anything. Offsets
+count UTF-16 units, as JavaScript strings do:
+
+| Call | Answers |
+|---|---|
+| `check(script, { tables })` | every problem, as `basalt check --format json` lists them |
+| `explain(query, { params, analyze })` | the plan as text; with `analyze`, the query runs and the report says what each step did |
+| `hover(script, pos)` | `{ start, end, kind, signature, type, doc }` of the name at `pos`, or null |
+| `complete(script, pos)` | `{ start, end, items: [{ text, kind }] }`, what Tab offers there |
+| `definition(script, pos)` | where the name at `pos` is declared, or null for a built-in |
+| `format(script)` | the script laid out, only its blanks changed |
+| `catalog()` | every built-in function, keyword and type |
+
+`mkdir(path)` makes a folder; a `LOAD INTO` makes the folders of its target too.
 
 ## What the build holds
 

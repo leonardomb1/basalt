@@ -31,6 +31,7 @@ const lexer = @import("sql_lexer.zig");
 const scope = @import("scope.zig");
 const remote = @import("remote.zig");
 const msgfmt = @import("../base/msgfmt.zig");
+const platform = @import("../base/platform.zig");
 
 pub const Error = parser.Error;
 
@@ -89,9 +90,9 @@ pub fn loadProgramOpts(
         .fetch = opts.fetch,
         .root_dir = base_dir,
     };
-    if (std.fs.cwd().realpathAlloc(arena, label)) |canon| {
+    if (comptime !platform.wasm) if (std.fs.cwd().realpathAlloc(arena, label)) |canon| {
         try ctx.stack.append(.{ .canon = canon, .shown = label });
-    } else |_| {}
+    } else |_| {};
     try ctx.files.append(label);
     try ctx.scopes.append(.{ .path = label });
     var prog = (try load(&ctx, text, label, .{ .dir = base_dir }, 0)).program;
@@ -377,7 +378,7 @@ fn locate(ctx: *Ctx, base: Base, d: Directive, label: []const u8) Error!Located 
         return ctx.fail(label, d.line, d.col, "remote include `{s}` names no version; pin one, as `{s}@v1.2.0` (a tag, branch or commit)", .{ d.path, d.path });
     const resolved = try resolvePath(ctx, base.dir, d.path);
     var canonical = true;
-    const canon: []const u8 = std.fs.cwd().realpathAlloc(ctx.arena, resolved) catch blk: {
+    const canon: []const u8 = if (comptime platform.wasm) try std.fs.path.resolvePosix(ctx.arena, &.{resolved}) else std.fs.cwd().realpathAlloc(ctx.arena, resolved) catch blk: {
         canonical = false;
         break :blk resolved;
     };

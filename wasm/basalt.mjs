@@ -7,6 +7,9 @@
 // query result, in the format asked for. Directory fd 3 is the working directory,
 // as Zig's std expects of the first preopen.
 //
+// The engine is a session, as `basalt kernel` is: each call is one of its JSON
+// requests, and what a script declares stays for the next one until `reset`.
+//
 //   const db = await Basalt.load(await fetch("basalt.wasm"));
 //   db.writeFile("sales.csv", "region,amount\nnorth,10\nsouth,7\n");
 //   const csv = db.query("SELECT region, sum(amount) AS total FROM 'sales.csv' GROUP BY region;");
@@ -14,7 +17,7 @@
 const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58 };
 const FT = { CHAR: 2, DIR: 3, FILE: 4 };
 const O = { CREAT: 1, DIRECTORY: 2, EXCL: 4, TRUNC: 8 };
-const FORMATS = { table: 0, json: 1, csv: 2, tsv: 3, arrow: 4 };
+const FORMATS = ["table", "json", "csv", "tsv", "arrow"];
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -94,27 +97,99 @@ export class Basalt {
     this.#fs.delete(resolve("", path));
   }
 
+  /** Makes the folder `path` and the ones above it. */
+  mkdir(path) {
+    const parts = resolve("", path).split("/").filter(Boolean);
+    for (let i = 1; i <= parts.length; i++) {
+      const d = parts.slice(0, i).join("/");
+      const n = this.#fs.get(d);
+      if (n && n.kind !== "dir") throw new Error(`${d} is a file`);
+      if (!n) this.#fs.set(d, new Node("dir"));
+    }
+  }
+
   /**
    * Runs a basalt script and returns its standard output: text for table, json,
-   * csv and tsv, bytes for arrow. A failure throws an Error with basalt's message.
+   * csv and tsv, bytes for arrow. The connections, functions, PARAMs and LETs a
+   * script declares stay for the calls after it, a table LET's rows held in memory,
+   * until `reset`. `params` binds PARAMs for this call only, as `-p` does on the
+   * command line. A failure throws an Error with basalt's message and its `line`
+   * and `col` in the script as sent.
    */
-  query(sql, { format = "csv" } = {}) {
-    const fmt = FORMATS[format];
-    if (fmt === undefined) throw new Error(`unknown format ${format}`);
-    this.#out = [];
-    this.#err = [];
-    const src = enc.encode(sql);
-    const ptr = this.#x.alloc(src.length || 1);
-    new Uint8Array(this.#x.memory.buffer, ptr, src.length).set(src);
-    const rc = this.#x.run(ptr, src.length, fmt);
-    this.#x.free(ptr, src.length || 1);
-    if (rc !== 0) {
-      const msg = dec.decode(new Uint8Array(this.#x.memory.buffer, this.#x.error_ptr(), this.#x.error_len()));
-      const err = dec.decode(this.#concat(this.#err));
-      throw new Error(err ? `${msg}\n${err}` : msg);
-    }
+  query(sql, { format = "csv", params, maxRows } = {}) {
+    if (!FORMATS.includes(format)) throw new Error(`unknown format ${format}`);
+    this.#request({ op: "run", script: sql, format, params, max_rows: maxRows });
     const out = this.#concat(this.#out);
     return format === "arrow" ? out : dec.decode(out);
+  }
+
+  /**
+   * The plan `EXPLAIN` prints for the query `sql`, as text; with `analyze`, the
+   * query is run and the report says what each step did. A statement's plan goes
+   * to standard error, its data's place left to data, so that is what is read.
+   */
+  explain(sql, { params, analyze = false } = {}) {
+    const out = this.query(`EXPLAIN ${analyze ? "ANALYZE " : ""}${sql}`, { format: "table", params });
+    return out || dec.decode(this.#concat(this.#err));
+  }
+
+  /**
+   * Every problem in `sql`, against the session, as `basalt check --format json`
+   * lists them; nothing runs. `tables` names tables the script may read that the
+   * session does not hold, or types them: `[{ name, columns: [{ name, type }] }]`.
+   */
+  check(sql, { tables } = {}) {
+    return this.#request({ op: "check", script: sql, tables }).diagnostics;
+  }
+
+  /** What the name at offset `pos` of `sql` is: `{ start, end, kind, signature, type, doc }`, or null. */
+  hover(sql, pos) {
+    return this.#request({ op: "hover", script: sql, pos }).hover ?? null;
+  }
+
+  /** What Tab offers at offset `pos` of `sql`: `{ start, end, items: [{ text, kind }] }`. */
+  complete(sql, pos) {
+    return this.#request({ op: "complete", script: sql, pos }).complete;
+  }
+
+  /** Where the name at offset `pos` of `sql` is declared, or null for a built-in. */
+  definition(sql, pos) {
+    return this.#request({ op: "definition", script: sql, pos }).definition ?? null;
+  }
+
+  /** `sql` laid out, only its blanks changed. */
+  format(sql) {
+    return this.#request({ op: "format", script: sql }).formatted;
+  }
+
+  /** Every built-in function, keyword and type, as `basalt catalog --format json`. */
+  catalog() {
+    return this.#request({ op: "catalog" }).catalog;
+  }
+
+  /** Forgets every declaration and held table of the session. */
+  reset() {
+    this.#request({ op: "reset" });
+  }
+
+  /** Sends a kernel request, offsets in UTF-16 units as JavaScript counts them, and returns its status. */
+  #request(req) {
+    this.#out = [];
+    this.#err = [];
+    const src = enc.encode(JSON.stringify({ ...req, utf16: true }));
+    const ptr = this.#x.alloc(src.length);
+    new Uint8Array(this.#x.memory.buffer, ptr, src.length).set(src);
+    const rc = this.#x.request(ptr, src.length);
+    this.#x.free(ptr, src.length);
+    if (rc !== 0) throw new Error("basalt ran out of memory");
+    const st = JSON.parse(dec.decode(new Uint8Array(this.#x.memory.buffer, this.#x.status_ptr(), this.#x.status_len())));
+    if (st.ok) return st;
+    const e = st.error ?? { msg: "failed" };
+    const logs = dec.decode(this.#concat(this.#err));
+    const where = e.line ? `${e.line}:${e.col}: ` : "";
+    const err = new Error(`${where}${e.msg}${logs ? `\n${logs}` : ""}`);
+    Object.assign(err, { line: e.line, col: e.col, file: e.file, transient: e.transient });
+    throw err;
   }
 
   #concat(chunks) {

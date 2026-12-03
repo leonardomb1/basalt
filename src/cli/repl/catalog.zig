@@ -13,6 +13,7 @@ const runtime = @import("../../runtime/run.zig");
 const sql = @import("../../db/sql.zig");
 const sql_lexer = @import("../../lang/sql_lexer.zig");
 const std = @import("std");
+const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const declareFrom = @import("../cmd_complete.zig").declareFrom;
 const writeOffer = @import("../cmd_complete.zig").writeOffer;
@@ -54,6 +55,7 @@ fn fetchColumn(cx: *const Completer, select: []const u8) []const []const u8 {
 /// Every row of `SELECT ...` as its cells, split as basalt's own CSV writes them:
 /// on commas outside quotes, a doubled quote read as one.
 fn fetchRows(cx: *const Completer, select: []const u8) []const []const []const u8 {
+    if (comptime !platform.net) return &.{};
     const a = cx.catalog.arena.allocator();
     var scratch = std.heap.ArenaAllocator.init(cx.gpa);
     defer scratch.deinit();

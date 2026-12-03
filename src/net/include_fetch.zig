@@ -5,6 +5,7 @@ const std = @import("std");
 const http_client = @import("http_client.zig");
 const objstore = @import("../store/objstore.zig");
 const remote = @import("../lang/remote.zig");
+const platform = @import("../base/platform.zig");
 
 const max_bytes = 8 << 20;
 
@@ -15,6 +16,7 @@ pub fn fetch() remote.Fetch {
 }
 
 fn get(_: *anyopaque, arena: std.mem.Allocator, url: []const u8, header: ?std.http.Header) anyerror![]const u8 {
+    if (comptime !platform.net) return error.NetworkNotBuiltIn;
     var client = http_client.initClient(arena);
     defer client.deinit();
     const one = [1]std.http.Header{header orelse .{ .name = "", .value = "" }};

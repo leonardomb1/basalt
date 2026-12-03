@@ -72,6 +72,33 @@ check("arrow stream is bytes", arrow instanceof Uint8Array && arrow.length > 0, 
 throws("parse error carries its position", () => db.query("SELEC 1;"), /1:\d+/);
 throws("network is left out", () => db.query("SELECT * FROM 'https://example.com/a.csv';"), /Network/);
 
+db.query("LET top = (SELECT max(amount) AS m FROM 'data/sales.csv');");
+db.query("CREATE FUNCTION twice(x) AS x * 2;");
+check("a LET and a function stay for the next call", db.query("SELECT twice($top) AS t;"), "t\n192\n");
+db.query("LET hot = TABLE (SELECT id FROM 'data/sales.csv' WHERE amount > 90);");
+check("a table LET's rows are held", db.query("SELECT count(*) AS n FROM hot;"), `n\n${over90}\n`);
+db.query("PARAM since INT DEFAULT 0;");
+check("params bind for one call", db.query("SELECT $since AS s;", { params: { since: 7 } }), "s\n7\n");
+check("a param's default holds without one", db.query("SELECT $since AS s;"), "s\n0\n");
+throws("an unknown param is refused", () => db.query("SELECT 1 AS a;", { params: { nope: 1 } }), /nope/);
+check("explain prints a plan", /scan/.test(db.explain("SELECT id FROM 'data/sales.csv' WHERE amount > 3;")), true);
+check("explain analyze reports rows", /5,?000/.test(db.explain("SELECT id FROM 'data/sales.csv';", { analyze: true })), true);
+const diags = db.check("SELECT nope FROM 'data/sales.csv';");
+check("check lists a problem with its position", diags.length === 1 && diags[0].line === 1 && /nope/.test(diags[0].message ?? diags[0].msg), true);
+check("check knows the session", db.check("SELECT twice($top) AS t;").length, 0);
+check("hover names a function", db.hover("SELECT twice(1);", 8)?.kind, "function");
+check("complete offers names", db.complete("SELECT tw", 9).items.some((i) => i.text === "twice"), true);
+check("format lays out a script", typeof db.format("select   1 as a;"), "string");
+check("catalog lists built-ins", JSON.stringify(db.catalog()).includes("jaro_similarity"), true);
+db.reset();
+throws("reset forgets the session", () => db.query("SELECT twice(1) AS t;"), /twice/);
+db.writeFile("lib/kit.sql", "EXPORT FUNCTION half(x) AS x / 2;\n");
+check("an @include reads the in-memory files", db.query("@include 'lib/../lib/kit.sql' AS kit;\nSELECT kit.half(10) AS h;"), "h\n5\n");
+db.mkdir("made/here");
+db.query("LOAD INTO 'made/here/x.csv' AS SELECT 1 AS a;");
+db.query("LOAD INTO 'new/deep/x.csv' AS SELECT 1 AS a;");
+check("a LOAD makes its folders", db.files().filter((f) => f.endsWith("x.csv")).sort().join(","), "made/here/x.csv,new/deep/x.csv");
+
 if (failed) {
   console.log(`${failed} failed`);
   process.exit(1);

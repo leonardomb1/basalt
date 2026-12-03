@@ -252,8 +252,11 @@ fn cancelNames(want: ?[]const u8, have: ?[]const u8) bool {
 const Out = struct {
     fd: std.posix.fd_t,
     mu: std.Thread.Mutex = .{},
+    /// Where frames go instead of `fd`, for a `Host`.
+    mem: ?*std.Io.Writer.Allocating = null,
 
     fn writeAll(self: *Out, bytes: []const u8) void {
+        if (self.mem) |m| return m.writer.writeAll(bytes) catch {};
         var off: usize = 0;
         while (off < bytes.len) {
             const n = std.posix.write(self.fd, bytes[off..]) catch return;
@@ -1230,6 +1233,132 @@ fn runScript(
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
     return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = declared, .results = results, .loads = loads, .@"error" = ei });
+}
+
+/// The session for a host with no threads, pipes or signals (the WebAssembly
+/// build): each request answered at once, its status frame written to `frames`. A
+/// `run` writes its results straight to stdout in the format asked, so no `data` or
+/// `result` frames come, and nothing cancels it. Requests read no connection's
+/// catalog. Call `init` on the Host where it will stay: the session points into it.
+pub const Host = struct {
+    gpa: std.mem.Allocator,
+    decls: cli.DeclStore,
+    catalog: cli.Catalog,
+    shared: Shared,
+    frames: std.Io.Writer.Allocating,
+    out: Out,
+
+    pub fn init(self: *Host, gpa: std.mem.Allocator) void {
+        self.* = .{ .gpa = gpa, .decls = cli.DeclStore.init(gpa), .catalog = cli.Catalog.init(gpa), .shared = undefined, .frames = std.Io.Writer.Allocating.init(gpa), .out = .{ .fd = -1 } };
+        self.shared = .{ .decls = &self.decls, .catalog = &self.catalog };
+        self.out.mem = &self.frames;
+    }
+
+    /// Answers one request line; its frame is `frames.written()` until the next.
+    pub fn request(self: *Host, line: []const u8) !void {
+        self.frames.clearRetainingCapacity();
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var req = std.json.parseFromSliceLeaky(Request, a, line, .{ .ignore_unknown_fields = true }) catch
+            return reply(a, &self.out, null, .{ .ok = false, .@"error" = .{ .msg = "request is not a JSON object with an `op`" } });
+        req.connect = false;
+        if (std.mem.eql(u8, req.op, "run")) return runDirect(self.gpa, a, &self.out, &self.decls, req, .{ .format = .csv, .threads = 1 });
+        if (isSide(req.op)) return answer(self.gpa, a, &self.out, &self.shared, &self.decls, req);
+        if (std.mem.eql(u8, req.op, "reset")) {
+            self.decls.clear();
+            self.catalog.deinit();
+            self.catalog = cli.Catalog.init(self.gpa);
+            return reply(a, &self.out, req.id, .{ .ok = true });
+        }
+        const m = try msgfmt.allocPrint(a, "unknown op `{s}` — run, check, complete, hover, definition, format, catalog or reset", .{req.op});
+        return reply(a, &self.out, req.id, .{ .ok = false, .@"error" = .{ .msg = m } });
+    }
+};
+
+/// `runScript` for a `Host`: the session kept and replayed alike, the results
+/// written to stdout as they come, the status naming what was declared or what failed.
+fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cli.DeclStore, req: Request, opts: Opts) !void {
+    const script = req.script orelse
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`run` needs a `script`" } });
+    const params = paramArgs(a, req.params) catch
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
+    var format = opts.format;
+    if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow" } });
+
+    const t0 = std.time.milliTimestamp();
+    var pdiag: include.Diag = .{};
+    var text: []const u8 = script;
+    const entry = cli.prepareEntry(a, decls, script, &pdiag, &text) catch |e| switch (e) {
+        error.ParseFailed => {
+            var ei = ErrorInfo{ .msg = pdiag.parse.msg };
+            const pe = pdiag.parse;
+            locate(&ei, text, text.len - script.len, pdiag.label, .{ .line = pe.line, .col = pe.col }, if (pe.end_line > 0) ast.Pos{ .line = pe.end_line, .col = pe.end_col } else null);
+            if (req.utf16) inUnits(a, &ei, script);
+            return reply(a, out, req.id, .{ .ok = false, .@"error" = ei });
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } });
+
+    const stands = try cli.declarationsStand(a, decls, entry.pending);
+    const kept: []const cli.Pending = if (stands) entry.pending else &.{};
+    for (kept) |p| {
+        const stmt = withComments(script, entry, p.text);
+        try decls.putAt(p.id, stmt, declaredAt(req.id orelse "", script, entry, stmt));
+    }
+    const declared = try a.alloc(Declared, kept.len);
+    for (declared, kept) |*d, p| d.* = .{ .kind = @tagName(p.id.kind), .name = p.id.name, .table = if (p.id.table) true else null };
+
+    var freezer = cli.LetFreezer.init(a);
+    var rdiag: runtime.Diag = .{};
+    var failed: ?anyerror = null;
+    if (entry.executable == 0 and stands and !declaresLet(entry.pending)) {} else if (entry.executable > 0 and entry.prog.explain == .plan) {
+        var adiag: analyze.Diag = .{};
+        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = 1, .held_tables = try decls.tables.facts(a) }, &adiag)) |plan| {
+            var aw = std.Io.Writer.Allocating.init(a);
+            try analyze.render(plan, &aw.writer);
+            std.fs.File.stdout().writeAll(aw.written()) catch {};
+        } else |e| {
+            failed = e;
+            rdiag.msg = adiag.msg;
+            rdiag.pos = adiag.pos;
+            rdiag.end = adiag.end;
+        }
+    } else {
+        _ = runtime.run(gpa, entry.prog, .{
+            .params = params,
+            .threads = opts.threads,
+            .log = opts.log,
+            .declarations_only = entry.executable == 0,
+            .explain = entry.prog.explain == .analyze,
+            .stdout_format = format,
+            .items = false,
+            .line_base = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n")),
+            .max_rows = req.max_rows orelse opts.max_rows,
+            .on_let = freezer.hook(),
+            .held = try decls.heldLets(a),
+            .table_store = &decls.tables,
+        }, &rdiag) catch |e| {
+            failed = e;
+        };
+    }
+    decls.pruneTables();
+    if (stands or entry.executable > 0) try freezer.commit(decls);
+    heldRows(declared, decls);
+
+    const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
+    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = declared });
+    if (e == error.OutOfMemory) return error.OutOfMemory;
+    var ei = ErrorInfo{
+        .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
+        .transient = rdiag.retryable or runtime.isTransient(e),
+    };
+    locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
+    if (req.utf16) inUnits(a, &ei, script);
+    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = declared, .@"error" = ei });
 }
 
 test "unitCol: a byte column as UTF-16 units of its line, past text that is not ASCII" {
