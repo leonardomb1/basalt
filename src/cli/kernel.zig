@@ -880,6 +880,22 @@ fn declaresLet(pending: []const cli.Pending) bool {
     return false;
 }
 
+/// After a failed run, each LET the entry declared that the run gave no value or
+/// rows taken back out of the session, so later entries do not run it again and
+/// fail as it did; `declared` without them.
+fn forgetUnset(decls: *cli.DeclStore, kept: []const cli.Pending, declared: []Declared, freezer: *const cli.LetFreezer) []Declared {
+    var n: usize = 0;
+    for (kept, declared) |p, d| {
+        if (p.id.kind == .let and !freezer.gave(p.id.name) and decls.tables.find(p.id.name) == null) {
+            decls.forget(.let, p.id.name);
+            continue;
+        }
+        declared[n] = d;
+        n += 1;
+    }
+    return declared[0..n];
+}
+
 fn pump(out: *Out, fd: std.posix.fd_t, id: []const u8) void {
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
@@ -1120,15 +1136,16 @@ fn runScript(
                 .held = try decls.heldLets(a),
                 .table_store = &decls.tables,
             }, &rdiag) catch |e| {
-                {
+                const left = blk: {
                     shared.lock.lock();
                     defer shared.lock.unlock();
                     decls.pruneTables();
-                }
+                    break :blk forgetUnset(decls, kept, declared, &freezer);
+                };
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (e == error.Aborted or runtime.aborting()) {
                     runtime.resetAbort();
-                    return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+                    return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
                 }
                 var ei = ErrorInfo{
                     .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1136,7 +1153,7 @@ fn runScript(
                 };
                 locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
                 if (req.utf16) inUnits(a, &ei, script);
-                return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared, .@"error" = ei });
+                return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left, .@"error" = ei });
             };
             shared.lock.lock();
             defer shared.lock.unlock();
@@ -1208,23 +1225,24 @@ fn runScript(
         ran = true;
     }
     q.stop();
-    {
+    const left = blk: {
         shared.lock.lock();
         defer shared.lock.unlock();
         decls.pruneTables();
-    }
-    heldRows(declared, decls);
+        break :blk if (failed != null) forgetUnset(decls, kept, declared, &freezer) else declared;
+    };
+    heldRows(left, decls);
 
     cap.stop();
     const results = cap.results.items;
     const loads: ?Loads = if (ran) .{ .list = cap.loads.items, .summary = summary } else null;
 
     const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
-    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = declared, .results = results, .loads = loads });
+    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     if (e == error.OutOfMemory) return error.OutOfMemory;
     if (e == error.Aborted or runtime.aborting()) {
         runtime.resetAbort();
-        return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = declared, .results = results, .loads = loads });
+        return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     }
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1232,7 +1250,7 @@ fn runScript(
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
-    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = declared, .results = results, .loads = loads, .@"error" = ei });
+    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
 }
 
 /// The session for a host with no threads, pipes or signals (the WebAssembly
@@ -1346,11 +1364,12 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
         };
     }
     decls.pruneTables();
+    const left = if (failed != null) forgetUnset(decls, kept, declared, &freezer) else declared;
     if (stands or entry.executable > 0) try freezer.commit(decls);
-    heldRows(declared, decls);
+    heldRows(left, decls);
 
     const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
-    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = declared });
+    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = left });
     if (e == error.OutOfMemory) return error.OutOfMemory;
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1358,7 +1377,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
-    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = declared, .@"error" = ei });
+    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = left, .@"error" = ei });
 }
 
 test "unitCol: a byte column as UTF-16 units of its line, past text that is not ASCII" {

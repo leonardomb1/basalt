@@ -630,6 +630,12 @@ def main(binary):
     data, st2 = k.run("SELECT $cnt AS cnt;")
     report("a declaration that does not check is refused without poisoning the session",
            not st["ok"] and st2["ok"] and rows(data) == [{"cnt": 2}], (st, data, st2))
+    _, st = k.run("LET good = 7; LET fails = (SELECT CAST('x' AS INT) AS v);")
+    data, st2 = k.run("SELECT $good AS g;")
+    _, st3 = k.run("SELECT $fails AS f;")
+    report("a LET whose run fails leaves the session, so later cells do not run it again; one before it that ran stays",
+           not st["ok"] and [d["name"] for d in st.get("declared", [])] == ["good"]
+           and st2["ok"] and rows(data) == [{"g": 7}] and not st3["ok"] and "unknown `$fails`" in st3["error"]["msg"], (st, data, st2, st3))
 
     # UTF-16 offsets for a JavaScript editor: an emoji is two units, four bytes.
     k.send(op="complete", id="u16", script="SELECT '😀' AS x, dbl(1) AS y ORDER BY d", pos=40, utf16=True)

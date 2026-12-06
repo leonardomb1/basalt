@@ -312,6 +312,22 @@ pub const DeclStore = struct {
         try self.items.append(.{ .kind = id.kind, .name = dup_name, .text = dup_text, .origin = own });
     }
 
+    /// Takes the declaration of kind `kind` named `name` out of the session, with the
+    /// value or rows a LET of that name holds.
+    pub fn forget(self: *DeclStore, kind: DeclKind, name: []const u8) void {
+        for (self.items.items, 0..) |e, i| if (e.kind == kind and std.ascii.eqlIgnoreCase(e.name, name)) {
+            self.gpa.free(e.name);
+            self.gpa.free(e.text);
+            self.freeOrigin(e.origin);
+            _ = self.items.orderedRemove(i);
+            break;
+        };
+        if (kind == .let) {
+            self.drop(name);
+            self.tables.drop(name);
+        }
+    }
+
     /// A copy of the store of its own: each declaration, where it stands, and the
     /// value each LET holds.
     pub fn clone(self: *const DeclStore, gpa: std.mem.Allocator) !DeclStore {

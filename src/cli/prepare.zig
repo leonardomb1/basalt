@@ -143,6 +143,12 @@ pub const LetFreezer = struct {
         self.given.append(.{ .name = n, .value = kept }) catch {};
     }
 
+    /// Whether the run gave LET `name` a value.
+    pub fn gave(self: *const LetFreezer, name: []const u8) bool {
+        for (self.given.items) |g| if (std.ascii.eqlIgnoreCase(g.name, name)) return true;
+        return false;
+    }
+
     pub fn commit(self: *const LetFreezer, decls: *DeclStore) !void {
         for (self.given.items) |g| {
             for (decls.items.items) |e| {
