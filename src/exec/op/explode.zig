@@ -11,12 +11,16 @@ const types = @import("../../lang/types.zig");
 const Scan = @import("../op.zig").Scan;
 const TestSource = @import("testing_util.zig").TestSource;
 const kvBatch = @import("testing_util.zig").kvBatch;
+const nullColumn = @import("join.zig").nullColumn;
 const testing = std.testing;
 
 pub const Explode = struct {
     stats: Stats = .{},
     child: Op,
     field_idx: usize,
+    /// Which input columns go on: one nothing after reads is a null column instead
+    /// of its value repeated on each element's row. Null keeps every column.
+    keep: ?[]const bool = null,
     delim: []const u8,
     json: bool = false,
     out_schema: *const types.Schema,
@@ -34,19 +38,17 @@ pub const Explode = struct {
     }
 
     fn listed(self: *Explode, arena: std.mem.Allocator, b: Batch) !Batch {
-        return listedBatch(arena, b, self.field_idx, self.out_schema);
+        return listedBatch(arena, b, self.field_idx, self.keep, self.out_schema);
     }
 
     /// Split a delimited string column, or with `json` a JSON array, into one row per
-    /// element, other columns repeated; a list or a map column is taken as it is
-    /// (`listed`). Null or missing cells produce zero rows.
+    /// element, the other columns `keep` names repeated; a list or a map column is
+    /// taken as it is (`listed`). Null or missing cells produce zero rows.
     fn explodeBatch(self: *Explode, arena: std.mem.Allocator, b: Batch) anyerror!Batch {
         if (b.columns[self.field_idx].data == .nested) return self.listed(arena, b);
-        const ncols = b.columns.len;
-        const builders = try arena.alloc(column.Builder, ncols);
-        for (builders, self.out_schema.fields) |*bd, f| bd.* = column.Builder.init(arena, f.ty);
+        var elems = column.Builder.init(arena, self.out_schema.fields[self.field_idx].ty);
+        var parent = std.array_list.Managed(usize).init(arena);
 
-        var n: usize = 0;
         var r: usize = 0;
         while (r < b.len) : (r += 1) {
             const fv = b.columns[self.field_idx].getValue(r);
@@ -57,36 +59,31 @@ pub const Explode = struct {
             };
             if (self.json) {
                 for (try jsonElems(arena, s)) |elem| {
-                    for (b.columns, 0..) |*c, ci| {
-                        try builders[ci].append(if (ci == self.field_idx) elem else c.getValue(r));
-                    }
-                    n += 1;
+                    try elems.append(elem);
+                    try parent.append(r);
                 }
                 continue;
             }
             var it = std.mem.splitSequence(u8, s, self.delim);
             while (it.next()) |elem| {
-                for (b.columns, 0..) |*c, ci| {
-                    if (ci == self.field_idx) {
-                        try builders[ci].append(.{ .string = elem });
-                    } else {
-                        try builders[ci].append(c.getValue(r));
-                    }
-                }
-                n += 1;
+                try elems.append(.{ .string = elem });
+                try parent.append(r);
             }
         }
 
-        const cols = try arena.alloc(column.Column, ncols);
-        for (builders, 0..) |*bd, i| cols[i] = try bd.finish();
-        return Batch{ .schema = self.out_schema, .columns = cols, .len = n };
+        const cols = try arena.alloc(column.Column, b.columns.len);
+        for (cols, b.columns, self.out_schema.fields, 0..) |*o, c, f, i| {
+            o.* = if (i == self.field_idx) try elems.finish() else try repeated(arena, c, parent.items, self.keep, i, f.ty);
+            o.ty = f.ty;
+        }
+        return Batch{ .schema = self.out_schema, .columns = cols, .len = parent.items.len };
     }
 };
 
 /// A list or map column's rows as rows: each other column's row gathered once per
 /// element, the elements (a map's key and value structs) the child column's own
 /// rows, so nothing is boxed or rendered.
-fn listedBatch(arena: std.mem.Allocator, b: Batch, at: usize, schema: *const types.Schema) !Batch {
+fn listedBatch(arena: std.mem.Allocator, b: Batch, at: usize, keep: ?[]const bool, schema: *const types.Schema) !Batch {
     const col = b.columns[at];
     const l = col.data.nested.body.list;
     var total: usize = 0;
@@ -105,10 +102,16 @@ fn listedBatch(arena: std.mem.Allocator, b: Batch, at: usize, schema: *const typ
     };
     const cols = try arena.alloc(column.Column, b.columns.len);
     for (cols, b.columns, schema.fields, 0..) |*o, c, f, i| {
-        o.* = if (i == at) try column.permute(arena, l.child, elems) else try column.permute(arena, c, parent);
+        o.* = if (i == at) try column.permute(arena, l.child, elems) else try repeated(arena, c, parent, keep, i, f.ty);
         o.ty = f.ty;
     }
     return .{ .schema = schema, .columns = cols, .len = total };
+}
+
+/// Column `i` gathered at the rows `parent` names, or nulls when `keep` drops it.
+fn repeated(arena: std.mem.Allocator, c: column.Column, parent: []const usize, keep: ?[]const bool, i: usize, ty: types.Type) !column.Column {
+    if (keep) |k| if (!k[i]) return nullColumn(arena, ty, parent.len);
+    return column.permute(arena, c, parent);
 }
 
 /// The elements of the JSON array `text` as cells; a JSON null is no elements.

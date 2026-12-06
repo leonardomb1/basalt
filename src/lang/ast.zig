@@ -395,7 +395,9 @@ pub const SelectItem = union(enum) {
 
 /// `UNNEST(col)`: `field` is the column's name, `rel` the table it was qualified
 /// with (`UNNEST(t.col)`), empty when bare.
-pub const Explode = struct { field: []const u8, as_name: ?[]const u8, delim: ?[]const u8 = null, json: bool = false, rel: []const u8 = "" };
+/// `used`: the names the stages after it read, up to the next that makes its own
+/// columns, when the planner proved them (`plan.markExplodes`); null when unknown.
+pub const Explode = struct { field: []const u8, as_name: ?[]const u8, delim: ?[]const u8 = null, json: bool = false, rel: []const u8 = "", used: ?[]const []const u8 = null };
 
 /// `count_expr` and `offset_expr` are a LIMIT or OFFSET written as an expression of
 /// `$name`s and literals, evaluated into `count` and `offset` once the script's values

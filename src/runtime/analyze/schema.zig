@@ -510,7 +510,9 @@ fn exprHasDollar(arena: std.mem.Allocator, e: *const ast.Expr) Error!bool {
     return (try dollarRefs(arena, e)).len > 0;
 }
 
-pub const ExplodePlan = struct { idx: usize, schema: types.Schema };
+/// `keep`: which input columns a later stage reads, the list's own always; null
+/// when not known, every column then carried to each element's row.
+pub const ExplodePlan = struct { idx: usize, schema: types.Schema, keep: ?[]const bool = null };
 
 pub fn explodePlan(arena: std.mem.Allocator, in: types.Schema, ex: ast.Explode, diag: *Diag) Error!ExplodePlan {
     const idx = if (ex.rel.len > 0)
@@ -530,7 +532,14 @@ pub fn explodePlan(arena: std.mem.Allocator, in: types.Schema, ex: ast.Explode, 
         const ty = if (listed) column.childType(fty).asNullable() else if (ex.json) types.Type.init(.string).asNullable() else types.Type.init(.string);
         out.* = if (i == idx) .{ .name = ex.as_name orelse f.name, .ty = ty } else f;
     }
-    return .{ .idx = idx, .schema = .{ .fields = fields } };
+    const keep: ?[]const bool = if (ex.used) |used| blk: {
+        const k = try arena.alloc(bool, in.fields.len);
+        for (in.fields, k, 0..) |f, *o, i| o.* = i == idx or for (used) |u| {
+            if (std.mem.eql(u8, u, f.name) or (f.base.len > 0 and std.mem.eql(u8, u, f.base))) break true;
+        } else false;
+        break :blk k;
+    } else null;
+    return .{ .idx = idx, .schema = .{ .fields = fields }, .keep = keep };
 }
 
 pub const JoinPlan = struct {
@@ -838,7 +847,7 @@ pub const Resolved = struct {
     pub const Plan = union(enum) {
         filter: *const ast.Expr,
         project: []const op.Project.Col,
-        explode: usize,
+        explode: struct { idx: usize, keep: ?[]const bool },
         limit,
         distinct: ?[]const usize,
         sort: []const op.Sort.Key,
@@ -929,7 +938,7 @@ pub fn resolve(arena: std.mem.Allocator, in: types.Schema, st: ast.Stage, params
         .explode => |ex| blk: {
             const ep = try explodePlan(arena, in, ex, diag);
             out = try schemaRef(arena, ep.schema);
-            break :blk .{ .explode = ep.idx };
+            break :blk .{ .explode = .{ .idx = ep.idx, .keep = ep.keep } };
         },
         .lookup => |lk| blk: {
             const lp = try lookupPlan(arena, in, lk, params, diag);

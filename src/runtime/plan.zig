@@ -109,10 +109,10 @@ pub fn mapOp(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, r: analyze.Resolved, ch
             p.* = .{ .child = child, .cols = cols, .out_schema = r.out, .err = errctx };
             return .{ .project = p };
         },
-        .explode => |idx| {
+        .explode => |ep| {
             const ex = r.stage.node.explode;
             const o = try ta.create(op.Explode);
-            o.* = .{ .child = child, .field_idx = idx, .delim = ex.delim orelse ",", .json = ex.json, .out_schema = r.out };
+            o.* = .{ .child = child, .field_idx = ep.idx, .keep = ep.keep, .delim = ex.delim orelse ",", .json = ex.json, .out_schema = r.out };
             return .{ .explode = o };
         },
         else => unreachable,
@@ -509,9 +509,30 @@ fn pruneFor(arena: std.mem.Allocator, stages: []const ast.Stage, after: []const 
 /// `pruneSelects` where every source `stages` reads has columns known offline
 /// (`pushdown.sourcesKnown`); elsewhere unchanged, so a column a database lacks still
 /// reaches its read and fails there.
-pub fn pruneKnown(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
+pub fn pruneKnown(env: *Env, stages_in: []const ast.Stage) ![]const ast.Stage {
+    const stages = try markExplodes(env.arena, stages_in);
     if (!pushdown.sourcesKnown(env.arena, env.bindings, stages, env.tables)) return stages;
     return pruneSelects(env.arena, stages);
+}
+
+/// Each UNNEST given the names the stages after it read (`ast.Explode.used`), where
+/// they are known, so the columns beside the list that nothing reads are not copied
+/// onto every element's row: `UNNEST(JSON_EACH(f(doc)))` would otherwise carry the
+/// whole `doc` once per element.
+pub fn markExplodes(arena: std.mem.Allocator, stages: []const ast.Stage) ![]const ast.Stage {
+    var out: ?[]ast.Stage = null;
+    for (stages, 0..) |st, i| {
+        if (st.node != .explode or st.node.explode.used != null) continue;
+        const used = (try laterNames(arena, stages[i + 1 ..])) orelse continue;
+        const names = try arena.alloc([]const u8, used.count());
+        var it = used.keyIterator();
+        var n: usize = 0;
+        while (it.next()) |k| : (n += 1) names[n] = k.*;
+        const o = out orelse try arena.dupe(ast.Stage, stages);
+        o[i].node.explode.used = names;
+        out = o;
+    }
+    return out orelse stages;
 }
 
 /// A select of `needs`, standing for what reads a joined side (its `rightNeeds`).
@@ -1600,6 +1621,31 @@ fn selectNames(a: std.mem.Allocator, st: ast.Stage) ![]const u8 {
         });
     }
     return out.toOwnedSlice();
+}
+
+fn explodeUsed(stages: []const ast.Stage) ?[]const []const u8 {
+    for (stages) |st| if (st.node == .explode) return st.node.explode.used;
+    return null;
+}
+
+test "markExplodes: an UNNEST of a computed list carries on only what the stages after it read, everything under a `*`" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const used = explodeUsed(try markExplodes(a, try cteAndReader(a,
+        \\WITH c AS (SELECT records, id FROM 'r.json')
+        \\SELECT id, count(*) AS n FROM c CROSS JOIN UNNEST(JSON_EACH(json_transform(records, (x, i) -> x))) AS e GROUP BY id;
+    ))).?;
+    var has_id = false;
+    for (used) |u| {
+        try std.testing.expect(!std.mem.eql(u8, u, "records"));
+        if (std.mem.eql(u8, u, "id")) has_id = true;
+    }
+    try std.testing.expect(has_id);
+    try std.testing.expect(explodeUsed(try markExplodes(a, try cteAndReader(a,
+        \\WITH c AS (SELECT records, id FROM 'r.json')
+        \\SELECT * FROM c CROSS JOIN UNNEST(JSON_EACH(json_transform(records, (x, i) -> x))) AS e;
+    ))) == null);
 }
 
 test "pruneSelects: a CTE's columns its reader leaves unused are dropped, through a window" {
