@@ -169,15 +169,29 @@ pub const Rows = struct {
         if (e != error.JsonPastSample) return e;
         const msg = eval.takeFailure(e) orelse return e;
         var at_buf: [96]u8 = undefined;
+        var buf: [640]u8 = undefined;
+        const full = std.fmt.bufPrint(&buf, "{s}{s}{s}: {s}", .{ self.source, if (self.source.len > 0) ": " else "", self.where(&at_buf, text), msg }) catch msg;
+        return @errorCast(eval.explain(error.JsonPastSample, full));
+    }
+
+    /// The row `text` is not JSON: the read fails naming where it is.
+    fn invalid(self: *const Rows, text: []const u8) Error {
+        @branchHint(.cold);
+        var at_buf: [96]u8 = undefined;
+        var buf: [640]u8 = undefined;
+        const full = std.fmt.bufPrint(&buf, "{s}{s}{s} is not valid JSON", .{ self.source, if (self.source.len > 0) ": " else "", self.where(&at_buf, text) }) catch "a JSON row is not valid JSON";
+        return @errorCast(eval.explain(error.InvalidJson, full));
+    }
+
+    /// Where the row `text` is: its line in the file when `whole` maps it, else its
+    /// number among the rows.
+    fn where(self: *const Rows, buf: []u8, text: []const u8) []const u8 {
         const base = @intFromPtr(self.whole.ptr);
         const p = @intFromPtr(text.ptr);
-        const at = if (self.whole.len > 0 and p >= base and p <= base + self.whole.len)
-            std.fmt.bufPrint(&at_buf, "JSON line {d}", .{std.mem.count(u8, self.whole[0 .. p - base], "\n") + 1}) catch ""
+        return if (self.whole.len > 0 and p >= base and p <= base + self.whole.len)
+            std.fmt.bufPrint(buf, "JSON line {d}", .{std.mem.count(u8, self.whole[0 .. p - base], "\n") + 1}) catch ""
         else
-            std.fmt.bufPrint(&at_buf, "{s} {d}", .{ self.noun, self.first + self.len + 1 }) catch "";
-        var buf: [640]u8 = undefined;
-        const full = std.fmt.bufPrint(&buf, "{s}{s}{s}: {s}", .{ self.source, if (self.source.len > 0) ": " else "", at, msg }) catch msg;
-        return @errorCast(eval.explain(error.JsonPastSample, full));
+            std.fmt.bufPrint(buf, "{s} {d}", .{ self.noun, self.first + self.len + 1 }) catch "";
     }
 
     pub fn init(arena: std.mem.Allocator, schema: types.Schema, take: Take, capacity: usize) Error!Rows {
@@ -215,11 +229,11 @@ pub const Rows = struct {
             var pick = Pick{ .rows = self, .arena = arena };
             jt.objectMembers(row, &pick) catch |e| switch (e) {
                 error.Fallback => return self.addDeep(arena, row),
-                error.InvalidJson => return error.InvalidJson,
+                error.InvalidJson => return self.invalid(row),
                 error.OutOfMemory => return error.OutOfMemory,
             };
             if (pick.stray) |key| return self.located(strayKey(key), row);
-        } else try jt.validate(arena, row);
+        } else jt.validate(arena, row) catch |e| return if (e == error.InvalidJson) self.invalid(row) else e;
         return self.append(arena, row);
     }
 
@@ -241,7 +255,7 @@ pub const Rows = struct {
 
     /// A row nested past what `jt.objectMembers` reads alone, validated whole first.
     fn addDeep(self: *Rows, arena: std.mem.Allocator, row: []const u8) Error!void {
-        try jt.validate(arena, row);
+        jt.validate(arena, row) catch |e| return if (e == error.InvalidJson) self.invalid(row) else e;
         var pick = Pick{ .rows = self, .arena = arena };
         var m = jt.Members.root(row);
         while (m.next()) |mem| try pick.member(mem.key, false, mem.value, false);
@@ -571,26 +585,7 @@ pub const Scan = struct {
     fn valueEnd(t: []const u8, eof: bool) ?usize {
         switch (t[0]) {
             '"' => return stringEnd(t, 0),
-            '{', '[' => {
-                var depth: usize = 0;
-                var j: usize = 0;
-                while (jt.findAny("\"{}[]", t, j)) |k| {
-                    j = k;
-                    switch (t[j]) {
-                        '"' => {
-                            j = stringEnd(t, j) orelse return null;
-                            continue;
-                        },
-                        '{', '[' => depth += 1,
-                        else => {
-                            depth -= 1;
-                            if (depth == 0) return j + 1;
-                        },
-                    }
-                    j += 1;
-                }
-                return null;
-            },
+            '{', '[' => return jt.skipNested(t, 0),
             else => {
                 const e = std.mem.indexOfAny(u8, t, " \t\r\n,]}") orelse return if (eof) t.len else null;
                 return if (e == 0) 1 else e;
@@ -623,6 +618,9 @@ pub const Reader = struct {
     /// The rows handed on so far, numbering the next batch's for a message.
     emitted: u64 = 0,
     done: bool = false,
+    /// Whether typing the columns read the whole input: an `items` document, or a
+    /// sample that reached its end.
+    read_all: bool = false,
 
     pub fn open(arena: std.mem.Allocator, gpa: std.mem.Allocator, in: *std.Io.Reader, opts: Options) Error!*Reader {
         return start(arena, .{ .in = in, .gpa = gpa, .chunk = opts.chunk }, opts);
@@ -640,11 +638,19 @@ pub const Reader = struct {
         if (opts.items) |path| {
             while (try self.scan.fill(0)) {}
             const doc = self.scan.buf.items;
-            try jt.validate(arena, doc);
+            try jt.validateItems(arena, doc, path);
             if (std.mem.trim(u8, doc, " \t\r\n").len == 0) return error.InvalidJson;
-            const at = (try jt.path(arena, doc, path)) orelse "[]";
-            self.whole = at;
-            if (jt.rootKind(at) == .array) self.elems = jt.Elements.root(at) else self.held = try arena.dupe([]const u8, &.{at});
+            const from = try jt.pathAt(arena, doc, path);
+            const at = if (from) |i| doc[i..] else "[]";
+            self.read_all = true;
+            if (jt.rootKind(at) == .array) {
+                self.whole = at;
+                self.elems = jt.Elements.root(at);
+            } else {
+                const one = (try jt.path(arena, doc, path)).?;
+                self.whole = one;
+                self.held = try arena.dupe([]const u8, &.{one});
+            }
         } else {
             self.scan.array = switch (opts.shape) {
                 .ndjson => false,
@@ -663,6 +669,7 @@ pub const Reader = struct {
         while (held.items.len < opts.sample) {
             const row = (try self.nextRow(arena, true)) orelse {
                 infer.whole = opts.alone;
+                self.read_all = true;
                 break;
             };
             try held.append(try arena.dupe(u8, row));
@@ -729,13 +736,13 @@ pub const Reader = struct {
         for (sp, at) |*b, v| b.append(.{ .int = @intCast(v) }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else unreachable;
     }
 
-    /// The next row's text after the held ones, validated when `check`; a row for a
-    /// batch is left to `Rows.add`, which validates it as it reads it.
+    /// The next row's text after the held ones, checked as typing needs when `check`
+    /// (`jt.validateRow`); every row is left to `Rows.add`, which validates it whole.
     fn nextRow(self: *Reader, arena: std.mem.Allocator, check: bool) Error!?[]const u8 {
         const row = if (self.elems) |*e| e.next() else if (self.whole != null) null else try self.scan.next();
         const r = row orelse return null;
         self.rows_seen += 1;
-        if (check) try jt.validate(arena, r);
+        if (check) try jt.validateRow(arena, r);
         return r;
     }
 

@@ -390,6 +390,7 @@ pub const dialectFromHints = @import("analyze/targets.zig").dialectFromHints;
 pub const csvReadDialect = @import("analyze/targets.zig").csvReadDialect;
 pub const formatFromHints = @import("analyze/targets.zig").formatFromHints;
 pub const jsonOptions = @import("analyze/targets.zig").jsonOptions;
+pub const jsonmemo = @import("analyze/jsonmemo.zig");
 pub const parquetCodecFromHints = @import("analyze/targets.zig").parquetCodecFromHints;
 pub const cutoverProblem = @import("analyze/targets.zig").cutoverProblem;
 pub const tableLockProblem = @import("analyze/targets.zig").tableLockProblem;
@@ -2845,6 +2846,7 @@ test {
     _ = @import("analyze/render.zig");
     _ = @import("analyze/schema.zig");
     _ = @import("analyze/targets.zig");
+    _ = @import("analyze/jsonmemo.zig");
     _ = @import("analyze/holes.zig");
     _ = @import("analyze/tests.zig");
     _ = @import("analyze/testing_util.zig");

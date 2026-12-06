@@ -11,6 +11,7 @@ const ast = @import("../../lang/ast.zig");
 const pqcodec = @import("../../format/compress/codecs.zig");
 const csv = @import("../../format/csv.zig");
 const json = @import("../../format/json/read.zig");
+const jsonmemo = @import("jsonmemo.zig");
 const jsonwrite = @import("../../format/json/write.zig");
 const xmlread = @import("../../format/xml/read.zig");
 const xmlwrite = @import("../../format/xml/write.zig");
@@ -722,9 +723,13 @@ fn avroSchema(arena: std.mem.Allocator, files: []const []const u8) ?types.Schema
     return f.schema;
 }
 
+/// One file read whole is typed once a run (`jsonmemo`).
 fn jsonSchema(arena: std.mem.Allocator, files: []const []const u8, hints: []const ast.Hint) ?types.Schema {
-    const f = json.Files.open(arena, arena, files, jsonOptions(hints)) catch return null;
+    const opts = jsonOptions(hints);
+    if (files.len == 1) if (jsonmemo.get(arena, files[0], opts)) |s| return s;
+    const f = json.Files.open(arena, arena, files, opts) catch return null;
     defer f.close();
+    if (files.len == 1) if (f.reader) |r| if (r.read_all) jsonmemo.put(files[0], opts, f.schema);
     return f.schema;
 }
 

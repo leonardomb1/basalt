@@ -262,11 +262,14 @@ const impls = struct {
     };
 
     pub const json = struct {
-        /// JSON or NDJSON files as one table, `path` naming them in messages.
+        /// JSON or NDJSON files as one table, `path` naming them in messages; a file
+        /// the run already typed whole is read with those columns, not typed again.
         pub fn read(env: *Env, r: Read) anyerror!driver.Source {
             var opts = analyze.jsonOptions(r.hints);
+            const files = filesOf(&r);
+            if (files.len == 1) opts.schema = analyze.jsonmemo.get(env.arena, files[0], opts);
             opts.project = r.project;
-            const f = jsonread.Files.open(env.arena, env.gpa, filesOf(&r), opts) catch |e| {
+            const f = jsonread.Files.open(env.arena, env.gpa, files, opts) catch |e| {
                 if (e == error.InvalidJson)
                     return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "`{s}` is not valid JSON or NDJSON in its first rows", .{r.path}));
                 return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read JSON `{s}` ({s})", .{ r.path, try pathFail(env.arena, r.path, e) }));

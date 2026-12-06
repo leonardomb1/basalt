@@ -114,7 +114,8 @@ fn repeated(arena: std.mem.Allocator, c: column.Column, parent: []const usize, k
     return column.permute(arena, c, parent);
 }
 
-/// The elements of the JSON array `text` as cells; a JSON null is no elements.
+/// The elements of the JSON array `text` as cells; a JSON null is no elements. An
+/// array already compact holds only compact elements, each then its own text.
 fn jsonElems(arena: std.mem.Allocator, text: []const u8) ![]const Value {
     try json.validate(arena, text);
     switch (json.rootKind(text)) {
@@ -122,9 +123,10 @@ fn jsonElems(arena: std.mem.Allocator, text: []const u8) ![]const Value {
         .null => return &.{},
         .other => return error.JsonNotArray,
     }
+    const compact = json.isCompact(text);
     var out = std.array_list.Managed(Value).init(arena);
     var it = json.Elements.root(text);
-    while (it.next()) |raw| try out.append(switch (try json.cell(arena, raw)) {
+    while (it.next()) |raw| try out.append(if (compact and (raw[0] == '{' or raw[0] == '[')) .{ .string = raw } else switch (try json.cell(arena, raw)) {
         .null => .null,
         .text => |t| .{ .string = t },
     });
