@@ -10,6 +10,17 @@
 const std = @import("std");
 const platform = @import("../base/platform.zig");
 
+/// The `.part` name's tag: random, or on wasm, whose files only this instance
+/// writes, a count, so a `LOAD` asks its host for no random bytes.
+fn tag() u32 {
+    if (comptime !platform.wasm) return std.crypto.random.int(u32);
+    const S = struct {
+        var next: u32 = 0;
+    };
+    S.next +%= 1;
+    return S.next;
+}
+
 pub const Part = struct {
     buf: [std.fs.max_path_bytes]u8 = undefined,
     len: usize = 0,
@@ -31,7 +42,7 @@ pub const Part = struct {
         @memcpy(self.buf[0..path.len], path);
         @memcpy(self.buf[path.len + tag_len ..][0..suffix.len], suffix);
         const file = while (true) {
-            _ = std.fmt.bufPrint(self.buf[path.len..][0..tag_len], ".{x:0>8}", .{std.crypto.random.int(u32)}) catch unreachable;
+            _ = std.fmt.bufPrint(self.buf[path.len..][0..tag_len], ".{x:0>8}", .{tag()}) catch unreachable;
             break cwd.createFile(self.buf[0..n], .{
                 .exclusive = true,
                 .mode = if (platform.posix_fs) (if (st) |s| s.mode & 0o777 else std.fs.File.default_mode) else std.fs.File.default_mode,
