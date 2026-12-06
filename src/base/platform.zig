@@ -105,10 +105,35 @@ pub fn hasEnv(comptime name: []const u8) bool {
 
 /// The process's general-purpose allocator: `std.heap.smp_allocator`, or the wasm
 /// allocator in a build without threads.
-pub const gpa: std.mem.Allocator = if (wasm) std.heap.wasm_allocator else std.heap.smp_allocator;
+pub const gpa: std.mem.Allocator = if (wasm) wasm_heap else std.heap.smp_allocator;
 
 /// `std.heap.page_allocator`, or the wasm allocator, which takes whole wasm pages.
-pub const pages: std.mem.Allocator = if (wasm) std.heap.wasm_allocator else std.heap.page_allocator;
+pub const pages: std.mem.Allocator = if (wasm) wasm_heap else std.heap.page_allocator;
+
+/// `std.heap.wasm_allocator` refusing what it cannot hold: in Zig 0.15 a block of
+/// 2^15 64 KiB pages or more indexes past its free lists, and reads a stray word as
+/// a free block, so one request for over a GiB corrupts the heap for good where it
+/// should fail as out of memory.
+pub const wasm_heap: std.mem.Allocator = if (wasm) .{ .ptr = undefined, .vtable = &WasmHeap.vtable } else undefined;
+
+const WasmHeap = struct {
+    const inner = std.heap.WasmAllocator.vtable;
+    const max_len: usize = (1 << 30) - (1 << 17);
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = inner.free };
+
+    fn fits(len: usize, a: std.mem.Alignment) bool {
+        return len <= max_len and a.toByteUnits() <= max_len;
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
+        return if (fits(len, a)) inner.alloc(ctx, len, a, ret) else null;
+    }
+    fn resize(ctx: *anyopaque, buf: []u8, a: std.mem.Alignment, len: usize, ret: usize) bool {
+        return fits(len, a) and inner.resize(ctx, buf, a, len, ret);
+    }
+    fn remap(ctx: *anyopaque, buf: []u8, a: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        return if (fits(len, a)) inner.remap(ctx, buf, a, len, ret) else null;
+    }
+};
 
 /// POSIX file semantics: modes and owners copied to a replacement, files and
 /// directories synced to disk. The wasm build's files are its host's memory.

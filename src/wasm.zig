@@ -5,11 +5,21 @@
 //! frame it answers from `status_ptr` and `status_len`; a `run`'s results go to
 //! standard output in the format asked. Each script runs against the connections,
 //! functions, PARAMs and LETs earlier ones declared, and a table LET's rows are held
-//! in memory between them. wasm/basalt.mjs is that host for JavaScript.
+//! in memory between them. wasm/basalt.mjs is that host for JavaScript. Every
+//! allocation, `std.heap.page_allocator`'s included, goes through
+//! `platform.wasm_heap`, so running out of memory fails the request and leaves the
+//! heap whole.
 const std = @import("std");
 const kernel = @import("cli/kernel.zig");
+const platform = @import("base/platform.zig");
 
-const gpa = std.heap.wasm_allocator;
+pub const os = struct {
+    pub const heap = struct {
+        pub const page_allocator = platform.wasm_heap;
+    };
+};
+
+const gpa = platform.gpa;
 var host: kernel.Host = undefined;
 var ready = false;
 

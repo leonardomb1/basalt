@@ -14,8 +14,8 @@ pub fn whole(file: std.fs.File) !Map {
     const size = (try file.stat()).size;
     if (size == 0) return &.{};
     if (comptime !platform.mmap) {
-        const buf = try std.heap.wasm_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(size));
-        errdefer std.heap.wasm_allocator.free(buf);
+        const buf = try platform.pages.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(size));
+        errdefer platform.pages.free(buf);
         if (try file.preadAll(buf, 0) != buf.len) return error.EndOfStream;
         return buf;
     }
@@ -24,7 +24,7 @@ pub fn whole(file: std.fs.File) !Map {
 
 pub fn release(m: Map) void {
     if (m.len == 0) return;
-    if (comptime !platform.mmap) return std.heap.wasm_allocator.free(m);
+    if (comptime !platform.mmap) return platform.pages.free(m);
     std.posix.munmap(m);
 }
 
