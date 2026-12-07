@@ -489,10 +489,34 @@ const AggSink = struct {
                 dst.merge = try op.Aggregate.GroupMerge.initFor(dst.arena.allocator(), st, self.la.aggs, try self.expect(p));
                 dst.merge.?.own = true;
             }
+            if (st.pairs.len > 0) return self.drainPairs(p);
             try dst.merge.?.addSet(st);
             st.freeTable();
             ls.parts.free(p);
         }
+    }
+
+    /// The rest of `drain` for an aggregate with DISTINCT pairs: every partial done
+    /// from the watermark on handed to the merge at once (`GroupMerge.addSets`), then
+    /// each one's share of partition `p` freed.
+    fn drainPairs(self: *AggSink, p: usize) !void {
+        const dst = &self.parts[p];
+        var sets: std.ArrayListUnmanaged(*const op.Aggregate.GroupSet) = .empty;
+        defer sets.deinit(pagecache.process);
+        var end = dst.next;
+        while (end < self.partials.len and self.done[end].load(.acquire)) : (end += 1) {
+            const ls = self.partials[end].?;
+            if (ls.sets.len <= p or ls.sets[p].len == 0) continue;
+            try sets.append(pagecache.process, &ls.sets[p]);
+        }
+        try dst.merge.?.addSets(sets.items);
+        for (self.partials[dst.next..end]) |lp| {
+            const ls = lp.?;
+            if (ls.sets.len <= p or ls.sets[p].len == 0) continue;
+            ls.sets[p].freeTable();
+            ls.parts.free(p);
+        }
+        dst.next = end;
     }
 
     /// What partition `p` will be handed by the partials done from its watermark on:
@@ -515,7 +539,7 @@ const AggSink = struct {
             if (ls.sets.len <= p) continue;
             for (ls.sets[p].pairs, pairs[0..ls.sets[p].pairs.len]) |*pp, *np| np.* += pp.count(p);
         }
-        return .{ .groups = groups, .pairs = pairs };
+        return .{ .groups = groups, .pairs = pairs, .threads = self.threads };
     }
 
     /// Partition `p`'s last partials, merged and settled once every morsel is done.

@@ -90,6 +90,7 @@ pub const GroupMerge = struct {
     globals: std.ArrayListUnmanaged(*const GroupSet) = .empty,
     remap: std.ArrayListUnmanaged(u32) = .empty,
     settled: bool = false,
+    shards: []std.heap.ArenaAllocator = &.{},
 
     /// Free the indexes and lists; safe to repeat, as a lane partition's merge is
     /// freed once merged and again with the partitions.
@@ -100,6 +101,8 @@ pub const GroupMerge = struct {
         self.globals = .empty;
         self.remap.deinit(pagecache.process);
         self.remap = .empty;
+        for (self.shards) |*a| a.deinit();
+        self.shards = &.{};
     }
 
     pub fn init(alloc: std.mem.Allocator, like: *const GroupSet, aggs: []const Agg) !GroupMerge {
@@ -108,7 +111,13 @@ pub const GroupMerge = struct {
 
     /// How many groups, and pairs of each DISTINCT aggregate, a merge will be handed
     /// at most, so its indexes are sized once.
-    pub const Expect = struct { groups: usize = 0, pairs: []const usize = &.{} };
+    pub const Expect = struct { groups: usize = 0, pairs: []const usize = &.{}, threads: usize = 1 };
+
+    /// The pairs past which a grouped DISTINCT's merge is split over `pair_shards`
+    /// shards by value: grouped pairs sit in their group's partition, so a few groups
+    /// left most partitions empty and one thread absorbing a group's every value.
+    const shard_min_pairs: usize = 1 << 16;
+    const pair_shards: usize = 16;
 
     /// As `init`, the indexes sized at once for what `expect` says is coming.
     pub fn initFor(alloc: std.mem.Allocator, like: *const GroupSet, aggs: []const Agg, expect: Expect) !GroupMerge {
@@ -132,8 +141,24 @@ pub const GroupMerge = struct {
             },
         };
         const pairs = try alloc.alloc(Pairs, if (like.store == .single) 0 else like.pairs.len);
-        for (pairs, like.pairs[0..pairs.len], 0..) |*d, *s, i| d.* = try Pairs.initLike(alloc, s, alloc, if (i < expect.pairs.len) expect.pairs[i] else 0);
+        var shards: []std.heap.ArenaAllocator = &.{};
+        for (pairs, like.pairs[0..pairs.len], 0..) |*d, *s, i| {
+            const n = if (i < expect.pairs.len) expect.pairs[i] else 0;
+            if (expect.threads < 2 or n < shard_min_pairs or s.kind == null or !s.grouped) {
+                d.* = try Pairs.initLike(alloc, s, alloc, n);
+                continue;
+            }
+            if (shards.len == 0) {
+                shards = try alloc.alloc(std.heap.ArenaAllocator, pair_shards);
+                for (shards) |*a| a.* = std.heap.ArenaAllocator.init(pagecache.process);
+            }
+            var allocs: [pair_shards]std.mem.Allocator = undefined;
+            for (&allocs, shards) |*al, *a| al.* = a.allocator();
+            d.* = try Pairs.initSharded(alloc, s, pagecache.process, &allocs, n);
+        }
         return .{
+            .shards = shards,
+            .threads = expect.threads,
             .alloc = alloc,
             .aggs = aggs,
             .set = .{ .store = store, .len = if (store == .single) 1 else 0, .key_kinds = like.key_kinds, .strs = like.strs },
@@ -157,6 +182,33 @@ pub const GroupMerge = struct {
         try self.remap.resize(pagecache.process, src.len);
         for (self.remap.items, 0..) |*r, i| r.* = try self.add(src, i);
         for (self.pairs, src.pairs) |*d, *s| try d.absorb(0, s, src.part, self.remap.items);
+    }
+
+    /// As `addSet` for each of `srcs` in order, one partition's sets from several
+    /// lanes: every group first, then each DISTINCT aggregate's pairs from all of
+    /// them at once, so a sharded merge starts its threads once, not once a set.
+    pub fn addSets(self: *GroupMerge, srcs: []const *const GroupSet) !void {
+        const sharded = for (self.pairs) |pp| {
+            if (pp.parts.len > 1) break true;
+        } else false;
+        if (!sharded or self.set.store == .single) {
+            for (srcs) |src| try self.addSet(src);
+            return;
+        }
+        var arena = std.heap.ArenaAllocator.init(pagecache.process);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const remaps = try a.alloc([]const u32, srcs.len);
+        for (srcs, remaps) |src, *rm| {
+            const r = try a.alloc(u32, src.len);
+            for (r, 0..) |*x, i| x.* = try self.add(src, i);
+            rm.* = r;
+        }
+        const of = try a.alloc(*const Pairs, srcs.len);
+        for (self.pairs, 0..) |*d, k| {
+            for (srcs, of) |src, *o| o.* = &src.pairs[k];
+            try d.absorbOn(of, srcs[0].part, remaps, self.threads);
+        }
     }
 
     /// Adds group `i` of `src`, returning its ordinal here.
@@ -225,7 +277,7 @@ pub const GroupMerge = struct {
         switch (self.set.store) {
             .single => |one| if (self.globals.items.len > 0) try self.settleGlobal(layout, one.tail),
             else => for (self.pairs) |*pp| {
-                try pp.apply(0, .{ .groups = &self.set }, layout, self.alloc, self.set.strs);
+                for (0..pp.parts.len) |p| try pp.apply(p, .{ .groups = &self.set }, layout, self.alloc, self.set.strs);
                 pp.deinit();
             },
         }

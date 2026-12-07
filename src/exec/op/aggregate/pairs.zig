@@ -31,6 +31,7 @@ const keytable = @import("../../keytable.zig");
 const ast = @import("../../../lang/ast.zig");
 const Bits = @import("bits.zig").Bits;
 const driver = @import("../../driver.zig");
+const par = @import("../../par.zig");
 const std = @import("std");
 const types = @import("../../../lang/types.zig");
 
@@ -103,6 +104,90 @@ pub const Pairs = struct {
     /// to absorb into; bits when `like` holds bits.
     pub fn initLike(a: std.mem.Allocator, like: *const Pairs, table_alloc: std.mem.Allocator, expect: usize) !Pairs {
         return init(a, like.j, like.ty, like.grouped, 1, &.{a}, table_alloc, false, expect, like.bits != null);
+    }
+
+    /// An empty set like the grouped fixed-width `like`, its pairs split over
+    /// `allocs.len` shards (a power of two) by their value, for a merge whose
+    /// threads each absorb one shard (`absorbOn`); a shard's records go in its own
+    /// allocator, its index in `table_alloc`, which every shard's thread shares.
+    pub fn initSharded(a: std.mem.Allocator, like: *const Pairs, table_alloc: std.mem.Allocator, allocs: []const std.mem.Allocator, expect: usize) !Pairs {
+        std.debug.assert(like.grouped and like.kind != null and std.math.isPowerOfTwo(allocs.len));
+        return init(a, like.j, like.ty, true, allocs.len, allocs, table_alloc, false, expect / allocs.len, false);
+    }
+
+    /// The shard of a sharded set a pair of value word `v` belongs to.
+    inline fn shardOf(self: *const Pairs, v: i64) usize {
+        const bits: u6 = @intCast(std.math.log2_int(usize, self.parts.len));
+        return @intCast((@as(u64, @bitCast(v)) *% 0x9E3779B97F4A7C15) >> @intCast(@as(u7, 64) - bits));
+    }
+
+    /// Partition `sp` of each of `srcs` in order, each grouped pair's group ordinal
+    /// through that source's remap, as `absorb` into partition 0; sharded, on up to
+    /// `threads` threads: each source's pairs first sorted by shard (a thread a
+    /// source), then each shard's taken by one thread, every source in order, so a
+    /// shard's pairs fall in the same order at any `-j`.
+    pub fn absorbOn(self: *Pairs, srcs: []const *const Pairs, sp: usize, remaps: []const []const u32, threads: usize) !void {
+        if (self.parts.len == 1) {
+            for (srcs, remaps) |src, rm| try self.absorb(0, src, sp, rm);
+            return;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const ns = self.parts.len;
+        const order = try a.alloc([]u32, srcs.len);
+        const starts = try a.alloc([]usize, srcs.len);
+        for (srcs, order, starts) |src, *o, *st| {
+            o.* = try a.alloc(u32, src.parts[sp].store.fixed.len);
+            st.* = try a.alloc(usize, ns + 1);
+        }
+        const Ctx = struct {
+            d: *Pairs,
+            srcs: []const *const Pairs,
+            sp: usize,
+            remaps: []const []const u32,
+            order: []const []u32,
+            starts: []const []usize,
+            errs: []?anyerror,
+
+            fn sort(c: *const @This(), i: usize) void {
+                const st = c.srcs[i].parts[c.sp].store.fixed;
+                const at = c.starts[i];
+                @memset(at, 0);
+                for (0..st.len) |k| at[c.d.shardOf(st.at(k).keys[1]) + 1] += 1;
+                for (1..at.len) |t| at[t] += at[t - 1];
+                var fill: [64]usize = undefined;
+                @memcpy(fill[0 .. at.len - 1], at[0 .. at.len - 1]);
+                for (0..st.len) |k| {
+                    const t = c.d.shardOf(st.at(k).keys[1]);
+                    c.order[i][fill[t]] = @intCast(k);
+                    fill[t] += 1;
+                }
+            }
+
+            fn take(c: *const @This(), t: usize) void {
+                c.one(t) catch |e| {
+                    c.errs[t] = e;
+                };
+            }
+
+            fn one(c: *const @This(), t: usize) !void {
+                const part = &c.d.parts[t];
+                for (c.srcs, c.remaps, c.order, c.starts) |src, rm, o, at| {
+                    const st = src.parts[c.sp].store.fixed;
+                    for (o[at[t]..at[t + 1]]) |k| {
+                        const r = st.at(k);
+                        const key = [2]i64{ rm[@intCast(r.keys[0])], r.keys[1] };
+                        try put(part, keytable.fixedHash(&key, 0), &key);
+                    }
+                }
+            }
+        };
+        var errs: [64]?anyerror = @splat(null);
+        const ctx = Ctx{ .d = self, .srcs = srcs, .sp = sp, .remaps = remaps, .order = order, .starts = starts, .errs = errs[0..ns] };
+        try par.each(threads, srcs.len, &ctx, Ctx.sort);
+        try par.each(threads, ns, &ctx, Ctx.take);
+        for (ctx.errs) |e| if (e) |err| return err;
     }
 
     /// Whether aggregate `func` over `arg` gives one result for its distinct values
@@ -426,4 +511,54 @@ test "pairs: a dictionary seen again is not re-interned into the state" {
     }
     try std.testing.expect(state.queryCapacity() - after_one < 64 * 1024);
     try std.testing.expectEqual(@as(usize, 8192), pairs.count(0));
+}
+
+test "pairs: a sharded merge holds the pairs a serial one does, each in its value's shard, from sources in any number of threads" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const int = types.Type.init(.int);
+    var srcs: [3]Pairs = undefined;
+    for (&srcs, 0..) |*s, si| {
+        s.* = try Pairs.init(a, 0, int, true, 1, &.{a}, std.testing.allocator, false, 0, false);
+        for (0..5000) |i| {
+            const key = [2]i64{ @intCast(i % 3), @intCast((i * 7 + si * 1000) % 9000) };
+            try Pairs.put(&s.parts[0], keytable.fixedHash(&key, 0), &key);
+        }
+    }
+    defer for (&srcs) |*s| s.deinit();
+    const ptrs = [_]*const Pairs{ &srcs[0], &srcs[1], &srcs[2] };
+    const remap = [_]u32{ 2, 0, 1 };
+    const remaps = [_][]const u32{ &remap, &remap, &remap };
+
+    var serial = try Pairs.initLike(a, &srcs[0], std.testing.allocator, 0);
+    defer serial.deinit();
+    try serial.absorbOn(&ptrs, 0, &remaps, 1);
+    var want = std.AutoHashMap([2]i64, void).init(a);
+    const ss = serial.parts[0].store.fixed;
+    for (0..ss.len) |i| try want.put(.{ ss.at(i).keys[0], ss.at(i).keys[1] }, {});
+
+    for ([_]usize{ 1, 4 }) |threads| {
+        var arenas: [8]std.heap.ArenaAllocator = undefined;
+        var allocs: [8]std.mem.Allocator = undefined;
+        for (&arenas, &allocs) |*x, *al| {
+            x.* = std.heap.ArenaAllocator.init(std.testing.allocator);
+            al.* = x.allocator();
+        }
+        defer for (&arenas) |*x| x.deinit();
+        var sharded = try Pairs.initSharded(a, &srcs[0], std.testing.allocator, &allocs, 100);
+        defer sharded.deinit();
+        try sharded.absorbOn(&ptrs, 0, &remaps, threads);
+        var total: usize = 0;
+        for (sharded.parts, 0..) |*p, t| {
+            const st = p.store.fixed;
+            total += st.len;
+            for (0..st.len) |i| {
+                const r = st.at(i);
+                try std.testing.expectEqual(t, sharded.shardOf(r.keys[1]));
+                try std.testing.expect(want.contains(.{ r.keys[0], r.keys[1] }));
+            }
+        }
+        try std.testing.expectEqual(serial.count(0), total);
+    }
 }
