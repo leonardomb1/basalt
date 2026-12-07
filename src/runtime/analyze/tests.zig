@@ -988,3 +988,15 @@ test "analyze: a dotted name into a text column, as an API's JSON object often a
     try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, try std.fmt.allocPrint(a, "SELECT cliente.id FROM '{s}';", .{path})), &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.msg, "`json_get(cliente, 'id')` reads it") != null);
 }
+
+test "analyze: a file read through a binding names its format, not the connector it runs on" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const render = @import("render.zig");
+    var diag = Diag{};
+    const plan = try analyze(a, try parse(a, "SELECT count(*) FROM (SELECT id FROM '/tmp/basalt-none/x.parquet') d;"), &diag);
+    const src = plan.outputs[0].source;
+    try std.testing.expect(std.mem.indexOf(u8, src.detail, "(via binding ") != null);
+    try std.testing.expectEqualStrings("parquet", render.sinkKind(src));
+}

@@ -2076,7 +2076,11 @@ const Ctx = struct {
                     };
                 }
                 const schema = if (unread_offline) null else offlineSchema(self.arena, rd, lead.hints, self.tables);
-                return .{ .connector = connector, .detail = detail, .schema = schema };
+                const format: ?[]const u8 = if (rd.form == .path and std.mem.eql(u8, connector, "csv"))
+                    @tagName(readFormat(rd.form.path, try formatFromHints(lead.hints, self.diag)))
+                else
+                    null;
+                return .{ .connector = connector, .detail = detail, .schema = schema, .format = format };
             },
             .ref => |name| {
                 try checkSourceForm(self.arena, lead, "", &.{}, self.diag);
