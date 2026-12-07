@@ -344,7 +344,11 @@ fn isNullVec(arena: std.mem.Allocator, n: ast.Expr.IsNull, batch: Batch) VecErro
 /// literal is tried as a temporal comparison before the string path.
 fn binaryVec(arena: std.mem.Allocator, b: ast.Expr.Binary, batch: Batch) VecError!Vec {
     switch (b.op) {
-        .@"and", .@"or" => return boolOpVec(arena, b.op, b.l, b.r, batch),
+        .@"and" => return boolOpVec(arena, b.op, b.l, b.r, batch),
+        .@"or" => {
+            if (try inListVec(arena, b, batch)) |v| return v;
+            return boolOpVec(arena, b.op, b.l, b.r, batch);
+        },
         .bit_and, .bit_or, .bit_xor, .shl, .shr, .distinct, .not_distinct => return error.Unsupported,
         .add, .sub, .mul, .div, .mod => {
             const l = try evalVec(arena, b.l, batch);
@@ -618,7 +622,11 @@ fn boolOpVec(arena: std.mem.Allocator, op: ast.BinOp, le: *const ast.Expr, re: *
     const rv = try evalVecLazy(arena, re, batch);
     const l = asBool(lv) orelse return error.Unsupported;
     const r = asBool(rv) orelse return error.Unsupported;
-    const n = batch.len;
+    return boolCombine(arena, op, l, r, batch.len);
+}
+
+/// `l op r` for AND or OR over evaluated sides, in three-valued logic.
+fn boolCombine(arena: std.mem.Allocator, op: ast.BinOp, l: BoolOp, r: BoolOp, n: usize) VecError!Vec {
     if (l == .col and r == .col and l.col.v.allSet(n) and r.col.v.allSet(n)) {
         const out = try arena.alloc(bool, n);
         if (op == .@"and") {
@@ -658,6 +666,49 @@ fn boolOpVec(arena: std.mem.Allocator, op: ast.BinOp, le: *const ast.Expr, re: *
         }
     }
     return mkCol(Type.init(.bool).withNull(any), n, bm, .{ .b = out });
+}
+
+/// An `x IN (a, b, c, ...)` the parser wrote as an OR of `x = a`, `x = b`, ... over
+/// one `x` (shared, or copied alike by a rewrite): `x` evaluated once, each constant compared against it, the
+/// results ORed. Evaluating the chain as written computed `x` once per element (a
+/// `substr` seven times a row for TPC-H Q22's country codes). Null when the OR is
+/// not such a chain, or an element is not a constant, or `x` is a decimal
+/// expression, whose comparison against a number has its own exact path.
+fn inListVec(arena: std.mem.Allocator, b: ast.Expr.Binary, batch: Batch) VecError!?Vec {
+    var leaves = std.array_list.Managed(*const ast.Expr).init(arena);
+    var todo = std.array_list.Managed(*const ast.Expr).init(arena);
+    try todo.append(b.l);
+    try todo.append(b.r);
+    while (todo.pop()) |e| {
+        if (e.* != .binary) return null;
+        switch (e.binary.op) {
+            .@"or" => {
+                try todo.append(e.binary.l);
+                try todo.append(e.binary.r);
+            },
+            .eq => try leaves.append(e),
+            else => return null,
+        }
+    }
+    if (leaves.items.len < 3) return null;
+    const x = leaves.items[0].binary.l;
+    for (leaves.items) |e| if (e.binary.l != x and !ast.sameShape(ast.Expr, e.binary.l.*, x.*)) return null;
+    if (x.* == .binary) switch (x.binary.op) {
+        .add, .sub, .mul, .mod => return null,
+        else => {},
+    };
+    const xv = try evalVecLazy(arena, x, batch);
+    var acc: ?Vec = null;
+    var i = leaves.items.len;
+    while (i > 0) {
+        i -= 1;
+        const rv = try evalVecLazy(arena, leaves.items[i].binary.r, batch);
+        if (rv != .scalar) return null;
+        const one = try compareVecs(arena, .eq, xv, rv, batch.len);
+        const ob = asBool(one) orelse return error.Unsupported;
+        acc = if (acc) |prev| try boolCombine(arena, .@"or", asBool(prev).?, ob, batch.len) else one;
+    }
+    return acc.?;
 }
 
 /// `try_cast` and any value that does not convert go to the row-wise path, which
@@ -2248,4 +2299,31 @@ test "an all-null column carrying an empty dictionary compares to null, never re
     const e = try parser.parseExprStr(a, "s = 'x'", &diag);
     const got = try evalColumn(a, e, batch, Type.init(.bool).asNullable());
     for (0..3) |i| try std.testing.expect(got.getValue(i).isNull());
+}
+
+test "an IN list over an expression evaluates it once and matches the row path, nulls and NOT IN included" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var sb = column.Builder.init(a, Type.init(.string).asNullable());
+    for ([_]?[]const u8{ "13-555", null, "31-000", "99-1", "", "18-x" }) |v| try sb.append(if (v) |t| .{ .string = t } else .null);
+    const x = try column.intColumn(a, &.{ 1, 2, null, 4, 5, 6 });
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "s", .ty = Type.init(.string).asNullable() },
+        .{ .name = "x", .ty = Type.init(.int).asNullable() },
+    } };
+    var cols = [_]column.Column{ try sb.finish(), x };
+    const batch = Batch{ .schema = &schema, .columns = &cols, .len = 6 };
+    try @import("testing_util.zig").expectVecMatchesRows(a, batch, &.{
+        "substr(s, 1, 2) IN ('13', '31', '23', '18')",
+        "substr(s, 1, 2) NOT IN ('13', '31', '23', '18')",
+        "substr(s, 1, 2) IN ('13', NULL, '31')",
+        "substr(s, 1, 2) NOT IN ('13', NULL, '31')",
+        "x * 2 IN (2, 8, 12)",
+        "x IN (1, 4, 6) OR x = 2",
+        "x + 1 IN (2.0, 5, 7)",
+    }, true);
+    var diag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const e = try parser.parseExprStr(a, "substr(s, 1, 2) IN ('13', '31', '23')", &diag);
+    try std.testing.expect(try inListVec(a, e.binary, batch) != null);
 }
