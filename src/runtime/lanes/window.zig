@@ -218,7 +218,7 @@ fn bucketTask(g: *BucketSink, bi: usize, out_arena: std.mem.Allocator) !void {
 }
 
 fn topKBucket(g: *BucketSink, bi: usize, k: usize, out_arena: std.mem.Allocator) !void {
-    var gpa_state = std.heap.GeneralPurposeAllocator(.{ .thread_safe = false }){};
+    var gpa_state: parallel.LaneGpa = .{};
     defer _ = gpa_state.deinit();
     const gpa = gpa_state.allocator();
     var core = TopK.init(gpa, g.in_schema, g.ord, g.part, k);

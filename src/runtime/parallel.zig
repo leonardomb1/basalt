@@ -28,6 +28,7 @@ const driver = @import("../exec/driver.zig");
 const op = @import("../exec/op.zig");
 const profile = @import("../exec/profile.zig");
 const spans = @import("../base/iotrace.zig");
+const pagecache = @import("../exec/pagecache.zig");
 const Profile = profile.Profile;
 const Batch = @import("../exec/batch.zig").Batch;
 const eval = @import("../exec/eval.zig");
@@ -332,10 +333,31 @@ pub const WorkQueue = struct {
 
 pub const claim = @import("../exec/par.zig").claim;
 
-/// A lane's private allocators: a thread-unsafe gpa, a work arena for the chain it
+/// A lane's allocator: in a release build the process allocator, whose small
+/// requests come from slabs kept across lanes and large ones from recycled blocks;
+/// a debug build gives each lane a leak-checking allocator of its own. A fresh
+/// allocator per lane mapped a page for each size class it met and unmapped them
+/// all as the lane ended, so even a lane given no rows paid dozens of mappings,
+/// each unmap stopping every other lane's thread to flush its TLB.
+pub const LaneGpa = struct {
+    own: Own = .{},
+
+    const checked = @import("builtin").mode == .Debug;
+    const Own = if (checked) std.heap.DebugAllocator(.{ .thread_safe = false }) else struct {};
+
+    pub fn allocator(self: *LaneGpa) std.mem.Allocator {
+        return if (checked) self.own.allocator() else pagecache.process;
+    }
+
+    pub fn deinit(self: *LaneGpa) std.heap.Check {
+        return if (checked) self.own.deinit() else .ok;
+    }
+};
+
+/// A lane's private allocators: its `LaneGpa`, a work arena for the chain it
 /// builds, and a batch arena reset between batches. Init in place; it must not move.
 pub const LaneMem = struct {
-    gpa: std.heap.GeneralPurposeAllocator(.{ .thread_safe = false }) = .{},
+    gpa: LaneGpa = .{},
     work: std.heap.ArenaAllocator = undefined,
     batch: std.heap.ArenaAllocator = undefined,
 
@@ -407,7 +429,7 @@ const LaneUnit = struct {
 };
 
 fn lane(sh: *Shared, lane_idx: usize) void {
-    var lane_gpa = std.heap.GeneralPurposeAllocator(.{ .thread_safe = false }){};
+    var lane_gpa: LaneGpa = .{};
     defer _ = lane_gpa.deinit();
     const lane_alloc = lane_gpa.allocator();
     var arena = std.heap.ArenaAllocator.init(lane_alloc);

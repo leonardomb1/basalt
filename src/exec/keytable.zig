@@ -483,6 +483,7 @@ pub const GroupTable = struct {
     from: usize = 0,
     probes: u32 = 0,
     skip: u32 = 0,
+    lazy: usize = 0,
 
     const skip_keys = 1 << 16;
     const thin_pct = 95;
@@ -495,11 +496,22 @@ pub const GroupTable = struct {
     /// judged were reduced by less than 5% (DuckDB's `MaybeSkipLookups`), the next
     /// `skip_keys` keys are taken as new without probing, then probing resumes and the
     /// cycle is judged again.
+    /// Its entries are allocated with its first key: a lane holds a table per
+    /// partition, and most stay empty when its rows are few or the keys fall in one.
     pub fn initBounded(alloc: std.mem.Allocator, cap: usize, max: usize) !GroupTable {
-        var t = try init(alloc, cap);
-        t.bounded = true;
-        t.max = @max(cap, max);
-        return t;
+        return .{ .entries = &unmade, .mask = 0, .alloc = alloc, .bounded = true, .max = @max(cap, max), .lazy = cap };
+    }
+
+    /// The one empty entry a table reads before its first key: every lookup misses,
+    /// and `full` holds, so the first insert allocates before writing.
+    var unmade = [1]u32{0};
+
+    fn make(self: *GroupTable) !void {
+        const e = try self.alloc.alloc(u32, self.lazy);
+        @memset(e, 0);
+        self.entries = e;
+        self.mask = self.lazy - 1;
+        self.lazy = 0;
     }
 
     /// The smallest power of two, at least 256, holding `n` keys under the load limit.
@@ -563,8 +575,9 @@ pub const GroupTable = struct {
         if (stats and self.entries.len != 0) for (&totals, &self.counts) |*t, *c| {
             _ = t.fetchAdd(c.load(.monotonic), .monotonic);
         };
-        self.alloc.free(self.entries);
+        if (self.lazy == 0) self.alloc.free(self.entries);
         self.entries = &.{};
+        self.lazy = 0;
     }
 
     /// Rebuild at twice the size from this table's own entries, taking each hash from its
@@ -635,14 +648,18 @@ pub const GroupTable = struct {
                 return .{ .slot = new_slot, .found = false };
             }
             if (self.full()) {
-                const thin = (self.len - self.from) * 100 >= @as(usize, self.probes) * thin_pct;
-                if (!thin and self.entries.len < self.max) {
-                    try self.grow(store);
-                    self.from = self.len;
-                    self.probes = 0;
+                if (self.lazy != 0) {
+                    try self.make();
                 } else {
-                    if (thin) self.skip = skip_keys;
-                    self.clear();
+                    const thin = (self.len - self.from) * 100 >= @as(usize, self.probes) * thin_pct;
+                    if (!thin and self.entries.len < self.max) {
+                        try self.grow(store);
+                        self.from = self.len;
+                        self.probes = 0;
+                    } else {
+                        if (thin) self.skip = skip_keys;
+                        self.clear();
+                    }
                 }
             }
             self.probes += 1;

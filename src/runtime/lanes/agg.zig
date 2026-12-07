@@ -573,8 +573,22 @@ const AggSink = struct {
         const span = trace.begin("aggregate merge", 0);
         defer span.end();
         var ctx = FinishCtx{ .g = self, .queue = .{ .nitems = self.mergedParts() } };
-        _ = try parallel.spawnJoin(self.env.arena, @min(self.threads, ctx.queue.nitems), finishWorker, &ctx);
+        const lanes = if (self.pending() < agg_combine_parallel_min) 1 else @min(self.threads, ctx.queue.nitems);
+        _ = try parallel.spawnJoin(self.env.arena, lanes, finishWorker, &ctx);
         if (ctx.queue.failure()) |e| return e;
+    }
+
+    /// The group records and DISTINCT pairs the partitions have yet to merge: below
+    /// `agg_combine_parallel_min` one thread merges them faster than lanes started for it.
+    fn pending(self: *AggSink) usize {
+        var n: usize = 0;
+        for (self.parts, 0..) |*pp, p| for (self.partials[pp.next..]) |lp| {
+            const ls = lp orelse continue;
+            if (ls.sets.len <= p) continue;
+            n += ls.sets[p].len;
+            for (ls.sets[p].pairs) |*pairs| n += pairs.count(p);
+        };
+        return n;
     }
 
     const FinishCtx = struct { g: *AggSink, queue: WorkQueue };
