@@ -739,6 +739,7 @@ test {
     _ = @import("chunk.zig");
     _ = @import("encoding.zig");
     _ = @import("folder.zig");
+    _ = @import("footmemo.zig");
     _ = @import("fit.zig");
     _ = @import("logical.zig");
     _ = @import("nested.zig");

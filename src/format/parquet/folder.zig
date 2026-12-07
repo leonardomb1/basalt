@@ -15,6 +15,7 @@ const driver = @import("../../exec/driver.zig");
 const eval = @import("../../exec/eval.zig");
 const mismatchMessage = @import("read.zig").mismatchMessage;
 const parquet = @import("footer.zig");
+const footmemo = @import("footmemo.zig");
 const schemaMismatch = @import("read.zig").schemaMismatch;
 const std = @import("std");
 const types = @import("../../lang/types.zig");
@@ -155,7 +156,7 @@ fn readFooter(arena: std.mem.Allocator, src: Bytes, footer_start: *u64) !parquet
         const r = try parquet.footerRange(total, tail);
         footer_start.* = r.offset;
         const footer = if (r.offset >= from) tail[@intCast(r.offset - from)..][0..r.len] else try src.range(arena, r.offset, r.len);
-        return parquet.parseFooter(arena, footer);
+        return footmemo.parse(arena, footer);
     }
     const head = try src.range(arena, 0, parquet.magic.len);
     if (!std.mem.eql(u8, head, parquet.magic)) return parquet.Error.NotParquet;
@@ -164,7 +165,7 @@ fn readFooter(arena: std.mem.Allocator, src: Bytes, footer_start: *u64) !parquet
     const r = try parquet.footerRange(total, trailer);
     footer_start.* = r.offset;
     const footer = try src.range(arena, r.offset, r.len);
-    return parquet.parseFooter(arena, footer);
+    return footmemo.parse(arena, footer);
 }
 
 const tail_guess: u64 = 64 << 10;
