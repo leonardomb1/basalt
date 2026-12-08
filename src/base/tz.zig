@@ -368,18 +368,18 @@ pub fn fromCarried(a: std.mem.Allocator, body: []const u8, name: []const u8) Par
     var r = Varints{ .data = body };
     if (!std.mem.eql(u8, try r.take(4), "BTZ1")) return error.BadZoneFile;
     _ = try r.take((try r.take(1))[0]);
-    const names = try r.varint();
-    var want: ?u64 = null;
+    const names = try r.size();
+    var want: ?usize = null;
     for (0..names) |_| {
         const n = try r.take((try r.take(1))[0]);
-        const idx = try r.varint();
+        const idx = try r.size();
         if (std.mem.eql(u8, n, name)) want = idx;
     }
     const target = want orelse return null;
-    const datas = try r.varint();
+    const datas = try r.size();
     if (target >= datas) return error.BadZoneFile;
-    for (0..target) |_| _ = try r.take(try r.varint());
-    var d = Varints{ .data = try r.take(try r.varint()) };
+    for (0..target) |_| _ = try r.take(try r.size());
+    var d = Varints{ .data = try r.take(try r.size()) };
     const noffs = (try d.take(1))[0];
     if (noffs == 0) return error.BadZoneFile;
     const uniq = try a.alloc(i32, noffs);
@@ -387,7 +387,7 @@ pub fn fromCarried(a: std.mem.Allocator, body: []const u8, name: []const u8) Par
     for (uniq) |*u| u.* = std.math.cast(i32, try d.zigzag()) orelse return error.BadZoneFile;
     const first = (try d.take(1))[0];
     if (first >= noffs) return error.BadZoneFile;
-    const n = try d.varint();
+    const n = try d.size();
     if (n > d.data.len) return error.BadZoneFile;
     const times = try a.alloc(i64, n);
     errdefer a.free(times);
@@ -426,6 +426,10 @@ const Varints = struct {
             if (b < 0x80) return v;
         }
         return error.BadZoneFile;
+    }
+
+    fn size(r: *Varints) ParseError!usize {
+        return std.math.cast(usize, try r.varint()) orelse error.BadZoneFile;
     }
 
     fn zigzag(r: *Varints) ParseError!i64 {
@@ -582,7 +586,7 @@ test "every zone of the carried database decodes, and a damaged body is an error
     var r = Varints{ .data = body };
     _ = try r.take(4);
     _ = try r.take((try r.take(1))[0]);
-    const names = try r.varint();
+    const names = try r.size();
     try testing.expect(names > 400);
     for (0..names) |_| {
         const n = try r.take((try r.take(1))[0]);
