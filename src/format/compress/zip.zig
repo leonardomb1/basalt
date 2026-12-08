@@ -30,7 +30,7 @@ const sftp = @import("../../store/sftp.zig");
 const smb = @import("../../store/smb.zig");
 const scheme = @import("../../store/scheme.zig");
 const fits = @import("../bytes.zig").fits;
-const inflate = @import("inflate.zig");
+const inflate = @import("../../base/inflate.zig");
 const Crc32 = @import("../../base/crc32.zig").Crc32;
 
 pub const Error = error{

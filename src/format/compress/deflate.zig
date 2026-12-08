@@ -836,3 +836,164 @@ test "deflate: the sliced CRC-32 agrees with std's" {
     }
     try std.testing.expectEqual(std.hash.Crc32.hash(buf[0..777]), ~crc32Update(crc32Update(0xffff_ffff, buf[0..13]), buf[13..777]));
 }
+
+const inflate = @import("../../base/inflate.zig");
+
+fn inflateAll(a: std.mem.Allocator, comp: []const u8, container: inflate.Container) ![]u8 {
+    var in: std.Io.Reader = .fixed(comp);
+    const buf = try a.alloc(u8, inflate.buffer_len);
+    var d = inflate.Inflate.init(&in, container, buf);
+    var out: std.Io.Writer.Allocating = .init(a);
+    _ = d.reader.streamRemaining(&out.writer) catch return d.err orelse error.ReadFailed;
+    return out.written();
+}
+
+fn stdInflate(a: std.mem.Allocator, comp: []const u8, container: inflate.Container) ![]u8 {
+    var in: std.Io.Reader = .fixed(comp);
+    const win = try a.alloc(u8, std.compress.flate.max_window_len);
+    var d = std.compress.flate.Decompress.init(&in, switch (container) {
+        .raw => .raw,
+        .gzip => .gzip,
+        .zlib => .zlib,
+    }, win);
+    var out: std.Io.Writer.Allocating = .init(a);
+    _ = try d.reader.streamRemaining(&out.writer);
+    return out.written();
+}
+
+fn compress(a: std.mem.Allocator, data: []const u8, container: inflate.Container, fast: bool) ![]u8 {
+    var sink: std.Io.Writer.Allocating = .init(a);
+    const z = try Deflate.init(a, &sink.writer, .{ .level = if (fast) .fast else .default, .container = switch (container) {
+        .raw => .raw,
+        .gzip => .gzip,
+        .zlib => .zlib,
+    } });
+    try z.interface.writeAll(data);
+    try z.finish();
+    return sink.written();
+}
+
+fn sample(a: std.mem.Allocator, r: std.Random, n: usize) ![]u8 {
+    const out = try a.alloc(u8, n);
+    var i: usize = 0;
+    while (i < n) {
+        switch (r.uintLessThan(u8, 4)) {
+            0 => {
+                out[i] = r.int(u8);
+                i += 1;
+            },
+            1 => {
+                const len = @min(n - i, 1 + r.uintLessThan(usize, 300));
+                if (i > 0) {
+                    const d = 1 + r.uintLessThan(usize, @min(i, 40000));
+                    for (0..len) |k| out[i + k] = out[i + k - d];
+                } else @memset(out[i..][0..len], 'a');
+                i += len;
+            },
+            2 => {
+                const words = [_][]const u8{ "DELIVER IN PERSON", "1996-03-13", ",", "\n", "TRUCK", "0.04", "|" };
+                const w = words[r.uintLessThan(usize, words.len)];
+                const len = @min(n - i, w.len);
+                @memcpy(out[i..][0..len], w[0..len]);
+                i += len;
+            },
+            else => {
+                out[i] = 'a' + r.uintLessThan(u8, 3);
+                i += 1;
+            },
+        }
+    }
+    return out;
+}
+
+test "inflate reads back what deflate wrote, in every container and level, at sizes across the window and the buffer" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0x1f8b);
+    const r = prng.random();
+    for ([_]usize{ 0, 1, 7, 100, 4096, 40_000, 70_000, 300_000, 1_000_000 }) |n| {
+        const data = try sample(a, r, n);
+        for ([_]inflate.Container{ .raw, .gzip, .zlib }) |c| for ([_]bool{ false, true }) |fast| {
+            const comp = try compress(a, data, c, fast);
+            try std.testing.expectEqualSlices(u8, data, try inflateAll(a, comp, c));
+        };
+    }
+    const noise = try a.alloc(u8, 200_000);
+    r.bytes(noise);
+    try std.testing.expectEqualSlices(u8, noise, try inflateAll(a, try compress(a, noise, .gzip, false), .gzip));
+}
+
+test "inflate takes concatenated gzip members one at a time, leaving the next member's bytes in the input" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const one = try compress(a, "first member\n", .gzip, false);
+    const two = try compress(a, "second\n", .gzip, true);
+    const both = try std.mem.concat(a, u8, &.{ one, two });
+    var in: std.Io.Reader = .fixed(both);
+    const buf = try a.alloc(u8, inflate.buffer_len);
+    var d = inflate.Inflate.init(&in, .gzip, buf);
+    var out: std.Io.Writer.Allocating = .init(a);
+    _ = try d.reader.streamRemaining(&out.writer);
+    try std.testing.expectEqualStrings("first member\n", out.written());
+    var d2 = inflate.Inflate.init(&in, .gzip, buf);
+    out.clearRetainingCapacity();
+    _ = try d2.reader.streamRemaining(&out.writer);
+    try std.testing.expectEqualStrings("second\n", out.written());
+}
+
+test "inflate agrees with std.compress.flate on damaged streams, but refuses a header, checksum or size std does not check" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0xdeaf);
+    const r = prng.random();
+    var refused: usize = 0;
+    for (0..3000) |round| {
+        const data = try sample(a, r, r.uintLessThan(usize, 3000));
+        const c: inflate.Container = @enumFromInt(round % 3);
+        const comp = try a.dupe(u8, try compress(a, data, c, round % 2 == 0));
+        if (comp.len > 0) switch (r.uintLessThan(u8, 3)) {
+            0 => comp[r.uintLessThan(usize, comp.len)] ^= @as(u8, 1) << @intCast(r.uintLessThan(u3, 7)),
+            1 => comp[r.uintLessThan(usize, comp.len)] = r.int(u8),
+            else => {},
+        };
+        const cut = if (r.uintLessThan(u8, 4) == 0) r.uintLessThan(usize, comp.len + 1) else comp.len;
+        const theirs = stdInflate(a, comp[0..cut], c) catch null;
+        var container_refused = false;
+        const mine = inflateAll(a, comp[0..cut], c) catch |e| blk: {
+            container_refused = switch (e) {
+                error.BadZlibHeader, error.BadGzipHeader, error.WrongChecksum, error.WrongSize => true,
+                else => false,
+            };
+            break :blk null;
+        };
+        if (theirs) |t| {
+            if (c != .raw and !std.mem.eql(u8, t, data)) {
+                if (mine != null) {
+                    std.debug.print("round {d}: a stream its checksum disowns was read\n", .{round});
+                    return error.TestUnexpectedResult;
+                }
+                refused += 1;
+                continue;
+            }
+            if (container_refused) {
+                refused += 1;
+                continue;
+            }
+            const m = mine orelse {
+                std.debug.print("round {d}: std read {d} bytes, inflate refused\n", .{ round, t.len });
+                return error.TestUnexpectedResult;
+            };
+            try std.testing.expectEqualSlices(u8, t, m);
+        } else {
+            refused += 1;
+            if (mine != null and c != .raw) {
+                std.debug.print("round {d}: std refused, inflate read {d} bytes\n", .{ round, mine.?.len });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try std.testing.expect(refused > 500);
+}

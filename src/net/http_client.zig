@@ -117,7 +117,7 @@ const trace = @import("../base/iotrace.zig");
 const percent = @import("../base/percent.zig");
 const url_text = @import("../base/url.zig");
 const scheme = @import("../store/scheme.zig");
-const inflate = @import("../format/compress/inflate.zig");
+const inflate = @import("../base/inflate.zig");
 const http_fake = @import("../testing/http_fake.zig");
 
 /// The most one response body may decode to, a page or a login reply.

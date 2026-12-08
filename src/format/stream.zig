@@ -23,7 +23,7 @@ const scheme = @import("../store/scheme.zig");
 const sftp = @import("../store/sftp.zig");
 const smb = @import("../store/smb.zig");
 const zipsrc = @import("compress/zip.zig");
-const inflate = @import("compress/inflate.zig");
+const inflate = @import("../base/inflate.zig");
 const ReadAhead = @import("readahead.zig").ReadAhead;
 
 pub const LINE_BUF = 64 * 1024;

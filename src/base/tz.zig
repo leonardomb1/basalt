@@ -19,7 +19,8 @@
 const std = @import("std");
 const platform = @import("platform.zig");
 const civil = @import("civil.zig");
-const inflate = @import("../format/compress/inflate.zig");
+const inflate = @import("inflate.zig");
+const leb = @import("varint.zig");
 
 const carried = @embedFile("tzdata.bin");
 
@@ -418,14 +419,7 @@ const Varints = struct {
     }
 
     fn varint(r: *Varints) ParseError!u64 {
-        var v: u64 = 0;
-        var shift: u7 = 0;
-        while (shift < 64) : (shift += 7) {
-            const b = (try r.take(1))[0];
-            v |= @as(u64, b & 0x7f) << @intCast(shift);
-            if (b < 0x80) return v;
-        }
-        return error.BadZoneFile;
+        return leb.read(r.data, &r.pos) catch error.BadZoneFile;
     }
 
     fn size(r: *Varints) ParseError!usize {
@@ -433,8 +427,7 @@ const Varints = struct {
     }
 
     fn zigzag(r: *Varints) ParseError!i64 {
-        const v = try r.varint();
-        return @bitCast((v >> 1) ^ (0 -% (v & 1)));
+        return leb.unzigzag(try r.varint());
     }
 };
 
