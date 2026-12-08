@@ -480,7 +480,7 @@ pub fn ZoneShift(comptime to_local: bool) type {
     };
 }
 
-const zone_hint = ": an IANA name the system's zoneinfo holds (`America/Sao_Paulo`; TZDIR names another folder) or an offset (`-03:00`, `UTC`)";
+const zone_hint = ": an IANA name (`America/Sao_Paulo`) or an offset (`-03:00`, `UTC`)";
 
 threadlocal var last_zone_name: [64]u8 = undefined;
 threadlocal var last_zone_len: usize = 0;

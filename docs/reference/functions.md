@@ -262,10 +262,12 @@ A `TIMESTAMP` carries no zone, and basalt reads it as UTC, as `now()` gives it.
 A zone's own calendar is `from_utc_timestamp`'s, so the months of São Paulo are
 `date_trunc('month', from_utc_timestamp(ts, 'America/Sao_Paulo'))`, and a
 `to_utc_timestamp` brings a local start back to UTC to compare with the column.
-A zone is an IANA name, read from the system's database (`/usr/share/zoneinfo`,
-or the folder `TZDIR` names; the basalt image carries it, a bare Alpine one needs
-the `tzdata` package), or a fixed offset: `-03:00`, `+0530`, `-3`, `UTC`. A name
-neither gives is an error, from `check` when it is a literal. Where a zone moves
+A zone is an IANA name, `US/Eastern` and the other old spellings included, from
+the database basalt carries in its binary (release 2026f), so a query reads the
+same on any machine, whatever zoneinfo it has or lacks; `TZDIR`, when set, names
+a folder of TZif files read first, for a newer release. Or a zone is a fixed
+offset: `-03:00`, `+0530`, `-3`, `UTC`. A name neither gives is an error, from
+`check` when it is a literal. Where a zone moves
 its clocks, a wall clock they skip reads back at the offset before the change,
 so 02:30 on a spring-forward night is 03:30 after it, and one they repeat at its
 first occurrence, as PostgreSQL reads them.

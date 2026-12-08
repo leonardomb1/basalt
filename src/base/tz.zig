@@ -1,11 +1,15 @@
-//! Time zones: the offset from UTC a zone keeps at an instant, read from the
-//! system's IANA database (TZif files, RFC 8536) under TZDIR or the usual
-//! zoneinfo folders, or written as a fixed offset (`UTC`, `+03:00`, `-0300`).
+//! Time zones: the offset from UTC a zone keeps at an instant, from the IANA
+//! database basalt carries (`tzdata.bin`, built by `tools/tzdata.py`), or written as
+//! a fixed offset (`UTC`, `+03:00`, `-0300`). The database is the binary's own, so a
+//! query gives the same answer on any machine, with or without a zoneinfo folder;
+//! TZDIR, when set, names a folder whose TZif files (RFC 8536) are read first, for a
+//! newer release than the one carried.
 //!
-//! A TZif file lists the zone's transitions and, past the last, a POSIX TZ rule
-//! (`EST5EDT,M3.2.0,M11.1.0`) that a slim file relies on for every date after the
-//! year it was built; both are read here. Leap seconds are not counted, as a
-//! TIMESTAMP does not count them. A zone is parsed once and kept for the process.
+//! A zone is its transitions and, past the last, a POSIX TZ rule
+//! (`EST5EDT,M3.2.0,M11.1.0`) for every date after the year the data was built;
+//! both are read here. Leap seconds are not counted, as a TIMESTAMP does not count
+//! them. The carried database is inflated on first use, and a zone is decoded once
+//! and kept for the process.
 //!
 //! A wall clock read back into UTC (`utcOfLocal`) is ambiguous twice a year in a
 //! zone with daylight time: a time the clocks skip is taken at the offset before
@@ -15,6 +19,9 @@
 const std = @import("std");
 const platform = @import("platform.zig");
 const civil = @import("civil.zig");
+const inflate = @import("../format/compress/inflate.zig");
+
+const carried = @embedFile("tzdata.bin");
 
 pub const Zone = struct {
     /// UTC seconds at which each transition takes effect, ascending.
@@ -315,37 +322,132 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-const folders = [_][]const u8{ "/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo", "/etc/zoneinfo" };
-
+/// Zone `name` from the TZif file under TZDIR, when that is set and holds one.
 fn loadFile(a: std.mem.Allocator, name: []const u8) ?Zone {
     if (platform.wasm or !validName(name)) return null;
+    const dir = platform.getenv("TZDIR") orelse return null;
+    if (dir.len == 0) return null;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tzdir: ?[]const u8 = platform.getenv("TZDIR");
-    for ([_]?[]const u8{tzdir} ++ folders) |dir_opt| {
-        const dir = dir_opt orelse continue;
-        if (dir.len == 0) continue;
-        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch continue;
-        const f = std.fs.openFileAbsolute(path, .{}) catch continue;
-        defer f.close();
-        const data = f.readToEndAlloc(a, 1 << 20) catch continue;
-        defer a.free(data);
-        return parseTzif(a, data) catch continue;
-    }
-    return null;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return null;
+    const f = (if (std.fs.path.isAbsolute(path)) std.fs.openFileAbsolute(path, .{}) else std.fs.cwd().openFile(path, .{})) catch return null;
+    defer f.close();
+    const data = f.readToEndAlloc(a, 1 << 20) catch return null;
+    defer a.free(data);
+    return parseTzif(a, data) catch null;
 }
+
+var carried_body: ?[]const u8 = null;
+
+/// The carried database's body, inflated the first time it is asked for.
+fn carriedBody(a: std.mem.Allocator) ?[]const u8 {
+    if (carried_body) |b| return b;
+    const len = std.mem.readInt(u32, carried[0..4], .little);
+    const out = a.alloc(u8, len) catch return null;
+    const scratch = a.alloc(u8, inflate.history_len + (64 << 10)) catch {
+        a.free(out);
+        return null;
+    };
+    defer a.free(scratch);
+    inflate.decompress(carried[4..], out, .raw, scratch) catch {
+        a.free(out);
+        return null;
+    };
+    carried_body = out;
+    return out;
+}
+
+/// The release of the IANA database basalt carries, as `2026f`.
+pub fn carriedVersion() []const u8 {
+    const b = carriedBody(platform.gpa) orelse return "";
+    return b[5..][0..b[4]];
+}
+
+/// Zone `name` from database body `body` (the layout `tools/tzdata.py` writes),
+/// null when it holds no such name.
+pub fn fromCarried(a: std.mem.Allocator, body: []const u8, name: []const u8) ParseError!?Zone {
+    var r = Varints{ .data = body };
+    if (!std.mem.eql(u8, try r.take(4), "BTZ1")) return error.BadZoneFile;
+    _ = try r.take((try r.take(1))[0]);
+    const names = try r.varint();
+    var want: ?u64 = null;
+    for (0..names) |_| {
+        const n = try r.take((try r.take(1))[0]);
+        const idx = try r.varint();
+        if (std.mem.eql(u8, n, name)) want = idx;
+    }
+    const target = want orelse return null;
+    const datas = try r.varint();
+    if (target >= datas) return error.BadZoneFile;
+    for (0..target) |_| _ = try r.take(try r.varint());
+    var d = Varints{ .data = try r.take(try r.varint()) };
+    const noffs = (try d.take(1))[0];
+    if (noffs == 0) return error.BadZoneFile;
+    const uniq = try a.alloc(i32, noffs);
+    defer a.free(uniq);
+    for (uniq) |*u| u.* = std.math.cast(i32, try d.zigzag()) orelse return error.BadZoneFile;
+    const first = (try d.take(1))[0];
+    if (first >= noffs) return error.BadZoneFile;
+    const n = try d.varint();
+    if (n > d.data.len) return error.BadZoneFile;
+    const times = try a.alloc(i64, n);
+    errdefer a.free(times);
+    const offs = try a.alloc(i32, n);
+    errdefer a.free(offs);
+    var t: i64 = 0;
+    for (times, offs) |*ti, *o| {
+        t = std.math.add(i64, t, try d.zigzag()) catch return error.BadZoneFile;
+        ti.* = t;
+        const k = (try d.take(1))[0];
+        if (k >= noffs) return error.BadZoneFile;
+        o.* = uniq[k];
+    }
+    const foot = try d.take((try d.take(1))[0]);
+    var z = Zone{ .times = times, .offs = offs, .first = uniq[first] };
+    if (foot.len > 0) z.rule = parseRule(foot) orelse return error.BadZoneFile;
+    return z;
+}
+
+const Varints = struct {
+    data: []const u8,
+    pos: usize = 0,
+
+    fn take(r: *Varints, n: usize) ParseError![]const u8 {
+        if (r.data.len - r.pos < n) return error.BadZoneFile;
+        defer r.pos += n;
+        return r.data[r.pos..][0..n];
+    }
+
+    fn varint(r: *Varints) ParseError!u64 {
+        var v: u64 = 0;
+        var shift: u7 = 0;
+        while (shift < 64) : (shift += 7) {
+            const b = (try r.take(1))[0];
+            v |= @as(u64, b & 0x7f) << @intCast(shift);
+            if (b < 0x80) return v;
+        }
+        return error.BadZoneFile;
+    }
+
+    fn zigzag(r: *Varints) ParseError!i64 {
+        const v = try r.varint();
+        return @bitCast((v >> 1) ^ (0 -% (v & 1)));
+    }
+};
 
 var cache_mtx: std.Thread.Mutex = .{};
 var cache: std.StringHashMapUnmanaged(?*const Zone) = .empty;
 
-/// The zone `name` names, a fixed offset or an IANA name, null when neither;
-/// each is read once for the process.
+/// The zone `name` names, a fixed offset or an IANA name (TZDIR's when set and it
+/// holds one, else the carried database's), null when neither; each is read once
+/// for the process.
 pub fn find(name: []const u8) ?*const Zone {
     cache_mtx.lock();
     defer cache_mtx.unlock();
     if (cache.get(name)) |z| return z;
     const a = platform.gpa;
     const zone: ?*const Zone = blk: {
-        const z = if (parseFixed(name)) |off| Zone{ .first = off } else loadFile(a, name) orelse break :blk null;
+        const z = if (parseFixed(name)) |off| Zone{ .first = off } else loadFile(a, name) orelse
+            ((fromCarried(a, carriedBody(a) orelse break :blk null, name) catch null) orelse break :blk null);
         const p = a.create(Zone) catch return null;
         p.* = z;
         break :blk p;
@@ -453,17 +555,40 @@ test "a zone name is a relative path of plain parts, never one that climbs out o
     for ([_][]const u8{ "", "/etc/passwd", "../x", "America/../../etc", "a//b", "a/", ".hidden", "a b", "-x" }) |bad| try testing.expect(!validName(bad));
 }
 
-test "find gives a fixed offset, a zone of the system database when it has one, and null for a name that is neither" {
+test "find gives a fixed offset, a zone of the carried database, its legacy links too, and null for a name that is neither" {
     try testing.expectEqual(@as(i32, -3 * 3600), find("-03:00").?.offsetAt(0));
     try testing.expect(find("No/Such_Zone") == null);
     try testing.expect(find("../../etc/passwd") == null);
-    if (find("America/Sao_Paulo")) |z| {
+    for ([_][]const u8{ "America/Sao_Paulo", "Brazil/East" }) |name| {
+        const z = find(name).?;
         try testing.expectEqual(@as(i32, -2 * 3600), z.offsetAt(utc(2018, 1, 15, 12, 0)));
         try testing.expectEqual(@as(i32, -3 * 3600), z.offsetAt(utc(2018, 7, 15, 12, 0)));
         try testing.expectEqual(@as(i32, -3 * 3600), z.offsetAt(utc(2030, 1, 15, 12, 0)));
     }
-    if (find("America/New_York")) |z| {
+    for ([_][]const u8{ "America/New_York", "US/Eastern" }) |name| {
+        const z = find(name).?;
         try testing.expectEqual(@as(i32, -4 * 3600), z.offsetAt(utc(2060, 7, 1, 0, 0)));
         try testing.expectEqual(@as(i32, -5 * 3600), z.offsetAt(utc(2060, 1, 1, 0, 0)));
     }
+    try testing.expectEqual(@as(i32, 5 * 3600 + 1800), find("Asia/Kolkata").?.offsetAt(utc(2026, 1, 1, 0, 0)));
+    try testing.expect(carriedVersion().len > 0);
+}
+
+test "every zone of the carried database decodes, and a damaged body is an error, never a wrong zone" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const body = carriedBody(platform.gpa).?;
+    var r = Varints{ .data = body };
+    _ = try r.take(4);
+    _ = try r.take((try r.take(1))[0]);
+    const names = try r.varint();
+    try testing.expect(names > 400);
+    for (0..names) |_| {
+        const n = try r.take((try r.take(1))[0]);
+        _ = try r.varint();
+        try testing.expect((try fromCarried(a, body, n)) != null);
+    }
+    try testing.expectError(error.BadZoneFile, fromCarried(a, "BTZ0", "UTC"));
+    try testing.expectError(error.BadZoneFile, fromCarried(a, body[0 .. body.len / 2], "Pacific/Kiritimati"));
 }
