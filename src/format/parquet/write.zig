@@ -2443,7 +2443,7 @@ test "an az:// target routes to the blob writer, never the local filesystem" {
         .{ .name = "x", .ty = types.Type.init(.int).asNullable() },
     } };
 
-    if (std.posix.getenv("AZURE_STORAGE_KEY") != null) return error.SkipZigTest;
+    if (std.posix.getenv("AZURE_STORAGE_KEY") != null or std.posix.getenv("AZURE_STORAGE_SAS_TOKEN") != null) return error.SkipZigTest;
     try testing.expectError(error.AzureMissingKey, Writer.open(a, "az://acct/ctr/bronze/t.parquet", schema, .snappy, .truncate));
 }
 

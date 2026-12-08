@@ -979,3 +979,19 @@ test "sql: the nesting limits hold inside CASE, LET, lambdas, subqueries and sta
     try testing.expectError(error.ParseFailed, parseSource(a, nested.items, &diag));
     try testing.expect(std.mem.indexOf(u8, diag.msg, "statements nest more than 64") != null);
 }
+
+test "an azure connection, which has no login, is given no NAME_USER / NAME_PASS" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const prog = try parseTest(a,
+        \\CREATE CONNECTION acme TYPE azure OPTIONS (sas_token = secret('ACME_SAS'));
+        \\SELECT 1 AS one FROM 'in.csv';
+    );
+    const conn = for (prog.stmts) |st| {
+        if (st == .connection) break st.connection;
+    } else return error.NoConnection;
+    try testing.expectEqualStrings("azure", conn.connector);
+    try testing.expectEqual(@as(usize, 1), conn.config.len);
+    try testing.expectEqualStrings("sas_token", conn.config[0].key);
+}

@@ -9,7 +9,8 @@ CREATE CONNECTION erp TYPE sqlserver OPTIONS (
 ```
 
 The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
-`doris`, `http`, `sftp`, `smb` and `ftp`; any other `TYPE` is a plan-time error.
+`doris`, `http`, `sftp`, `smb`, `ftp` and `azure`; any other `TYPE` is a
+plan-time error.
 
 - `postgres`, `mysql`, `sqlserver`: `host port database user password tls`
   (`off`, `require` or `insecure`). `require` verifies the server's certificate
@@ -30,6 +31,7 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
 - Every database, `sftp` and `smb` connection also takes `connect_timeout`
   (seconds, default 60) and `query_timeout` (seconds, default none); see
   [Timeouts and dead peers](../connectors/databases.md#timeouts-and-dead-peers).
+- `azure`: `account endpoint key sas_token`, below.
 - An option the type does not read is a plan-time error, as is a database
   connection with no `host`.
 - `http`, `sftp`, `smb` and `ftp` have pages of their own: [HTTP APIs](../connectors/http.md),
@@ -44,11 +46,30 @@ from the environment at connect time — the common case costs zero characters.
 Explicit `user = ...` / `password = ...` options override the convention. An
 `http` connection reads them only for `auth = 'basic'` (and `oauth2` without
 `client_id`/`client_secret`), so a public API needs none. Azure Blob paths
-(`az://...`, see [Sources](sources.md)) resolve `AZURE_STORAGE_KEY`, and `AZURE_BLOB_ENDPOINT` points
+(`az://...`, see [Sources](sources.md)) resolve `AZURE_STORAGE_KEY`, or without
+it a SAS token in `AZURE_STORAGE_SAS_TOKEN`, and `AZURE_BLOB_ENDPOINT` points
 them at an emulator. S3 paths (`s3://...`) resolve `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` (+ optional `AWS_SESSION_TOKEN`, `AWS_REGION`), and
 `AWS_ENDPOINT_URL` points them at an emulator such as MinIO. Secrets are never
 literals in the script; always environment indirection.
+
+An `azure` connection gives one storage account its own credential, so each
+tenant's paths carry the SAS token issued for it:
+
+```sql
+CREATE CONNECTION acme TYPE azure OPTIONS (account = 'acmestore', sas_token = secret('ACME_SAS'));
+CREATE CONNECTION globex TYPE azure OPTIONS (account = 'lakehub', sas_token = secret('GLOBEX_SAS'));
+LOAD INTO 'az://globex/landing/acme.parquet' AS SELECT * FROM 'az://acme/exports/2026-12/';
+```
+
+`az://name/container/path` then reaches `account` (the name itself when unset),
+signed with `key` (Shared Key) or carrying `sas_token` (the query Azure issued,
+`sv=…&sig=…`, a leading `?` allowed), and `endpoint` points it at an emulator. A
+connection needs one of the two and never falls back to the variables above, so
+a tenant whose secret is unset fails rather than reading with another's key. A
+SAS token is sent in each request's URL, never shown in a message or a log; what
+it allows (a container, read or write, an expiry) is Azure's to enforce, and a
+request it does not allow fails as `AzureAuthFailed`.
 
 An option's value is a literal, `env('NAME')` / `secret('NAME')`, or the script's
 own: a `$name` that names a PARAM or LET takes its value, and a `${...}` in a text

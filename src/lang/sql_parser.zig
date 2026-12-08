@@ -1071,8 +1071,8 @@ pub const Parser = struct {
     }
 
     /// A string literal of file `file` as its scope makes it: the `${...}` holes'
-    /// variables and functions by their program names, and an `sftp://`, `smb://` or
-    /// `ftp://` URL whose host names a connection (or `alias.conn`) by its.
+    /// variables and functions by their program names, and an `sftp://`, `smb://`,
+    /// `ftp://` or `az://` URL whose host names a connection (or `alias.conn`) by its.
     fn scopedText(self: *Parser, text: []const u8, file: u16) Error![]const u8 {
         var out = text;
         if (std.mem.indexOf(u8, out, "${") != null) out = try self.scopedHoles(out, file);
@@ -1080,7 +1080,7 @@ pub const Parser = struct {
     }
 
     fn scopedUrl(self: *Parser, text: []const u8, file: u16) Error![]const u8 {
-        const schemes = [_][]const u8{ "sftp://", "smb://", "ftp://" };
+        const schemes = [_][]const u8{ "sftp://", "smb://", "ftp://", "az://" };
         for (schemes) |sch| {
             if (text.len <= sch.len or !std.ascii.startsWithIgnoreCase(text, sch)) continue;
             const rest = text[sch.len..];

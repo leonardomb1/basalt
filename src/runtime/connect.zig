@@ -245,6 +245,7 @@ pub const guardFileFormat = @import("connect/sink.zig").guardFileFormat;
 pub const openSink = @import("connect/sink.zig").openSink;
 pub const registerSftp = @import("connect/register.zig").registerSftp;
 pub const registerFtp = @import("connect/register.zig").registerFtp;
+pub const registerAzure = @import("connect/register.zig").registerAzure;
 pub const registerSmb = @import("connect/register.zig").registerSmb;
 
 /// Gates the mmap'd parallel fast paths of a local CSV or NDJSON file; a `.parquet`

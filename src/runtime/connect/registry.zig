@@ -6,7 +6,8 @@
 //! StarRocks and Doris are read through the MySQL driver and written by HTTP
 //! Stream Load (`streamload.zig`) rather than SQL INSERTs. `sftp`, `smb` and
 //! `ftp` name file stores addressed by path (`sftp://name/…`, `smb://name/…`,
-//! `ftp://name/…`).
+//! `ftp://name/…`), and `azure` a storage account and its credential
+//! (`az://name/…`).
 
 const std = @import("std");
 const sql = @import("../../db/sql.zig");
@@ -50,6 +51,7 @@ pub const Connector = enum {
     sftp,
     smb,
     ftp,
+    azure,
     postgres,
     mysql,
     sqlserver,

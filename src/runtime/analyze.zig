@@ -2776,7 +2776,7 @@ pub fn checkSourceForm(arena: std.mem.Allocator, lead: ast.Stage, connector: []c
 
 const join_hint_keys = [_][]const u8{ "max_build", "join_order", "key_pushdown", "join_pushdown", "runtime_filter" };
 
-pub const connection_types = "http, postgres, mysql, sqlserver, starrocks, doris, sftp, smb, ftp";
+pub const connection_types = "http, postgres, mysql, sqlserver, starrocks, doris, sftp, smb, ftp, azure";
 
 /// A `CREATE CONNECTION ... TYPE` that names a connector; the built-in sources
 /// (files, stdin) and the table builtins are never declared.

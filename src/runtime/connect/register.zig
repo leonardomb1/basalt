@@ -1,9 +1,10 @@
-//! SFTP, SMB and FTP connections registered from their options, and `RunCfg`, how
+//! SFTP, SMB, FTP and azure connections registered from their options, and `RunCfg`, how
 //! the run reads an option's value (literals, env(), secrets) through
 //! `options_schema`, each refusal becoming the plan error `check` gives.
 
 const Env = @import("../env.zig").Env;
 const ast = @import("../../lang/ast.zig");
+const azure = @import("../../store/azure.zig");
 const ftp = @import("../../store/ftp.zig");
 const options = @import("../analyze/options.zig");
 const planErr = @import("../env.zig").planErr;
@@ -104,6 +105,22 @@ pub fn smbConn(env: *Env, conn: ast.Connection) !smb.Conn {
 
 pub fn ftpConn(env: *Env, conn: ast.Connection) !ftp.Conn {
     return fileConn(ftp.Conn, &schema.ftp, env, conn);
+}
+
+/// A `key` or a `sas_token`, the token one that reads as a SAS token; an
+/// env()/secret() left unset counts as none given.
+pub fn azureConn(env: *Env, conn: ast.Connection) !azure.Conn {
+    var c = azure.Conn{};
+    try schema.bind(azure.Conn, &schema.azure, .refuse, &.{}, &c, conn.config, FileCfg{ .run = .{ .env = env, .connector = conn.connector }, .conn = conn });
+    if (c.sas_token) |t| if (!options.sasLooksValid(azure.sasQuery(t))) return planErr(env.diag, try options.azureSasMsg(env.arena, conn.name));
+    if (c.key == null and c.sas_token == null) return planErr(env.diag, try options.azureCredMsg(env.arena, conn.name));
+    return c;
+}
+
+/// `az://name/…` reaches the connection's account with its own credential.
+pub fn registerAzure(env: *Env, conn: ast.Connection) !void {
+    if (!std.mem.eql(u8, conn.connector, "azure")) return;
+    try azure.register(conn.name, try azureConn(env, conn));
 }
 
 /// A password is optional (a key logs in without one).

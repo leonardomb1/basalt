@@ -11,6 +11,8 @@ const msgfmt = @import("../../base/msgfmt.zig");
 const table_builtins = @import("../table_builtins.zig");
 const types = @import("../types.zig");
 
+/// A connection that logs in and names no `user` or `password` reads them from
+/// `NAME_USER` / `NAME_PASS`; an azure one, which has no login, does not.
 pub fn parseConnection(self: *Parser, pos: Pos) Error!ast.Connection {
     const written = try self.expectIdent();
     const name = try self.ownName(.conn, written);
@@ -39,8 +41,9 @@ pub fn parseConnection(self: *Parser, pos: Pos) Error!ast.Connection {
     if (hints.items.len > 0 and !std.mem.eql(u8, connector, "http"))
         return self.fail(hints.items[0].pos, "PAGINATE / RETRY / WITH on a connection are for `http` connections only", .{});
     try self.endStmt();
-    if (!has_user) try attrs.append(.{ .key = "user", .value = try self.envCall(written, "_USER"), .pos = pos });
-    if (!has_pass) try attrs.append(.{ .key = "password", .value = try self.envCall(written, "_PASS"), .pos = pos });
+    const logs_in = !eqlNoCase(connector, "azure");
+    if (!has_user and logs_in) try attrs.append(.{ .key = "user", .value = try self.envCall(written, "_USER"), .pos = pos });
+    if (!has_pass and logs_in) try attrs.append(.{ .key = "password", .value = try self.envCall(written, "_PASS"), .pos = pos });
     return .{ .name = name, .connector = connector, .config = try attrs.toOwnedSlice(), .pos = pos, .hints = try hints.toOwnedSlice() };
 }
 

@@ -23,6 +23,7 @@ const streamload = @import("../../db/streamload.zig");
 const sftp_keys = schema.keyNames(&schema.sftp);
 const smb_keys = schema.keyNames(&schema.smb);
 const ftp_keys = schema.keyNames(&schema.ftp);
+const azure_keys = schema.keyNames(&schema.azure);
 
 const stream_int_keys = [_][]const u8{ "port", "fe_port", "buckets", "replication_num", "connect_timeout", "query_timeout" };
 const stream_str_keys = [_][]const u8{ "host", "fe_host", "be_url", "load_url", "database", "user", "password", "label_prefix", "load_size", "compression" };
@@ -48,6 +49,7 @@ fn fileKeys(connector: []const u8) ?[]const []const u8 {
 /// `parseDbConfig` and `resolveStreamLoadConfig` read them.
 fn connectionKeys(connector: []const u8) ?[]const []const u8 {
     if (fileKeys(connector)) |keys| return keys;
+    if (std.mem.eql(u8, connector, "azure")) return &azure_keys;
     const conn = registry.Connector.parse(connector) orelse return null;
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return &stream_keys;
@@ -67,6 +69,37 @@ pub fn portRangeMsg(arena: std.mem.Allocator, connector: []const u8) Error![]con
 
 pub fn rangeMsg(arena: std.mem.Allocator, connector: []const u8, key: []const u8) Error![]const u8 {
     return msgfmt.allocPrint(arena, "{s} connection `{s}` is out of range", .{ connector, key });
+}
+
+pub fn azureCredMsg(arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
+    return msgfmt.allocPrint(arena, "azure connection `{s}` needs a `key` or a `sas_token`: it never falls back to AZURE_STORAGE_KEY or AZURE_STORAGE_SAS_TOKEN", .{name});
+}
+
+pub fn azureSasMsg(arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
+    return msgfmt.allocPrint(arena, "azure connection `{s}`: `sas_token` is not a SAS token, which is the query Azure issued, `sv=…&sig=…`", .{name});
+}
+
+/// Whether `token` reads as a SAS token: a query carrying a signature.
+pub fn sasLooksValid(token: []const u8) bool {
+    return std.mem.startsWith(u8, token, "sig=") or std.mem.indexOf(u8, token, "&sig=") != null;
+}
+
+/// An azure connection's keys, each a literal or env()/secret(), a `key` or a
+/// `sas_token` among them, and a literal `sas_token` that reads as one.
+fn azureProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]const u8 {
+    var cred = false;
+    for (c.config) |attr| {
+        if (!containsKey(&azure_keys, attr.key)) return try unknownOptionMsg(arena, c, attr.key);
+        const text = try literalText(arena, attr.value);
+        if (text == null and !isEnvCall(attr.value) and !schema.scriptBound(attr.value)) return literal_cfg_msg;
+        if (std.mem.eql(u8, attr.key, "key")) cred = true;
+        if (std.mem.eql(u8, attr.key, "sas_token")) {
+            cred = true;
+            if (text) |t| if (!sasLooksValid(@import("../../store/azure.zig").sasQuery(t))) return try azureSasMsg(arena, c.name);
+        }
+    }
+    if (!cred) return try azureCredMsg(arena, c.name);
+    return null;
 }
 
 pub fn needsHostMsg(arena: std.mem.Allocator, c: ast.Connection) Error![]const u8 {
@@ -143,7 +176,8 @@ fn timeoutProblem(arena: std.mem.Allocator, c: ast.Connection, attr: ast.Attr) E
 
 /// Why the run would refuse a connection's declaration before any statement runs:
 /// an unknown connector type, a SQL connection's literal `tls` and `auth`, an SFTP,
-/// SMB or FTP connection's keys, port and literal values. Null when it would not.
+/// SMB or FTP connection's keys, port and literal values, an azure one's keys and
+/// credential. Null when it would not.
 pub fn connectionProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]const u8 {
     if (!analyze.isConnectionType(c.connector))
         return try msgfmt.allocPrint(arena, "unknown connection type `{s}` (one of {s})", .{ c.connector, analyze.connection_types });
@@ -164,6 +198,7 @@ pub fn connectionProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]c
         return try sqlLiteralProblem(arena, c);
     }
     if (conn == .http) return httpProblem(arena, c);
+    if (conn == .azure) return azureProblem(arena, c);
     const keys = fileKeys(c.connector) orelse return null;
     var host: ?[]const u8 = null;
     var host_known = false;

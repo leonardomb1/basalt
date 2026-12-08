@@ -232,7 +232,8 @@ fn usage(w: anytype) !void {
         \\             when the zip holds one file). Neither is splittable, so
         \\             both read serially whatever -j says
         \\  object     az://<account>/<container>/<path> or s3://<bucket>/<key>, and a
-        \\             trailing / reads every object under that prefix as one table
+        \\             trailing / reads every object under that prefix as one table;
+        \\             az://<conn>/... through CREATE CONNECTION <conn> TYPE azure
         \\  sftp       sftp://<conn>/<path> through CREATE CONNECTION <conn> TYPE sftp
         \\             (or sftp://user@host/path), read and written; the host key is
         \\             checked against known_hosts or a pinned host_key, never trusted
@@ -249,7 +250,8 @@ fn usage(w: anytype) !void {
         \\credentials:
         \\  a connection named `erp` reads ERP_USER / ERP_PASS from the environment;
         \\  explicit user = ... / password = ... override it. Azure uses AZURE_STORAGE_KEY
-        \\  (and AZURE_BLOB_ENDPOINT to point at an emulator); S3 uses AWS_ACCESS_KEY_ID /
+        \\  or AZURE_STORAGE_SAS_TOKEN (and AZURE_BLOB_ENDPOINT to point at an emulator),
+        \\  an azure connection its own key or sas_token; S3 uses AWS_ACCESS_KEY_ID /
         \\  AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN, AWS_REGION, and AWS_ENDPOINT_URL
         \\  for MinIO and friends).
         \\
