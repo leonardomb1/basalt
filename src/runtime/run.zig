@@ -905,6 +905,7 @@ test "DESCRIBE rows: name, engine type (decimal with its precision), nullable" {
 
 test {
     _ = @import("run/explain.zig");
+    _ = @import("run/feed.zig");
     _ = @import("run/output.zig");
     _ = @import("run/params.zig");
     _ = @import("run/path_tests.zig");

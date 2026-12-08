@@ -40,8 +40,9 @@ pub fn prepare(env: *Env, out: ast.Pipeline, opts: RunOptions, lanes_used: *usiz
     if (cols) |names| if (ast.nameIn(names, ch.position)) {
         since = try largest(env, w, out.pos, ch.position, opts, lanes_used, batch_arena);
     };
-    if (since == .string) if (try cleanedPast(env, out.stages[0], since.string)) {
-        env.log.log(.warn, "the change feed {s} reads no longer reaches back to {s}, the largest `{s}` in {s}: reading the table whole instead, and deleting the keys it no longer holds", .{ try readLabel(env, out.stages[0]), since.string, ch.position, w.target });
+    const src = origin(env, out.stages[0]);
+    if (since == .string) if (try cleanedPast(env, src, since.string)) {
+        env.log.log(.warn, "the change feed {s} reads no longer reaches back to {s}, the largest `{s}` in {s}: reading the table whole instead, and deleting the keys it no longer holds", .{ try readLabel(env, src), since.string, ch.position, w.target });
         since = .null;
     };
     try env.params.put(analyze.since_name, since);
@@ -149,6 +150,19 @@ fn largest(env: *Env, w: ast.Write, pos: ast.Pos, col: []const u8, opts: RunOpti
     return .null;
 }
 
+/// The stage a statement's rows start from: its first, or, when that names a
+/// binding (a CTE or a subquery), the binding's first, followed down as the read
+/// of the feed is (`changes_pg.materialize`).
+fn origin(env: *Env, first: ast.Stage) ast.Stage {
+    var st = first;
+    while (st.node == .ref) {
+        const b = env.bindings.get(st.node.ref) orelse break;
+        if (b.stages.len == 0) break;
+        st = b.stages[0];
+    }
+    return st;
+}
+
 /// Whether `src`, a SQL table read `WITH (changes_from = $since)`, reads a change
 /// feed whose log no longer reaches back to `since`.
 fn cleanedPast(env: *Env, src: ast.Stage, since: []const u8) !bool {
@@ -206,4 +220,24 @@ fn tombstones(env: *Env, out: ast.Pipeline, w: ast.Write, cols: []const []const 
     }.of;
     const un = ast.Union{ .branches = try a.dupe(ast.UnionBranch, &.{ try branch(a, feed_name, out.pos), try branch(a, live_name, out.pos) }), .pos = out.pos };
     return std.mem.concat(a, ast.Stage, &.{ &.{.{ .node = .{ .union_ = un }, .pos = out.pos }}, stages[wi..] });
+}
+
+test "a feed read under a CTE, or a CTE of a CTE, is found as the statement's origin, as a direct read is" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const env = try @import("../connect/testing_util.zig").testEnv(a);
+    const pos = ast.Pos{ .line = 1, .col = 1 };
+    const feed_read = ast.Stage{ .node = .{ .read = .{ .connector = "pg", .form = .{ .table = .{ .parts = &.{ "public", "orders" } } } } }, .pos = pos };
+    try env.bindings.put("f", .{ .stages = try a.dupe(ast.Stage, &.{feed_read}), .pos = pos });
+    try env.bindings.put("g", .{ .stages = try a.dupe(ast.Stage, &.{.{ .node = .{ .ref = "f" }, .pos = pos }}), .pos = pos });
+    try env.bindings.put("empty", .{ .stages = &.{}, .pos = pos });
+    for ([_][]const u8{ "f", "g" }) |name| {
+        const got = origin(env, .{ .node = .{ .ref = name }, .pos = pos });
+        try std.testing.expect(got.node == .read);
+        try std.testing.expectEqualStrings("orders", got.node.read.form.table.parts[1]);
+    }
+    try std.testing.expect(origin(env, feed_read).node == .read);
+    try std.testing.expect(origin(env, .{ .node = .{ .ref = "missing" }, .pos = pos }).node == .ref);
+    try std.testing.expect(origin(env, .{ .node = .{ .ref = "empty" }, .pos = pos }).node == .ref);
 }
