@@ -17,6 +17,9 @@ const Rounding = @import("../../base/decimal.zig").Rounding;
 const roundOutScale = @import("../decimal_ops.zig").roundOutScale;
 const time = @import("time.zig");
 const civil = @import("../../base/civil.zig");
+const tz = @import("../../base/tz.zig");
+const TypeCtx = @import("../eval.zig").TypeCtx;
+const TypeError = @import("../eval.zig").TypeError;
 const TimeUnit = time.TimeUnit;
 const clip = @import("support.zig").clip;
 const regex = @import("../regex.zig");
@@ -451,6 +454,53 @@ pub const DateTrunc = struct {
         return try time.truncMicros(us, u);
     }
 };
+
+/// `from_utc_timestamp(ts, zone)`, the wall clock `zone` reads at the UTC instant
+/// `ts`, and `to_utc_timestamp(ts, zone)`, the UTC instant at which `zone`'s wall
+/// clock reads `ts`; a DATE is its midnight, and `tz.zig` says which instant a
+/// skipped or repeated wall clock is. A literal zone is checked as the call is
+/// typed, any other as each row reads it.
+pub fn ZoneShift(comptime to_local: bool) type {
+    return struct {
+        pub const args = .{ .temporal, .str };
+        pub const signature = "(ts, zone)";
+        pub const result = .timestamp;
+        pub fn check(self: *TypeCtx, c: ast.Expr.Call) TypeError!void {
+            if (c.args[1].* != .str_lit) return;
+            const name = c.args[1].str_lit;
+            if (tz.find(name) == null) return self.err("`{s}`: unknown time zone '{s}'" ++ zone_hint, .{ c.name, name });
+        }
+        pub fn apply(_: Cx, us: i64, name: []const u8) EvalError!i64 {
+            const z = zoneNamed(name) orelse return failWith(error.CastFailed, "unknown time zone '{s}'" ++ zone_hint, .{name});
+            const secs = @divFloor(us, civil.us_per_sec);
+            const shift: i64 = if (to_local) z.offsetAt(secs) else secs - z.utcOfLocal(secs);
+            const moved = if (to_local) std.math.add(i64, us, shift * civil.us_per_sec) else std.math.sub(i64, us, shift * civil.us_per_sec);
+            return moved catch error.IntOverflow;
+        }
+    };
+}
+
+const zone_hint = ": an IANA name the system's zoneinfo holds (`America/Sao_Paulo`; TZDIR names another folder) or an offset (`-03:00`, `UTC`)";
+
+threadlocal var last_zone_name: [64]u8 = undefined;
+threadlocal var last_zone_len: usize = 0;
+threadlocal var last_zone: ?*const tz.Zone = null;
+
+/// `tz.find`, the last zone a thread found kept, so a column of one zone name
+/// takes no lock per row.
+fn zoneNamed(name: []const u8) ?*const tz.Zone {
+    if (last_zone != null and name.len == last_zone_len and std.mem.eql(u8, name, last_zone_name[0..last_zone_len])) return last_zone;
+    const z = tz.find(name) orelse return null;
+    if (name.len <= last_zone_name.len) {
+        @memcpy(last_zone_name[0..name.len], name);
+        last_zone_len = name.len;
+        last_zone = z;
+    }
+    return z;
+}
+
+pub const FromUtc = ZoneShift(true);
+pub const ToUtc = ZoneShift(false);
 
 /// `extract`: a field's number; a TIME, read as its instant of 1970-01-01, gives
 /// its hour, minute or second, the fields its typing lets through.

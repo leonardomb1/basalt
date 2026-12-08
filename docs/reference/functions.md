@@ -252,9 +252,23 @@ on a time are errors from `check`.
 | `epoch_ms(ts)` | whole milliseconds since 1970-01-01 00:00:00, floored likewise; `to_timestamp(epoch_ms(ts) / 1000.0)` reads it back |
 | `epoch_us(ts)` | microseconds since 1970-01-01 00:00:00, a timestamp's full resolution |
 | `to_timestamp(seconds)` | the timestamp that many seconds after 1970-01-01 00:00:00 |
+| `from_utc_timestamp(ts, zone)` | the wall clock in `zone` at the UTC instant `ts`: `from_utc_timestamp(TIMESTAMP '2026-02-01 01:30:00', 'America/Sao_Paulo')` is `2026-01-31 22:30:00` |
+| `to_utc_timestamp(ts, zone)` | the UTC instant at which `zone`'s clock reads `ts`, the other way round |
 | `strftime(ts, format)` | the time as text |
 | `strptime(text, format)` | the timestamp read out of text: `strptime(dt, '%d/%m/%Y')` |
 | `try_strptime(text, format)` | the same, but null where the text does not fit |
+
+A `TIMESTAMP` carries no zone, and basalt reads it as UTC, as `now()` gives it.
+A zone's own calendar is `from_utc_timestamp`'s, so the months of São Paulo are
+`date_trunc('month', from_utc_timestamp(ts, 'America/Sao_Paulo'))`, and a
+`to_utc_timestamp` brings a local start back to UTC to compare with the column.
+A zone is an IANA name, read from the system's database (`/usr/share/zoneinfo`,
+or the folder `TZDIR` names; the basalt image carries it, a bare Alpine one needs
+the `tzdata` package), or a fixed offset: `-03:00`, `+0530`, `-3`, `UTC`. A name
+neither gives is an error, from `check` when it is a literal. Where a zone moves
+its clocks, a wall clock they skip reads back at the offset before the change,
+so 02:30 on a spring-forward night is 03:30 after it, and one they repeat at its
+first occurrence, as PostgreSQL reads them.
 
 SQL's `current_date` and `current_timestamp`, written without parentheses, are
 `today()` and `now()`, and `current_time` is `CAST(now() AS TIME)`: every one

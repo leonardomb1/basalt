@@ -189,6 +189,8 @@ const base = [_]Builtin{
     .{ .name = "epoch_ms", .type_fn = typing.epoch, .eval_fn = S(f.EpochMs).eval, .vec_fn = S(f.EpochMs).vec },
     .{ .name = "epoch_us", .type_fn = typing.epoch, .eval_fn = S(f.EpochUs).eval, .vec_fn = S(f.EpochUs).vec },
     .{ .name = "to_timestamp", .type_fn = typing.toTimestamp, .eval_fn = f.ToTimestamp.eval, .vec_fn = f.ToTimestamp.vec },
+    auto("from_utc_timestamp", f.FromUtc),
+    auto("to_utc_timestamp", f.ToUtc),
     .{ .name = "strftime", .type_fn = typing.strftime, .eval_fn = S(f.Strftime).eval, .vec_fn = vectorized.strftime },
     .{ .name = "strptime", .type_fn = typing.strptime, .eval_fn = S(f.Strptime(false)).eval, .vec_fn = S(f.Strptime(false)).vec },
     .{ .name = "try_strptime", .type_fn = typing.strptime, .eval_fn = S(f.Strptime(true)).eval, .vec_fn = S(f.Strptime(true)).vec },
@@ -400,13 +402,14 @@ test "temporal builtins: the kernels give the row forms' values, nulls and error
         "extract('dow', t)",                                    "extract('isodow', dt)",                         "extract('doy', t)",
         "extract('quarter', dt)",                               "extract('isoyear', t)",                         "extract('isoyear', dt)",
         "strftime(t, '%a %A %b %B %w %u %j %V %G %e %I %p')",   "strftime(dt, '%G-W%V-%u')",                     "last_day(dt)",
-        "last_day(t)",                                          "last_day(if(m > 0, dt, null))",
+        "last_day(t)",                                          "last_day(if(m > 0, dt, null))",                 "from_utc_timestamp(t, '-03:00')",
+        "to_utc_timestamp(t, '+05:30')",                        "from_utc_timestamp(dt, 'UTC')",                 "to_utc_timestamp(from_utc_timestamp(t, '-03:00'), '-03:00')",
     }, true);
     try testing_util.expectVecMatchesRows(a, batch, &.{
         "strptime(u, '%Y-%m-%d')",                                    "make_date(i, z, g)",                                        "make_date(nullif(z, 0), 1 / z, 1)",
         "date_add('day', 1 / z, dt)",                                 "date_add('day', nullif(z, 0), date_add('day', 1 / z, dt))", "to_timestamp(f)",
         "date_diff('day', nullif(t, t), date_add('day', 1 / z, dt))", "date_add('year', m, dt)",                                   "date_add('second', m, t)",
-        "strftime(t, concat('%', s))",                                "date_add('month', i * 100000000, dt)",
+        "strftime(t, concat('%', s))",                                "date_add('month', i * 100000000, dt)",                      "from_utc_timestamp(t, s)",
     }, false);
 }
 
