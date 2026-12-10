@@ -94,15 +94,45 @@ pub fn grow(gpa: std.mem.Allocator, bundle: *Certificate.Bundle, ders: []const [
 }
 
 /// The roots a verifying connection trusts: the system's, and the PEM file
-/// `extra` names (BASALT_CA_BUNDLE), a private CA's, added to them.
+/// `extra` names (`envBundle`), a private CA's, added to them.
 pub fn roots(gpa: std.mem.Allocator, bundle: *Certificate.Bundle, extra: ?[]const u8) !void {
     try bundle.rescan(gpa);
     if (extra) |path| try bundle.addCertsFromFilePath(gpa, std.fs.cwd(), path);
 }
 
-/// The PEM file BASALT_CA_BUNDLE names, or null when it is unset.
-pub fn envBundle(gpa: std.mem.Allocator) ?[]const u8 {
-    return std.process.getEnvVarOwned(gpa, "BASALT_CA_BUNDLE") catch null;
+/// A PEM file of CA certificates the environment names, and the variable that did.
+pub const EnvBundle = struct { path: []const u8, from: []const u8 };
+
+/// BASALT_CA_BUNDLE, else SSL_CERT_FILE (as OpenSSL, curl and Python read it), or
+/// null when neither is set; the caller frees `path`.
+pub fn envBundle(gpa: std.mem.Allocator) ?EnvBundle {
+    for ([_][]const u8{ "BASALT_CA_BUNDLE", "SSL_CERT_FILE" }) |name| {
+        const path = std.process.getEnvVarOwned(gpa, name) catch continue;
+        if (path.len > 0) return .{ .path = path, .from = name };
+        gpa.free(path);
+    }
+    return null;
+}
+
+/// Why a TLS handshake most likely failed, for an error message: no CA certificate
+/// where this process looks for them, or a server chain the ones found do not verify.
+pub fn handshakeWhy(gpa: std.mem.Allocator) []const u8 {
+    if (rootCount(gpa) > 0)
+        return "the TLS handshake failed, most often because the server's certificate chain does not verify against the trusted CA certificates; a private CA's PEM file goes in BASALT_CA_BUNDLE";
+    return "no CA certificates were found to verify the server with (the system's are read from /etc/ssl/certs/ca-certificates.crt and the other usual places); install the ca-certificates package, or name a PEM file in BASALT_CA_BUNDLE or SSL_CERT_FILE";
+}
+
+/// How many CA certificates a verifying connection would trust, the system's and
+/// the environment's file together; 0 when none can be read.
+fn rootCount(gpa: std.mem.Allocator) usize {
+    var bundle: Certificate.Bundle = .{};
+    defer bundle.deinit(gpa);
+    bundle.rescan(gpa) catch {};
+    if (envBundle(gpa)) |env| {
+        defer gpa.free(env.path);
+        bundle.addCertsFromFilePath(gpa, std.fs.cwd(), env.path) catch {};
+    }
+    return bundle.map.count();
 }
 
 const testing = std.testing;

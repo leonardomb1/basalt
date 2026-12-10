@@ -14,8 +14,8 @@ plan-time error.
 
 - `postgres`, `mysql`, `sqlserver`: `host port database user password tls`
   (`off`, `require` or `insecure`). `require` verifies the server's certificate
-  against the system's roots and, when `BASALT_CA_BUNDLE` names a PEM file, its
-  certificates too, as an internal CA needs; a file that cannot be read fails the
+  against the system's roots and, when `BASALT_CA_BUNDLE` (or else
+  `SSL_CERT_FILE`) names a PEM file, its certificates too, as an internal CA needs; a file that cannot be read fails the
   connection, naming it. TLS 1.3 offers the post-quantum hybrid group
   X25519MLKEM768 first, as every HTTPS request does, and a server without it
   gets X25519 or P-256. `sqlserver` adds `auth` (`sql`, the default;
@@ -52,6 +52,14 @@ them at an emulator. S3 paths (`s3://...`) resolve `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` (+ optional `AWS_SESSION_TOKEN`, `AWS_REGION`), and
 `AWS_ENDPOINT_URL` points them at an emulator such as MinIO. Secrets are never
 literals in the script; always environment indirection.
+
+**Certificates:** every HTTPS request — a URL, an object store, an `http`
+connection — verifies the server against the system's CA certificates
+(`/etc/ssl/certs/ca-certificates.crt` and the other usual places), plus the PEM
+file `BASALT_CA_BUNDLE` or, without it, `SSL_CERT_FILE` names, as an internal CA
+or a minimal container image needs. A handshake that fails says which it was: no
+CA certificate found at all (install `ca-certificates`, or name a file), or a
+server chain the ones found do not verify.
 
 An `azure` connection gives one storage account its own credential, so each
 tenant's paths carry the SAS token issued for it:

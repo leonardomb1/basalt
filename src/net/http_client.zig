@@ -84,8 +84,8 @@
 //! parallel and hurts servers that serialise requests per session.
 //!
 //! TLS: std's verifier walks the server's chain strictly in presentation order,
-//! so `repairBundle` re-anchors a misordered chain; BASALT_CA_BUNDLE (a PEM file)
-//! is the manual override for chains it cannot fix, such as a missing
+//! so `repairBundle` re-anchors a misordered chain; BASALT_CA_BUNDLE or SSL_CERT_FILE
+//! (a PEM file) is the manual override for chains it cannot fix, such as a missing
 //! intermediate. Responses decompress straight into the caller's allocating
 //! writer (`decompress_direct`): through std's fixed window buffer the flate
 //! decoder could emit up to 258 bytes past the limit and abort the process.
@@ -440,9 +440,9 @@ pub fn decodedBody(arena: std.mem.Allocator, resp: *HttpClient.Response, transfe
 
 pub fn initClient(gpa: std.mem.Allocator) HttpClient {
     var client = HttpClient{ .allocator = gpa };
-    const path = trust.envBundle(gpa) orelse return client;
-    defer gpa.free(path);
-    trust.roots(gpa, &client.ca_bundle, path) catch return client;
+    const env = trust.envBundle(gpa) orelse return client;
+    defer gpa.free(env.path);
+    trust.roots(gpa, &client.ca_bundle, env.path) catch return client;
     client.next_https_rescan_certs = false;
     return client;
 }

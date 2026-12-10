@@ -23,6 +23,7 @@ const pqdecode = @import("../format/parquet/read.zig");
 const lake = @import("../format/lake/table.zig");
 const driver = @import("../exec/driver.zig");
 const netconn = @import("../net/conn.zig");
+const trust = @import("../net/trust.zig");
 const Batch = @import("../exec/batch.zig").Batch;
 const sql = @import("../db/sql.zig");
 const registry = @import("connect/registry.zig");
@@ -745,6 +746,8 @@ pub fn pathFail(arena: std.mem.Allocator, path: []const u8, e: anyerror) ![]cons
     if (eval.takeFailure(e)) |why| return arena.dupe(u8, why);
     if (connectorNote(e, path)) |n| return msgfmt.allocPrint(arena, "{s}: {s}: {s}", .{ n.layer, @errorName(e), n.why });
     const layer = pathLayer(path);
+    if (e == error.TlsInitializationFailed or e == error.CertificateBundleLoadFailure)
+        return msgfmt.allocPrint(arena, "{s}: {s}: {s}", .{ layer, @errorName(e), trust.handshakeWhy(arena) });
     if (e == error.FileNotFound and std.mem.eql(u8, layer, "local file")) if (missingFolder(path)) |dir|
         return msgfmt.allocPrint(arena, "local file: the folder `{s}` does not exist", .{dir});
     return msgfmt.allocPrint(arena, "{s}: {s}", .{ layer, @errorName(e) });
@@ -920,6 +923,15 @@ test "connectorNote: none for a local path, an error no file connector names, or
     try std.testing.expectEqualStrings("local file: FileNotFound", try pathFail(ar.allocator(), "x_not_here.csv", error.FileNotFound));
     try std.testing.expectEqualStrings("local file: the folder `no_such_zz` does not exist", try pathFail(ar.allocator(), "no_such_zz/sub/x.csv", error.FileNotFound));
     try std.testing.expectEqualStrings("s3 object: S3Throttled", try pathFail(ar.allocator(), "s3://b/k", error.S3Throttled));
+}
+
+test "pathFail: a failed TLS handshake says what is likely wrong, missing CA certificates or a chain they do not verify" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const words = try pathFail(ar.allocator(), "https://example.org/x.csv", error.TlsInitializationFailed);
+    try std.testing.expect(std.mem.startsWith(u8, words, "http: TlsInitializationFailed: "));
+    try std.testing.expect(std.mem.indexOf(u8, words, "CA certificates") != null);
+    try std.testing.expect(std.mem.indexOf(u8, words, "BASALT_CA_BUNDLE") != null);
 }
 
 test "terminate: the first signal aborts the run, a second exits" {

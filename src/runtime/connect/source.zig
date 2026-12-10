@@ -21,6 +21,7 @@ const gen = @import("../../exec/gen.zig");
 const guardFileFormat = @import("sink.zig").guardFileFormat;
 const httpAttrUsed = @import("../connect.zig").httpAttrUsed;
 const http_client = @import("../../net/http_client.zig");
+const trust = @import("../../net/trust.zig");
 const pathFail = @import("../env.zig").pathFail;
 const aErr = @import("../env.zig").aErr;
 const planErr = @import("../env.zig").planErr;
@@ -411,6 +412,8 @@ fn httpOpenFailed(env: *Env, e: anyerror, url: []const u8) anyerror {
     if (e == error.Aborted) return e;
     const msg = if (eval.takeFailure(e)) |why|
         try msgfmt.allocPrint(env.arena, "http read failed: {s} ({s})", .{ why, @errorName(e) })
+    else if (e == error.TlsInitializationFailed or e == error.CertificateBundleLoadFailure)
+        try msgfmt.allocPrint(env.arena, "http read failed for `{s}` ({s}: {s})", .{ url, @errorName(e), trust.handshakeWhy(env.arena) })
     else
         try msgfmt.allocPrint(env.arena, "http read failed for `{s}` ({s})", .{ url, @errorName(e) });
     return planErrT(env.diag, e, msg);

@@ -69,12 +69,12 @@ pub const TlsState = struct {
         errdefer self.bundle.deinit(gpa);
         if (mode == .require) {
             const extra = trust.envBundle(gpa);
-            defer if (extra) |p| gpa.free(p);
-            trust.roots(gpa, &self.bundle, extra) catch |e| {
-                const p = extra orelse return e;
+            defer if (extra) |x| gpa.free(x.path);
+            trust.roots(gpa, &self.bundle, if (extra) |x| x.path else null) catch |e| {
+                const x = extra orelse return e;
                 if (e == error.OutOfMemory) return e;
                 var buf: [480]u8 = undefined;
-                return eval.explain(error.CaBundleUnreadable, msgfmt.clipPrint(&buf, "BASALT_CA_BUNDLE `{s}` holds no readable PEM certificates ({s})", .{ p, @errorName(e) }));
+                return eval.explain(error.CaBundleUnreadable, msgfmt.clipPrint(&buf, "{s} `{s}` holds no readable PEM certificates ({s})", .{ x.from, x.path, @errorName(e) }));
             };
         }
         self.client = try TlsClient.init(input, output, .{
