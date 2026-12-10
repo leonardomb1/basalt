@@ -315,6 +315,22 @@ does, partitioned by `partition_by` when given, else by the table's partition
 columns when the rows still have them, else not at all; earlier versions keep
 their schema for `WITH (version = N)`. The two options are exclusive.
 
+`WITH (table_properties = 'key=value, …')` sets table properties in the write's
+commit, a created table starting with them, as Spark's `TBLPROPERTIES` does, and
+turns on the features they name, raising the table's protocol to the table
+features one (reader version 3 where a reader must know a feature, writer version
+7) with the features a legacy protocol implied listed beside them:
+`delta.enableChangeDataFeed`, `delta.enableDeletionVectors`, `delta.appendOnly`,
+`delta.enableTypeWidening` and `delta.checkpointPolicy = v2` on any table;
+`delta.columnMapping.mode = name` on any table, an existing one's columns keeping
+their own names as their physical names, and `id` on a table the write creates;
+`delta.enableRowTracking` (its materialized columns named as Spark names them)
+and `delta.enableInCommitTimestamps` only on a table the write creates, as an
+existing one's rows or commits would need what basalt does not backfill; and
+`delta.feature.<name> = supported` for any feature basalt writes. Any other
+property (`delta.logRetentionDuration`, `delta.deletedFileRetentionDuration`, a
+property of your own) is set as given.
+
 Data files are `part-<uuid>.snappy.parquet` (`compression = 'gzip'` or `'none'`
 picks another codec), under Hive-style `col=value/` folders for a partitioned
 table, escaped as Spark escapes them, NULL as `__HIVE_DEFAULT_PARTITION__`; the

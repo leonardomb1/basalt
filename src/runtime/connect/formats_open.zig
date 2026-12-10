@@ -351,12 +351,14 @@ const impls = struct {
             const o = env.write_opts.delta;
             if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
                 return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties, .equality = o.equality });
-            if (o.sort_by != null or o.format_version != null or o.properties != null or o.equality)
-                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else if (o.properties != null) "table_properties" else "equality_deletes", w.target }));
+            if (o.sort_by != null or o.format_version != null or o.equality)
+                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else "equality_deletes", w.target }));
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`UPSERT` into Delta table `{s}` has no key; name it with `UPSERT ON (col)`", .{w.target}));
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
             const p = delta_write.planEvolving(env.arena, w.target, delta_write.modeOf(w.mode), env.fmt_out == .delta, o.partition_by, o.codec, schema, evolve) catch |e|
+                return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+            if (o.properties) |entries| delta_write.applyProperties(env.arena, p, try delta_write.propertiesOf(env.arena, entries)) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             const ds = delta_write.Sink.open(env.gpa, env.arena, p, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));

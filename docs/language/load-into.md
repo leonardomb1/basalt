@@ -51,8 +51,8 @@ AS
   schema changed by the write, [Writing Delta](formats.md#writing-delta),
   [Writing Iceberg](formats.md#writing-iceberg)), `format_version` (2 or 3:
   an Iceberg table a write creates, or a version 2 one it upgrades,
-  [Writing Iceberg](formats.md#writing-iceberg)), `table_properties` (an Iceberg
-  table's properties the write sets, `'key=value, …'`), `sort_by` (an Iceberg table's sort
+  [Writing Iceberg](formats.md#writing-iceberg)), `table_properties` (a Delta or
+  Iceberg table's properties the write sets, `'key=value, …'`, turning on the features they name), `sort_by` (an Iceberg table's sort
   order, `'v DESC, day(ts)'`, set or changed by the write), `equality_deletes` (an UPSERT into
   an Iceberg table deleting by equality, reading nothing), `array` (a JSON file: one top-level array instead of a row
   a line), `root` and `row` (an XML file's element names), `newline` and

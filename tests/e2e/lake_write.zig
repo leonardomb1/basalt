@@ -1566,3 +1566,39 @@ test "UPDATE a Delta table with a variant column carries it through raw, sets it
     try testing.expectEqualStrings("id,v\n2,\"[\"\"x\"\"]\"\n3,\n11,\"{\"\"a\"\":[1,2.5],\"\"t\"\":true}\"\n", try rows(a, &tmp, "SELECT * FROM '$B/t/' ORDER BY id"));
     try runRefuses(a, &tmp, "UPDATE '$B/t/' SET id = 0 WHERE v IS NULL;", "`v` holds a variant, which an UPDATE reads only to write it back");
 }
+
+test "Delta table_properties: a created table's features turned on and its protocol raised, an existing one's column mapping and change feed turned on" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/full/' WITH (format = 'delta', partition_by = 'k', table_properties = 'delta.enableChangeDataFeed=true, delta.enableDeletionVectors=true, delta.columnMapping.mode=name, delta.enableRowTracking=true, delta.enableInCommitTimestamps=true') AS SELECT range AS id, range % 2 AS k, 'v' || range AS v FROM range(6);", 1);
+    try load(&tmp, "LOAD INTO '$B/full/' UPSERT ON (id) AS SELECT 1 AS id, 1 AS k, 'one' AS v;", 1);
+    const v0 = try logFile(a, &tmp, "full", 0);
+    for ([_][]const u8{
+        "\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"deletionVectors\",\"columnMapping\"]",
+        "\"writerFeatures\":[\"appendOnly\",\"invariants\",\"changeDataFeed\",\"deletionVectors\",\"columnMapping\",\"rowTracking\",\"domainMetadata\",\"inCommitTimestamp\"]",
+        "\"delta.columnMapping.maxColumnId\":\"3\"",
+        "\"inCommitTimestamp\":",
+        "\"baseRowId\":",
+        "\"rowIdHighWaterMark",
+    }) |want| {
+        if (std.mem.indexOf(u8, v0, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, v0, want) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "full", 1), "\"deletionVector\":") != null);
+    try testing.expectEqualStrings("id,v\n0,v0\n1,one\n2,v2\n3,v3\n4,v4\n5,v5\n", try rows(a, &tmp, "SELECT id, v FROM '$B/full/' ORDER BY id"));
+    try testing.expectEqualStrings("_change_type,id,v\nupdate_postimage,1,one\nupdate_preimage,1,v1\n", try rows(a, &tmp, "SELECT _change_type, id, v FROM '$B/full/' WITH (changes_from = 1) ORDER BY _change_type"));
+    try load(&tmp, "LOAD INTO '$B/ex/' WITH (format = 'delta') AS SELECT 1 AS id;", 1);
+    try load(&tmp, "LOAD INTO '$B/ex/' WITH (table_properties = 'delta.enableChangeDataFeed=true, delta.columnMapping.mode=name, delta.logRetentionDuration=interval 7 days') AS SELECT 2 AS id;", 1);
+    const v1 = try logFile(a, &tmp, "ex", 1);
+    for ([_][]const u8{ "\"readerFeatures\":[\"columnMapping\"],\"writerFeatures\":[\"appendOnly\",\"invariants\",\"changeDataFeed\",\"columnMapping\"]", "\\\"delta.columnMapping.physicalName\\\":\\\"id\\\"", "\"delta.logRetentionDuration\":\"interval 7 days\"" }) |want| {
+        if (std.mem.indexOf(u8, v1, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, v1, want) != null);
+    }
+    try testing.expectEqualStrings("id\n1\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/ex/' ORDER BY id"));
+    try runRefuses(a, &tmp, "LOAD INTO '$B/ex/' WITH (table_properties = 'delta.enableRowTracking=true') AS SELECT 3 AS id;", "only as a write creates the table");
+    try runRefuses(a, &tmp, "LOAD INTO '$B/ex/' WITH (table_properties = 'delta.columnMapping.mode=id') AS SELECT 3 AS id;", "cannot change to `id`");
+    try runRefuses(a, &tmp, "LOAD INTO '$B/nf/' WITH (format = 'delta', table_properties = 'delta.feature.fancy=supported') AS SELECT 3 AS id;", "feature `fancy`");
+}

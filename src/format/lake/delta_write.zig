@@ -129,6 +129,160 @@ fn rowTrackingCol(name: []const u8) bool {
 /// the table lacks added, `overwrite` the schema replaced.
 pub const Evolve = enum { keep, fill, merge, overwrite };
 
+pub const Property = struct { key: []const u8, value: []const u8 };
+
+/// `table_properties` entries as properties: `key=value`, the key trimmed.
+pub fn propertiesOf(arena: std.mem.Allocator, entries: []const []const u8) ![]const Property {
+    const out = try arena.alloc(Property, entries.len);
+    for (entries, out) |e, *o| {
+        const eq = std.mem.indexOfScalar(u8, e, '=') orelse return refuse("`table_properties` entry `{s}` is no `key=value`", .{e});
+        const key = std.mem.trim(u8, e[0..eq], " \t");
+        if (key.len == 0) return refuse("`table_properties` entry `{s}` has no key", .{e});
+        o.* = .{ .key = key, .value = std.mem.trim(u8, e[eq + 1 ..], " \t") };
+    }
+    return out;
+}
+
+/// The features a reader must know (and a writer), as the protocol lists them.
+const reader_writer_features = [_][]const u8{ "columnMapping", "deletionVectors", "timestampNtz", "typeWidening", "v2Checkpoint", "vacuumProtocolCheck", "variantType", "variantShredding" };
+
+/// What a legacy protocol's versions imply, as the features a table-features
+/// protocol lists for them.
+fn legacyWriter(version: i64) []const []const u8 {
+    const all = [_][]const u8{ "appendOnly", "invariants", "checkConstraints", "changeDataFeed", "generatedColumns", "columnMapping", "identityColumns" };
+    const n: usize = switch (version) {
+        2 => 2,
+        3 => 3,
+        4 => 5,
+        5 => 6,
+        6 => 7,
+        else => 0,
+    };
+    return all[0..n];
+}
+
+fn isTrue(v: []const u8) bool {
+    return textconv.boolText(.delta_property, v) orelse false;
+}
+
+/// Sets properties `props` on `p`'s table: in the configuration its commit writes,
+/// raising its protocol to a table-features one listing the features they turn on
+/// (`delta.enableChangeDataFeed`, `delta.enableDeletionVectors`,
+/// `delta.columnMapping.mode`, `delta.enableRowTracking`,
+/// `delta.enableInCommitTimestamps`, `delta.appendOnly`, `delta.enableTypeWidening`,
+/// `delta.checkpointPolicy = v2`, and `delta.feature.<name> = supported`), as Spark
+/// raises it. Column mapping and the change data feed may be turned on in an
+/// existing table, its columns then keeping their names as physical names; row
+/// tracking and in-commit timestamps only as the write creates it.
+pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Property) !void {
+    const st = p.snap;
+    const created = st == null;
+    var reader: i64 = if (st) |s| s.reader_version else 1;
+    var writer: i64 = if (st) |s| s.writer_version else 2;
+    var rf = std.array_list.Managed([]const u8).init(arena);
+    var wf = std.array_list.Managed([]const u8).init(arena);
+    if (st) |s| {
+        if (reader == 3) try rf.appendSlice(s.features) else if (reader == 2) try rf.append("columnMapping");
+        if (writer == 7) try wf.appendSlice(s.writer_features) else try wf.appendSlice(legacyWriter(writer));
+    } else try wf.appendSlice(legacyWriter(2));
+    var need = std.array_list.Managed([]const u8).init(arena);
+    var mapping: ?[]const u8 = null;
+    var rows = false;
+    for (props) |pr| {
+        const k = pr.key;
+        const eq = std.ascii.eqlIgnoreCase;
+        if (eq(k, "delta.enableChangeDataFeed") and isTrue(pr.value)) try need.append("changeDataFeed");
+        if (eq(k, "delta.enableDeletionVectors") and isTrue(pr.value)) try need.append("deletionVectors");
+        if (eq(k, "delta.appendOnly") and isTrue(pr.value)) try need.append("appendOnly");
+        if (eq(k, "delta.enableTypeWidening") and isTrue(pr.value)) try need.append("typeWidening");
+        if (eq(k, "delta.checkpointPolicy") and eq(pr.value, "v2")) try need.append("v2Checkpoint");
+        if (eq(k, "delta.enableRowTracking") and isTrue(pr.value)) {
+            if (!created) return refuse("`delta.enableRowTracking` numbers every row of {s}; basalt turns it on only as a write creates the table, as its existing rows would need ids", .{p.name});
+            try need.appendSlice(&.{ "rowTracking", "domainMetadata" });
+            rows = true;
+        }
+        if (eq(k, "delta.enableInCommitTimestamps") and isTrue(pr.value)) {
+            if (!created) return refuse("`delta.enableInCommitTimestamps` on {s} would need the version it was turned on at recorded; basalt turns it on only as a write creates the table", .{p.name});
+            try need.append("inCommitTimestamp");
+        }
+        if (eq(k, "delta.columnMapping.mode")) {
+            if (!eq(pr.value, "name") and !eq(pr.value, "id") and !eq(pr.value, "none")) return refuse("`delta.columnMapping.mode` is `none`, `name` or `id`, not `{s}`", .{pr.value});
+            const was = if (st) |s| s.mappingMode() orelse "none" else "none";
+            if (!eq(was, pr.value)) {
+                if (!eq(was, "none")) return refuse("{s} maps its columns by `{s}`, which a write cannot change to `{s}`", .{ p.name, was, pr.value });
+                if (!created and eq(pr.value, "id")) return refuse("{s}'s files carry no field ids, so column mapping `id` can be set only as a write creates the table; `name` maps an existing one", .{p.name});
+                if (!eq(pr.value, "none")) {
+                    mapping = pr.value;
+                    try need.append("columnMapping");
+                }
+            }
+        }
+        if (std.ascii.startsWithIgnoreCase(k, "delta.feature.")) {
+            if (!eq(pr.value, "supported") and !eq(pr.value, "enabled")) return refuse("`{s}` takes `supported`, not `{s}`", .{ k, pr.value });
+            try need.append(k["delta.feature.".len..]);
+        }
+    }
+    var raised = created;
+    for (need.items) |f| {
+        if (std.mem.indexOf(u8, f, "iceberg") != null or !oneOf(f, &honoured)) return refuse("{s}: basalt does not write tables with feature `{s}`", .{ p.name, f });
+        const rw = oneOf(f, &reader_writer_features);
+        if (rw and !oneOf(f, rf.items)) {
+            try rf.append(f);
+            raised = true;
+        }
+        if (!oneOf(f, wf.items)) {
+            try wf.append(f);
+            raised = true;
+        }
+    }
+    p.properties = props;
+    if (!created) p.new_meta = true;
+    if (raised) {
+        if (rf.items.len > 0) reader = 3;
+        if (need.items.len > 0) writer = 7;
+        var aw = std.Io.Writer.Allocating.init(arena);
+        const w = &aw.writer;
+        try w.print("{{\"protocol\":{{\"minReaderVersion\":{d},\"minWriterVersion\":{d}", .{ reader, writer });
+        if (reader == 3) {
+            try w.writeAll(",\"readerFeatures\":");
+            try std.json.Stringify.value(rf.items, .{}, w);
+        }
+        if (writer == 7) {
+            try w.writeAll(",\"writerFeatures\":");
+            try std.json.Stringify.value(wf.items, .{}, w);
+        }
+        try w.writeAll("}}\n");
+        p.protocol = aw.written();
+    }
+    if (mapping) |m| try mapColumns(arena, p, created and std.ascii.eqlIgnoreCase(m, "id"));
+    if (rows) p.row = .{ .hwm = -1, .mat_id = try msgfmt.allocPrint(arena, "_row-id-col-{s}", .{&dlog.uuid()}), .mat_version = try msgfmt.allocPrint(arena, "_row-commit-version-col-{s}", .{&dlog.uuid()}), .keep = true };
+}
+
+/// Turns column mapping on for `p`'s columns: each field its id and physical name,
+/// a new table's `col-<uuid>`, an existing table's its own name, which its files
+/// already hold it by.
+fn mapColumns(arena: std.mem.Allocator, p: *Plan, fresh: bool) !void {
+    var tree = try std.json.parseFromSliceLeaky(std.json.Value, arena, p.schema_string, .{});
+    var next: i64 = 0;
+    const list = tree.object.getPtr("fields").?;
+    for (list.array.items) |*fv| try assignFieldNamed(arena, fv, &next, !fresh and p.snap != null);
+    var aw = std.Io.Writer.Allocating.init(arena);
+    try std.json.Stringify.value(tree, .{}, &aw.writer);
+    p.schema_string = aw.written();
+    p.max_column_id = next;
+    if (p.cols.len == 0) return;
+    const ids = try arena.create(std.StringHashMapUnmanaged(i32));
+    ids.* = .empty;
+    const cols = @constCast(p.cols);
+    for (list.array.items, cols[0..list.array.items.len]) |fv, *c| {
+        const md = fv.object.get("metadata").?.object;
+        c.phys_name = md.get("delta.columnMapping.physicalName").?.string;
+        try ids.put(arena, c.phys_name.?, @intCast(md.get("delta.columnMapping.id").?.integer));
+        c.file_ty = try fileType(arena, fv.object.get("type").?, c.carried(), ids);
+    }
+    p.field_ids = ids;
+}
+
 pub const RowPlan = struct {
     hwm: i64,
     mat_id: []const u8,
@@ -202,6 +356,11 @@ fn applyMapping(arena: std.mem.Allocator, p: *Plan, st: *const delta.State) !voi
 /// Gives schema field `fv` (and the struct fields its type nests) a physical name
 /// and id where it has none, ids counting up from `next`.
 fn assignField(arena: std.mem.Allocator, fv: *std.json.Value, next: *i64) !void {
+    return assignFieldNamed(arena, fv, next, false);
+}
+
+/// `assignField`, `own` taking the field's own name as its physical name.
+fn assignFieldNamed(arena: std.mem.Allocator, fv: *std.json.Value, next: *i64, own: bool) anyerror!void {
     if (fv.* != .object) return;
     const md_ptr = fv.object.getPtr("metadata");
     var md = if (md_ptr) |m| (if (m.* == .object) m.object else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
@@ -210,17 +369,17 @@ fn assignField(arena: std.mem.Allocator, fv: *std.json.Value, next: *i64) !void 
         try md.put("delta.columnMapping.id", .{ .integer = next.* });
     }
     if (md.get("delta.columnMapping.physicalName") == null)
-        try md.put("delta.columnMapping.physicalName", .{ .string = try msgfmt.allocPrint(arena, "col-{s}", .{&dlog.uuid()}) });
+        try md.put("delta.columnMapping.physicalName", .{ .string = if (own) fv.object.get("name").?.string else try msgfmt.allocPrint(arena, "col-{s}", .{&dlog.uuid()}) });
     try fv.object.put("metadata", .{ .object = md });
-    if (fv.object.getPtr("type")) |t| try assignType(arena, t, next);
+    if (fv.object.getPtr("type")) |t| try assignType(arena, t, next, own);
 }
 
-fn assignType(arena: std.mem.Allocator, t: *std.json.Value, next: *i64) anyerror!void {
+fn assignType(arena: std.mem.Allocator, t: *std.json.Value, next: *i64, own: bool) anyerror!void {
     if (t.* != .object) return;
-    if (t.object.getPtr("fields")) |fs| if (fs.* == .array) for (fs.array.items) |*fv| try assignField(arena, fv, next);
-    if (t.object.getPtr("elementType")) |e| try assignType(arena, e, next);
-    if (t.object.getPtr("keyType")) |k| try assignType(arena, k, next);
-    if (t.object.getPtr("valueType")) |v| try assignType(arena, v, next);
+    if (t.object.getPtr("fields")) |fs| if (fs.* == .array) for (fs.array.items) |*fv| try assignFieldNamed(arena, fv, next, own);
+    if (t.object.getPtr("elementType")) |e| try assignType(arena, e, next, own);
+    if (t.object.getPtr("keyType")) |k| try assignType(arena, k, next, own);
+    if (t.object.getPtr("valueType")) |v| try assignType(arena, v, next, own);
 }
 
 /// Type `t` (of `schemaString` type `jt`) as the files hold it: each struct field
@@ -384,6 +543,11 @@ pub const Plan = struct {
     field_ids: ?*const std.StringHashMapUnmanaged(i32) = null,
     max_column_id: ?i64 = null,
     row: ?RowPlan = null,
+    /// Table properties the write sets in the table's `configuration`.
+    properties: []const Property = &.{},
+    /// The `protocol` action the commit writes, its JSON, when the table is created
+    /// or the properties need features its protocol lacks.
+    protocol: ?[]const u8 = null,
 
     /// What EXPLAIN and `check` add after the root.
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
@@ -1108,22 +1272,28 @@ pub const Sink = struct {
             self.ict = ict;
             try w.print(",\"inCommitTimestamp\":{d}", .{ict});
         };
+        if (p.snap == null) for (p.properties) |pr| if (std.ascii.eqlIgnoreCase(pr.key, "delta.enableInCommitTimestamps") and isTrue(pr.value)) {
+            self.ict = now;
+            try w.print(",\"inCommitTimestamp\":{d}", .{now});
+        };
         try w.print(",\"isBlindAppend\":{s},\"engineInfo\":\"basalt/{s}\",\"txnId\":\"{s}\"}}}}\n", .{ if (p.mode == .append and p.snap != null and !p.optimize and p.dml == null) "true" else "false", @import("build_options").version, &self.txn });
+        if (p.protocol) |pr| try w.writeAll(pr);
         if (p.snap == null) {
-            try w.writeAll("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
+            if (p.protocol == null) try w.writeAll("{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
             try w.print("{{\"metaData\":{{\"id\":\"{s}\",\"format\":{{\"provider\":\"parquet\",\"options\":{{}}}},\"schemaString\":", .{&dlog.uuid()});
             try jsontext.string(w, p.schema_string);
             try w.writeAll(",\"partitionColumns\":");
             try w.writeAll(pb.written());
-            try w.print(",\"configuration\":{{}},\"createdTime\":{d}}}}}\n", .{now});
+            try w.writeAll(",\"configuration\":");
+            try std.json.Stringify.value(std.json.Value{ .object = try configuration(a, p, null) }, .{}, w);
+            try w.print(",\"createdTime\":{d}}}}}\n", .{now});
         } else if (p.new_meta) {
             const st = p.snap.?;
             var o = if (st.meta_raw) |m| (if (m == .object) try m.object.clone() else std.json.ObjectMap.init(a)) else std.json.ObjectMap.init(a);
             try o.put("schemaString", .{ .string = p.schema_string });
-            if (p.max_column_id) |m| {
-                var conf = if (o.get("configuration")) |c| (if (c == .object) try c.object.clone() else std.json.ObjectMap.init(a)) else if (st.config) |c| try c.object.clone() else std.json.ObjectMap.init(a);
-                try conf.put("delta.columnMapping.maxColumnId", .{ .string = try msgfmt.allocPrint(a, "{d}", .{m}) });
-                try o.put("configuration", .{ .object = conf });
+            if (p.max_column_id != null or p.properties.len > 0) {
+                const was = if (o.get("configuration")) |c| (if (c == .object) c.object else null) else if (st.config) |c| (if (c == .object) c.object else null) else null;
+                try o.put("configuration", .{ .object = try configuration(a, p, was) });
             }
             var parts = std.json.Array.init(a);
             for (p.parts) |k| try parts.append(.{ .string = p.cols[k].name });
@@ -1135,6 +1305,19 @@ pub const Sink = struct {
             try std.json.Stringify.value(std.json.Value{ .object = o }, .{}, w);
             try w.writeAll("}\n");
         }
+    }
+
+    /// The table's configuration after the commit: `was`'s, then the properties
+    /// set, the column mapping's top id and row tracking's materialized columns.
+    fn configuration(a: std.mem.Allocator, p: *const Plan, was: ?std.json.ObjectMap) !std.json.ObjectMap {
+        var conf = if (was) |c| try c.clone() else std.json.ObjectMap.init(a);
+        for (p.properties) |pr| try conf.put(pr.key, .{ .string = pr.value });
+        if (p.max_column_id) |m| try conf.put("delta.columnMapping.maxColumnId", .{ .string = try msgfmt.allocPrint(a, "{d}", .{m}) });
+        if (p.snap == null) if (p.row) |r| {
+            try conf.put("delta.rowTracking.materializedRowIdColumnName", .{ .string = r.mat_id });
+            try conf.put("delta.rowTracking.materializedRowCommitVersionColumnName", .{ .string = r.mat_version });
+        };
+        return conf;
     }
 
     pub fn sink(self: *Sink) driver.Sink {
