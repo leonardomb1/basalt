@@ -138,18 +138,7 @@ fn nestedId(name: []const u8, nested: ?std.json.ObjectMap, key: []const u8) !i64
 
 /// A Delta primitive's Iceberg name.
 fn primitive(arena: std.mem.Allocator, name: []const u8, t: []const u8) ![]const u8 {
-    const Case = struct { []const u8, []const u8 };
-    for ([_]Case{
-        .{ "long", "long" },       .{ "integer", "int" },   .{ "short", "int" },             .{ "byte", "int" },
-        .{ "float", "float" },     .{ "double", "double" }, .{ "string", "string" },         .{ "binary", "binary" },
-        .{ "boolean", "boolean" }, .{ "date", "date" },     .{ "timestamp", "timestamptz" }, .{ "timestamp_ntz", "timestamp" },
-    }) |c| if (std.mem.eql(u8, t, c[0])) return c[1];
-    if (std.mem.startsWith(u8, t, "decimal(")) {
-        const inner = t["decimal(".len .. t.len - 1];
-        const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return refuse("{s} has a malformed `{s}`", .{ name, t });
-        return msgfmt.allocPrint(arena, "decimal({s}, {s})", .{ std.mem.trim(u8, inner[0..comma], " "), std.mem.trim(u8, inner[comma + 1 ..], " ") });
-    }
-    return refuse("{s} has a `{s}` column, which its Iceberg mirror cannot hold", .{ name, t });
+    return try @import("delta_types.zig").icebergName(arena, t) orelse refuse("{s} has a `{s}` column, which its Iceberg mirror cannot hold", .{ name, t });
 }
 
 /// File `add`'s value of partition column `col` (a field of schema `tree`), typed

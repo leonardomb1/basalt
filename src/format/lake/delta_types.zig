@@ -813,3 +813,20 @@ test "a file's statistics exclude it when a bound's value lies past its minimum 
     try testing.expect(try excludes(a, s, &.{"name"}, T.init(.string), .lt, .{ .string = "ba" }));
     try testing.expect(!try excludes(a, s, &.{"name"}, T.init(.string), .gt, .{ .string = "zz" }));
 }
+
+/// A Delta primitive type's Iceberg name, as a UniForm mirror types its columns
+/// (`decimal(p,s)` as `decimal(p, s)`); null for a type Iceberg lacks.
+pub fn icebergName(arena: std.mem.Allocator, t: []const u8) !?[]const u8 {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "long", "long" },       .{ "integer", "int" },   .{ "short", "int" },             .{ "byte", "int" },
+        .{ "float", "float" },     .{ "double", "double" }, .{ "string", "string" },         .{ "binary", "binary" },
+        .{ "boolean", "boolean" }, .{ "date", "date" },     .{ "timestamp", "timestamptz" }, .{ "timestamp_ntz", "timestamp" },
+    }) |c| if (std.mem.eql(u8, t, c[0])) return c[1];
+    if (std.mem.startsWith(u8, t, "decimal(") and std.mem.endsWith(u8, t, ")")) {
+        const inner = t["decimal(".len .. t.len - 1];
+        const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return null;
+        return try std.fmt.allocPrint(arena, "decimal({s}, {s})", .{ std.mem.trim(u8, inner[0..comma], " "), std.mem.trim(u8, inner[comma + 1 ..], " ") });
+    }
+    return null;
+}
