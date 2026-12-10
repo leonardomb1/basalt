@@ -24,16 +24,25 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/.zig
-        key: zig-${{ inputs.version }}-${{ steps.arch.outputs.zig }}-linux
+        key: zig-${{ inputs.version }}-${{ steps.arch.outputs.zig }}-linux-sha256
 
-    # Tarball naming is arch-first since 0.14.1: zig-<arch>-<os>-<version>.
+    # Tarball naming is arch-first since 0.14.1: zig-<arch>-<os>-<version>. Each
+    # tarball is checked against the sha256 ziglang.org/download/index.json lists
+    # for it, so a version without its sums here fails rather than runs unchecked.
     - name: Install Zig
       if: steps.zig-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
+        case "${{ inputs.version }}-${{ steps.arch.outputs.zig }}" in
+          0.15.2-x86_64) sum=02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 ;;
+          0.15.2-aarch64) sum=958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f ;;
+          *) echo "no sha256 for Zig ${{ inputs.version }} on ${{ steps.arch.outputs.zig }}: add it from ziglang.org/download/index.json" >&2; exit 1 ;;
+        esac
+        tarball="$RUNNER_TEMP/zig.tar.xz"
+        curl -fsSL -o "$tarball" "https://ziglang.org/download/${{ inputs.version }}/zig-${{ steps.arch.outputs.zig }}-linux-${{ inputs.version }}.tar.xz"
+        echo "$sum  $tarball" | sha256sum -c -
         mkdir -p ~/.zig
-        curl -fsSL "https://ziglang.org/download/${{ inputs.version }}/zig-${{ steps.arch.outputs.zig }}-linux-${{ inputs.version }}.tar.xz" \
-          | tar -xJ -C ~/.zig --strip-components=1
+        tar -xJf "$tarball" -C ~/.zig --strip-components=1
 
     - name: Add Zig to PATH
       shell: bash
