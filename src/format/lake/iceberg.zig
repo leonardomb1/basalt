@@ -593,6 +593,31 @@ pub const Live = struct { data: *const DataFile, dv: ?*const DeleteFile };
 
 /// Table `meta` (named `name`, its files below `root`) at its current snapshot,
 /// read with its current schema, as a DELETE or an UPDATE reads it.
+/// Puts in `into` every file snapshot `snap` of the table (metadata `meta`, read
+/// below `root`) reads, as the metadata records it: its manifest list, every
+/// manifest the list names, and the data and delete files live in them.
+pub fn reachable(arena: std.mem.Allocator, name: []const u8, root: []const u8, meta: std.json.ObjectMap, snap: std.json.ObjectMap, into: *std.StringHashMapUnmanaged(void)) !void {
+    const t = try Table.init(arena, root, name, meta);
+    if (str(snap.get("manifest-list"))) |ml| {
+        try into.put(arena, ml, {});
+        var mem = std.heap.ArenaAllocator.init(platform.gpa);
+        defer mem.deinit();
+        for (try readAvro(mem.allocator(), try t.readFile(ml, "manifest list"), name, ml)) |b| {
+            const c = columnAt(b, "manifest_path");
+            for (0..b.len) |i| if (cell(c, i) == .string) try into.put(arena, try arena.dupe(u8, cell(c, i).string), {});
+        }
+    } else if (snap.get("manifests")) |list| if (list == .array) for (list.array.items) |p| if (p == .string) try into.put(arena, p.string, {});
+    const sc = try t.scan(snap);
+    for (sc.data) |d| try into.put(arena, d.recorded, {});
+    for (sc.deletes) |d| try into.put(arena, d.recorded, {});
+}
+
+/// A path the table's metadata records, as basalt reads it below `root`.
+pub fn localPath(arena: std.mem.Allocator, name: []const u8, root: []const u8, meta: std.json.ObjectMap, recorded: []const u8) ![]const u8 {
+    const t = try Table.init(arena, root, name, meta);
+    return t.path(recorded);
+}
+
 pub fn openLive(arena: std.mem.Allocator, name: []const u8, root: []const u8, meta: std.json.ObjectMap) !Opened {
     const t = try Table.init(arena, root, name, meta);
     const snap = try t.snapshotAt(.{});

@@ -172,12 +172,12 @@ pub fn parseDeleteFrom(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Er
         return self.fail(pos, "`DELETE FROM` takes a table and a WHERE, not GROUP BY or HAVING", .{});
     const stages = core.stages;
     if (stages.len == 0 or stages[0].node != .read)
-        return self.fail(pos, "`DELETE FROM` takes a table: `conn.schema.table` or a Delta table's folder", .{});
+        return self.fail(pos, "`DELETE FROM` takes a table: `conn.schema.table` or a Delta or Iceberg table's folder", .{});
     const rd = stages[0].node.read;
     const target: []const u8 = switch (rd.form) {
         .table => |q| try std.mem.join(self.arena, ".", q.parts),
         .path => |p| p,
-        else => return self.fail(pos, "`DELETE FROM` takes a table: `conn.schema.table` or a Delta table's folder", .{}),
+        else => return self.fail(pos, "`DELETE FROM` takes a table: `conn.schema.table` or a Delta or Iceberg table's folder", .{}),
     };
     const alias: []const u8 = if (core.aliases.n > 0) core.aliases.names[0] else "";
     const write = ast.Write{ .connector = rd.connector, .form = null, .target = target, .mode = .default, .delete = .{ .alias = alias } };
@@ -302,12 +302,12 @@ pub fn parseUpdate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
         return self.fail(pos, "`UPDATE` takes a table, SET, FROM and WHERE, not GROUP BY or HAVING", .{});
     const stages = core.stages;
     if (stages.len == 0 or stages[0].node != .read)
-        return self.fail(pos, "`UPDATE` takes a table: `conn.schema.table` or a Delta table's folder", .{});
+        return self.fail(pos, "`UPDATE` takes a table: `conn.schema.table` or a Delta or Iceberg table's folder", .{});
     const rd = stages[0].node.read;
     const target: []const u8 = switch (rd.form) {
         .table => |q| try std.mem.join(self.arena, ".", q.parts),
         .path => |p| p,
-        else => return self.fail(pos, "`UPDATE` takes a table: `conn.schema.table` or a Delta table's folder", .{}),
+        else => return self.fail(pos, "`UPDATE` takes a table: `conn.schema.table` or a Delta or Iceberg table's folder", .{}),
     };
     const alias: []const u8 = if (core.aliases.n > 0) core.aliases.names[0] else "";
     const from: ?[]const u8 = if (from_at == null) null else if (core.aliases.n > 1) core.aliases.names[1] else "";

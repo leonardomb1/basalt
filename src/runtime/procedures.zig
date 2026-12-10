@@ -1,6 +1,8 @@
 //! Built-in procedures: what a `CALL` runs when the script declares no FUNCTION
 //! of its name. `delta_vacuum` deletes the files no version of a Delta table within
-//! its retention needs, `delta_optimize` compacts its small files, and `execute_on`
+//! its retention needs, `delta_optimize` compacts its small files,
+//! `iceberg_expire_snapshots` removes an Iceberg table's old snapshots and the
+//! files only they read, and `execute_on`
 //! sends SQL to a database connection as written, for the setup a load needs. Each
 //! says what it did through the script channel `PRINT` writes to.
 
@@ -8,6 +10,7 @@ const std = @import("std");
 const ast = @import("../lang/ast.zig");
 const analyze = @import("analyze.zig");
 const maint = @import("../format/lake/delta_maint.zig");
+const ice_maint = @import("../format/lake/iceberg_maint.zig");
 const eval = @import("../exec/eval.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const env_mod = @import("env.zig");
@@ -25,6 +28,7 @@ pub const Proc = struct { name: []const u8, min: usize, max: usize, usage: []con
 pub const procs = [_]Proc{
     .{ .name = "delta_vacuum", .min = 1, .max = 2, .usage = "CALL delta_vacuum('<table folder>/'[, <retention in hours>])" },
     .{ .name = "delta_optimize", .min = 1, .max = 2, .usage = "CALL delta_optimize('<table folder>/'[, '<predicate on partition columns>'])" },
+    .{ .name = "iceberg_expire_snapshots", .min = 1, .max = 3, .usage = "CALL iceberg_expire_snapshots('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>[, <snapshots to keep>]])" },
     .{ .name = "execute_on", .min = 2, .max = 2, .usage = "CALL execute_on('<connection>', $$<SQL>$$)" },
 };
 
@@ -70,6 +74,7 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
         .failed => |why| return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}`: argument {d}: {s}", .{ p.name, i + 1, why })),
     };
     if (std.mem.eql(u8, p.name, "execute_on")) return executeOn(env, args, dry);
+    if (std.mem.eql(u8, p.name, "iceberg_expire_snapshots")) return expireSnapshots(env, p, args, dry);
     const root = try folderArg(env, p, args[0]);
     if (std.mem.eql(u8, p.name, "delta_vacuum")) {
         const hours: ?i64 = if (args.len > 1) switch (args[1]) {
@@ -96,6 +101,38 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
         return;
     }
     unreachable;
+}
+
+/// `iceberg_expire_snapshots(table[, hours[, keep]])`, as `iceberg_maint` does it.
+fn expireSnapshots(env: *Env, p: *const Proc, args: []const Value, dry: bool) !void {
+    const target = try icebergArg(env, p, args[0]);
+    const hours: ?i64 = if (args.len > 1) switch (args[1]) {
+        .null => null,
+        .int => |n| if (n >= 0) n else return planErr(env.diag, "`iceberg_expire_snapshots`'s age is a number of hours, at least 0"),
+        else => return planErr(env.diag, "`iceberg_expire_snapshots`'s age is a whole number of hours"),
+    } else null;
+    const keep: ?i64 = if (args.len > 2) switch (args[2]) {
+        .null => null,
+        .int => |n| if (n >= 1) n else return planErr(env.diag, "`iceberg_expire_snapshots` keeps at least 1 snapshot"),
+        else => return planErr(env.diag, "`iceberg_expire_snapshots`'s snapshots to keep is a whole number"),
+    } else null;
+    const got = ice_maint.expireSnapshots(env.arena, target, if (hours) |h| h * 3_600_000 else null, keep, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
+    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ target, if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
+}
+
+/// An Iceberg table named as text: its folder, or `conn.ns.table` for a table of
+/// TYPE iceberg connection `conn`'s catalog.
+fn icebergArg(env: *Env, p: *const Proc, v: Value) ![]const u8 {
+    const s = switch (v) {
+        .string => |s| s,
+        else => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` takes the table as text: {s}", .{ p.name, p.usage })),
+    };
+    if (std.mem.indexOfScalar(u8, s, '/') == null) if (std.mem.indexOfScalar(u8, s, '.')) |dot| if (env.connections.get(s[0..dot])) |c| if (std.mem.eql(u8, c.connector, "iceberg")) {
+        const rest = try env.arena.dupe(u8, s[dot + 1 ..]);
+        std.mem.replaceScalar(u8, rest, '.', '/');
+        return msgfmt.allocPrint(env.arena, "iceberg://{s}/{s}/", .{ s[0..dot], rest });
+    };
+    return folderArg(env, p, v);
 }
 
 /// `execute_on(conn, sql)`: `sql` sent as written to database connection `conn`, on a
@@ -146,9 +183,9 @@ fn executeOn(env: *Env, args: []const Value, dry: bool) !void {
 fn folderArg(env: *Env, p: *const Proc, v: Value) ![]const u8 {
     const s = switch (v) {
         .string => |s| s,
-        else => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` takes the Delta table's folder as text: {s}", .{ p.name, p.usage })),
+        else => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` takes the table's folder as text: {s}", .{ p.name, p.usage })),
     };
-    if (s.len == 0) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` needs the Delta table's folder: {s}", .{ p.name, p.usage }));
+    if (s.len == 0) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` needs the table's folder: {s}", .{ p.name, p.usage }));
     return if (s[s.len - 1] == '/') s else try std.mem.concat(env.arena, u8, &.{ s, "/" });
 }
 

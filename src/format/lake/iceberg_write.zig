@@ -287,11 +287,11 @@ fn dirOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     return if (std.mem.endsWith(u8, path, "/")) path else std.mem.concat(arena, u8, &.{ path, "/" });
 }
 
-const Latest = struct { meta: std.json.ObjectMap, version: u64 };
+pub const Latest = struct { meta: std.json.ObjectMap, version: u64 };
 
 /// The newest metadata of the table in folder `root`, null for a folder with none;
 /// a table a catalog writes (its files named `NNNNN-<uuid>.metadata.json`) is refused.
-fn latest(arena: std.mem.Allocator, root: []const u8, name: []const u8) !?Latest {
+pub fn latest(arena: std.mem.Allocator, root: []const u8, name: []const u8) !?Latest {
     const dir = try std.mem.concat(arena, u8, &.{ root, iceberg.metadata_dir });
     const names = listNames(arena, dir) catch |e| return if (table.absent(e)) null else e;
     var best: ?[]const u8 = null;
@@ -1739,14 +1739,18 @@ fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.Object
     var refs = if (m.get("refs")) |r| (if (r == .object) try r.object.clone() else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
     try refs.put("main", .{ .object = main });
     try m.put("refs", .{ .object = refs });
-    if (base) |b| {
-        var entry = std.json.ObjectMap.init(arena);
-        const prev = if (base_location.len > 0) base_location else try msgfmt.allocPrint(arena, "{s}/metadata/v{d}.metadata.json", .{ p.location, base_version });
-        try entry.put("metadata-file", .{ .string = prev });
-        try entry.put("timestamp-ms", .{ .integer = int64(b.get("last-updated-ms")) orelse now });
-        try appendTo(arena, &m, "metadata-log", .{ .object = entry });
-    }
+    if (base) |b| try logPrevious(arena, p, &m, b, base_version, base_location, now);
     return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{});
+}
+
+/// Records metadata `base` (version `base_version`, at `base_location` when a
+/// catalog named it) in the `metadata-log` of the metadata `m` that follows it.
+pub fn logPrevious(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap, base: std.json.ObjectMap, base_version: u64, base_location: []const u8, now: i64) !void {
+    var entry = std.json.ObjectMap.init(arena);
+    const prev = if (base_location.len > 0) base_location else try msgfmt.allocPrint(arena, "{s}/metadata/v{d}.metadata.json", .{ p.location, base_version });
+    try entry.put("metadata-file", .{ .string = prev });
+    try entry.put("timestamp-ms", .{ .integer = int64(base.get("last-updated-ms")) orelse now });
+    try appendTo(arena, m, "metadata-log", .{ .object = entry });
 }
 
 fn appendTo(arena: std.mem.Allocator, m: *std.json.ObjectMap, key: []const u8, v: std.json.Value) !void {

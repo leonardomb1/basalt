@@ -678,6 +678,45 @@ test "Iceberg UPSERT: merged on read, PARTIAL COLS keeping the other columns, a 
     try testing.expect(std.mem.indexOf(u8, bare.msg, "names no identifier fields") != null);
 }
 
+test "Iceberg expire snapshots: the old ones gone with the files only they read, the table read as before" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/ex/' WITH (format = 'iceberg') AS SELECT range AS id FROM range(5);",
+        "LOAD INTO '$B/ex/' AS SELECT 10 AS id;",
+        "DELETE FROM '$B/ex/' WHERE id = 2;",
+        "LOAD INTO '$B/ex/' REPLACE AS SELECT range AS id FROM range(3);",
+        "LOAD INTO '$B/ex/' AS SELECT 7 AS id;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqual(@as(usize, 21), try filesUnder(a, &tmp, "ex"));
+    try testing.expect((try runIn(a, &tmp, "LET n = 1;\nEXPLAIN ANALYZE CALL iceberg_expire_snapshots('$B/ex/', 0, 2);", 1)).err == null);
+    try testing.expectEqual(@as(usize, 21), try filesUnder(a, &tmp, "ex"));
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_expire_snapshots('$B/ex/', 0, 2);", 1)).err == null);
+    try testing.expectEqual(@as(usize, 21 - 9 + 1), try filesUnder(a, &tmp, "ex"));
+    try testing.expectEqualStrings("id\n0\n1\n2\n7\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/ex/' ORDER BY id"));
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_expire_snapshots('$B/ex/');", 1)).err == null);
+    try testing.expectEqual(@as(usize, 13), try filesUnder(a, &tmp, "ex"));
+    const bad = try runIn(a, &tmp, "CALL iceberg_expire_snapshots('$B/ex/', 0, 0);", 1);
+    try testing.expect(bad.err != null);
+}
+
+fn filesUnder(a: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) !usize {
+    var d = try tmp.dir.openDir(sub, .{ .iterate = true });
+    defer d.close();
+    var w = try d.walk(a);
+    defer w.deinit();
+    var n: usize = 0;
+    while (try w.next()) |e| n += @intFromBool(e.kind == .file);
+    return n;
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
