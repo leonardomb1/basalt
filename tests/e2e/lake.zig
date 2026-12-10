@@ -707,6 +707,11 @@ test "Iceberg expire snapshots: the old ones gone with the files only they read,
     try testing.expect(bad.err != null);
 }
 
+fn exists(tmp: *std.testing.TmpDir, sub: []const u8) bool {
+    tmp.dir.access(sub, .{}) catch return false;
+    return true;
+}
+
 fn filesUnder(a: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) !usize {
     var d = try tmp.dir.openDir(sub, .{ .iterate = true });
     defer d.close();
@@ -715,6 +720,34 @@ fn filesUnder(a: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []const u8) !
     var n: usize = 0;
     while (try w.next()) |e| n += @intFromBool(e.kind == .file);
     return n;
+}
+
+test "Iceberg create partitioned by transforms: day, bucket, truncate and identity, named as Spark names them" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const r = try runIn(a, &tmp, "LOAD INTO '$B/tr/' WITH (format = 'iceberg', partition_by = 'day(ts), bucket(4, id), truncate(2, s), cat') AS SELECT range AS id, TIMESTAMP '2026-01-01 10:00:00' + INTERVAL (range * 7) HOUR AS ts, 'av' || range AS s, CASE WHEN range % 2 = 0 THEN 'e' ELSE 'o' END AS cat FROM range(8);", 1);
+    if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+    try testing.expect(r.err == null);
+    const spec = try tmp.dir.readFileAlloc(a, "tr/metadata/v1.metadata.json", 1 << 20);
+    for ([_][]const u8{ "\"name\":\"ts_day\",\"transform\":\"day\"", "\"name\":\"id_bucket\",\"transform\":\"bucket[4]\"", "\"name\":\"s_trunc\",\"transform\":\"truncate[2]\"", "\"name\":\"cat\",\"transform\":\"identity\"" }) |want| {
+        if (std.mem.indexOf(u8, spec, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, spec, want) != null);
+    }
+    try testing.expect(exists(&tmp, "tr/data/ts_day=2026-01-03"));
+    try testing.expectEqualStrings("id\n6\n7\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/tr/' WHERE ts >= TIMESTAMP '2026-01-03 00:00:00' ORDER BY id"));
+    for ([_][2][]const u8{
+        .{ "LOAD INTO '$B/t2/' WITH (format = 'iceberg', partition_by = 'hour(s)') AS SELECT 'x' AS s;", "`s` is string, which `hour` does not partition" },
+        .{ "LOAD INTO '$B/t2/' WITH (format = 'iceberg', partition_by = 'bucket(s)') AS SELECT 'x' AS s;", "is no column or transform of one" },
+        .{ "LOAD INTO '$B/t2/' WITH (format = 'iceberg', partition_by = 's, identity(s)') AS SELECT 'x' AS s;", "names partition `s` twice" },
+    }) |c| {
+        const bad = try runIn(a, &tmp, c[0], 1);
+        try testing.expect(bad.err != null);
+        if (std.mem.indexOf(u8, bad.msg, c[1]) == null) std.debug.print("got: {s}\n", .{bad.msg});
+        try testing.expect(std.mem.indexOf(u8, bad.msg, c[1]) != null);
+    }
 }
 
 test "Iceberg write: what is refused, naming why" {

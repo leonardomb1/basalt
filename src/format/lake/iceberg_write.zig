@@ -253,7 +253,7 @@ fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schem
     for (parts) |pf| {
         var o = std.json.ObjectMap.init(arena);
         try o.put("name", .{ .string = pf.name });
-        try o.put("transform", .{ .string = "identity" });
+        try o.put("transform", .{ .string = try transformName(arena, pf.transform) });
         try o.put("source-id", .{ .integer = cols[pf.col].id });
         try o.put("field-id", .{ .integer = pf.field_id });
         try fs.append(.{ .object = o });
@@ -554,17 +554,105 @@ fn specOf(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, id:
     return out;
 }
 
-/// A new table's spec: identity on each of `by`'s columns, field ids from 1000.
+/// A new table's spec from `by`'s entries, field ids from 1000: a column, by
+/// identity, or a transform of one as Spark writes it (`year(c)`, `month(c)`,
+/// `day(c)`, `hour(c)`, `bucket(N, c)`, `truncate(N, c)`, `void(c)`), named as
+/// Spark names it (`c_day`, `c_bucket`, `c_trunc`).
 fn newSpec(arena: std.mem.Allocator, name: []const u8, by: []const []const u8, cols: []const Col) ![]const PartField {
     const out = try arena.alloc(PartField, by.len);
     for (by, out, 0..) |b, *o, i| {
+        const e = partEntry(b) orelse return refuse("`partition_by` entry `{s}` is no column or transform of one: write `c`, `year(c)`, `month(c)`, `day(c)`, `hour(c)`, `bucket(N, c)` or `truncate(N, c)`", .{b});
         const col = for (cols, 0..) |c, k| {
-            if (std.ascii.eqlIgnoreCase(c.name, b)) break k;
-        } else return refuse("`partition_by` names `{s}`, which is no column of the rows written to {s}", .{ b, name });
-        if (cols[col].ty.isNested()) return refuse("`partition_by` names `{s}`, a nested column, which cannot partition {s}", .{ b, name });
-        o.* = .{ .name = cols[col].name, .field_id = @intCast(1000 + i), .col = col, .transform = .identity };
+            if (std.ascii.eqlIgnoreCase(c.name, e.col)) break k;
+        } else return refuse("`partition_by` names `{s}`, which is no column of the rows written to {s}", .{ e.col, name });
+        const c = cols[col];
+        if (c.ty.isNested()) return refuse("`partition_by` names `{s}`, a nested column, which cannot partition {s}", .{ e.col, name });
+        const prim = if (c.json == .string) c.json.string else "";
+        if (!applies(e.transform, prim)) return refuse("`partition_by` entry `{s}`: `{s}` is {s}, which `{s}` does not partition", .{ b, c.name, prim, try transformName(arena, e.transform) });
+        const suffix: []const u8 = switch (e.transform) {
+            .identity => "",
+            .bucket => "_bucket",
+            .truncate => "_trunc",
+            .void => "_null",
+            inline else => |_, tag| "_" ++ @tagName(tag),
+        };
+        o.* = .{ .name = try std.mem.concat(arena, u8, &.{ c.name, suffix }), .field_id = @intCast(1000 + i), .col = col, .transform = e.transform };
+        for (out[0..i]) |x| if (std.mem.eql(u8, x.name, o.name)) return refuse("`partition_by` names partition `{s}` twice", .{o.name});
     }
     return out;
+}
+
+const PartEntry = struct { col: []const u8, transform: Transform };
+
+fn partEntry(b: []const u8) ?PartEntry {
+    const open = std.mem.indexOfScalar(u8, b, '(') orelse return .{ .col = b, .transform = .identity };
+    if (b[b.len - 1] != ')') return null;
+    const f = std.mem.trim(u8, b[0..open], " \t");
+    var args: [3][]const u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, b[open + 1 .. b.len - 1], ',');
+    while (it.next()) |x| : (n += 1) {
+        if (n == args.len) return null;
+        args[n] = std.mem.trim(u8, x, " \t");
+        if (args[n].len == 0) return null;
+    }
+    const Simple = enum { identity, year, years, month, months, day, days, date, hour, hours, date_hour, void };
+    if (std.meta.stringToEnum(Simple, f)) |s| {
+        if (n != 1) return null;
+        const t: Transform = switch (s) {
+            .identity => .identity,
+            .year, .years => .year,
+            .month, .months => .month,
+            .day, .days, .date => .day,
+            .hour, .hours, .date_hour => .hour,
+            .void => .void,
+        };
+        return .{ .col = args[0], .transform = t };
+    }
+    const bucket = std.mem.eql(u8, f, "bucket");
+    if (!bucket and !std.mem.eql(u8, f, "truncate")) return null;
+    if (n != 2) return null;
+    const first = std.fmt.parseInt(u32, args[0], 10) catch null;
+    const w = first orelse (std.fmt.parseInt(u32, args[1], 10) catch return null);
+    if (w == 0) return null;
+    const col = if (first != null) args[1] else args[0];
+    return .{ .col = col, .transform = if (bucket) .{ .bucket = w } else .{ .truncate = w } };
+}
+
+test "a partition_by entry is a column or a transform of one, its width on either side" {
+    const day = partEntry("day(ts)").?;
+    try std.testing.expectEqualStrings("ts", day.col);
+    try std.testing.expect(day.transform == .day);
+    try std.testing.expect(partEntry("days(ts)").?.transform == .day);
+    try std.testing.expectEqual(@as(u32, 16), partEntry("bucket(16, id)").?.transform.bucket);
+    try std.testing.expectEqual(@as(u32, 4), partEntry("truncate(s, 4)").?.transform.truncate);
+    try std.testing.expectEqualStrings("s", partEntry("truncate(s, 4)").?.col);
+    try std.testing.expect(partEntry("region").?.transform == .identity);
+    for ([_][]const u8{ "bucket(id)", "bucket(0, id)", "nope(ts)", "day(ts", "day()", "day(a, b)" }) |bad| try std.testing.expect(partEntry(bad) == null);
+    try std.testing.expect(applies(.day, "timestamptz"));
+    try std.testing.expect(applies(.{ .truncate = 4 }, "decimal(10,2)"));
+    try std.testing.expect(!applies(.hour, "date"));
+    try std.testing.expect(!applies(.{ .truncate = 4 }, "double"));
+}
+
+/// Whether transform `t` partitions a column of Iceberg primitive type `prim`, as
+/// the spec's table of transforms has it.
+fn applies(t: Transform, prim: []const u8) bool {
+    const is = struct {
+        fn any(p: []const u8, names: []const []const u8) bool {
+            for (names) |x| if (std.mem.eql(u8, p, x)) return true;
+            return false;
+        }
+    }.any;
+    const ts = [_][]const u8{ "timestamp", "timestamptz", "timestamp_ns", "timestamptz_ns" };
+    const dec = std.mem.startsWith(u8, prim, "decimal");
+    return switch (t) {
+        .identity, .void => true,
+        .year, .month, .day => is(prim, &ts) or std.mem.eql(u8, prim, "date"),
+        .hour => is(prim, &ts),
+        .bucket => dec or std.mem.startsWith(u8, prim, "fixed") or is(prim, &(ts ++ [_][]const u8{ "int", "long", "date", "time", "string", "uuid", "binary" })),
+        .truncate => dec or is(prim, &.{ "int", "long", "string", "binary" }),
+    };
 }
 
 fn specJson(arena: std.mem.Allocator, p: *const Plan, id: i64) !std.json.Value {

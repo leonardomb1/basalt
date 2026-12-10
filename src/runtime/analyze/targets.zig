@@ -385,12 +385,22 @@ pub fn evolveOf(hints: []const ast.Hint, diag: *Diag) Error!@import("../../forma
 pub fn partitionBy(arena: std.mem.Allocator, hints: []const ast.Hint, diag: *Diag) Error!?[]const []const u8 {
     const s = hintText(hints, "partition_by") orelse return null;
     var out = std.array_list.Managed([]const u8).init(arena);
-    var it = std.mem.splitScalar(u8, s, ',');
-    while (it.next()) |part| {
-        const n = std.mem.trim(u8, part, " \t");
-        if (n.len == 0) return fail(diag, "`partition_by = '{s}'` names an empty column; list them as `partition_by = 'c1, c2'`", .{s});
-        out.append(n) catch return error.OutOfMemory;
+    var depth: usize = 0;
+    var start: usize = 0;
+    for (s, 0..) |ch, i| {
+        switch (ch) {
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            else => {},
+        }
+        if ((ch == ',' and depth == 0) or i == s.len - 1) {
+            const n = std.mem.trim(u8, s[start..if (ch == ',' and depth == 0) i else i + 1], " \t");
+            if (n.len == 0) return fail(diag, "`partition_by = '{s}'` names an empty column; list them as `partition_by = 'c1, c2'`", .{s});
+            out.append(n) catch return error.OutOfMemory;
+            start = i + 1;
+        }
     }
+    if (s.len == 0 or s[s.len - 1] == ',') return fail(diag, "`partition_by = '{s}'` names an empty column; list them as `partition_by = 'c1, c2'`", .{s});
     return out.items;
 }
 
