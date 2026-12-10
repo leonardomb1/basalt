@@ -42,6 +42,7 @@ const folder = @import("../../store/folder.zig");
 const itypes = @import("iceberg_types.zig");
 const catalog = @import("iceberg_catalog.zig");
 const vcol = @import("variant_col.zig");
+const cast = @import("../../exec/eval/cast.zig");
 const jsontext = @import("../../exec/jsontext.zig");
 const pqread = @import("../parquet/read.zig");
 const roaring = @import("roaring.zig");
@@ -272,14 +273,19 @@ const Table = struct {
         for (fields, tfields) |*f, t| f.* = .{ .name = t.name, .ty = t.ty };
         const mapping = try a.create(fit.Mapping);
         mapping.* = try fit.Mapping.init(a, .id, try itypes.nodes(a, self.name, schema_json, 0));
+        if (try self.nameMapping(schema_json)) |m| mapping.fallback = m;
         var leaves: std.AutoHashMapUnmanaged(i32, itypes.Leaf) = .empty;
         try itypes.leaves(a, schema_json, &.{}, &leaves);
         var files = std.array_list.Managed(Layout.File).init(a);
+        var part_fields: []const usize = &.{};
         if (snap) |s| {
             const live = try self.scan(s);
-            for (live.data) |*d| try files.append(.{
+            const idents = try self.identities(schema_json, fields, live.data);
+            part_fields = idents.fields;
+            for (live.data, 0..) |*d, k| try files.append(.{
                 .path = d.path,
                 .size = d.size,
+                .parts = idents.parts[k],
                 .stats = try statsJson(a, &leaves, d),
                 .deletes = try self.deletesFor(d, live.deletes, mapping, &leaves),
             });
@@ -290,8 +296,78 @@ const Table = struct {
             }
         }.lt);
         const out = try a.create(Layout);
-        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .files = files.items, .mapping = mapping, .variant_types = try variantTypes(a, schema_json) };
+        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files.items, .mapping = mapping, .variant_types = try variantTypes(a, schema_json) };
         return out;
+    }
+
+    /// The top-level columns every live file's partition holds by identity, and each
+    /// file's values of them: what a read takes from the manifests, as a file
+    /// written elsewhere (a Hive folder taken in by `add_files`) may not hold them.
+    /// A column some file's spec does not partition by is left to the files.
+    fn identities(self: *const Table, schema_json: std.json.Value, fields: []const types.Schema.Field, data: []const DataFile) !struct { fields: []const usize, parts: []const []const Value } {
+        const a = self.arena;
+        const parts = try a.alloc([]const Value, data.len);
+        @memset(parts, &.{});
+        if (data.len == 0) return .{ .fields = &.{}, .parts = parts };
+        const top = (if (schema_json == .object) schema_json.object.get("fields") else null) orelse return .{ .fields = &.{}, .parts = parts };
+        if (top != .array) return .{ .fields = &.{}, .parts = parts };
+        var chosen = std.array_list.Managed(usize).init(a);
+        var names = std.array_list.Managed([]const []const u8).init(a);
+        for (top.array.items, 0..) |f, fi| {
+            if (fi >= fields.len or fields[fi].ty.isNested()) continue;
+            const id = int64((if (f == .object) f.object.get("id") else null)) orelse continue;
+            const per = try a.alloc([]const u8, data.len);
+            const all = for (data, per) |d, *n| {
+                n.* = self.identityName(d.spec, id) orelse break false;
+            } else true;
+            if (!all) continue;
+            try chosen.append(fi);
+            try names.append(per);
+        }
+        for (data, parts, 0..) |d, *p, k| {
+            const vals = try a.alloc(Value, chosen.items.len);
+            for (chosen.items, names.items, vals) |fi, per, *v| {
+                const raw = for (d.part_vals) |pv| {
+                    if (std.mem.eql(u8, pv.name, per[k])) break pv.value;
+                } else Value.null;
+                v.* = if (raw == .null) .null else cast.castValueTyped(a, raw, fields[fi].ty) catch return refuse("{s} has data file `{s}` whose partition value of `{s}` is not of its type", .{ self.name, baseName(d.recorded), fields[fi].name });
+            }
+            p.* = vals;
+        }
+        return .{ .fields = chosen.items, .parts = parts };
+    }
+
+    /// The name of spec `spec`'s identity partition field over column `id`, if any.
+    fn identityName(self: *const Table, spec: i64, id: i64) ?[]const u8 {
+        const list = self.meta.get("partition-specs") orelse return null;
+        if (list != .array) return null;
+        for (list.array.items) |sp| {
+            if (sp != .object or int64(sp.object.get("spec-id")) != spec) continue;
+            const fs = sp.object.get("fields") orelse return null;
+            if (fs != .array) return null;
+            for (fs.array.items) |pf| {
+                if (pf != .object) continue;
+                if (int64(pf.object.get("source-id")) != id) continue;
+                if (!std.mem.eql(u8, str(pf.object.get("transform")) orelse "", "identity")) continue;
+                return str(pf.object.get("name"));
+            }
+            return null;
+        }
+        return null;
+    }
+
+    /// How the table reads a file without field ids, when it has a name mapping
+    /// (`schema.name-mapping.default`, as a migration or `add_files` gives one).
+    fn nameMapping(self: *const Table, schema_json: std.json.Value) !?*const fit.Mapping {
+        const props = self.meta.get("properties") orelse return null;
+        if (props != .object) return null;
+        const text = str(props.object.get("schema.name-mapping.default")) orelse return null;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, self.arena, text, .{}) catch
+            return refuse("{s} has a name mapping (`schema.name-mapping.default`) that is not JSON", .{self.name});
+        if (v != .array) return refuse("{s} has a name mapping (`schema.name-mapping.default`) that is not a list", .{self.name});
+        const m = try self.arena.create(fit.Mapping);
+        m.* = try fit.Mapping.init(self.arena, .name, try itypes.nameNodes(self.arena, self.name, schema_json, v.array.items, 0));
+        return m;
     }
 
     /// A snapshot's live files: every entry of its manifests not deleted.
@@ -376,6 +452,7 @@ const Table = struct {
                         .seq = seq,
                         .spec = m.spec,
                         .part = try partKey(a, c_part, i),
+                        .part_vals = try partValues(a, c_part, i),
                         .nulls = try pairs(a, c_nulls, i),
                         .lower = try pairs(a, c_lower, i),
                         .upper = try pairs(a, c_upper, i),
@@ -496,8 +573,9 @@ const DataFile = struct {
     rows: i64,
     seq: i64,
     spec: i64,
-    /// Its partition's values, as `partKey` lays them out.
+    /// Its partition's values, as `partKey` lays them out, and by field name.
     part: []const u8,
+    part_vals: []const PartValue,
     nulls: []const Pair,
     lower: []const Pair,
     upper: []const Pair,
@@ -708,6 +786,19 @@ fn partKey(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const u8 
     var buf = std.array_list.Managed(u8).init(arena);
     for (c.data.nested.body.fields) |f| try valueKey(&buf, try f.getValue(i).own(arena));
     return buf.items;
+}
+
+const PartValue = struct { name: []const u8, value: Value };
+
+/// A manifest entry's partition values at row `i`, by partition field name.
+fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const PartValue {
+    const c = col orelse return &.{};
+    if (c.ty.kind != .@"struct" or c.getValue(i) == .null) return &.{};
+    const names = c.ty.fields orelse return &.{};
+    const kids = c.data.nested.body.fields;
+    const out = try arena.alloc(PartValue, names.len);
+    for (names, kids, out) |n, k, *o| o.* = .{ .name = try arena.dupe(u8, n.name), .value = try k.getValue(i).own(arena) };
+    return out;
 }
 
 /// A manifest's `list<int>` at row `i`.

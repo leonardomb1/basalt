@@ -152,6 +152,63 @@ pub fn variantShape(arena: std.mem.Allocator, t: std.json.Value) !std.json.Value
     return .{ .object = out };
 }
 
+/// Struct type `t`'s fields as a file without field ids names them, by a table's
+/// name mapping (`schema.name-mapping.default`: entries of a `field-id`, the
+/// `names` a file may give it and, below a struct, list or map, its `fields`):
+/// a node per name, so any of them finds the column.
+pub fn nameNodes(arena: std.mem.Allocator, name: []const u8, t: std.json.Value, entries: []const std.json.Value, depth: usize) anyerror![]const fit.Mapping.Node {
+    var out = std.array_list.Managed(fit.Mapping.Node).init(arena);
+    for (structFields(t) orelse return &.{}) |f| {
+        const fname = str(objGet(f, "name")) orelse continue;
+        const id = int32(objGet(f, "id")) orelse continue;
+        const e = entryFor(entries, id) orelse continue;
+        const names = objGet(e, "names") orelse continue;
+        if (names != .array) continue;
+        const shaped = try nameNode(arena, name, objGet(f, "type") orelse .null, e, depth + 1);
+        for (names.array.items) |alias| if (alias == .string) {
+            var n = shaped;
+            n.name = fname;
+            n.physical = alias.string;
+            try out.append(n);
+        };
+    }
+    return out.items;
+}
+
+fn nameNode(arena: std.mem.Allocator, name: []const u8, t: std.json.Value, e: ?std.json.Value, depth: usize) anyerror!fit.Mapping.Node {
+    if (depth >= types.max_nesting) return refuse("{s} has a schema nested deeper than {d} levels", .{ name, types.max_nesting });
+    var n = fit.Mapping.Node{};
+    if (t != .object) return n;
+    const o = t.object;
+    const kind = str(o.get("type")) orelse "";
+    const kids: []const std.json.Value = blk: {
+        const fs = if (e) |x| objGet(x, "fields") else null;
+        break :blk if (fs != null and fs.? == .array) fs.?.array.items else &.{};
+    };
+    if (std.mem.eql(u8, kind, "struct")) {
+        n.kind = .@"struct";
+        n.children = try nameNodes(arena, name, t, kids, depth);
+    } else if (std.mem.eql(u8, kind, "list")) {
+        n.kind = .list;
+        const eid = int32(o.get("element-id")) orelse 0;
+        n.children = try arena.dupe(fit.Mapping.Node, &.{try nameNode(arena, name, o.get("element") orelse .null, entryFor(kids, eid), depth + 1)});
+    } else if (std.mem.eql(u8, kind, "map")) {
+        n.kind = .map;
+        const kid = int32(o.get("key-id")) orelse 0;
+        const vid = int32(o.get("value-id")) orelse 0;
+        n.children = try arena.dupe(fit.Mapping.Node, &.{
+            try nameNode(arena, name, o.get("key") orelse .null, entryFor(kids, kid), depth + 1),
+            try nameNode(arena, name, o.get("value") orelse .null, entryFor(kids, vid), depth + 1),
+        });
+    }
+    return n;
+}
+
+fn entryFor(entries: []const std.json.Value, id: i32) ?std.json.Value {
+    for (entries) |e| if (int32(objGet(e, "field-id")) == id) return e;
+    return null;
+}
+
 /// A leaf column the manifests bound: its names from the top through structs, the
 /// Iceberg primitive it is, and its basalt type.
 pub const Leaf = struct { path: []const []const u8, prim: []const u8, ty: types.Type };

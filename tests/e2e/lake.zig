@@ -480,6 +480,17 @@ test "Iceberg: equality deletes drop the rows they match, NULL matching NULL, in
     try testing.expectEqualStrings("n\n3\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_eqdel/'"));
 }
 
+test "Iceberg: files taken in from plain Parquet read by the table's name mapping, a Hive partition's value from the manifest" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    try testing.expectEqualStrings("id,v,cat\n1,x,a\n2,y,a\n3,z,b\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_migrated/' ORDER BY id"));
+    try testing.expectEqualStrings("id\n3\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/v2_migrated/' WHERE cat = 'b'"));
+}
+
 test "Iceberg: a snapshot read by its id or by the time it was current, with the schema it was written by" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

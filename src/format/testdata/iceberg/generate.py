@@ -183,4 +183,14 @@ key.set(0, "a")
 eq_delete("v2_eqpart", ["id"], [[1]], key)
 expect("v2_eqpart")
 
+# A table migrated from plain Parquet (Hive-style folders) by add_files: its files
+# carry no field ids, so it reads them by the name mapping add_files gives it, and
+# no `cat` column, whose value is its partition's in the manifest.
+table("v2_migrated", "id INT, v STRING, cat STRING", "PARTITIONED BY (cat) TBLPROPERTIES ('format-version'='2')")
+hive = os.path.join(root, "db", "v2_migrated", "hive")
+spark.createDataFrame([(1, "x", "a"), (2, "y", "a"), (3, "z", "b")], "id INT, v STRING, cat STRING") \
+    .write.partitionBy("cat").parquet(f"file:{hive}")
+sql(f"CALL fx.system.add_files(table => 'db.v2_migrated', source_table => '`parquet`.`file:{hive}`')")
+expect("v2_migrated")
+
 spark.stop()

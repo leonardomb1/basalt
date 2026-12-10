@@ -324,6 +324,9 @@ pub const Deletes = struct {
 pub const Mapping = struct {
     by: By,
     fields: []const Node,
+    /// By id, how a file that carries no field ids is read instead (an Iceberg
+    /// table's name mapping, for files it took in from elsewhere); null refuses it.
+    fallback: ?*const Mapping = null,
     /// Each struct field by its parent node (0 for the table) and its physical
     /// name or id, built once by `init` and only read after, so lanes share it.
     index: std.HashMapUnmanaged(Key, *const Node, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
@@ -389,15 +392,21 @@ pub const Mapping = struct {
     /// that carries none is refused rather than read as all NULLs.
     pub fn rename(self: *const Mapping, arena: std.mem.Allocator, schema: []const SchemaElement) ![]SchemaElement {
         if (schema.len == 0) return error.UnsupportedParquetSchema;
-        if (self.by == .id) for (schema[1..]) |e| {
-            if (e.field_id != null) break;
-        } else return eval.explain(Error.LakeFileMismatch, "it carries no Parquet field ids, by which the table (column mapping mode `id`) finds its columns, so basalt does not read it as all NULLs");
+        if (self.by == .id and !hasFieldIds(schema)) {
+            if (self.fallback) |f| return f.rename(arena, schema);
+            return eval.explain(Error.LakeFileMismatch, "it carries no Parquet field ids, by which the table (column mapping mode `id`) finds its columns, so basalt does not read it as all NULLs");
+        }
         const out = try arena.dupe(SchemaElement, schema);
         var w = Renamer{ .arena = arena, .src = schema, .out = out, .m = self };
         try w.children(@intCast(@max(0, schema[0].num_children)), 0, 0);
         return out;
     }
 };
+
+fn hasFieldIds(schema: []const SchemaElement) bool {
+    for (schema[1..]) |e| if (e.field_id != null) return true;
+    return false;
+}
 
 /// Walks a file's schema depth-first beside a table's `Mapping`, writing each
 /// element's new name into `out`.
