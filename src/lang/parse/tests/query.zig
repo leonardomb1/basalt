@@ -257,6 +257,34 @@ test "sql: HAVING lifts aggregates from any expression, and refuses nested ones;
     try testing.expectEqual(@as(u32, 48), diag.col);
 }
 
+test "sql: GROUP BY ALL groups by every SELECT item that is no aggregate, window or constant, as their positions would" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_][2][]const u8{
+        .{ "SELECT g, h, sum(x) AS s FROM 'in.csv' GROUP BY ALL;", "SELECT g, h, sum(x) AS s FROM 'in.csv' GROUP BY 1, 2;" },
+        .{ "SELECT sum(x) AS s, upper(g) AS ug, 'k' AS tag, count(*) + 1 AS n FROM 'in.csv' GROUP BY ALL;", "SELECT sum(x) AS s, upper(g) AS ug, 'k' AS tag, count(*) + 1 AS n FROM 'in.csv' GROUP BY 2;" },
+        .{ "SELECT t.g, g AS g2, max(x) FROM 'in.csv' t GROUP BY ALL HAVING max(x) > 1;", "SELECT t.g, g AS g2, max(x) FROM 'in.csv' t GROUP BY 1, 2 HAVING max(x) > 1;" },
+        .{ "SELECT g, sum(x) AS s, rank() OVER (ORDER BY sum(x)) AS r FROM 'in.csv' GROUP BY ALL;", "SELECT g, sum(x) AS s, rank() OVER (ORDER BY sum(x)) AS r FROM 'in.csv' GROUP BY g;" },
+        .{ "SELECT count(*) AS n FROM 'in.csv' GROUP BY ALL;", "SELECT count(*) AS n FROM 'in.csv';" },
+    }) |pair| {
+        const got = (try parseSource(a, pair[0], &diag)).stmts[1].output.stages;
+        const want = (try parseSource(a, pair[1], &diag)).stmts[1].output.stages;
+        try testing.expectEqual(want.len, got.len);
+        for (want, got) |w, g| try testing.expectEqual(std.meta.activeTag(w.node), std.meta.activeTag(g.node));
+        const i = aggStageIndex(want);
+        const wb = want[i].node.aggregate.by;
+        const gb = got[i].node.aggregate.by;
+        try testing.expectEqual(wb.len, gb.len);
+        for (wb, gb) |x, y| try testing.expectEqualStrings(x.last(), y.last());
+        try testing.expectEqual(want[i].node.aggregate.aggs.len, got[i].node.aggregate.aggs.len);
+    }
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT g, x FROM 'in.csv' GROUP BY ALL;", &diag));
+    try testing.expectEqualStrings("GROUP BY without aggregate functions in SELECT or HAVING", diag.msg);
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT *, count(*) AS n FROM 'in.csv' GROUP BY ALL;", &diag));
+}
+
 test "sql: JOIN LATERAL refuses a body the join could not apply per row" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

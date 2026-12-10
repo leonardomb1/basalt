@@ -151,6 +151,10 @@ GROUP BY DATE_TRUNC('minute', EventTime);          -- binds to m
   reorders the projection back on the way out.
 - `GROUP BY <n>` is positional — it names the *n*-th `SELECT` item, which may not
   be an aggregate.
+- `GROUP BY ALL` groups by every `SELECT` item that is not an aggregate, a window
+  function or a plan-time constant, as their positions would (DuckDB, Snowflake and
+  PostgreSQL 19 read it alike). With no such item it is one group over all rows; a
+  `*` in the list is refused, as under any `GROUP BY` it is not a key of.
 - `GROUP BY <expr>` accepts a computed key (`GROUP BY ClientIP - 1`). A key the
   `SELECT` list does not name groups the rows but is not written out:
   `SELECT COUNT(*) AS c ... GROUP BY k` has the one column `c`.

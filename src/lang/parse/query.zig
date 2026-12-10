@@ -2074,24 +2074,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 const self_ = k.p;
                 const gpos = self_.curPos();
                 const ge = try self_.parseExpr();
+                if (ge.* == .int_lit) return k.position(ge.int_lit, gpos);
                 var q: ast.QualName = undefined;
-                if (ge.* == .int_lit) {
-                    const n = ge.int_lit;
-                    if (n < 1 or n > @as(i64, @intCast(k.raw.items.len)))
-                        return self_.fail(gpos, "GROUP BY position {d} is out of range", .{n});
-                    const ri = k.raw.items[@intCast(n - 1)];
-                    if (ri == .win) return self_.fail(gpos, "GROUP BY position {d} is a window function — group on it in an outer query", .{n});
-                    if (ri != .item) return self_.fail(gpos, "GROUP BY position {d} refers to `*`", .{n});
-                    q = switch (ri.item) {
-                        .field => |f| stripQual(f, k.aliases),
-                        .computed => |c| blk: {
-                            if (containsAgg(c.expr))
-                                return self_.fail(gpos, "GROUP BY position {d} names the aggregate `{s}` — a position may only name a grouping key", .{ n, c.name });
-                            break :blk try self_.singleName(c.name);
-                        },
-                        else => return self_.fail(gpos, "GROUP BY position {d} refers to `*`", .{n}),
-                    };
-                } else if (ge.* == .field and !structish(ge.field, k.aliases)) {
+                if (ge.* == .field and !structish(ge.field, k.aliases)) {
                     if (ge.field.parts.len == 1) {
                         const n = ge.field.parts[0];
                         switch (try groupNameHome(self_, k.raw.items, n, k.aliases)) {
@@ -2109,6 +2094,29 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     if (!b.item and !providesName(k.hidden.items, b.name)) try k.hidden.append(.{ .computed = .{ .name = b.name, .expr = try self_.stripExpr(ge, k.aliases) } });
                     q = try self_.singleName(b.name);
                 }
+                return k.place(q);
+            }
+
+            /// The SELECT item at position `n` (from 1) as a key, its place in `keys`.
+            pub fn position(k: @This(), n: i64, gpos: ast.Pos) Error!usize {
+                const self_ = k.p;
+                if (n < 1 or n > @as(i64, @intCast(k.raw.items.len)))
+                    return self_.fail(gpos, "GROUP BY position {d} is out of range", .{n});
+                const ri = k.raw.items[@intCast(n - 1)];
+                if (ri == .win) return self_.fail(gpos, "GROUP BY position {d} is a window function — group on it in an outer query", .{n});
+                if (ri != .item) return self_.fail(gpos, "GROUP BY position {d} refers to `*`", .{n});
+                return k.place(switch (ri.item) {
+                    .field => |f| stripQual(f, k.aliases),
+                    .computed => |c| blk: {
+                        if (containsAgg(c.expr))
+                            return self_.fail(gpos, "GROUP BY position {d} names the aggregate `{s}` — a position may only name a grouping key", .{ n, c.name });
+                        break :blk try self_.singleName(c.name);
+                    },
+                    else => return self_.fail(gpos, "GROUP BY position {d} refers to `*`", .{n}),
+                });
+            }
+
+            fn place(k: @This(), q: ast.QualName) Error!usize {
                 for (k.keys.items, 0..) |have, i| if (qualEql(have, q)) return i;
                 try k.keys.append(q);
                 return k.keys.items.len - 1;
@@ -2117,7 +2125,18 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         const key_parser = Keys{ .p = self, .raw = &raw_items, .aliases = &aliases, .dups = dups.items, .hidden = &group_hidden, .input_named = &input_named, .expr_aliases = &expr_aliases, .keys = &keys };
         var plain = std.array_list.Managed(usize).init(self.arena);
         var factors = std.array_list.Managed(KeySets).init(self.arena);
-        while (true) {
+        if (self.eatKw("all")) {
+            for (raw_items.items, 1..) |ri, n| {
+                if (ri != .item) continue;
+                switch (ri.item) {
+                    .field => {},
+                    .computed => |c| if (containsAgg(c.expr) or self.constItemExpr(c.expr)) continue,
+                    else => continue,
+                }
+                const at = try key_parser.position(@intCast(n), group_pos);
+                if (std.mem.indexOfScalar(usize, plain.items, at) == null) try plain.append(at);
+            }
+        } else while (true) {
             if (atGroupingStart(self)) {
                 try factors.append(try parseGroupingElement(self, key_parser));
             } else {

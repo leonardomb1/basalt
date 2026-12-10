@@ -47,6 +47,17 @@ HAVING lower(upper(region)) <> 'north';
 `lower(region)` there is refused: `region` itself is not grouped, only
 `upper(region)` is.
 
+`GROUP BY ALL` names the keys for you: every `SELECT` item that is not an
+aggregate, a window function or a constant. These two are the same query:
+
+```sql
+SELECT region, upper(status) AS st, 'acme' AS tag, SUM(amount) AS revenue
+FROM 'orders.parquet' GROUP BY ALL;
+
+SELECT region, upper(status) AS st, 'acme' AS tag, SUM(amount) AS revenue
+FROM 'orders.parquet' GROUP BY region, upper(status);
+```
+
 `ORDER BY` may also sort by an aggregate the `SELECT` list does not compute —
 `ORDER BY MAX(amount) DESC`, `ORDER BY SUM(amount) / COUNT(*)` — which is
 computed beside the others and dropped after the `LIMIT`, as an aggregate only
