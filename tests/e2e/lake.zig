@@ -941,6 +941,17 @@ test "Iceberg UPSERT by equality deletes: the table not read, its keys' older ro
     const m = try tmp.dir.readFileAlloc(a, "eq/metadata/v3.metadata.json", 1 << 20);
     try testing.expect(std.mem.indexOf(u8, m, "\"total-equality-deletes\":\"4\"") != null);
     try testing.expect(std.mem.indexOf(u8, m, "\"total-delete-files\":\"4\"") != null);
+    for ([_][]const u8{
+        "LOAD INTO '$B/eqe/' WITH (format = 'iceberg', partition_by = 'k') AS SELECT range AS id, range % 2 AS k, 'v' || range AS v FROM range(6);",
+        "LOAD INTO '$B/eqe/' WITH (partition_by = 'bucket(2, id)') AS SELECT range + 10 AS id, 0 AS k, 'w' || range AS v FROM range(2);",
+        "LOAD INTO '$B/eqe/' UPSERT ON (id, k) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (1, 1, 'one'), (10, 0, 'ten'), (99, 1, 'new')) t(id, k, v);",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,v\n0,v0\n1,one\n2,v2\n3,v3\n4,v4\n5,v5\n10,ten\n11,w1\n99,new\n", try lanesAgree(a, &tmp, "SELECT id, v FROM '$B/eqe/' ORDER BY id"));
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/eqe/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT 1 AS id, 1 AS k, 'x' AS v;", "has files partitioned by `k`");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (id) PARTIAL COLS (v) WITH (equality_deletes = true) AS SELECT 1 AS id, 'x' AS v;", "leave out `equality_deletes`");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (v) WITH (equality_deletes = true) AS SELECT 1 AS id, 'x' AS v;", "is not in the UPSERT's key");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (3, 'a'), (3, 'b')) t(id, v);", "has a key more than once");

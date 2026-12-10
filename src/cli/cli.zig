@@ -233,7 +233,11 @@ fn usage(w: anytype) !void {
         \\             INTO appends, REPLACEs or UPSERTs; INSERT, DELETE, UPDATE
         \\             merge on read; WITH (format = 'iceberg', partition_by =
         \\             'day(ts), bucket(16, id)') creates one (a catalog's: its
-        \\             first write); CALL iceberg_expire_snapshots('<table>')
+        \\             first write), format_version = 3, sort_by = 'v DESC';
+        \\             on a table partition_by and sort_by evolve it, merge_schema
+        \\             adds columns, equality_deletes = true UPSERTs unread;
+        \\             CALL iceberg_expire_snapshots('<table>'),
+        \\             CALL iceberg_remove_orphan_files('<table>')
         \\  stdin      FROM STDIN reads CSV, or JSON/NDJSON/XML/Avro WITH (format =
         \\             'avro'), piped in; not when the script itself comes from stdin
         \\  archives   file.csv.gz / .csv.zst stream through the codec;

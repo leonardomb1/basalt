@@ -714,9 +714,11 @@ new data files and their keys as equality delete files, one per partition, the
 key columns' field ids as their `equality_ids`, in the same commit. Each deletes
 the rows of an equal key in its partition from every older data file, so a key's
 row is replaced wherever it was, and the rows written with it stay, being of the
-commit's own sequence number. The key must hold every column the table is
-partitioned by, so an older row of a key is in the partition its new row goes to;
-a NULL key, a key two incoming rows share and `PARTIAL COLS` (which reads the
+commit's own sequence number. As a delete applies to the files of its own
+partition spec, the keys go to the files of every spec the table's live files are
+in (one unpartitioned spec among them takes them all, applying to every file), and
+the key must hold every column those specs partition by, so an older row of a key
+is in the partition its delete names; a NULL key, a key two incoming rows share and `PARTIAL COLS` (which reads the
 row it keeps) are refused. Committed again over another writer's, the upsert
 still replaces any row of its keys that writer added. A replaced row of a version
 3 table takes a new row id, its old one unread. Readers apply such deletes as they

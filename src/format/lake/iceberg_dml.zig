@@ -446,19 +446,42 @@ pub const Upsert = struct {
 /// read. The incoming rows are written as new data files, and their keys as
 /// equality delete files (one per partition, the key columns' field ids as their
 /// `equality_ids`) in the same commit, which delete every older row of an equal key
-/// in that partition; the new rows, of the commit's own sequence number, stay. A
-/// key must hold every partition column, so an older row of it is in the same
-/// partition; a NULL key and a key two incoming rows share are refused.
+/// in that partition; the new rows, of the commit's own sequence number, stay. As a
+/// delete applies to the files of its own spec, the keys go to a delete file in
+/// each spec the table's live files are in, every such spec's columns in the key so
+/// an older row of it is in the partition it names; one in an unpartitioned spec,
+/// which applies to every file, when the table has one. A NULL key and a key two
+/// incoming rows share are refused.
 pub const EqUpsert = struct {
     plan: *const iw.Plan,
     out: *iw.Sink,
     keys: []const usize,
+    specs: []const Spec,
     mem: std.heap.ArenaAllocator,
     seen: std.StringHashMapUnmanaged(void) = .empty,
     groups: std.StringArrayHashMapUnmanaged(Group) = .empty,
     rows: u64 = 0,
 
-    const Group = struct { part: []const Value, keys: std.ArrayListUnmanaged([]const Value) = .empty };
+    const Group = struct { spec: i64, part: []const Value, keys: std.ArrayListUnmanaged([]const Value) = .empty };
+    const Spec = struct { id: i64, parts: []const iw.PartField };
+
+    /// The specs the keys' delete files go to: each spec of the table's live data
+    /// files and its default one, or one unpartitioned spec among them alone.
+    fn specsOf(arena: std.mem.Allocator, p: *const iw.Plan, keys: []const usize) ![]const Spec {
+        const meta = p.meta orelse return &.{};
+        var ids = std.AutoArrayHashMapUnmanaged(i64, void).empty;
+        try ids.put(arena, p.spec_id, {});
+        for ((try iceberg.openLive(arena, p.name, p.files_root, meta)).live) |l| try ids.put(arena, l.data.spec, {});
+        var out = std.array_list.Managed(Spec).init(arena);
+        for (ids.keys()) |id| {
+            const parts = if (id == p.spec_id) p.parts else try iw.specOf(arena, p.name, meta, id, p.cols);
+            if (parts.len == 0) return arena.dupe(Spec, &.{.{ .id = id, .parts = &.{} }});
+            try out.append(.{ .id = id, .parts = parts });
+        }
+        for (out.items) |sp| for (sp.parts) |pf| if (std.mem.indexOfScalar(usize, keys, pf.col) == null)
+            return refuse("{s} has files partitioned by `{s}`, whose column `{s}` is not in the UPSERT's key: an equality delete deletes rows in its own partition, so a key's older row elsewhere would stay; key on it too, or leave out `equality_deletes`", .{ p.name, pf.name, p.cols[pf.col].name });
+        return out.items;
+    }
 
     pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, wo: iw.Options, so: iw.SortOpts) !*EqUpsert {
         const p = try iw.plan(arena, target, .append, wo, schema);
@@ -473,10 +496,9 @@ pub const EqUpsert = struct {
             if (c.src == null) return refuse("`UPSERT ON ({s})`: the rows have no `{s}`", .{ n, n });
             if (c.ty.isNested()) return refuse("`UPSERT ON ({s})`: `{s}` is nested, which an equality delete cannot match on", .{ n, n });
         }
-        for (p.parts) |pf| if (std.mem.indexOfScalar(usize, keys, pf.col) == null)
-            return refuse("{s} is partitioned by `{s}`, whose column `{s}` is not in the UPSERT's key: an equality delete deletes rows in its own partition, so a key's older row elsewhere would stay; key on it too, or leave out `equality_deletes`", .{ p.name, pf.name, p.cols[pf.col].name });
+        const specs = try specsOf(arena, p, keys);
         const self = try arena.create(EqUpsert);
-        self.* = .{ .plan = p, .out = try iw.Sink.openSorting(gpa, arena, p, so), .keys = keys, .mem = std.heap.ArenaAllocator.init(gpa) };
+        self.* = .{ .plan = p, .out = try iw.Sink.openSorting(gpa, arena, p, so), .keys = keys, .specs = specs, .mem = std.heap.ArenaAllocator.init(gpa) };
         return self;
     }
 
@@ -492,7 +514,6 @@ pub const EqUpsert = struct {
         const a = self.mem.allocator();
         var buf = std.array_list.Managed(u8).init(arena);
         const vals = try arena.alloc(Value, self.keys.len);
-        const part = try arena.alloc(Value, p.parts.len);
         const key_cols = try arena.alloc(column.Column, self.keys.len);
         for (self.keys, key_cols) |k, *kc| kc.* = try iw.asTable(arena, p, p.cols[k], b.columns[p.cols[k].src.?]);
         for (0..b.len) |r| {
@@ -506,22 +527,26 @@ pub const EqUpsert = struct {
             const gop = try self.seen.getOrPut(a, buf.items);
             if (gop.found_existing) return refuse("this UPSERT into {s} has a key more than once among its rows; each key is upserted once", .{p.name});
             gop.key_ptr.* = try a.dupe(u8, buf.items);
-            buf.clearRetainingCapacity();
-            for (p.parts, part) |pf, *v| {
-                const at = std.mem.indexOfScalar(usize, self.keys, pf.col).?;
-                v.* = try iw.transformed(pf.transform, p.cols[pf.col].ty, vals[at]);
-                try iceberg.valueKey(&buf, v.*);
-            }
-            const g = try self.groups.getOrPut(a, buf.items);
-            if (!g.found_existing) {
-                g.key_ptr.* = try a.dupe(u8, buf.items);
-                const own = try a.alloc(Value, part.len);
-                for (own, part) |*o, v| o.* = try v.own(a);
-                g.value_ptr.* = .{ .part = own };
-            }
             const row = try a.alloc(Value, vals.len);
             for (row, vals) |*o, v| o.* = try v.own(a);
-            try g.value_ptr.keys.append(a, row);
+            for (self.specs) |sp| {
+                buf.clearRetainingCapacity();
+                try buf.appendSlice(&std.mem.toBytes(sp.id));
+                const part = try arena.alloc(Value, sp.parts.len);
+                for (sp.parts, part) |pf, *v| {
+                    const at = std.mem.indexOfScalar(usize, self.keys, pf.col).?;
+                    v.* = try iw.transformed(pf.transform, p.cols[pf.col].ty, vals[at]);
+                    try iceberg.valueKey(&buf, v.*);
+                }
+                const g = try self.groups.getOrPut(a, buf.items);
+                if (!g.found_existing) {
+                    g.key_ptr.* = try a.dupe(u8, buf.items);
+                    const own = try a.alloc(Value, part.len);
+                    for (own, part) |*o, v| o.* = try v.own(a);
+                    g.value_ptr.* = .{ .spec = sp.id, .part = own };
+                }
+                try g.value_ptr.keys.append(a, row);
+            }
         }
         self.rows += b.len;
         try self.out.writeBatch(arena, b);
@@ -540,7 +565,9 @@ pub const EqUpsert = struct {
         }
         var dels = std.array_list.Managed(iw.Entry).init(a);
         for (self.groups.values()) |g| try dels.append(try self.deleteFile(a, g));
-        _ = try iw.commit(a, self.plan, .{ .operation = "overwrite", .data = data, .deletes = dels.items, .equality_rows = @intCast(self.rows) });
+        var eq_rows: i64 = 0;
+        for (dels.items) |d| eq_rows += d.rows;
+        _ = try iw.commit(a, self.plan, .{ .operation = "overwrite", .data = data, .deletes = dels.items, .equality_rows = eq_rows });
     }
 
     /// One equality delete file of group `g`'s keys: the key columns as the table
@@ -579,7 +606,7 @@ pub const EqUpsert = struct {
             v.* = .{ .id = id, .n = sum.rows };
             n.* = .{ .id = id, .n = 0 };
         }
-        return .{ .content = 2, .path = try std.mem.concat(a, u8, &.{ p.record_root, "/", rel }), .spec = p.spec_id, .part = g.part, .rows = sum.rows, .size = sum.bytes, .values = values, .nulls = nulls, .equality_ids = eq };
+        return .{ .content = 2, .path = try std.mem.concat(a, u8, &.{ p.record_root, "/", rel }), .spec = g.spec, .part = g.part, .rows = sum.rows, .size = sum.bytes, .values = values, .nulls = nulls, .equality_ids = eq };
     }
 
     pub fn abort(self: *EqUpsert) void {

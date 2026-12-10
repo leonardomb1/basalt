@@ -976,7 +976,7 @@ fn dtypes_decimal(arena: std.mem.Allocator, t: types.Type) ![]const u8 {
 }
 
 /// The default spec of an existing table, each field's source a top-level column.
-fn specOf(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, id: i64, cols: []const Col) ![]const PartField {
+pub fn specOf(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, id: i64, cols: []const Col) ![]const PartField {
     const list = m.get("partition-specs") orelse return &.{};
     if (list != .array) return &.{};
     const spec = for (list.array.items) |sp| {
