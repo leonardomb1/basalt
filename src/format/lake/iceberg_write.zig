@@ -2843,3 +2843,126 @@ test "iceberg_write: a column's field ids in its Parquet schema's element order"
     const want = [_]?i32{ 1, 2, 3, null, 4, 5, null, 6, 7 };
     try testing.expectEqualSlices(?i32, &want, out.items);
 }
+
+/// A data file of a table another format keeps, as its Iceberg mirror lists it:
+/// its path as recorded, its partition values in the mirror's partition columns'
+/// order, and its top-level columns' NULL counts and bounds by field id.
+pub const MirrorFile = struct {
+    path: []const u8,
+    size: u64,
+    rows: i64,
+    part: []const Value,
+    nulls: []const Pair = &.{},
+    lower: []const MirrorBound = &.{},
+    upper: []const MirrorBound = &.{},
+};
+
+pub const MirrorBound = struct { id: i32, value: Value };
+
+/// Writes the Iceberg metadata of a table another format keeps in folder `root` (a
+/// Delta table's UniForm mirror): one snapshot whose data files are `files`, under
+/// schema `schema_json` (a struct whose field ids are the other format's)
+/// partitioned by identity on `part_cols`. The table is created when the folder has
+/// no Iceberg metadata, and its schema and spec evolved where the other format's
+/// changed. Every file is listed afresh, so the snapshot replaces the one before;
+/// `summary` goes into it beside the counts.
+pub fn mirror(arena: std.mem.Allocator, root: []const u8, schema_in: std.json.Value, part_cols: []const []const u8, files: []const MirrorFile) !i64 {
+    const name = try msgfmt.allocPrint(arena, "Iceberg mirror of `{s}`", .{root});
+    const found = try latest(arena, root, name);
+    const location = try recordRoot(arena, root);
+    var schema_json = schema_in;
+    const p = try arena.create(Plan);
+    if (found) |l| {
+        const m = l.meta;
+        var ev = Evolution{
+            .base_schema = int64(m.get("current-schema-id")) orelse 0,
+            .base_spec = int64(m.get("default-spec-id")) orelse 0,
+            .base_order = int64(m.get("default-sort-order-id")) orelse 0,
+        };
+        var sid = ev.base_schema;
+        const cur = try schemaOf(m, sid, name);
+        const cur_fields = if (cur == .object) cur.object.get("fields") orelse .null else .null;
+        if (!try jsonSame(arena, cur_fields, schema_in.object.get("fields") orelse .null)) {
+            var max_id: i64 = 0;
+            if (m.get("schemas")) |list| if (list == .array) for (list.array.items) |s| {
+                if (s == .object) max_id = @max(max_id, int64(s.object.get("schema-id")) orelse 0);
+            };
+            var o = try schema_in.object.clone();
+            try o.put("schema-id", .{ .integer = max_id + 1 });
+            schema_json = .{ .object = o };
+            sid = max_id + 1;
+            ev.schema = schema_json;
+            ev.schema_id = sid;
+            ev.last_column_id = @max(maxId(schema_json), int64(m.get("last-column-id")) orelse 0);
+        } else schema_json = cur;
+        const cols = try existingCols(arena, name, schema_json, try tableSchema(arena, name, schema_json), .keep);
+        var spec_id = ev.base_spec;
+        var parts = try specOf(arena, name, m, spec_id, cols);
+        if (try evolveSpec(arena, name, m, part_cols, cols, &ev)) |ns| {
+            spec_id = ns.id;
+            parts = ns.parts;
+        }
+        p.* = .{ .name = name, .target = root, .location = location, .files_root = try dirOf(arena, root), .record_root = location, .meta = m, .meta_version = l.version, .format_version = int64(m.get("format-version")) orelse 2, .evolution = ev, .schema_json = schema_json, .schema_id = sid, .spec_id = spec_id, .cols = cols, .parts = parts, .mode = .replace, .codec = .snappy, .by_catalog = false };
+    } else {
+        var o = try schema_in.object.clone();
+        try o.put("schema-id", .{ .integer = 0 });
+        schema_json = .{ .object = o };
+        const cols = try existingCols(arena, name, schema_json, try tableSchema(arena, name, schema_json), .keep);
+        p.* = .{ .name = name, .target = root, .location = location, .files_root = try dirOf(arena, root), .record_root = location, .meta = null, .meta_version = 0, .format_version = 2, .schema_json = schema_json, .schema_id = 0, .spec_id = 0, .cols = cols, .parts = try newSpec(arena, name, part_cols, cols), .mode = .replace, .codec = .snappy, .by_catalog = false };
+    }
+    const entries = try arena.alloc(Entry, files.len);
+    for (entries, files) |*e, f| {
+        const part = try arena.alloc(Value, p.parts.len);
+        for (part, p.parts) |*v, pf| {
+            const at = for (part_cols, 0..) |pc, i| {
+                if (std.mem.eql(u8, pc, p.cols[pf.col].name)) break i;
+            } else null;
+            v.* = if (at) |i| (if (i < f.part.len) f.part[i] else .null) else .null;
+        }
+        e.* = .{ .path = f.path, .spec = p.spec_id, .part = part, .rows = f.rows, .size = f.size, .nulls = f.nulls, .lower = try mirrorBounds(arena, p, f.lower, .lower), .upper = try mirrorBounds(arena, p, f.upper, .upper) };
+    }
+    return commit(arena, p, .{ .operation = "overwrite", .data = entries, .keep = false });
+}
+
+fn mirrorBounds(arena: std.mem.Allocator, p: *const Plan, bs: []const MirrorBound, which: itypes.Which) ![]const Bound {
+    var out = std.array_list.Managed(Bound).init(arena);
+    for (bs) |b| {
+        const c = for (p.cols) |c| {
+            if (c.id == b.id) break c;
+        } else continue;
+        if (c.json != .string) continue;
+        const v = if (b.value == .null) continue else castMirror(arena, b.value, c.ty) orelse continue;
+        if (try boundBytes(arena, c.json.string, v, which)) |bytes| try out.append(.{ .id = b.id, .bytes = bytes });
+    }
+    return out.items;
+}
+
+fn castMirror(arena: std.mem.Allocator, v: Value, ty: types.Type) ?Value {
+    return @import("../../exec/eval/cast.zig").castValueTyped(arena, v, ty) catch null;
+}
+
+/// The highest field id in a schema's JSON, nested ones too.
+fn maxId(v: std.json.Value) i64 {
+    var m: i64 = 0;
+    switch (v) {
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |kv| {
+                const k = kv.key_ptr.*;
+                if (std.mem.eql(u8, k, "id") or std.mem.eql(u8, k, "element-id") or std.mem.eql(u8, k, "key-id") or std.mem.eql(u8, k, "value-id")) {
+                    if (kv.value_ptr.* == .integer) m = @max(m, kv.value_ptr.integer);
+                } else m = @max(m, maxId(kv.value_ptr.*));
+            }
+        },
+        .array => |a| for (a.items) |x| {
+            m = @max(m, maxId(x));
+        },
+        else => {},
+    }
+    return m;
+}
+
+/// Whether two JSON values are the same, compared as their text.
+fn jsonSame(arena: std.mem.Allocator, a: std.json.Value, b: std.json.Value) !bool {
+    return std.mem.eql(u8, try std.json.Stringify.valueAlloc(arena, a, .{}), try std.json.Stringify.valueAlloc(arena, b, .{}));
+}

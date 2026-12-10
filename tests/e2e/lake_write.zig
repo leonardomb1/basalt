@@ -1074,10 +1074,10 @@ test "Delta write: what is refused, at check where it can be seen" {
     try harness.expectRefusedAlike(gpa, &tmp, "LOAD INTO '$B/t/' UPSERT AS SELECT * FROM '$B/a.csv';", "infers the primary key from the source");
 
     const v0 = try logFile(a, &tmp, "t", 0);
-    const featured = try std.mem.replaceOwned(u8, a, v0, "{\"minReaderVersion\":1,\"minWriterVersion\":2}", "{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"appendOnly\",\"icebergCompatV2\"]}");
+    const featured = try std.mem.replaceOwned(u8, a, v0, "{\"minReaderVersion\":1,\"minWriterVersion\":2}", "{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"appendOnly\",\"futureFeature\"]}");
     try tmp.dir.makePath("f/_delta_log");
     try tmp.dir.writeFile(.{ .sub_path = "f/_delta_log/00000000000000000000.json", .data = featured });
-    try harness.expectRefusedAlike(gpa, &tmp, "LOAD INTO '$B/f/' AS SELECT * FROM '$B/a.csv';", "uses writer feature `icebergCompatV2`, which basalt does not honour");
+    try harness.expectRefusedAlike(gpa, &tmp, "LOAD INTO '$B/f/' AS SELECT * FROM '$B/a.csv';", "uses writer feature `futureFeature`, which basalt does not honour");
 
     const append_only = try std.mem.replaceOwned(u8, a, v0, "\"configuration\":{}", "\"configuration\":{\"delta.appendOnly\":\"true\"}");
     try tmp.dir.makePath("ao/_delta_log");
@@ -1680,4 +1680,25 @@ test "Delta checkpointProtection and collations: a protected table written, its 
     try tmp.dir.writeFile(.{ .sub_path = "co/_delta_log/00000000000000000000.json", .data = try std.mem.concat(a, u8, &.{ "{\"commitInfo\":{\"timestamp\":1,\"operation\":\"CREATE TABLE\"}}\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"collations\"],\"writerFeatures\":[\"collations\"]}}\n", meta }) });
     try testing.expectEqualStrings("n\n0\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/co/'"));
     try runRefuses(a, &tmp, "LOAD INTO '$B/co/' AS SELECT 'a' AS s;", "writer feature `collations`");
+}
+
+test "Delta UniForm: an Iceberg-compatible table keeps an Iceberg mirror of each version, its files holding their partition values and field ids" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/uf/' WITH (format = 'delta', partition_by = 'k', table_properties = 'delta.enableIcebergCompatV2=true, delta.universalFormat.enabledFormats=iceberg') AS SELECT range AS id, range % 2 AS k, 'v' || range AS v, CAST('[' || range || ']' AS LIST(INT)) AS xs FROM range(4);", 1);
+    try load(&tmp, "LOAD INTO '$B/uf/' UPSERT ON (id) AS SELECT 1 AS id, 1 AS k, 'one' AS v, CAST('[9]' AS LIST(INT)) AS xs;", 1);
+    const want = "id,k,v,xs\n0,0,v0,[0]\n1,1,one,[9]\n2,0,v2,[2]\n3,1,v3,[3]\n";
+    try testing.expectEqualStrings(want, try rows(a, &tmp, "SELECT * FROM '$B/uf/' ORDER BY id"));
+    try testing.expectEqualStrings(want, try rows(a, &tmp, "SELECT * FROM '$B/uf/metadata/v2.metadata.json' ORDER BY id"));
+    const v0 = try logFile(a, &tmp, "uf", 0);
+    for ([_][]const u8{ "\"icebergCompatV2\"", "\"columnMapping\"", "delta.columnMapping.nested.ids", "\"delta.columnMapping.mode\":\"name\"" }) |w| {
+        if (std.mem.indexOf(u8, v0, w) == null) std.debug.print("missing {s}\n", .{w});
+        try testing.expect(std.mem.indexOf(u8, v0, w) != null);
+    }
+    try runRefuses(a, &tmp, "LOAD INTO '$B/ud/' WITH (format = 'delta', table_properties = 'delta.enableIcebergCompatV2=true, delta.enableDeletionVectors=true') AS SELECT 1 AS id;", "deletion vectors off");
+    try load(&tmp, "LOAD INTO '$B/plain/' WITH (format = 'delta') AS SELECT 1 AS id;", 1);
+    try runRefuses(a, &tmp, "LOAD INTO '$B/plain/' WITH (table_properties = 'delta.enableIcebergCompatV2=true') AS SELECT 2 AS id;", "only as a write creates the table");
 }

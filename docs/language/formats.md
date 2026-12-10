@@ -329,7 +329,8 @@ their own names as their physical names, and `id` on a table the write creates;
 `delta.enableRowTracking` (its materialized columns named as Spark names them)
 and `delta.enableInCommitTimestamps` only on a table the write creates, as an
 existing one's rows or commits would need what basalt does not backfill; and
-`delta.feature.<name> = supported` for any feature basalt writes. Any other
+`delta.feature.<name> = supported` for any feature basalt writes;
+`delta.enableIcebergCompatV2` (or `V1`) on a table the write creates, below. Any other
 property (`delta.logRetentionDuration`, `delta.deletedFileRetentionDuration`, a
 property of your own) is set as given.
 
@@ -522,6 +523,22 @@ says so.
 
 Databricks' writer features are honoured as the protocol asks:
 
+- **Iceberg compatibility and UniForm** (`icebergCompatV1`, `icebergCompatV2`):
+  the table's columns are mapped (`name` mode, turned on with it), deletion
+  vectors stay off, each data file holds its partition values after its other
+  columns, and, under V2, every list's element and map's key and value has an id
+  (`delta.columnMapping.nested.ids`) written as its Parquet field id; a variant
+  column is refused, and a `REPLACE` may not partition the table by other
+  columns. Where `delta.universalFormat.enabledFormats` names `iceberg`, each
+  commit basalt makes is also written as an Iceberg snapshot in the table's
+  `metadata/`, as Delta's UniForm writes it: the Delta schema with the column
+  mapping's ids as field ids, identity partitioning on the Delta partition
+  columns, every live file with its record count, NULL counts and bounds from its
+  statistics. An Iceberg reader (Spark, Trino, DuckDB, basalt by the metadata
+  file's path) reads the table from there; basalt reads the folder as Delta. A
+  mirror that cannot be written is a warning: the Delta commit stands, and Iceberg
+  readers see the version before. A mirror whose metadata a catalog wrote
+  (`NNNNN-<uuid>.metadata.json`) is left to that catalog.
 - **CHECK constraints and invariants** (`delta.constraints.<name>`,
   `delta.invariants`): every row written must not make the expression false (a
   NULL passes, as SQL's CHECK has it), or the write fails naming the constraint

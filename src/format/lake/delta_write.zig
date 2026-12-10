@@ -85,6 +85,7 @@ const testing = std.testing;
 const refuse = table.refuse;
 const vcol = @import("variant_col.zig");
 const rules_mod = @import("delta_rules.zig");
+const uniform = @import("delta_uniform.zig");
 
 pub const Mode = union(enum) {
     append,
@@ -189,6 +190,7 @@ pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Proper
     var need = std.array_list.Managed([]const u8).init(arena);
     var mapping: ?[]const u8 = null;
     var rows = false;
+    var compat = false;
     for (props) |pr| {
         const k = pr.key;
         const eq = std.ascii.eqlIgnoreCase;
@@ -218,14 +220,27 @@ pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Proper
                 }
             }
         }
+        if ((eq(k, "delta.enableIcebergCompatV2") or eq(k, "delta.enableIcebergCompatV1")) and isTrue(pr.value)) {
+            if (!created) return refuse("{s}: `{s}` needs every file to hold its partition values and ids, so basalt turns it on only as a write creates the table", .{ p.name, k });
+            try need.append(if (eq(k, "delta.enableIcebergCompatV2")) "icebergCompatV2" else "icebergCompatV1");
+            compat = true;
+        }
         if (std.ascii.startsWithIgnoreCase(k, "delta.feature.")) {
             if (!eq(pr.value, "supported") and !eq(pr.value, "enabled")) return refuse("`{s}` takes `supported`, not `{s}`", .{ k, pr.value });
             try need.append(k["delta.feature.".len..]);
         }
     }
+    if (compat) {
+        for (props) |pr| if (std.ascii.eqlIgnoreCase(pr.key, "delta.enableDeletionVectors") and isTrue(pr.value))
+            return refuse("{s}: Iceberg compatibility needs deletion vectors off, as an Iceberg reader would not apply them", .{p.name});
+        if (mapping == null) {
+            mapping = "name";
+            try need.append("columnMapping");
+        }
+    }
     var raised = created;
     for (need.items) |f| {
-        if (std.mem.indexOf(u8, f, "iceberg") != null or !oneOf(f, &honoured)) return refuse("{s}: basalt does not write tables with feature `{s}`", .{ p.name, f });
+        if (!oneOf(f, &honoured)) return refuse("{s}: basalt does not write tables with feature `{s}`", .{ p.name, f });
         const rw = oneOf(f, &reader_writer_features);
         if (rw and !oneOf(f, rf.items)) {
             try rf.append(f);
@@ -236,7 +251,7 @@ pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Proper
             raised = true;
         }
     }
-    p.properties = props;
+    p.properties = if (compat and !hasKey(props, "delta.columnMapping.mode")) try withProp(arena, props, "delta.columnMapping.mode", "name") else props;
     if (!created) p.new_meta = true;
     if (raised) {
         if (rf.items.len > 0) reader = 3;
@@ -255,18 +270,20 @@ pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Proper
         try w.writeAll("}}\n");
         p.protocol = aw.written();
     }
-    if (mapping) |m| try mapColumns(arena, p, created and std.ascii.eqlIgnoreCase(m, "id"));
+    if (mapping) |m| try mapColumns(arena, p, created and std.ascii.eqlIgnoreCase(m, "id"), compat);
+    if (compat) try makeCompat(arena, p);
     if (rows) p.row = .{ .hwm = -1, .mat_id = try msgfmt.allocPrint(arena, "_row-id-col-{s}", .{&dlog.uuid()}), .mat_version = try msgfmt.allocPrint(arena, "_row-commit-version-col-{s}", .{&dlog.uuid()}), .keep = true };
 }
 
 /// Turns column mapping on for `p`'s columns: each field its id and physical name,
 /// a new table's `col-<uuid>`, an existing table's its own name, which its files
 /// already hold it by.
-fn mapColumns(arena: std.mem.Allocator, p: *Plan, fresh: bool) !void {
+fn mapColumns(arena: std.mem.Allocator, p: *Plan, fresh: bool, nested_ids: bool) !void {
     var tree = try std.json.parseFromSliceLeaky(std.json.Value, arena, p.schema_string, .{});
     var next: i64 = 0;
     const list = tree.object.getPtr("fields").?;
     for (list.array.items) |*fv| try assignFieldNamed(arena, fv, &next, !fresh and p.snap != null);
+    if (nested_ids) for (list.array.items) |*fv| try nestIds(arena, fv, &next);
     var aw = std.Io.Writer.Allocating.init(arena);
     try std.json.Stringify.value(tree, .{}, &aw.writer);
     p.schema_string = aw.written();
@@ -358,6 +375,115 @@ fn applyMapping(arena: std.mem.Allocator, p: *Plan, st: *const delta.State) !voi
 /// and id where it has none, ids counting up from `next`.
 fn assignField(arena: std.mem.Allocator, fv: *std.json.Value, next: *i64) !void {
     return assignFieldNamed(arena, fv, next, false);
+}
+
+fn hasKey(props: []const Property, key: []const u8) bool {
+    for (props) |pr| if (std.ascii.eqlIgnoreCase(pr.key, key)) return true;
+    return false;
+}
+
+fn withProp(arena: std.mem.Allocator, props: []const Property, key: []const u8, value: []const u8) ![]const Property {
+    const out = try arena.alloc(Property, props.len + 1);
+    @memcpy(out[0..props.len], props);
+    out[props.len] = .{ .key = key, .value = value };
+    return out;
+}
+
+/// Gives the lists and maps under schema field `fv` the ids Iceberg compatibility
+/// asks for, in `delta.columnMapping.nested.ids` of their nearest field (keys its
+/// physical name, then `.element`, `.key`, `.value` down the nesting), ids counting
+/// up from `next`; a struct's own fields take theirs.
+fn nestIds(arena: std.mem.Allocator, fv: *std.json.Value, next: *i64) anyerror!void {
+    if (fv.* != .object) return;
+    var md = fv.object.get("metadata").?.object;
+    const phys = md.get("delta.columnMapping.physicalName").?.string;
+    var ids = std.json.ObjectMap.init(arena);
+    const t = fv.object.getPtr("type").?;
+    try nestType(arena, t, phys, &ids, next);
+    if (ids.count() > 0) {
+        try md.put("delta.columnMapping.nested.ids", .{ .object = ids });
+        try fv.object.put("metadata", .{ .object = md });
+    }
+}
+
+fn nestType(arena: std.mem.Allocator, t: *std.json.Value, key: []const u8, ids: *std.json.ObjectMap, next: *i64) anyerror!void {
+    if (t.* != .object) return;
+    const kind = t.object.get("type").?.string;
+    if (std.mem.eql(u8, kind, "struct")) {
+        for (t.object.getPtr("fields").?.array.items) |*f| try nestIds(arena, f, next);
+    } else if (std.mem.eql(u8, kind, "array")) {
+        const k = try std.mem.concat(arena, u8, &.{ key, ".element" });
+        next.* += 1;
+        try ids.put(k, .{ .integer = next.* });
+        try nestType(arena, t.object.getPtr("elementType").?, k, ids, next);
+    } else if (std.mem.eql(u8, kind, "map")) {
+        for ([_][2][]const u8{ .{ ".key", "keyType" }, .{ ".value", "valueType" } }) |kv| {
+            const k = try std.mem.concat(arena, u8, &.{ key, kv[0] });
+            next.* += 1;
+            try ids.put(k, .{ .integer = next.* });
+            try nestType(arena, t.object.getPtr(kv[1]).?, k, ids, next);
+        }
+    }
+}
+
+/// Readies plan `p` for a table kept Iceberg-compatible: its partition columns
+/// written into the data files after the others, a variant refused, and the data
+/// files' element ids in pre-order (a list's and a map's group, which carry none,
+/// null), as an Iceberg reader finds columns by them.
+pub fn makeCompat(arena: std.mem.Allocator, p: *Plan) !void {
+    p.compat = true;
+    if (p.cols.len == 0) return;
+    for (p.cols) |c| if (c.variant_json != null) return refuse("{s} is kept Iceberg-compatible, which cannot hold variant column `{s}`", .{ p.name, c.name });
+    var data = std.array_list.Managed(usize).init(arena);
+    try data.appendSlice(p.data);
+    for (p.parts) |k| if (std.mem.indexOfScalar(usize, data.items, k) == null) try data.append(k);
+    p.data = data.items;
+    const tree = try std.json.parseFromSliceLeaky(std.json.Value, arena, p.schema_string, .{});
+    var ids = std.array_list.Managed(?i32).init(arena);
+    const fs = tree.object.get("fields").?.array.items;
+    for (p.data) |k| {
+        const name = p.cols[k].name;
+        const f = for (fs) |x| {
+            if (std.mem.eql(u8, x.object.get("name").?.string, name)) break x;
+        } else return refuse("{s} has no field `{s}`", .{ p.name, name });
+        try fieldIds(arena, &ids, f, null);
+    }
+    p.element_ids = ids.items;
+}
+
+fn fieldIds(arena: std.mem.Allocator, out: *std.array_list.Managed(?i32), f: std.json.Value, nested_in: ?std.json.ObjectMap) anyerror!void {
+    const md = f.object.get("metadata").?.object;
+    const id: ?i32 = if (md.get("delta.columnMapping.id")) |v| (if (v == .integer) @intCast(v.integer) else null) else null;
+    const nested = if (md.get("delta.columnMapping.nested.ids")) |n| (if (n == .object) n.object else nested_in) else nested_in;
+    const phys = if (md.get("delta.columnMapping.physicalName")) |v| v.string else f.object.get("name").?.string;
+    try out.append(id);
+    try typeIds(arena, out, f.object.get("type").?, phys, nested);
+}
+
+fn typeIds(arena: std.mem.Allocator, out: *std.array_list.Managed(?i32), t: std.json.Value, key: []const u8, nested: ?std.json.ObjectMap) anyerror!void {
+    if (t != .object) return;
+    const kind = t.object.get("type").?.string;
+    if (std.mem.eql(u8, kind, "struct")) {
+        for (t.object.get("fields").?.array.items) |f| try fieldIds(arena, out, f, nested);
+    } else if (std.mem.eql(u8, kind, "array")) {
+        const k = try std.mem.concat(arena, u8, &.{ key, ".element" });
+        try out.append(null);
+        try out.append(nestedId(nested, k));
+        try typeIds(arena, out, t.object.get("elementType").?, k, nested);
+    } else if (std.mem.eql(u8, kind, "map")) {
+        try out.append(null);
+        for ([_][2][]const u8{ .{ ".key", "keyType" }, .{ ".value", "valueType" } }) |kv| {
+            const k = try std.mem.concat(arena, u8, &.{ key, kv[0] });
+            try out.append(nestedId(nested, k));
+            try typeIds(arena, out, t.object.get(kv[1]).?, k, nested);
+        }
+    }
+}
+
+fn nestedId(nested: ?std.json.ObjectMap, key: []const u8) ?i32 {
+    const m = nested orelse return null;
+    const v = m.get(key) orelse return null;
+    return if (v == .integer) @intCast(v.integer) else null;
 }
 
 /// `assignField`, `own` taking the field's own name as its physical name.
@@ -552,6 +678,12 @@ pub const Plan = struct {
     /// The table's CHECK constraints, invariants, generated, identity and default
     /// columns, which its rows are held to (`delta_rules`).
     rules: ?*const rules_mod.Rules = null,
+    /// Iceberg compatibility (`delta.enableIcebergCompatV1`/`V2`): partition values
+    /// written into the data files too, and every element of a list or map given
+    /// its field id, as an Iceberg reader needs them.
+    compat: bool = false,
+    /// The Parquet field ids of the data files' elements in pre-order, under `compat`.
+    element_ids: ?[]const ?i32 = null,
 
     /// What EXPLAIN and `check` add after the root.
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
@@ -617,11 +749,14 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
             parts = &.{};
             break;
         };
+        if (compatOn(st) and st.part_cols.len > 0 and !sameNames(parts, st.part_cols))
+            return refuse("{s} is kept Iceberg-compatible, so a REPLACE cannot partition it by other columns than ({s})", .{ name, try std.mem.join(arena, ", ", st.part_cols) });
         p.* = try planCreate(arena, name, root, mode, parts, codec, schema);
         p.snap = st;
         p.new_meta = true;
         if (st.mappingMode() != null) try applyMapping(arena, p, st);
         p.row = try rowPlan(st, name, schema.fields);
+        if (compatOn(st)) try makeCompat(arena, p);
         return p;
     }
     if (partition_by) |want| if (!sameNames(want, st.part_cols))
@@ -696,6 +831,7 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
     const views = try arena.alloc(rules_mod.ColView, p.cols.len);
     for (views, p.cols) |*v, c| v.* = .{ .name = c.name, .ty = c.ty, .src = if (c.src == absent) null else c.src };
     p.rules = try rules_mod.of(arena, name, st.config, fields, views);
+    if (compatOn(st)) try makeCompat(arena, p);
     if (p.rules != null and mode == .upsert and p.partial == null) {
         var lacked = false;
         for (p.cols) |c| lacked = lacked or c.src == absent;
@@ -706,6 +842,12 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
         }
     }
     return p;
+}
+
+/// Whether `st` is kept Iceberg-compatible (`delta.enableIcebergCompatV1` or `V2`).
+pub fn compatOn(st: *const delta.State) bool {
+    for ([_][]const u8{ "delta.enableIcebergCompatV1", "delta.enableIcebergCompatV2" }) |k| if (st.property(k)) |v| if (isTrue(v)) return true;
+    return false;
 }
 
 /// Whether column `f` takes a value of its own when the rows lack it: a generated,
@@ -989,11 +1131,11 @@ fn fitsNested(in: types.Type, t: types.Type, loose: bool) bool {
 /// that adds and removes whole files, and the ones whose demands `writable`
 /// checks the table does not make.
 const honoured = [_][]const u8{
-    "appendOnly",          "invariants",               "checkConstraints",     "changeDataFeed", "generatedColumns",
-    "columnMapping",       "identityColumns",          "deletionVectors",      "timestampNtz",   "domainMetadata",
-    "vacuumProtocolCheck", "allowColumnDefaults",      "inCommitTimestamp",    "clustering",     "v2Checkpoint",
-    "rowTracking",         "typeWidening",             "typeWidening-preview", "variantType",    "variantType-preview",
-    "variantShredding",    "variantShredding-preview", "checkpointProtection",
+    "appendOnly",          "invariants",               "checkConstraints",     "changeDataFeed",  "generatedColumns",
+    "columnMapping",       "identityColumns",          "deletionVectors",      "timestampNtz",    "domainMetadata",
+    "vacuumProtocolCheck", "allowColumnDefaults",      "inCommitTimestamp",    "clustering",      "v2Checkpoint",
+    "rowTracking",         "typeWidening",             "typeWidening-preview", "variantType",     "variantType-preview",
+    "variantShredding",    "variantShredding-preview", "checkpointProtection", "icebergCompatV1", "icebergCompatV2",
 };
 
 /// Statistics `text` with `tightBounds` false, as a file some of whose rows a
@@ -1656,6 +1798,7 @@ pub const Sink = struct {
         if (!objstore.isUrl(full)) if (std.fs.path.dirname(full)) |d| try std.fs.cwd().makePath(d);
         const writer = try pqwrite.Writer.openPhysical(a, full, if (cdc) self.cdc_schema else self.file_schema, self.plan.codec, .truncate, if (cdc) self.cdc_phys else self.phys);
         writer.field_ids = self.plan.field_ids;
+        if (!cdc) writer.element_ids = self.plan.element_ids;
         try self.begun.append(self.mem.allocator(), try self.mem.allocator().dupe(u8, full));
         const o = try a.create(Open);
         const kept = try a.alloc(?[]const u8, values.len);
@@ -1796,10 +1939,30 @@ pub const Sink = struct {
         };
         self.begun.clearRetainingCapacity();
         self.checkpointAfter();
+        self.mirrorAfter();
     }
 
     /// The table's checkpoint at the version just committed, when that version is
     /// one the table checkpoints at; a failure is warned of, as the commit stands.
+    /// Writes the committed version as the table's Iceberg mirror where the table
+    /// keeps one (UniForm); a failure is a warning, the commit standing.
+    fn mirrorAfter(self: *Sink) void {
+        const v = self.committed orelse return;
+        const p = self.plan;
+        const formats = if (p.snap) |s| s.property("delta.universalFormat.enabledFormats") else for (p.properties) |pr| {
+            if (std.ascii.eqlIgnoreCase(pr.key, "delta.universalFormat.enabledFormats")) break pr.value;
+        } else null;
+        if (!uniform.wanted(formats)) return;
+        var mem = std.heap.ArenaAllocator.init(pagecache.process);
+        defer mem.deinit();
+        uniform.convert(mem.allocator(), p.root, v) catch |e| {
+            const why = eval.takeFailure(e) orelse @errorName(e);
+            const w = self.warn orelse return;
+            const msg = msgfmt.allocPrint(mem.allocator(), "{s} committed version {d}, but its Iceberg mirror could not be written ({s}); Iceberg readers see the version before", .{ p.name, v, why }) catch return;
+            w.f(w.ctx, msg);
+        };
+    }
+
     fn checkpointAfter(self: *Sink) void {
         const v = self.committed orelse return;
         const every = if (self.plan.snap) |s| ckpt.interval(s) else ckpt.default_interval;

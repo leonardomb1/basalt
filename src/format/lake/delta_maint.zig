@@ -304,7 +304,7 @@ pub fn restore(arena: std.mem.Allocator, root: []const u8, at: table.At, now_ms:
     const read_set = try arena.alloc([]const u8, now.files.count());
     for (read_set, now.files.values()) |*r, f| r.* = f.raw;
     var ts = dlog.TableStore{ .root = root };
-    _ = try dlog.commit(arena, ts.store(), now.name, .{
+    const version = try dlog.commit(arena, ts.store(), now.name, .{
         .kind = .replace,
         .read_version = now.version,
         .txn_id = &txn,
@@ -314,6 +314,8 @@ pub fn restore(arena: std.mem.Allocator, root: []const u8, at: table.At, now_ms:
         .key_root = now.key_root,
         .ict = ict,
     });
+    if (@import("delta_uniform.zig").wanted(now.property("delta.universalFormat.enabledFormats")))
+        @import("delta_uniform.zig").convert(arena, root, version) catch {};
     return out;
 }
 
