@@ -987,7 +987,7 @@ pub const Writer = struct {
         try w.writeI64(3, self.total_rows);
         try w.listBegin(4, .@"struct", self.groups.items.len);
         for (self.groups.items) |g| try self.writeRowGroup(&w, g);
-        try w.writeBinary(6, "basalt");
+        try w.writeBinary(6, "basalt version " ++ @import("build_options").version);
         try w.listBegin(7, .@"struct", self.cols.len);
         for (self.cols) |_| {
             try w.structBegin();
