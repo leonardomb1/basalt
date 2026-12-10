@@ -703,8 +703,10 @@ Puffin file, a file's earlier vector merged into its new one and replaced. An
 source names no primary key. Such a write is committed again over another writer's
 only while the data files it deleted rows of are still live with the same
 deletes, and an `UPSERT` only while no data file was added; otherwise it fails as
-a conflict, to be run again. A version 3 table's new and updated rows get row ids
-from the table's `next-row-id`; an updated row's earlier id is not carried.
+a conflict, to be run again. A version 3 table's row lineage is kept as Iceberg
+asks of a writer: a new row takes its row id from the table's `next-row-id`, and a
+row an `UPDATE` or `UPSERT` rewrites keeps its id, written in its new file's
+`_row_id` column, its `_last_updated_sequence_number` left to be the commit's.
 
 `table_properties = 'key=value, …'` sets table properties in the write's commit, a
 created table starting with them, as Spark's `TBLPROPERTIES` does. Each commit

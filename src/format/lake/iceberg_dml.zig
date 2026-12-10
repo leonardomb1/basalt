@@ -55,7 +55,32 @@ pub const Target = struct {
     width: usize,
     tag: usize,
     pos: usize,
+    /// The table's own columns, the first of `width`; past them, in a version 3
+    /// table, each row's row id and last updated sequence number.
+    cols: usize,
 };
+
+/// The names a version 3 table's files give a row's id and the sequence number
+/// it was last updated at, when they hold them rather than inherit them.
+pub const row_id_column = "_row_id";
+pub const row_seq_column = "_last_updated_sequence_number";
+
+/// Layout `l` with two hidden fields after its own, each row's row id and last
+/// updated sequence number, as a version 3 table's row lineage defines them (the
+/// file's column, else its first row id plus the row's position, and its sequence
+/// number), for a write that copies rows to keep their ids.
+fn withLineage(arena: std.mem.Allocator, l: fit.Layout) !fit.Layout {
+    var out = l;
+    const n = l.schema.fields.len;
+    const fields = try arena.alloc(types.Schema.Field, n + 2);
+    @memcpy(fields[0..n], l.schema.fields);
+    const int_ty = types.Type.init(.int).asNullable();
+    fields[n] = .{ .name = @import("delta.zig").row_id_name, .ty = int_ty };
+    fields[n + 1] = .{ .name = @import("delta.zig").row_version_name, .ty = int_ty };
+    out.schema = .{ .fields = fields };
+    out.rows = .{ .id = n, .version = n + 1, .mat_id = row_id_column, .mat_version = row_seq_column };
+    return out;
+}
 
 /// Whether `target` names an Iceberg table a DELETE or an UPDATE changes: a
 /// catalog's, or a folder holding one.
@@ -81,9 +106,12 @@ fn open_(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound) !T
         try match.append(i);
         try files.append(f);
     }
-    const lay = try ddml.tagLayout(arena, opened.layout.*, files.items);
-    const nf = opened.layout.schema.fields.len;
-    return .{ .plan = p, .opened = opened, .match = match.items, .layout = lay, .bounds = bounds, .width = nf, .tag = nf, .pos = nf + 1 };
+    const lineage = p.format_version == 3;
+    const base = if (lineage) try withLineage(arena, opened.layout.*) else opened.layout.*;
+    const lay = try ddml.tagLayout(arena, base, files.items);
+    const nc = opened.layout.schema.fields.len;
+    const nf = base.schema.fields.len;
+    return .{ .plan = p, .opened = opened, .match = match.items, .layout = lay, .bounds = bounds, .width = nf, .tag = nf, .pos = nf + 1, .cols = nc };
 }
 
 pub const Done = struct { rows: u64, files: usize };
@@ -284,7 +312,8 @@ pub const Writer = struct {
 
     pub fn begin(gpa: std.mem.Allocator, arena: std.mem.Allocator, t: *const Target) !*Writer {
         const fields = t.layout.schema.fields[0..t.width];
-        const p = try iw.plan(arena, t.plan.target, .append, .{ .codec = t.plan.codec }, .{ .fields = fields });
+        const p = try iw.plan(arena, t.plan.target, .append, .{ .codec = t.plan.codec }, .{ .fields = fields[0..t.cols] });
+        if (t.width > t.cols) p.row_id_src = t.cols;
         const self = try arena.create(Writer);
         self.* = .{ .t = t, .sink = try iw.Sink.open(gpa, arena, p), .schema = .{ .fields = fields } };
         return self;
@@ -331,6 +360,7 @@ pub const Upsert = struct {
         for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
         const mp = try arena.create(dw.Plan);
         mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = wo.codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
+        if (t != null and p.format_version == 3) mp.row = .{ .hwm = 0, .mat_id = row_id_column, .mat_version = row_seq_column, .keep = true };
         try dw.upsertCols(mp, arena);
         const none = try arena.create(fit.Layout);
         none.* = .{ .name = p.name, .root = p.files_root, .schema = .{ .fields = &.{} }, .files = &.{} };
@@ -423,6 +453,7 @@ fn outPlan(arena: std.mem.Allocator, p: *const iw.Plan) !*iw.Plan {
         o.src = i;
     }
     q.cols = cols;
+    if (p.format_version == 3) q.row_id_src = p.cols.len;
     return q;
 }
 

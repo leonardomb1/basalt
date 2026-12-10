@@ -122,6 +122,11 @@ pub fn property(m: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return str(props.object.get(key));
 }
 
+/// The field ids of a version 3 data file's row lineage columns, `_row_id` and
+/// `_last_updated_sequence_number`, as the spec reserves them.
+const row_id_field: i32 = 2147483540;
+const row_seq_field: i32 = 2147483539;
+
 /// A data file rolls over to a new one past this many bytes.
 const roll_bytes: u64 = 128 << 20;
 /// At most this many data files are open at once, the least recently written
@@ -324,6 +329,11 @@ pub const Plan = struct {
     /// The sort order the write's data files are sorted by, as `sort-order-id`.
     order_id: i64 = 0,
     order: []const SortField = &.{},
+    /// In a version 3 table, the input column holding each row's earlier row id
+    /// (null for a new row), which an UPDATE's or UPSERT's rows keep: written as
+    /// the files' `_row_id`, their `_last_updated_sequence_number` left to inherit
+    /// the commit's.
+    row_id_src: ?usize = null,
 
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
         return msgfmt.allocPrint(arena, "{s} ({s})", .{ self.name, if (self.meta == null) "created" else @tagName(self.mode) });
@@ -1435,13 +1445,22 @@ pub const Sink = struct {
         self.* = .{ .gpa = gpa, .plan_arena = plan_arena, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .file_schema = undefined, .phys = &.{}, .ids = &.{} };
         errdefer self.mem.deinit();
         const a = self.mem.allocator();
-        const fields = try a.alloc(types.Schema.Field, p.cols.len);
-        const phys = try a.alloc(pqwrite.Physical, p.cols.len);
+        const lineage: usize = if (p.row_id_src != null) 2 else 0;
+        const fields = try a.alloc(types.Schema.Field, p.cols.len + lineage);
+        const phys = try a.alloc(pqwrite.Physical, p.cols.len + lineage);
         var ids = std.array_list.Managed(?i32).init(a);
-        for (p.cols, fields, phys) |c, *f, *ph| {
+        for (p.cols, fields[0..p.cols.len], phys[0..p.cols.len]) |c, *f, *ph| {
             f.* = .{ .name = c.name, .ty = c.ty };
             ph.* = c.phys;
             try elementIds(&ids, c.id, c.json);
+        }
+        if (lineage > 0) {
+            const int_ty = types.Type.init(.int).asNullable();
+            fields[p.cols.len] = .{ .name = "_row_id", .ty = int_ty };
+            fields[p.cols.len + 1] = .{ .name = "_last_updated_sequence_number", .ty = int_ty };
+            phys[p.cols.len] = .{};
+            phys[p.cols.len + 1] = .{};
+            try ids.appendSlice(&.{ row_id_field, row_seq_field });
         }
         self.file_schema = .{ .fields = fields };
         self.phys = phys;
@@ -1474,13 +1493,20 @@ pub const Sink = struct {
     /// as the table holds it, one the rows lack NULL.
     fn shape(self: *Sink, arena: std.mem.Allocator, b: Batch) !Batch {
         const p = self.plan;
-        const cols = try arena.alloc(column.Column, p.cols.len);
-        for (p.cols, cols) |c, *out| {
+        const cols = try arena.alloc(column.Column, self.file_schema.fields.len);
+        const join = @import("../../exec/op/join.zig");
+        for (p.cols, cols[0..p.cols.len]) |c, *out| {
             const k = c.src orelse {
-                out.* = try @import("../../exec/op/join.zig").nullColumn(arena, c.ty, b.len);
+                out.* = try join.nullColumn(arena, c.ty, b.len);
                 continue;
             };
             out.* = try asTable(arena, p, c, b.columns[k]);
+        }
+        if (p.row_id_src) |k| {
+            const int_ty = types.Type.init(.int).asNullable();
+            cols[p.cols.len] = b.columns[k];
+            cols[p.cols.len].ty = int_ty;
+            cols[p.cols.len + 1] = try join.nullColumn(arena, int_ty, b.len);
         }
         return .{ .schema = &self.file_schema, .columns = cols, .len = b.len };
     }
@@ -1564,10 +1590,9 @@ pub const Sink = struct {
     }
 
     fn writeRowsKeyed(self: *Sink, arena: std.mem.Allocator, b: Batch, rows: ?[]const usize, part: []const Value, key: []const u8) !void {
-        const p = self.plan;
         const n = if (rows) |x| x.len else b.len;
-        const cols = try arena.alloc(column.Column, p.cols.len);
-        for (cols, b.columns[0..p.cols.len]) |*out, src| out.* = if (rows) |x| try column.permute(arena, src, x) else src;
+        const cols = try arena.alloc(column.Column, self.file_schema.fields.len);
+        for (cols, b.columns[0..cols.len]) |*out, src| out.* = if (rows) |x| try column.permute(arena, src, x) else src;
         const o = try self.fileFor(key, part);
         o.writer.writeBatch(arena, .{ .schema = &self.file_schema, .columns = cols, .len = n }) catch |e| return self.explainWrite(e);
         self.tick += 1;
@@ -1643,7 +1668,7 @@ pub const Sink = struct {
         var values = std.array_list.Managed(Pair).init(a);
         var lower = std.array_list.Managed(Bound).init(a);
         var upper = std.array_list.Managed(Bound).init(a);
-        for (self.plan.cols, sum.columns) |c, cs| {
+        for (self.plan.cols, sum.columns[0..self.plan.cols.len]) |c, cs| {
             if (c.json != .string) continue;
             try nulls.append(.{ .id = c.id, .n = cs.nulls });
             try values.append(.{ .id = c.id, .n = sum.rows });

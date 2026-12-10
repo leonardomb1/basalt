@@ -465,13 +465,8 @@ pub const Merge = struct {
         const out = try a.create(fit.Layout);
         out.* = .{ .name = base.name, .root = base.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files, .mapping = base.mapping, .variant_types = base.variant_types, .raw_variants = self.lake == null or base.raw_variants, .pos_field = if (self.dv) nf + 1 else null };
         if (self.rowCols() == 2) {
-            const st = self.plan.snap.?;
-            out.rows = .{
-                .id = nc,
-                .version = nc + 1,
-                .mat_id = st.property("delta.rowTracking.materializedRowIdColumnName") orelse "",
-                .mat_version = st.property("delta.rowTracking.materializedRowCommitVersionColumnName") orelse "",
-            };
+            const r = self.plan.row.?;
+            out.rows = .{ .id = nc, .version = nc + 1, .mat_id = r.mat_id, .mat_version = r.mat_version };
         }
         return out;
     }

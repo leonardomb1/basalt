@@ -885,6 +885,40 @@ test "Iceberg sort order: sort_by sets a table's order, each data file written s
     try refusedWrite(a, &tmp, "LOAD INTO '$B/so/' WITH (sort_by = 'nope') AS SELECT 1 AS id, 0 AS k, 1 AS v;", "`sort_by` names `nope`");
 }
 
+test "Iceberg row lineage: an UPDATE's and an UPSERT's rows keep their row ids in a version 3 table, a new row taking the next" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/ln/' WITH (format = 'iceberg', format_version = 3) AS SELECT range AS id, 'v' || range AS v FROM range(4);",
+        "UPDATE '$B/ln/' SET v = upper(v) WHERE id = 2;",
+        "LOAD INTO '$B/ln/' UPSERT ON (id) AS SELECT * FROM (VALUES (1, 'one'), (7, 'seven')) t(id, v);",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,v\n0,v0\n1,one\n2,V2\n3,v3\n7,seven\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/ln/' ORDER BY id"));
+    var dir = try tmp.dir.openDir("ln/data", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var found = std.array_list.Managed([]const u8).init(a);
+    while (try it.next()) |e| {
+        const r = try runIn(a, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/out.csv' AS SELECT id, _row_id, _last_updated_sequence_number AS s FROM '$B/ln/data/{s}' ORDER BY id;", .{e.name}), 1);
+        if (r.err == null) try found.append(r.out);
+    }
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    try testing.expectEqualStrings("id,_row_id,s\n1,1,\n7,,\n|id,_row_id,s\n2,2,\n", try std.mem.join(a, "|", found.items));
+    const m = try tmp.dir.readFileAlloc(a, "ln/metadata/v3.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, m, "\"next-row-id\":7") != null);
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

@@ -303,6 +303,8 @@ const Table = struct {
                     .parts = idents.parts[k],
                     .stats = try statsJson(a, &leaves, d),
                     .deletes = if (try self.deletesFor(d, found.deletes, mapping, &leaves)) |x| try store.share(a, x) else null,
+                    .row_base = d.first_row_id,
+                    .row_version = d.seq,
                 },
                 .live = .{ .data = d, .dv = vectorOf(d, found.deletes) },
             });
@@ -408,6 +410,7 @@ const Table = struct {
                 const c_content = columnAt(b, "content");
                 const c_seq = columnAt(b, "sequence_number");
                 const c_spec = columnAt(b, "partition_spec_id");
+                const c_first = columnAt(b, "first_row_id");
                 for (0..b.len) |i| {
                     const p = cell(c_path, i);
                     if (p != .string) return refuse("{s} has manifest list `{s}` with a manifest of no path", .{ self.name, baseName(ml) });
@@ -416,6 +419,7 @@ const Table = struct {
                         .content = intOr(cell(c_content, i), 0),
                         .seq = intOr(cell(c_seq, i), 0),
                         .spec = intOr(cell(c_spec, i), 0),
+                        .first_row_id = if (cell(c_first, i) == .int) cell(c_first, i).int else null,
                     };
                     try self.readManifest(m, &data, &dels);
                 }
@@ -435,6 +439,7 @@ const Table = struct {
         var mem = std.heap.ArenaAllocator.init(platform.gpa);
         defer mem.deinit();
         const batches = try readAvro(mem.allocator(), bytes, self.name, m.path);
+        var next_row = m.first_row_id;
         for (batches) |b| {
             const c_status = columnAt(b, "status");
             const c_seq = columnAt(b, "sequence_number");
@@ -451,6 +456,7 @@ const Table = struct {
             const c_len = columnAt(b, "data_file.content_size_in_bytes");
             const c_part = columnAt(b, "data_file.partition");
             const c_eq = columnAt(b, "data_file.equality_ids");
+            const c_first = columnAt(b, "data_file.first_row_id");
             for (0..b.len) |i| {
                 const status = intOr(cell(c_status, i), 1);
                 if (status == 2) continue;
@@ -467,6 +473,12 @@ const Table = struct {
                 if (content == 0) {
                     if (!std.ascii.eqlIgnoreCase(format, "PARQUET"))
                         return refuse("{s} has data file `{s}` in {s}; basalt reads Iceberg data files in Parquet", .{ self.name, baseName(recorded), format });
+                    const count = intOr(cell(c_count, i), -1);
+                    const own_first: ?i64 = if (cell(c_first, i) == .int) cell(c_first, i).int else null;
+                    const first = own_first orelse next_row;
+                    if (own_first == null) if (next_row) |*n| {
+                        n.* += @max(0, count);
+                    };
                     try data.append(.{
                         .manifest = m.path,
                         .recorded = recorded,
@@ -480,6 +492,7 @@ const Table = struct {
                         .nulls = try pairs(a, c_nulls, i),
                         .lower = try pairs(a, c_lower, i),
                         .upper = try pairs(a, c_upper, i),
+                        .first_row_id = first,
                     });
                     continue;
                 }
@@ -631,7 +644,7 @@ fn vectorOf(d: *const DataFile, all: []const DeleteFile) ?*const DeleteFile {
     return null;
 }
 
-pub const Manifest = struct { path: []const u8, content: i64 = 0, seq: i64 = 0, spec: i64 = 0 };
+pub const Manifest = struct { path: []const u8, content: i64 = 0, seq: i64 = 0, spec: i64 = 0, first_row_id: ?i64 = null };
 
 const Scan = struct { data: []DataFile, deletes: []const DeleteFile };
 
@@ -653,6 +666,9 @@ pub const DataFile = struct {
     nulls: []const Pair,
     lower: []const Pair,
     upper: []const Pair,
+    /// A version 3 table's row id of its first row: its own, or inherited from its
+    /// manifest's, each file without one taking the ids after the one before it.
+    first_row_id: ?i64 = null,
 };
 
 pub const DeleteFile = struct {
