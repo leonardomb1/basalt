@@ -335,7 +335,7 @@ test "Delta refusals name the feature, version or file a read cannot honour" {
 
     try dataFile(a, &tmp, "plain/x.parquet", "id\n1\n", "CAST(id AS INT) AS id");
     try refused(a, &tmp, "SELECT * FROM '$B/plain/' WITH (format = 'delta')", "has no _delta_log/: it is not a Delta table", false);
-    try refused(a, &tmp, "SELECT * FROM '$B/plain/' WITH (version = 1)", "`version` pins a Delta table to a commit", false);
+    try refused(a, &tmp, "SELECT * FROM '$B/plain/' WITH (version = 1)", "pin a Delta or Iceberg table; folder", false);
     try refused(a, &tmp, "SELECT * FROM '$B/t' WITH (format = 'delta')", "a Delta table is read from its root folder: end the path with `/`", false);
     try refused(a, &tmp, "SELECT * FROM '$B/t/' WITH (format = 'parquet', version = 1)", "read option `version` does not apply to a Parquet read", false);
     try refused(a, &tmp, "SELECT * FROM 'http://127.0.0.1:1/t/' WITH (format = 'delta')", "a Delta table is found by listing _delta_log/, which a URL cannot do", true);
@@ -444,16 +444,57 @@ test "a local Delta table of many files splits at files: rows as one lane reads 
     }
 }
 
-test "an Iceberg folder is refused rather than read as a plain folder; format = 'parquet' reads its files" {
+test "Iceberg: Spark's tables read as Spark reads them, by field id, past their deletes, on one lane or four" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    try testing.expectEqualStrings("id,name\n1,alpha\n2,beta\n3,\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v1_simple/' ORDER BY id"));
+    try testing.expectEqualStrings("id,ts,cat,amount\n2,2026-01-01 11:00:00,b,20.00\n4,2026-01-03 23:59:59,c,0.99\n5,2026-01-02 12:00:00,b,7.00\n6,,,\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_parts/' ORDER BY id"));
+    try testing.expectEqualStrings("id,v\n1,v1\n3,v3\n4,v4\n6,v6\n7,seven\n8,v8\n9,v9\n10,v10\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_posdel/' ORDER BY id"));
+    try testing.expectEqualStrings("a,bee,d,c\n1,one,,\n2,two,,\n3000000000,three,3.5,7\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_evolve/' ORDER BY a"));
+    try testing.expectEqualStrings("id,v\n1,v1\n2,v2\n4,v4\n5,v5\n7,v7\n8,v8\n10,v10\n11,v11\n13,v13\n14,v14\n16,v16\n17,v17\n19,v19\n20,v20\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v3_dv/' ORDER BY id"));
+    try testing.expectEqualStrings("n\n14\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v3_dv/'"));
+    try testing.expectEqualStrings("id,s\n3,banana\n", try lanesAgree(a, &tmp, "SELECT id, s FROM '$B/v2_transforms/' WHERE d >= DATE '2026-02-15'"));
+    try testing.expectEqualStrings(
+        "id,b,l,f,d,dec,dt,tsz,ntz,s,x,arr,ma\n1,true,9000000000,1.5,2.25,12345678901234567890.123456789,2026-03-01,2026-03-01 12:34:56.789000,2026-03-01 12:34:56.789000,text,1,3,1\n2,,,,,,,,,,,,\n",
+        try lanesAgree(a, &tmp, "SELECT id, b, l, f, d, dec, dt, tsz, ntz, s, st.x AS x, cardinality(arr) AS arr, m['a'] AS ma FROM '$B/v2_types/' ORDER BY id"),
+    );
+}
+
+test "Iceberg: a snapshot read by its id or by the time it was current, with the schema it was written by" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    try testing.expectEqualStrings("n\n4\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/' WITH (snapshot_id = 3774582023518655585)", 1));
+    try testing.expectEqualStrings("n\n6\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/' WITH (snapshot_id = 5763264554309729270)", 1));
+    try testing.expectEqualStrings("n\n6\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/' WITH (timestamp = '2026-12-10 15:24:38.100')", 1));
+    try testing.expectEqualStrings("a,b,c\n1,one,100\n2,two,200\n", try rows(a, &tmp, "SELECT * FROM '$B/v2_evolve/' WITH (snapshot_id = 3730981535440913808) ORDER BY a", 1));
+    try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (snapshot_id = 42)", "has no snapshot 42", false);
+    try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (timestamp = '2020-01-01')", "had no snapshot at that time", false);
+    try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (version = 1)", "an Iceberg table is pinned by `snapshot_id` or `timestamp`", false);
+}
+
+test "Iceberg: a folder of metadata basalt cannot read is refused rather than read plain; format = 'parquet' reads its files" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try dataFile(a, &tmp, "ice/data/a.parquet", "id\n1\n2\n", "id");
-    try put(&tmp, "ice/metadata/v1.metadata.json", "{}");
-    try refused(a, &tmp, "SELECT id FROM '$B/ice/'", "holds an Iceberg table (metadata/*.metadata.json), which basalt does not read yet", false);
+    try put(&tmp, "ice/metadata/v1.metadata.json", "{\"format-version\": 4}");
+    try refused(a, &tmp, "SELECT id FROM '$B/ice/'", "is Iceberg format version 4; basalt reads versions 1 to 3", false);
     try testing.expectEqualStrings("id\n1\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/ice/' WITH (format = 'parquet') ORDER BY id", 1));
+}
+
+/// The Iceberg fixture tables (`src/format/testdata/iceberg/`), each under its name.
+fn icebergTables(tmp: *std.testing.TmpDir) !void {
+    for (basalt.fixtures.iceberg_tables) |f| try put(tmp, f[0], f[1]);
 }
 
 /// The fixture table `name` (`src/format/testdata/delta/`) written under `name/`.

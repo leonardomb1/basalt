@@ -101,8 +101,9 @@ pub fn formatFromHints(hints: []const ast.Hint, diag: *Diag) Error!?FileFormat {
     return fail(diag, "unknown format `{s}` (" ++ formats.names_list ++ ")", .{s});
 }
 
-/// What a lake table read is pinned to: `version = N`, a Delta commit number, or
-/// `timestamp = '2026-11-01 08:00:00'`, the table as it stood then (UTC); not both.
+/// What a lake table read is pinned to: `version = N`, a Delta commit number,
+/// `snapshot_id = N`, an Iceberg snapshot, or `timestamp = '2026-11-01 08:00:00'`,
+/// the table as it stood then (UTC); one of them.
 /// `changes_from` (and `changes_to`), each a version or a time, read the changes
 /// over that range instead, and pin nothing else.
 pub fn lakeAt(hints: []const ast.Hint, diag: *Diag) Error!lake.At {
@@ -119,7 +120,7 @@ pub fn lakeAt(hints: []const ast.Hint, diag: *Diag) Error!lake.At {
         if (std.mem.eql(u8, h.key, "timestamp")) {
             const t = switch (h.value) {
                 .str, .ident => |s| s,
-                else => return fail(diag, "`timestamp` is the time to read a Delta table as of, as text: `timestamp = '2026-11-01 08:00:00'`", .{}),
+                else => return fail(diag, "`timestamp` is the time to read a Delta or Iceberg table as of, as text: `timestamp = '2026-11-01 08:00:00'`", .{}),
             };
             at.timestamp_us = @import("../../exec/eval.zig").parseTimestampText(t) orelse
                 return fail(diag, "`timestamp = '{s}'` is not a date or timestamp (`2026-11-01` or `2026-11-01 08:00:00`, UTC)", .{t});
@@ -135,14 +136,17 @@ pub fn lakeAt(hints: []const ast.Hint, diag: *Diag) Error!lake.At {
             if (v < 0) return fail(diag, "`version` is a Delta table's commit number, a whole number from 0", .{});
             at.version = @intCast(v);
         }
+        if (std.mem.eql(u8, h.key, "snapshot_id"))
+            at.snapshot_id = n orelse return fail(diag, "`snapshot_id` is an Iceberg table's snapshot id, a whole number", .{});
     }
-    if (at.version != null and at.timestamp_us != null)
-        return fail(diag, "`version` and `timestamp` both pin the Delta table read; give one", .{});
+    const pins = @as(u8, @intFromBool(at.version != null)) + @intFromBool(at.snapshot_id != null) + @intFromBool(at.timestamp_us != null);
+    if (pins > 1)
+        return fail(diag, "`version`, `snapshot_id` and `timestamp` each pin the table read; give one", .{});
     if (to) |p| {
         if (at.changes == null) return fail(diag, "`changes_to` ends a range of changes that `changes_from` starts; give `changes_from` too", .{});
         at.changes.?.to = p;
     }
-    if (at.changes != null and (at.version != null or at.timestamp_us != null))
+    if (at.changes != null and (at.version != null or at.snapshot_id != null or at.timestamp_us != null))
         return fail(diag, "`changes_from` reads the changes over a range of versions, which `version` and `timestamp` do not pin; give one or the other", .{});
     return at;
 }
@@ -332,6 +336,7 @@ pub const WriteOptions = union(FileFormat) {
     xml: xmlwrite.Names,
     records: recordswrite.Options,
     delta: DeltaOptions,
+    iceberg: void,
     avro: avrowrite.Codec,
 };
 

@@ -5,11 +5,10 @@
 //! Parquet `Layout`. Everything a Parquet folder does then applies: lanes,
 //! projection, row-group statistics and ranged reads.
 //!
-//! The format reads its own log (`delta.zig`); what a table read needs beside it is
-//! here: how a path in a log maps to one basalt reads, how a partition value's text
-//! becomes a typed value, and reading a log file whole wherever it lives. A folder
-//! holding an Iceberg table's metadata is refused: basalt does not read Iceberg yet,
-//! and read plain the folder would return the rows of files the table deleted.
+//! Each format reads its own log (`delta.zig`, `iceberg.zig`); what a table read
+//! needs beside it is here: how a path in a log maps to one basalt reads, how a
+//! partition value's text becomes a typed value, and reading a log file whole
+//! wherever it lives.
 
 const std = @import("std");
 const HttpClient = @import("../../net/http_std.zig");
@@ -19,6 +18,7 @@ const Value = @import("../../exec/value.zig").Value;
 const azure = @import("../../store/azure.zig");
 const cast = @import("../../exec/eval/cast.zig");
 const delta = @import("delta.zig");
+const iceberg = @import("iceberg.zig");
 const eval = @import("../../exec/eval.zig");
 const folder = @import("../../store/folder.zig");
 const formats = @import("../formats.zig");
@@ -33,10 +33,12 @@ const testing = std.testing;
 
 pub const Kind = enum {
     delta,
+    iceberg,
 
     pub fn label(self: Kind) []const u8 {
         return switch (self) {
             .delta => "Delta",
+            .iceberg => "Iceberg",
         };
     }
 
@@ -46,10 +48,11 @@ pub const Kind = enum {
     }
 };
 
-pub const pin_keys = [_][]const u8{ "version", "timestamp", "changes_from", "changes_to" };
+pub const pin_keys = [_][]const u8{ "version", "snapshot_id", "timestamp", "changes_from", "changes_to" };
 
 pub const At = struct {
     version: ?u64 = null,
+    snapshot_id: ?i64 = null,
     timestamp_us: ?i64 = null,
     changes: ?Changes = null,
 
@@ -57,11 +60,11 @@ pub const At = struct {
     pub const Changes = struct { from: Point, to: ?Point = null };
 
     pub fn eql(a: At, b: At) bool {
-        return a.version == b.version and a.timestamp_us == b.timestamp_us and std.meta.eql(a.changes, b.changes);
+        return a.version == b.version and a.snapshot_id == b.snapshot_id and a.timestamp_us == b.timestamp_us and std.meta.eql(a.changes, b.changes);
     }
 
     pub fn pinned(self: At) bool {
-        return self.version != null or self.timestamp_us != null or self.changes != null;
+        return self.version != null or self.snapshot_id != null or self.timestamp_us != null or self.changes != null;
     }
 };
 
@@ -83,33 +86,31 @@ pub const Found = struct { kind: Kind, listed: ?[]const []const u8 = null };
 /// listing that fails for any reason but the log's absence fails the read: reading
 /// the folder plain instead would return the removed files' rows. Remotely a plain
 /// folder costs a listing of each absent prefix, one request apiece. A folder
-/// holding both a Delta log and Iceberg metadata (Delta UniForm) is read as Delta;
-/// one holding Iceberg metadata alone is refused.
+/// holding both a Delta log and Iceberg metadata (Delta UniForm) is read as Delta.
 pub fn detect(arena: std.mem.Allocator, root: []const u8) !?Found {
     if (try holdsDelta(arena, root)) |listed| return .{ .kind = .delta, .listed = listed.items };
-    if (try holdsIceberg(arena, root))
-        return refuse("`{s}` holds an Iceberg table (metadata/*.metadata.json), which basalt does not read yet; read as a plain folder it would return the rows of files the table deleted, so it is refused (`WITH (format = 'parquet')` reads its files plain)", .{root});
+    if (try holdsIceberg(arena, root)) |listed| return .{ .kind = .iceberg, .listed = listed.items };
     return null;
 }
 
-/// Whether `root` holds an Iceberg table's metadata files.
-fn holdsIceberg(arena: std.mem.Allocator, root: []const u8) !bool {
-    if (isHttp(root)) return false;
-    const meta = try std.mem.concat(arena, u8, &.{ root, "metadata/" });
+/// Whether `root` holds an Iceberg table's metadata files: remotely, the listing.
+fn holdsIceberg(arena: std.mem.Allocator, root: []const u8) !?Listed {
+    if (isHttp(root)) return null;
+    const meta = try std.mem.concat(arena, u8, &.{ root, iceberg.metadata_dir });
     if (std.mem.indexOf(u8, root, "://") != null) {
-        const got = folder.listRaw(arena, meta) catch |e| return if (absent(e)) false else e;
-        for (got) |p| if (isIcebergMetadata(p)) return true;
-        return false;
+        const got = folder.listRaw(arena, meta) catch |e| return if (absent(e)) null else e;
+        for (got) |p| if (iceberg.metadataNumber(baseOf(p)) != null) return .{ .items = got };
+        return null;
     }
-    var dir = std.fs.cwd().openDir(meta, .{ .iterate = true }) catch |e| return if (absent(e)) false else e;
+    var dir = std.fs.cwd().openDir(meta, .{ .iterate = true }) catch |e| return if (absent(e)) null else e;
     defer dir.close();
     var it = dir.iterate();
-    while (try it.next()) |e| if (isIcebergMetadata(e.name)) return true;
-    return false;
+    while (try it.next()) |e| if (iceberg.metadataNumber(e.name) != null) return .{};
+    return null;
 }
 
-fn isIcebergMetadata(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".metadata.json") or std.mem.endsWith(u8, name, ".metadata.json.gz");
+fn baseOf(p: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
 }
 
 /// When file `url` was last modified, in milliseconds since the epoch: a local
@@ -165,12 +166,13 @@ pub fn isTablePath(path: []const u8) bool {
 pub fn resolve(arena: std.mem.Allocator, root: []const u8, kind: Kind, at: At, listed: ?[]const []const u8) !*const Resolved {
     return switch (kind) {
         .delta => delta.resolve(arena, root, at, listed),
+        .iceberg => iceberg.resolve(arena, root, at, listed),
     };
 }
 
 /// How many table logs this process has replayed.
 pub fn replays() u64 {
-    return delta.replays.load(.monotonic);
+    return delta.replays.load(.monotonic) + iceberg.replays.load(.monotonic);
 }
 
 /// The tables one run resolved, so a statement replays each table's log once:
@@ -238,6 +240,7 @@ pub const Memo = struct {
         const t0 = std.time.Instant.now() catch null;
         const t = switch (kind) {
             .delta => try delta.resolve(a, own, at, listed),
+            .iceberg => try iceberg.resolve(a, own, at, listed),
         };
         const ns = if (t0) |s| (std.time.Instant.now() catch s).since(s) else 0;
         self.entries.appendAssumeCapacity(.{ .root = own, .kind = kind, .at = at, .table = t, .arena = ar, .state = if (self.running) .used else .unused, .ns = ns });
@@ -323,10 +326,10 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
     return std.mem.concat(arena, u8, &.{ root, p });
 }
 
-/// `version` on a folder that is no table: refused, as reading it plain would
-/// ignore the version asked for.
+/// A pin on a folder that is no table: refused, as reading it plain would ignore
+/// the version asked for.
 pub fn notPinnable(root: []const u8) anyerror {
-    return refuse("`version` pins a Delta table to a commit; folder `{s}` holds no _delta_log/", .{root});
+    return refuse("`version`, `snapshot_id` and `timestamp` pin a Delta or Iceberg table; folder `{s}` holds neither a _delta_log/ nor Iceberg metadata/", .{root});
 }
 
 fn badScheme(p: []const u8) anyerror {
@@ -403,5 +406,7 @@ test {
     _ = @import("delta_dml.zig");
     _ = @import("delta_types.zig");
     _ = @import("delta_write.zig");
+    _ = @import("iceberg.zig");
+    _ = @import("iceberg_types.zig");
     _ = @import("roaring.zig");
 }

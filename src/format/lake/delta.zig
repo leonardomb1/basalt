@@ -690,13 +690,13 @@ const checkpoint_columns = [_][]const u8{
     "domainMetadata.domain",          "domainMetadata.configuration",      "domainMetadata.removed",
 };
 
-fn cell(c: ?column.Column, row: usize) Value {
+pub fn cell(c: ?column.Column, row: usize) Value {
     return if (c) |k| k.getValue(row) else .null;
 }
 
 /// The column a checkpoint field names by its dotted path: a top-level column,
 /// then each struct's field by name; null when the file has none.
-fn columnAt(b: Batch, path: []const u8) ?column.Column {
+pub fn columnAt(b: Batch, path: []const u8) ?column.Column {
     var it = std.mem.splitScalar(u8, path, '.');
     var col = b.columns[b.schema.indexOf(it.first()) orelse return null];
     while (it.next()) |part| {

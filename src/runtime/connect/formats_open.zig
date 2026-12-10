@@ -360,6 +360,19 @@ const impls = struct {
         }
     };
 
+    pub const iceberg = struct {
+        pub fn write(env: *Env, w: ast.Write, schema: types.Schema, mode: driver.FileMode) anyerror!driver.Sink {
+            _ = schema;
+            _ = mode;
+            return planErr(env.diag, try msgfmt.allocPrint(env.arena, "basalt does not write Iceberg table `{s}` yet", .{w.target}));
+        }
+
+        pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
+            _ = in;
+            return .{ .iceberg = {} };
+        }
+    };
+
     pub const avro = struct {
         /// Avro files as one table, `path` naming them in messages.
         pub fn read(env: *Env, r: Read) anyerror!driver.Source {

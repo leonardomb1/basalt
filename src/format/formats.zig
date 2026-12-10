@@ -9,7 +9,7 @@
 const std = @import("std");
 const stream = @import("stream.zig");
 
-pub const FileFormat = enum { csv, parquet, arrow, xlsx, json, xml, records, delta, avro };
+pub const FileFormat = enum { csv, parquet, arrow, xlsx, json, xml, records, delta, iceberg, avro };
 
 /// How a read splits across lanes: by row group anywhere, by byte range of a local
 /// uncompressed file, or not at all.
@@ -154,6 +154,19 @@ pub const table = [_]Format{
         .read_keys = &.{ "format", "version", "timestamp", "changes_from", "changes_to" },
         .write = .{ .change = .{ .refused = "changes a Delta table named by its folder, ending in `/`" } },
         .write_keys = &.{ "format", "partition_by", "compression", "merge_schema", "overwrite_schema" },
+    },
+    .{
+        .tag = .iceberg,
+        .label = "Iceberg",
+        .read_what = "an Iceberg table read",
+        .names = &.{"iceberg"},
+        .exts = &.{},
+        .compressed_read_refused = "an Iceberg table is a folder of data files and its metadata, read from its root folder",
+        .archive_refused = "an Iceberg table is a folder of data files and its metadata, read from its root folder; extract it first",
+        .lanes = .row_groups,
+        .read_keys = &.{ "format", "snapshot_id", "timestamp" },
+        .write = .{ .change = .{ .refused = "changes an Iceberg table named by its folder, ending in `/`" } },
+        .write_keys = &.{"format"},
     },
     .{
         .tag = .avro,
@@ -343,7 +356,7 @@ test "formats: tags index the table, names and extensions resolve, lists are gen
     try std.testing.expect(ofPath("x.yaml") == null);
     try std.testing.expect(inFolder(of(.csv), "d/a.tsv.zst"));
     try std.testing.expect(!inFolder(of(.csv), "d/a.json"));
-    try std.testing.expectEqualStrings("csv, parquet, arrow, ipc, feather, xlsx, excel, json, ndjson, jsonl, xml, records, delta, avro", names_list);
+    try std.testing.expectEqualStrings("csv, parquet, arrow, ipc, feather, xlsx, excel, json, ndjson, jsonl, xml, records, delta, iceberg, avro", names_list);
     try std.testing.expect(std.mem.indexOf(u8, handled_list, "Delta") == null);
     try std.testing.expect(of(.delta).write_refused == null);
     try std.testing.expectEqual(FileFormat.records, byName("Records").?.tag);
