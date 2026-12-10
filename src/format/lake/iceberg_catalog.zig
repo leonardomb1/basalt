@@ -42,6 +42,22 @@ pub fn isUrl(path: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(path, scheme);
 }
 
+/// How a script names catalog table `url`: `conn.ns.table`; any other target as it is.
+pub fn shown(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
+    if (!isUrl(url)) return url;
+    const rest = std.mem.trimRight(u8, url[scheme.len..], "/");
+    const out = try arena.dupe(u8, rest);
+    std.mem.replaceScalar(u8, out, '/', '.');
+    return out;
+}
+
+test "a catalog table is shown as the script names it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    try std.testing.expectEqualStrings("lake.sales.eu.orders", try shown(ar.allocator(), "iceberg://lake/sales/eu/orders/"));
+    try std.testing.expectEqualStrings("s3://b/t/", try shown(ar.allocator(), "s3://b/t/"));
+}
+
 /// A catalog table a read names: its connection, its namespace's levels and its name.
 pub const Ref = struct { conn: []const u8, namespace: []const []const u8, name: []const u8 };
 
@@ -148,6 +164,13 @@ pub const Session = struct {
         if (reply.code == 409) return null;
         if (reply.code != 200) return status(self.ref.conn, "the commit", reply);
         return try self.loaded(reply.body, "committing to");
+    }
+
+    /// Drops the table from the catalog (its files stay, as `purgeRequested` is not
+    /// asked for).
+    pub fn dropTable(self: *const Session) !void {
+        const reply = try send(self.arena, self.ref.conn, .{ .url = self.table_url, .method = .delete, .headers = self.headers });
+        if (reply.code != 204 and reply.code != 200 and reply.code != 404) return status(self.ref.conn, "dropping the table", reply);
     }
 
     fn post(self: *const Session, url: []const u8, body: []const u8) !http_client.Reply {

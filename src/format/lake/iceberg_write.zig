@@ -123,6 +123,9 @@ pub const Plan = struct {
     /// The catalog's metadata file the write starts from, recorded in the new one's
     /// log; empty by folder.
     meta_location: []const u8 = "",
+    /// Whether planning created the table in its catalog: a write that fails
+    /// before its first commit drops it again (`dropCreated`).
+    created: bool = false,
     format_version: i64,
     schema_json: std.json.Value,
     schema_id: i64,
@@ -150,7 +153,7 @@ pub fn storeProblem(root: []const u8) ?[]const u8 {
 /// `iceberg://` catalog path): to its table, which `create` (`format = 'iceberg'`)
 /// lets it make, partitioned by `partition_by`'s columns.
 pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: types.Schema) !*Plan {
-    const name = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{target});
+    const name = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{try catalog.shown(arena, target)});
     if (storeProblem(target)) |why| return refuse("{s} cannot be written: {s}", .{ name, why });
     var meta: ?std.json.ObjectMap = null;
     var meta_version: u64 = 0;
@@ -158,6 +161,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
     var location: []const u8 = "";
     var files_root: []const u8 = "";
     const by_catalog = catalog.isUrl(target);
+    var made_now = false;
     if (by_catalog) {
         const s = try catalog.Session.open(arena, target);
         if (try s.loadTable()) |l| {
@@ -167,7 +171,8 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
             const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by));
             meta = made.metadata;
             meta_location = made.metadata_location;
-        }
+            made_now = true;
+        } else return refuse("Iceberg catalog `{s}` has no table `{s}`", .{ s.ref.conn, s.shown });
     } else if (try latest(arena, target, name)) |m| {
         meta = m.meta;
         meta_version = m.version;
@@ -179,7 +184,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
         const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
         location = std.mem.trimRight(u8, loc, "/");
         files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
-        if (partition_by != null and !(by_catalog and create)) return refuse("`partition_by` partitions a table the write creates; {s} exists, partitioned as its metadata says", .{name});
+        if (partition_by != null and !made_now) return refuse("`partition_by` partitions a table the write creates; {s} exists, partitioned as its metadata says", .{name});
         const sid = int64(m.get("current-schema-id")) orelse 0;
         const schema_json = try schemaOf(m, sid, name);
         const own = if (schema_in.fields.len > 0) schema_in else try tableSchema(arena, name, schema_json);
@@ -203,6 +208,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
             .mode = mode,
             .codec = codec,
             .by_catalog = by_catalog,
+            .created = made_now,
         };
         return p;
     }
@@ -1051,6 +1057,7 @@ pub const Sink = struct {
     /// (no metadata names them), as a failed Delta write's do.
     fn discard(self: *Sink) void {
         for (self.begun.items) |f| if (!objstore.isUrl(f)) std.fs.cwd().deleteFile(f) catch {};
+        if (self.committed == null) dropCreated(self.mem.allocator(), self.plan);
     }
 
     fn destroy(self: *Sink) void {
@@ -1058,6 +1065,15 @@ pub const Sink = struct {
         self.mem.deinit();
     }
 };
+
+/// Drops the table `p` created in its catalog, for a write that failed before its
+/// first commit, so running it again plans it afresh (a `partition_by` with it).
+/// Best effort: a table left behind is empty, and the failure stays the write's.
+pub fn dropCreated(arena: std.mem.Allocator, p: *const Plan) void {
+    if (!p.created) return;
+    const s = catalog.Session.open(arena, p.target) catch return;
+    s.dropTable() catch {};
+}
 
 /// Incoming column `src` as table column `c` holds its values.
 pub fn asTable(arena: std.mem.Allocator, p: *const Plan, c: Col, src_in: column.Column) !column.Column {

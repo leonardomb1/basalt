@@ -117,7 +117,7 @@ fn expireSnapshots(env: *Env, p: *const Proc, args: []const Value, dry: bool) !v
         else => return planErr(env.diag, "`iceberg_expire_snapshots`'s snapshots to keep is a whole number"),
     } else null;
     const got = ice_maint.expireSnapshots(env.arena, target, if (hours) |h| h * 3_600_000 else null, keep, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
-    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ target, if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
+    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
 }
 
 /// An Iceberg table named as text: its folder, or `conn.ns.table` for a table of

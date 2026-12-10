@@ -408,6 +408,7 @@ fn dmlConds(env: *Env, w: ast.Write, between: []const ast.Stage, conds: *std.arr
 /// `between` keep, found on the engine, deleted by delete files in one commit.
 fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
     const a = env.arena;
+    const shown = try @import("../../format/lake/iceberg_catalog.zig").shown(a, w.target);
     const between = try analyze.substFilterParams(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
     var texts = std.array_list.Managed([]const u8).init(a);
@@ -417,23 +418,23 @@ fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     const dry = env.explain or opts.explain;
     const total = t.opened.layout.files.len;
     if (dry and !opts.explain) {
-        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would read {d} of its {d} file{s}", .{ w.target, t.match.len, total, if (total == 1) "" else "s" }));
+        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would read {d} of its {d} file{s}", .{ shown, t.match.len, total, if (total == 1) "" else "s" }));
         return;
     }
     const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
     for (hits) |*h| h.* = .{};
     if (t.match.len > 0) try findRows(env, t.layout, t.bounds, between, hits);
-    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "DELETE FROM {s}", .{w.target}), "deleted", st.node.join);
+    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "DELETE FROM {s}", .{shown}), "deleted", st.node.join);
     if (dry) {
         const n = ice_dml.rowsOf(hits);
-        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would delete {d} row{s}, reading {d} of its {d} file{s}", .{ w.target, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
+        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would delete {d} row{s}, reading {d} of its {d} file{s}", .{ shown, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
         return;
     }
     const got = ice_dml.delete(a, &t, hits) catch |e| return lakeFailed(env, e);
     stats.rows_out += got.rows;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
-    env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} delete file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.files, if (got.files == 1) "" else "s" }));
+    env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} delete file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", shown, took, got.files, if (got.files == 1) "" else "s" }));
 }
 
 /// `UPDATE` of Iceberg table `w.target`: the rows of its files that the stages
@@ -441,6 +442,7 @@ fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
 /// files as they come; their old rows deleted by delete files, in one commit.
 fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
     const a = env.arena;
+    const shown = try @import("../../format/lake/iceberg_catalog.zig").shown(a, w.target);
     const u = w.update.?;
     const between = try analyze.substFilterParams(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
@@ -453,7 +455,7 @@ fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     const dry = env.explain or opts.explain;
     const total = t.opened.layout.files.len;
     if (dry and !opts.explain) {
-        env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would read {d} of its {d} file{s}", .{ w.target, t.match.len, total, if (total == 1) "" else "s" }));
+        env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would read {d} of its {d} file{s}", .{ shown, t.match.len, total, if (total == 1) "" else "s" }));
         return;
     }
     const sets = try a.alloc(ast.SelectItem, t.width + 2);
@@ -473,17 +475,17 @@ fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     const writer: ?*ice_dml.Writer = if (dry) null else ice_dml.Writer.begin(env.gpa, a, &t) catch |e| return lakeFailed(env, e);
     errdefer if (writer) |wr| wr.abort();
     if (t.match.len > 0) try findRowsInto(env, t.layout, t.bounds, stages, hits, writer, w.target);
-    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "UPDATE {s}", .{w.target}), "updated", st.node.join);
+    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "UPDATE {s}", .{shown}), "updated", st.node.join);
     if (writer) |wr| {
         const got = wr.finish(a, hits) catch |e| return lakeFailed(env, e);
         stats.rows_out += got.rows;
         var took_buf: [32]u8 = undefined;
         const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
-        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.files, if (got.files == 1) "" else "s" }));
+        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", shown, took, got.files, if (got.files == 1) "" else "s" }));
         return;
     }
     const n = ice_dml.rowsOf(hits);
-    env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would update {d} row{s}, reading {d} of its {d} file{s}", .{ w.target, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
+    env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would update {d} row{s}, reading {d} of its {d} file{s}", .{ shown, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
 }
 
 /// The first variant column (of `variants`) that an UPDATE's conditions, FROM keys

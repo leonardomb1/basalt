@@ -489,16 +489,17 @@ pub fn warnLog(ctx: *anyopaque, msg: []const u8) void {
 
 /// A write to an Iceberg table: its folder's, or a catalog's.
 fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, codec: pqcodec.Codec, partition_by: ?[]const []const u8) anyerror!driver.Sink {
+    const create = env.fmt_out == .iceberg or @import("../../format/lake/iceberg_catalog.zig").isUrl(w.target);
     const mode: iceberg_write.Mode = switch (w.mode) {
         .append, .default => .append,
         .overwrite => .replace,
         .upsert => |u| {
-            const up = iceberg_dml.Upsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, codec, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
+            const up = iceberg_dml.Upsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, create, partition_by, codec, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             return up.sink();
         },
     };
-    const p = iceberg_write.plan(env.arena, w.target, mode, env.fmt_out == .iceberg, partition_by, codec, schema) catch |e|
+    const p = iceberg_write.plan(env.arena, w.target, mode, create, partition_by, codec, schema) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
     const s = iceberg_write.Sink.open(env.gpa, env.arena, p) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));

@@ -314,23 +314,27 @@ pub const Writer = struct {
 /// inserted rows written as new data files and the matched rows deleted, in one
 /// commit. A bare UPSERT keys on the table's identifier fields.
 pub const Upsert = struct {
-    t: Target,
+    /// The table as it stands; null for one this UPSERT creates, which has no
+    /// rows to match.
+    t: ?Target,
     plan: *const iw.Plan,
     merge: *ddm.Merge,
     out: *iw.Sink,
 
-    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, codec: @import("../compress/codecs.zig").Codec, opts: ddm.Opts) !*Upsert {
-        const t = try open_(arena, target, &.{});
-        const p = try iw.plan(arena, target, .append, false, null, codec, schema);
+    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, create: bool, partition_by: ?[]const []const u8, codec: @import("../compress/codecs.zig").Codec, opts: ddm.Opts) !*Upsert {
+        const p = try iw.plan(arena, target, .append, create, partition_by, codec, schema);
+        const t: ?Target = if (p.meta != null) try open_(arena, target, &.{}) else null;
         const keys = if (keys_in.len > 0) keys_in else try identifiers(arena, p);
         const cols = try arena.alloc(dw.Col, p.cols.len);
         for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
         const mp = try arena.create(dw.Plan);
         mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
         try dw.upsertCols(mp, arena);
-        const out_plan = try iw.plan(arena, target, .append, false, null, codec, .{ .fields = &.{} });
+        const none = try arena.create(fit.Layout);
+        none.* = .{ .name = p.name, .root = p.files_root, .schema = .{ .fields = &.{} }, .files = &.{} };
+        const out_plan = if (t != null) try iw.plan(arena, target, .append, false, null, codec, .{ .fields = &.{} }) else p;
         const self = try arena.create(Upsert);
-        self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, t.opened.layout, opts), .out = undefined };
+        self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, if (t) |x| x.opened.layout else none, opts), .out = undefined };
         errdefer self.merge.deinit();
         self.out = try iw.Sink.open(gpa, arena, out_plan);
         return self;
@@ -368,12 +372,16 @@ pub const Upsert = struct {
 
     pub fn close(self: *Upsert) !void {
         defer self.merge.deinit();
-        errdefer self.out.abort();
         const a = self.merge.mem.allocator();
+        errdefer iw.dropCreated(a, self.plan);
+        errdefer self.out.abort();
         if (self.merge.rows == 0) return self.out.abort();
         const done = try self.merge.finishLake(.{ .ctx = self.out, .route = route });
         const data = try self.out.entries();
-        const t = &self.t;
+        const t = &(self.t orelse {
+            _ = try iw.commit(a, self.plan, .{ .operation = "append", .data = data });
+            return;
+        });
         const hits = try a.alloc(std.DynamicBitSetUnmanaged, done.touched.len);
         for (hits, done.hits) |*h, xs| {
             var n: usize = 0;
@@ -396,6 +404,7 @@ pub const Upsert = struct {
 
     pub fn abort(self: *Upsert) void {
         self.out.abort();
+        iw.dropCreated(self.merge.mem.allocator(), self.plan);
         self.merge.deinit();
     }
 };
