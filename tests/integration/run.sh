@@ -2149,6 +2149,33 @@ icewrite() { # $1 label, $2 the table as a query names it, $3 as CALL names it, 
   fi
 }
 
+# An Iceberg table evolved by its writes: created at format version 2 partitioned
+# by `name`, then a write upgrades it to version 3, adds a column, partitions it
+# by a bucket and sorts it, setting a property; an UPDATE keeps its rows' ids, an
+# UPSERT deletes by equality across both specs, and orphan files are removed with
+# the table read the same after. Through a catalog each change is the catalog's
+# commit update (upgrade-format-version, add-schema, add-spec, add-sort-order,
+# set-properties).
+iceevolve() { # $1 label, $2 the table as a query names it, $3 as CALL names it, $4 declarations, $5 the create's WITH
+  local t="$2" d="$4" l="$1"
+  printf 'id,name,val,extra\n1,alpha,5,y\n2,"beta, gamma",,\n3,delta,7,\n11,alpha,0,x\n12,"beta, gamma",,x\n13,delta,7,x\n' >"$out/ie_want.csv"
+  if brun run -c "$d LOAD INTO $t $5 AS SELECT * FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$d LOAD INTO $t WITH (format_version = 3, merge_schema = true, partition_by = 'bucket(2, id)', sort_by = 'val DESC', table_properties = 'owner=it') AS SELECT id + 10 AS id, name, val, 'x' AS extra FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$d UPDATE $t SET val = 0 WHERE id = 11;" &&
+     brun run -c "$d LOAD INTO $t UPSERT ON (id, name) WITH (equality_deletes = true) AS SELECT 1 AS id, 'alpha' AS name, 5 AS val, 'y' AS extra;" &&
+     brun run -c "$d LOAD INTO '$out/ie_${l}_got.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-evolve" "$out/ie_${l}_got.csv" "$out/ie_want.csv"
+  else
+    report "$l-evolve (run error)" bad
+  fi
+  if brun run -c "$d CALL iceberg_remove_orphan_files('$3', 0);" &&
+     brun run -c "$d LOAD INTO '$out/ie_${l}_orph.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-remove-orphan-files" "$out/ie_${l}_orph.csv" "$out/ie_want.csv"
+  else
+    report "$l-remove-orphan-files (run error)" bad
+  fi
+}
+
 lakewrite() { # $1 label, $2 the remote folder to write under, ending `/`
   local t="$2dw_$$/"
   printf 'id,name,val\n1,alpha,10\n2,"beta, gamma",\n3,delta,7\n11,alpha,10\n12,"beta, gamma",\n13,delta,7\n' >"$out/dw_all.csv"
@@ -2473,6 +2500,8 @@ if runs iceberg; then
   curl -sf -X POST -H 'Content-Type: application/json' -d "{\"namespace\":[\"$ns\"]}" http://127.0.0.1:38181/v1/namespaces >/dev/null
   cat="CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = 'http://127.0.0.1:38181', warehouse = 's3://warehouse/');"
   icewrite iceberg-catalog "lake.$ns.t" "lake.$ns.t" "$cat" "WITH (partition_by = 'name')"
+  iceevolve iceberg-s3 "'s3://basalt-it/ie_$$/'" "s3://basalt-it/ie_$$/" "" "WITH (format = 'iceberg', partition_by = 'name')"
+  iceevolve iceberg-catalog "lake.$ns.ev" "lake.$ns.ev" "$cat" "WITH (partition_by = 'name')"
   curl -sf -X POST -H 'Content-Type: application/json' http://127.0.0.1:38181/v1/namespaces/$ns/tables -d '{"name":"keyed","schema":{"type":"struct","schema-id":0,"identifier-field-ids":[1],"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"v","required":false,"type":"string"}]},"properties":{"format-version":"3"}}' >/dev/null
   printf 'id,v\n1,one\n2,TWO\n3,three\n' >"$out/ice_keyed.csv"
   if brun run -c "$cat LOAD INTO lake.$ns.keyed UPSERT AS SELECT * FROM (VALUES (1, 'one'), (2, 'two')) t(id, v);" &&
