@@ -107,8 +107,9 @@ catalog does not have fails the read, naming it.
 
 A catalog's table is also written: `LOAD INTO lake.sales.orders` creates it
 (`POST …/tables`) when the catalog has none of that name, `INSERT`, `DELETE`,
-`UPDATE` and `UPSERT` change it, and `CALL iceberg_expire_snapshots('lake.sales.orders')`
-expires its snapshots. Each commit is the catalog's (`POST …/tables/{table}`,
+`UPDATE` and `UPSERT` change it, `CALL iceberg_expire_snapshots('lake.sales.orders')`
+expires its snapshots and `CALL iceberg_remove_orphan_files('lake.sales.orders')` deletes
+the files below its location that nothing of it names. Each commit is the catalog's (`POST …/tables/{table}`,
 requiring the table's uuid and its branch's snapshot), made again over a newer
 snapshot when another writer's comes first; the files go below the location the
 catalog gives the table, written with the storage's own credentials

@@ -2,7 +2,8 @@
 //! of its name. `delta_vacuum` deletes the files no version of a Delta table within
 //! its retention needs, `delta_optimize` compacts its small files,
 //! `iceberg_expire_snapshots` removes an Iceberg table's old snapshots and the
-//! files only they read, and `execute_on`
+//! files only they read, `iceberg_remove_orphan_files` the files under its folder
+//! nothing of it names, and `execute_on`
 //! sends SQL to a database connection as written, for the setup a load needs. Each
 //! says what it did through the script channel `PRINT` writes to.
 
@@ -29,6 +30,7 @@ pub const procs = [_]Proc{
     .{ .name = "delta_vacuum", .min = 1, .max = 2, .usage = "CALL delta_vacuum('<table folder>/'[, <retention in hours>])" },
     .{ .name = "delta_optimize", .min = 1, .max = 2, .usage = "CALL delta_optimize('<table folder>/'[, '<predicate on partition columns>'])" },
     .{ .name = "iceberg_expire_snapshots", .min = 1, .max = 3, .usage = "CALL iceberg_expire_snapshots('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>[, <snapshots to keep>]])" },
+    .{ .name = "iceberg_remove_orphan_files", .min = 1, .max = 2, .usage = "CALL iceberg_remove_orphan_files('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>])" },
     .{ .name = "execute_on", .min = 2, .max = 2, .usage = "CALL execute_on('<connection>', $$<SQL>$$)" },
 };
 
@@ -75,6 +77,7 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
     };
     if (std.mem.eql(u8, p.name, "execute_on")) return executeOn(env, args, dry);
     if (std.mem.eql(u8, p.name, "iceberg_expire_snapshots")) return expireSnapshots(env, p, args, dry);
+    if (std.mem.eql(u8, p.name, "iceberg_remove_orphan_files")) return removeOrphans(env, p, args, dry);
     const root = try folderArg(env, p, args[0]);
     if (std.mem.eql(u8, p.name, "delta_vacuum")) {
         const hours: ?i64 = if (args.len > 1) switch (args[1]) {
@@ -118,6 +121,18 @@ fn expireSnapshots(env: *Env, p: *const Proc, args: []const Value, dry: bool) !v
     } else null;
     const got = ice_maint.expireSnapshots(env.arena, target, if (hours) |h| h * 3_600_000 else null, keep, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
     env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
+}
+
+/// `iceberg_remove_orphan_files(table[, hours])`, as `iceberg_maint` does it.
+fn removeOrphans(env: *Env, p: *const Proc, args: []const Value, dry: bool) !void {
+    const target = try icebergArg(env, p, args[0]);
+    const hours: ?i64 = if (args.len > 1) switch (args[1]) {
+        .null => null,
+        .int => |n| if (n >= 0) n else return planErr(env.diag, "`iceberg_remove_orphan_files`'s age is a number of hours, at least 0"),
+        else => return planErr(env.diag, "`iceberg_remove_orphan_files`'s age is a whole number of hours"),
+    } else null;
+    const got = ice_maint.removeOrphans(env.arena, target, if (hours) |h| h * 3_600_000 else null, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
+    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_remove_orphan_files {s}: {s} {d} file{s} nothing of the table names, kept {d}", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would delete" else "deleted", got.files, if (got.files == 1) "" else "s", got.kept }));
 }
 
 /// An Iceberg table named as text: its folder, or `conn.ns.table` for a table of

@@ -687,6 +687,17 @@ deletes the manifest lists, manifests, and data and delete files only the remove
 snapshots read. The table is a folder or `'conn.namespace.table'`. Under `EXPLAIN
 ANALYZE` it counts what it would remove and removes nothing.
 
+`CALL iceberg_remove_orphan_files(table[, hours])` deletes the files below the
+table's folder that nothing of it names, as Iceberg's `remove_orphan_files` does:
+not read by any of its snapshots (manifest lists, manifests, data and delete
+files), not one of its metadata files (the current one, those its `metadata-log`
+keeps, `version-hint.text`) nor a statistics file, and written more than `hours`
+ago (72 by default, so another writer's files not yet committed are left). What a
+failed write left is such a file. Names starting `_` or `.` are left, as Iceberg
+leaves them. When a data file the table reads is not found in the folder's
+listing (its metadata names its files some other way), nothing is deleted. Under
+`EXPLAIN ANALYZE` it counts what it would delete.
+
 Not written: equality delete files (a DML writes position deletes or vectors,
 and reads a table's existing equality deletes), data files in Avro or ORC, a
 table's schema or partition spec changed, and a table's sort order applied.

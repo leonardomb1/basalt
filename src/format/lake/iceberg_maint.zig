@@ -7,6 +7,15 @@
 //! when it has one), and then the files only they reached are deleted: manifest
 //! lists, manifests, and data and delete files no kept snapshot reads. A file is
 //! deleted only after the commit, so a reader of the new metadata never misses one.
+//!
+//! And removing its orphan files, as Iceberg's `remove_orphan_files` does: a file
+//! under the table's folder that no snapshot reads (manifest lists, manifests, data
+//! and delete files), that is no metadata file of the table's log nor its current
+//! one, `version-hint.text` or a statistics file, and that is older than the call's
+//! age (three days by default, so a writer's files not yet committed are left), is
+//! deleted. Names starting `_` or `.` are left, as Iceberg leaves them. When a file
+//! the current snapshot reads is not found under the folder, the metadata names its
+//! files some other way than the listing does, and nothing is deleted.
 
 const std = @import("std");
 const HttpClient = @import("../../net/http_std.zig");
@@ -63,6 +72,73 @@ pub fn expireSnapshots(arena: std.mem.Allocator, target: []const u8, older_than_
         return .{ .snapshots = gone.items.len, .files = files.items.len };
     }
     return refuse("{s}: another writer committed first {d} times in a row; no snapshot was expired", .{ target, dlog.max_attempts });
+}
+
+/// Iceberg's default age a file must pass to be removed as an orphan: 3 days.
+const default_orphan_age_ms: i64 = 3 * 24 * 3_600_000;
+
+pub const Orphans = struct { files: usize, kept: usize };
+
+/// Deletes the orphan files of table `target` written more than `older_than_ms`
+/// ago (else three days); under `dry` only counts them.
+pub fn removeOrphans(arena: std.mem.Allocator, target: []const u8, older_than_ms: ?i64, now_ms: i64, dry: bool) !Orphans {
+    const p = try iw.plan(arena, target, .append, .{}, .{ .fields = &.{} });
+    const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
+    const root = p.files_root;
+    var named: std.StringHashMapUnmanaged(void) = .empty;
+    for (snapshots(meta)) |s| if (s == .object) try iceberg.reachable(arena, p.name, root, meta, s.object, &named);
+    if (meta.get("metadata-log")) |log| if (log == .array) for (log.array.items) |e| {
+        if (e == .object) if (str(e.object.get("metadata-file"))) |f| try named.put(arena, f, {});
+    };
+    for ([_][]const u8{ "statistics", "partition-statistics" }) |k| if (meta.get(k)) |list| if (list == .array) for (list.array.items) |e| {
+        if (e == .object) if (str(e.object.get("statistics-path"))) |f| try named.put(arena, f, {});
+    };
+    if (p.meta_location.len > 0) try named.put(arena, p.meta_location, {});
+    var needed: std.StringHashMapUnmanaged(void) = .empty;
+    var it = named.keyIterator();
+    while (it.next()) |k| {
+        const local = try iceberg.localPath(arena, p.name, root, meta, k.*);
+        if (std.mem.startsWith(u8, local, root)) try needed.put(arena, local[root.len..], {});
+    }
+    if (!p.by_catalog) {
+        try needed.put(arena, try msgfmt.allocPrint(arena, "metadata/v{d}.metadata.json", .{p.meta_version}), {});
+        try needed.put(arena, "metadata/version-hint.text", {});
+    }
+    const folder = @import("../../store/folder.zig");
+    const listed = try folder.listRaw(arena, root);
+    var present: std.StringHashMapUnmanaged(void) = .empty;
+    for (listed) |u| try present.put(arena, folder.below(u, root), {});
+    for ((try iceberg.openLive(arena, p.name, root, meta)).live) |l| {
+        const local = try iceberg.localPath(arena, p.name, root, meta, l.data.recorded);
+        if (!std.mem.startsWith(u8, local, root) or !present.contains(local[root.len..]))
+            return refuse("{s} reads data file `{s}`, which is not under `{s}` as listed; no orphan file was deleted, as the table's files cannot be told from the listing", .{ p.name, l.data.recorded, root });
+    }
+    const cutoff = now_ms -| (older_than_ms orelse default_orphan_age_ms);
+    var client: ?HttpClient = null;
+    defer if (client) |*c| c.deinit();
+    var out = Orphans{ .files = 0, .kept = 0 };
+    for (listed) |u| {
+        const rel = folder.below(u, root);
+        if (hidden(rel) or needed.contains(rel)) {
+            out.kept += 1;
+            continue;
+        }
+        const made = (try table.modifiedMs(arena, u, &client)) orelse continue;
+        if (made > cutoff) {
+            out.kept += 1;
+            continue;
+        }
+        if (!dry) try iw.removeFile(arena, u, &client);
+        out.files += 1;
+    }
+    return out;
+}
+
+/// Whether a path below the table's folder has a part starting `_` or `.`.
+fn hidden(rel: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |part| if (part[0] == '_' or part[0] == '.') return true;
+    return false;
 }
 
 fn snapshots(meta: std.json.ObjectMap) []const std.json.Value {

@@ -707,6 +707,39 @@ test "Iceberg expire snapshots: the old ones gone with the files only they read,
     try testing.expect(bad.err != null);
 }
 
+test "Iceberg remove orphan files: files nothing of the table names deleted past their age, hidden ones and the table's own kept" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/o/' WITH (format = 'iceberg', partition_by = 'k') AS SELECT range AS id, range % 2 AS k FROM range(4);",
+        "DELETE FROM '$B/o/' WHERE id = 1;",
+        "LOAD INTO '$B/o/' AS SELECT 9 AS id, 1 AS k;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    const before = try filesUnder(a, &tmp, "o");
+    try tmp.dir.writeFile(.{ .sub_path = "o/data/k=0/stray.parquet", .data = "x" });
+    try tmp.dir.writeFile(.{ .sub_path = "o/metadata/left-m0.avro", .data = "x" });
+    try tmp.dir.writeFile(.{ .sub_path = "o/metadata/.v1.metadata.json.crc", .data = "x" });
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_remove_orphan_files('$B/o/');", 1)).err == null);
+    try testing.expectEqual(before + 3, try filesUnder(a, &tmp, "o"));
+    try testing.expect((try runIn(a, &tmp, "LET n = 1;\nEXPLAIN ANALYZE CALL iceberg_remove_orphan_files('$B/o/', 0);", 1)).err == null);
+    try testing.expectEqual(before + 3, try filesUnder(a, &tmp, "o"));
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_remove_orphan_files('$B/o/', 0);", 1)).err == null);
+    try testing.expectEqual(before + 1, try filesUnder(a, &tmp, "o"));
+    try testing.expect(!exists(&tmp, "o/data/k=0/stray.parquet"));
+    try testing.expect(exists(&tmp, "o/metadata/.v1.metadata.json.crc"));
+    try testing.expectEqualStrings("id\n0\n2\n3\n9\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/o/' ORDER BY id"));
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_expire_snapshots('$B/o/', 0);", 1)).err == null);
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_remove_orphan_files('$B/o/', 0);", 1)).err == null);
+    try testing.expectEqualStrings("id\n0\n2\n3\n9\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/o/' ORDER BY id"));
+}
+
 fn exists(tmp: *std.testing.TmpDir, sub: []const u8) bool {
     tmp.dir.access(sub, .{}) catch return false;
     return true;

@@ -292,9 +292,9 @@ all, each with a line for what the script chose: `CALL f(a=x)`, `CASE: arm 2 of 
 `FOR EACH row 1 of 2: a=t`. A `USING changes` statement's read of
 its target's largest `position` shows as a tree of its own beside its plan.
 
-`CALL delta_vacuum`, `CALL delta_optimize` and `CALL iceberg_expire_snapshots`
-under either form move no data either: they say what they would delete, compact
-or expire, reading the log or metadata (and file times) to work it out, and
+`CALL delta_vacuum`, `CALL delta_optimize`, `CALL iceberg_expire_snapshots` and
+`CALL iceberg_remove_orphan_files` under either form move no data either: they
+say what they would delete, compact or expire, reading the log or metadata (and file times) to work it out, and
 neither delete nor commit.
 
 `EXPLAIN COSTS` is rejected at parse time — there is no cost model to report.
