@@ -35,6 +35,7 @@ const op = @import("../../exec/op.zig");
 const obs = @import("../../exec/obs.zig");
 const Folder = @import("../../format/parquet/folder.zig").Folder;
 const lake_dml = @import("../../format/lake/delta_dml.zig");
+const ice_dml = @import("../../format/lake/iceberg_dml.zig");
 const eval = @import("../../exec/eval.zig");
 const print = @import("../../lang/print.zig");
 const types = @import("../../lang/types.zig");
@@ -61,6 +62,7 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     if (try analyze.deleteProblem(env.arena, w, between, env.connections, env.params_expr, schema, false)) |why| return planErr(env.diag, why);
     const conn = env.connections.get(w.connector) orelse {
         if (!folder.isFolder(w.target)) return file_dml.run(env, w, stages[0], between, .delete, opts, stats);
+        if (ice_dml.isTarget(env.arena, w.target)) return runDeleteIceberg(env, w, between, opts, stats);
         return runDeleteDelta(env, w, between, opts, stats);
     };
     const info = connect.sqlConnInfo(conn).?;
@@ -124,6 +126,7 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     if (try analyze.updateProblem(a, w, between, env.connections, env.params_expr, schema, false)) |why| return planErr(env.diag, why);
     const conn = env.connections.get(w.connector) orelse {
         if (!folder.isFolder(w.target)) return file_dml.run(env, w, stages[0], between, .update, opts, stats);
+        if (ice_dml.isTarget(env.arena, w.target)) return runUpdateIceberg(env, w, between, opts, stats);
         return runUpdateDelta(env, w, between, opts, stats);
     };
     const info = connect.sqlConnInfo(conn).?;
@@ -291,7 +294,7 @@ fn runDeleteDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     }
     const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
     for (hits) |*h| h.* = .{};
-    if (t.match.len > 0) try findRows(env, &t, between, hits);
+    if (t.match.len > 0) try findRows(env, t.layout, t.bounds, between, hits);
     if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "DELETE FROM {s}", .{w.target}), "deleted", st.node.join);
     if (dry) {
         const n = try lake_dml.rowsOf(a, &t, hits);
@@ -367,7 +370,7 @@ fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     for (hits) |*h| h.* = .{};
     const writer: ?*lake_dml.Writer = if (dry) null else lake_dml.Writer.begin(env.gpa, a, &t, try std.mem.join(a, " AND ", texts.items), .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e| return lakeFailed(env, e);
     errdefer if (writer) |wr| wr.abort();
-    if (t.match.len > 0) try findRowsInto(env, &t, stages, hits, writer, w.target);
+    if (t.match.len > 0) try findRowsInto(env, t.layout, t.bounds, stages, hits, writer, w.target);
     if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "UPDATE {s}", .{w.target}), "updated", st.node.join);
     if (writer) |wr| {
         const got = wr.finish(hits) catch |e| return lakeFailed(env, e);
@@ -379,6 +382,108 @@ fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     }
     const n = try lake_dml.rowsOf(a, &t, hits);
     env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would update {d} row{s}, reading {d} of its {d} file{s}", .{ w.target, n, if (n == 1) "" else "s", t.match.len, t.st.files.count(), if (t.st.files.count() == 1) "" else "s" }));
+}
+
+/// A DELETE's conditions on table `w`'s own columns, and their text for messages.
+fn dmlConds(env: *Env, w: ast.Write, between: []const ast.Stage, conds: *std.array_list.Managed(*const ast.Expr), texts: *std.array_list.Managed([]const u8), update: bool) !void {
+    const a = env.arena;
+    var joined = false;
+    for (between) |st| switch (st.node) {
+        .filter => |f| {
+            const own = try analyze.dmlOwn(a, w, f);
+            if (!joined) try conds.append(own);
+            try texts.append(try update_rules.exprText(a, own));
+        },
+        .join => |j| {
+            joined = update;
+            try texts.append(if (update and j.kind == .inner) "FROM (source)" else if (j.null_aware)
+                try msgfmt.allocPrint(a, "{s} NOT IN (subquery)", .{j.left_keys[0].last()})
+            else if (j.kind == .anti) "NOT EXISTS (subquery)" else "EXISTS (subquery)");
+        },
+        else => {},
+    };
+}
+
+/// `DELETE FROM` Iceberg table `w.target`: the rows of its files that the stages
+/// `between` keep, found on the engine, deleted by delete files in one commit.
+fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
+    const a = env.arena;
+    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    var conds = std.array_list.Managed(*const ast.Expr).init(a);
+    var texts = std.array_list.Managed([]const u8).init(a);
+    try dmlConds(env, w, between, &conds, &texts, false);
+    const t0 = std.time.milliTimestamp();
+    const t = ice_dml.open(a, w.target, try boundsOf(env, conds.items)) catch |e| return lakeFailed(env, e);
+    const dry = env.explain or opts.explain;
+    const total = t.opened.layout.files.len;
+    if (dry and !opts.explain) {
+        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would read {d} of its {d} file{s}", .{ w.target, t.match.len, total, if (total == 1) "" else "s" }));
+        return;
+    }
+    const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
+    for (hits) |*h| h.* = .{};
+    if (t.match.len > 0) try findRows(env, t.layout, t.bounds, between, hits);
+    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "DELETE FROM {s}", .{w.target}), "deleted", st.node.join);
+    if (dry) {
+        const n = ice_dml.rowsOf(hits);
+        env.log.script(try msgfmt.allocPrint(a, "DELETE FROM {s}: would delete {d} row{s}, reading {d} of its {d} file{s}", .{ w.target, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
+        return;
+    }
+    const got = ice_dml.delete(a, &t, hits) catch |e| return lakeFailed(env, e);
+    stats.rows_out += got.rows;
+    var took_buf: [32]u8 = undefined;
+    const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
+    env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} delete file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.files, if (got.files == 1) "" else "s" }));
+}
+
+/// `UPDATE` of Iceberg table `w.target`: the rows of its files that the stages
+/// `between` keep, found on the engine with their new values, written as new data
+/// files as they come; their old rows deleted by delete files, in one commit.
+fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
+    const a = env.arena;
+    const u = w.update.?;
+    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    var conds = std.array_list.Managed(*const ast.Expr).init(a);
+    var texts = std.array_list.Managed([]const u8).init(a);
+    try dmlConds(env, w, between, &conds, &texts, true);
+    const t0 = std.time.milliTimestamp();
+    const t = ice_dml.open(a, w.target, try boundsOf(env, conds.items)) catch |e| return lakeFailed(env, e);
+    const cols: types.Schema = .{ .fields = t.layout.schema.fields[0..t.width] };
+    if (try analyze.updateProblem(a, w, between_in, env.connections, env.params_expr, cols, false)) |why| return planErr(env.diag, why);
+    const dry = env.explain or opts.explain;
+    const total = t.opened.layout.files.len;
+    if (dry and !opts.explain) {
+        env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would read {d} of its {d} file{s}", .{ w.target, t.match.len, total, if (total == 1) "" else "s" }));
+        return;
+    }
+    const sets = try a.alloc(ast.SelectItem, t.width + 2);
+    for (sets[0..t.width], cols.fields) |*it, f| {
+        it.* = .{ .field = .{ .parts = try a.dupe([]const u8, &.{f.name}) } };
+        for (u.sets) |set| if (std.ascii.eqlIgnoreCase(set.column, f.name)) {
+            const e = try analyze.dmlOwn(a, w, try analyze.substExpr(a, set.expr, env.params_expr));
+            it.* = .{ .computed = .{ .name = f.name, .expr = try ast.mk(a, .{ .cast = .{ .e = @constCast(e), .ty = f.ty } }) } };
+        };
+    }
+    sets[t.width] = .{ .field = .{ .parts = try a.dupe([]const u8, &.{ice_dml.tag_name}) } };
+    sets[t.width + 1] = .{ .field = .{ .parts = try a.dupe([]const u8, &.{ice_dml.pos_name}) } };
+    const project = ast.Stage{ .node = .{ .select = sets }, .pos = if (between.len > 0) between[between.len - 1].pos else u.sets[0].pos };
+    const stages = try std.mem.concat(a, ast.Stage, &.{ between, &.{project} });
+    const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
+    for (hits) |*h| h.* = .{};
+    const writer: ?*ice_dml.Writer = if (dry) null else ice_dml.Writer.begin(env.gpa, a, &t) catch |e| return lakeFailed(env, e);
+    errdefer if (writer) |wr| wr.abort();
+    if (t.match.len > 0) try findRowsInto(env, t.layout, t.bounds, stages, hits, writer, w.target);
+    if (!dry) for (between) |st| if (st.node == .join and st.node.join.null_aware) try warnNullKeyEngine(env, try msgfmt.allocPrint(a, "UPDATE {s}", .{w.target}), "updated", st.node.join);
+    if (writer) |wr| {
+        const got = wr.finish(a, hits) catch |e| return lakeFailed(env, e);
+        stats.rows_out += got.rows;
+        var took_buf: [32]u8 = undefined;
+        const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
+        env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.files, if (got.files == 1) "" else "s" }));
+        return;
+    }
+    const n = ice_dml.rowsOf(hits);
+    env.log.script(try msgfmt.allocPrint(a, "UPDATE {s}: would update {d} row{s}, reading {d} of its {d} file{s}", .{ w.target, n, if (n == 1) "" else "s", t.match.len, total, if (total == 1) "" else "s" }));
 }
 
 /// The first variant column (of `variants`) that an UPDATE's conditions, FROM keys
@@ -404,22 +509,22 @@ fn variantRead(a: std.mem.Allocator, w: ast.Write, between: []const ast.Stage, v
 
 /// Marks in `hits` (one per file of `t.match`) the position of each row the stages
 /// `between` keep, built over `t.layout` as a query's stages are over its read.
-fn findRows(env: *Env, t: *const lake_dml.Target, between: []const ast.Stage, hits: []std.DynamicBitSetUnmanaged) !void {
-    return findRowsInto(env, t, between, hits, null, "");
+fn findRows(env: *Env, layout: *const @import("../../format/parquet/fit.zig").Layout, bounds: []const @import("../../format/parquet/stats.zig").Bound, between: []const ast.Stage, hits: []std.DynamicBitSetUnmanaged) !void {
+    return findRowsInto(env, layout, bounds, between, hits, @as(?*lake_dml.Writer, null), "");
 }
 
 /// `findRows`, each batch also handed to `writer` (an UPDATE's new rows, ending in
 /// the projection's file and position), refusing a row met twice, which an UPDATE's
 /// FROM source matched on more than one row; `target` names the table for that.
-fn findRowsInto(env: *Env, t: *const lake_dml.Target, stages: []const ast.Stage, hits: []std.DynamicBitSetUnmanaged, writer: ?*lake_dml.Writer, target: []const u8) !void {
-    const src = try Folder.openLayout(env.arena, t.layout, null);
-    src.bounds = t.bounds;
+fn findRowsInto(env: *Env, layout: *const @import("../../format/parquet/fit.zig").Layout, bounds: []const @import("../../format/parquet/stats.zig").Bound, stages: []const ast.Stage, hits: []std.DynamicBitSetUnmanaged, writer: anytype, target: []const u8) !void {
+    const src = try Folder.openLayout(env.arena, layout, null);
+    src.bounds = bounds;
     const s = src.source();
     defer s.close();
     const scan = try env.arena.create(op.Scan);
     scan.* = .{ .src = s };
     var current: op.Op = .{ .scan = scan };
-    var schema = t.layout.schema;
+    var schema = layout.schema;
     for (stages) |st| {
         if (st.node == .select and st.node.select.len > 0 and st.node.select[0] == .star) continue;
         const r = try plan.buildStage(env, st, current, schema);

@@ -1,0 +1,301 @@
+//! DELETE and UPDATE of an Iceberg table, merge-on-read, each in one commit. The
+//! rows they change are found by the caller over `Target.layout`, as a Delta
+//! table's are: the live data files the conditions' bounds may hold rows in, each
+//! row carrying its file and its position in it. Then the rows found are deleted
+//! where the table's format version says: in a v2 table by position delete files
+//! (Parquet of each data file's path and a row's position, one file per partition
+//! the rows are in, sorted by path and position as the spec asks), in a v3 table by
+//! deletion vectors (one per data file, in a Puffin file), a data file's vector
+//! holding its earlier vector's rows too and replacing it. An UPDATE writes its rows'
+//! new values as new data files (`iceberg_write.Sink`) in the same commit.
+//!
+//! The commit is made again over another writer's when that one left every data
+//! file it found rows in as it was; otherwise it fails as a conflict.
+
+const std = @import("std");
+const msgfmt = @import("../../base/msgfmt.zig");
+const Batch = @import("../../exec/batch.zig").Batch;
+const Value = @import("../../exec/value.zig").Value;
+const column = @import("../../exec/column.zig");
+const types = @import("../../lang/types.zig");
+const Bound = @import("../parquet/stats.zig").Bound;
+const fit = @import("../parquet/fit.zig");
+const pqwrite = @import("../parquet/write.zig");
+const roaring = @import("roaring.zig");
+const dlog = @import("delta_log.zig");
+const ddml = @import("delta_dml.zig");
+const iceberg = @import("iceberg.zig");
+const iw = @import("iceberg_write.zig");
+const table = @import("table.zig");
+
+const refuse = table.refuse;
+
+pub const tag_name = ddml.tag_name;
+pub const pos_name = ddml.pos_name;
+
+/// The field ids a position delete file's columns carry.
+const pos_path_id: i32 = 2147483546;
+const pos_pos_id: i32 = 2147483545;
+/// The field id a deletion vector's blob names: the row position.
+const dv_field_id: i32 = 2147483645;
+
+pub const Target = struct {
+    plan: *const iw.Plan,
+    opened: iceberg.Opened,
+    /// The live data files the conditions may hold rows in, as places in `opened`.
+    match: []const usize,
+    /// Those files read with the table's columns (`width`), then each row's file
+    /// (its place in `match`) and position in it, `tag` and `pos`.
+    layout: *const fit.Layout,
+    bounds: []const Bound,
+    width: usize,
+    tag: usize,
+    pos: usize,
+};
+
+/// Whether `target` names an Iceberg table a DELETE or an UPDATE changes: a
+/// catalog's, or a folder holding one.
+pub fn isTarget(arena: std.mem.Allocator, target: []const u8) bool {
+    if (@import("iceberg_catalog.zig").isUrl(target)) return true;
+    const found = table.detect(arena, target) catch return false;
+    return if (found) |f| f.kind == .iceberg else false;
+}
+
+/// `target`'s table at its current snapshot, its files the bounds may hold rows in.
+pub fn open(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound) !Target {
+    const p = try iw.plan(arena, target, .append, false, null, .snappy, .{ .fields = &.{} });
+    const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
+    const opened = try iceberg.openLive(arena, p.name, p.files_root, meta);
+    var match = std.array_list.Managed(usize).init(arena);
+    var files = std.array_list.Managed(fit.Layout.File).init(arena);
+    for (opened.layout.files, 0..) |f, i| {
+        if (opened.layout.pruned(i, bounds)) continue;
+        try match.append(i);
+        try files.append(f);
+    }
+    const lay = try ddml.tagLayout(arena, opened.layout.*, files.items);
+    const nf = opened.layout.schema.fields.len;
+    return .{ .plan = p, .opened = opened, .match = match.items, .layout = lay, .bounds = bounds, .width = nf, .tag = nf, .pos = nf + 1 };
+}
+
+pub const Done = struct { rows: u64, files: usize };
+
+/// How many rows `hits` marks.
+pub fn rowsOf(hits: []const std.DynamicBitSetUnmanaged) u64 {
+    var n: u64 = 0;
+    for (hits) |h| n += h.count();
+    return n;
+}
+
+/// Deletes the rows `hits` marks (by position, a bitset per file of `t.match`).
+pub fn delete(arena: std.mem.Allocator, t: *const Target, hits: []const std.DynamicBitSetUnmanaged) !Done {
+    const d = try deletes(arena, t, hits);
+    if (d.rows == 0) return .{ .rows = 0, .files = 0 };
+    _ = try iw.commit(arena, t.plan, .{ .operation = "delete", .deletes = d.entries, .dropped = d.dropped, .touched = d.touched, .deleted_rows = @intCast(d.rows) });
+    return .{ .rows = d.rows, .files = d.entries.len };
+}
+
+const Deletes = struct { entries: []const iw.Entry, dropped: []const iw.Dropped, touched: []const iw.Touched, rows: u64 };
+
+/// The delete files of the rows `hits` marks, written: position delete files of a
+/// v2 table, deletion vectors of a v3 one.
+fn deletes(arena: std.mem.Allocator, t: *const Target, hits: []const std.DynamicBitSetUnmanaged) !Deletes {
+    var touched = std.array_list.Managed(iw.Touched).init(arena);
+    var rows: u64 = 0;
+    for (t.match, hits) |i, h| {
+        if (h.count() == 0) continue;
+        rows += h.count();
+        const l = t.opened.live[i];
+        try touched.append(.{ .recorded = l.data.recorded, .dv = if (l.dv) |dv| .{ .manifest = dv.manifest, .path = dv.recorded, .offset = dv.offset } else null });
+    }
+    if (rows == 0) return .{ .entries = &.{}, .dropped = &.{}, .touched = &.{}, .rows = 0 };
+    if (t.plan.format_version == 3) return vectors(arena, t, hits, touched.items, rows);
+    return positions(arena, t, hits, touched.items, rows);
+}
+
+/// A data file's partition values in the order of its spec's fields.
+fn partOf(arena: std.mem.Allocator, t: *const Target, d: *const iceberg.DataFile) ![]const Value {
+    const meta = t.plan.meta.?;
+    const list = meta.get("partition-specs") orelse return &.{};
+    if (list != .array) return &.{};
+    for (list.array.items) |sp| {
+        if (sp != .object or iceberg_int(sp.object.get("spec-id")) != d.spec) continue;
+        const fs = sp.object.get("fields") orelse return &.{};
+        if (fs != .array) return &.{};
+        const out = try arena.alloc(Value, fs.array.items.len);
+        for (fs.array.items, out) |f, *o| {
+            const name = if (f == .object) (if (f.object.get("name")) |n| (if (n == .string) n.string else "") else "") else "";
+            o.* = for (d.part_vals) |pv| {
+                if (std.mem.eql(u8, pv.name, name)) break pv.value;
+            } else .null;
+        }
+        return out;
+    }
+    return &.{};
+}
+
+fn iceberg_int(v: ?std.json.Value) ?i64 {
+    return @import("iceberg_types.zig").int64(v);
+}
+
+/// One position delete file per partition the rows are in, its rows sorted by
+/// data file path, then position.
+fn positions(arena: std.mem.Allocator, t: *const Target, hits: []const std.DynamicBitSetUnmanaged, touched: []const iw.Touched, rows: u64) !Deletes {
+    const Group = struct { spec: i64, part: []const Value, rows: std.ArrayListUnmanaged(struct { path: []const u8, pos: u64 }) };
+    var groups: std.StringArrayHashMapUnmanaged(Group) = .empty;
+    for (t.match, hits) |i, h| {
+        if (h.count() == 0) continue;
+        const d = t.opened.live[i].data;
+        const key = try std.fmt.allocPrint(arena, "{d}\x00{s}", .{ d.spec, d.part });
+        const gop = try groups.getOrPut(arena, key);
+        if (!gop.found_existing) gop.value_ptr.* = .{ .spec = d.spec, .part = try partOf(arena, t, d), .rows = .empty };
+        var it = h.iterator(.{});
+        while (it.next()) |pos| try gop.value_ptr.rows.append(arena, .{ .path = d.recorded, .pos = pos });
+    }
+    const schema = types.Schema{ .fields = try arena.dupe(types.Schema.Field, &.{
+        .{ .name = "file_path", .ty = types.Type.init(.string) },
+        .{ .name = "pos", .ty = types.Type.init(.int) },
+    }) };
+    var entries = std.array_list.Managed(iw.Entry).init(arena);
+    for (groups.values()) |*g| {
+        const items = g.rows.items;
+        std.mem.sortUnstable(@TypeOf(items[0]), items, {}, struct {
+            fn lt(_: void, x: @TypeOf(items[0]), y: @TypeOf(items[0])) bool {
+                return switch (std.mem.order(u8, x.path, y.path)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => x.pos < y.pos,
+                };
+            }
+        }.lt);
+        var paths = try column.Builder.initCapacity(arena, schema.fields[0].ty, items.len);
+        var poss = try column.Builder.initCapacity(arena, schema.fields[1].ty, items.len);
+        for (items) |x| {
+            try paths.append(.{ .string = x.path });
+            try poss.append(.{ .int = @intCast(x.pos) });
+        }
+        const cols = try arena.dupe(column.Column, &.{ try paths.finish(), try poss.finish() });
+        const rel = try msgfmt.allocPrint(arena, "data/{s}-deletes.parquet", .{&dlog.uuid()});
+        const full = try std.mem.concat(arena, u8, &.{ t.plan.files_root, rel });
+        if (!@import("../../store/objstore.zig").isUrl(full)) if (std.fs.path.dirname(full)) |dir| try std.fs.cwd().makePath(dir);
+        const w = try pqwrite.Writer.openPhysical(arena, full, schema, t.plan.codec, .truncate, &.{ .{}, .{} });
+        w.element_ids = &.{ pos_path_id, pos_pos_id };
+        w.writeBatch(arena, .{ .schema = &schema, .columns = cols, .len = items.len }) catch |e| {
+            w.abort();
+            return e;
+        };
+        const sum = try w.closeSummary(arena);
+        try entries.append(.{
+            .content = 1,
+            .path = try std.mem.concat(arena, u8, &.{ t.plan.record_root, "/", rel }),
+            .spec = g.spec,
+            .part = g.part,
+            .rows = sum.rows,
+            .size = sum.bytes,
+            .nulls = try arena.dupe(iw.Pair, &.{ .{ .id = pos_path_id, .n = 0 }, .{ .id = pos_pos_id, .n = 0 } }),
+            .values = try arena.dupe(iw.Pair, &.{ .{ .id = pos_path_id, .n = sum.rows }, .{ .id = pos_pos_id, .n = sum.rows } }),
+            .lower = try arena.dupe(iw.Bound, &.{.{ .id = pos_path_id, .bytes = items[0].path }}),
+            .upper = try arena.dupe(iw.Bound, &.{.{ .id = pos_path_id, .bytes = items[items.len - 1].path }}),
+        });
+    }
+    return .{ .entries = entries.items, .dropped = &.{}, .touched = touched, .rows = rows };
+}
+
+/// One deletion vector per data file the rows are in, all in one Puffin file;
+/// a file's earlier vector's rows are in its new one, and the earlier one dropped.
+fn vectors(arena: std.mem.Allocator, t: *const Target, hits: []const std.DynamicBitSetUnmanaged, touched: []const iw.Touched, rows: u64) !Deletes {
+    var file = std.array_list.Managed(u8).init(arena);
+    try file.appendSlice("PFA1");
+    var footer = std.Io.Writer.Allocating.init(arena);
+    const fw = &footer.writer;
+    try fw.writeAll("{\"blobs\":[");
+    var entries = std.array_list.Managed(iw.Entry).init(arena);
+    var dropped = std.array_list.Managed(iw.Dropped).init(arena);
+    const rel = try msgfmt.allocPrint(arena, "data/{s}-deletes.puffin", .{&dlog.uuid()});
+    const recorded = try std.mem.concat(arena, u8, &.{ t.plan.record_root, "/", rel });
+    var n: usize = 0;
+    for (t.match, hits) |i, h| {
+        if (h.count() == 0) continue;
+        const l = t.opened.live[i];
+        var set = std.AutoArrayHashMapUnmanaged(u64, void).empty;
+        var it = h.iterator(.{});
+        while (it.next()) |pos| try set.put(arena, pos, {});
+        if (l.dv) |dv| {
+            const old = try iceberg.readVector(arena, t.plan.name, l.data.recorded, dv);
+            for (try roaring.rowsIn(arena, old)) |r| try set.put(arena, r, {});
+            try dropped.append(.{ .manifest = dv.manifest, .path = dv.recorded, .offset = dv.offset });
+        }
+        const xs = try arena.dupe(u64, set.keys());
+        std.mem.sortUnstable(u64, xs, {}, std.sort.asc(u64));
+        const bitmap = try roaring.serialize(arena, xs);
+        const offset = file.items.len;
+        var blob = std.array_list.Managed(u8).init(arena);
+        try blob.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(4 + bitmap.len))));
+        const body_start = blob.items.len;
+        try blob.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u32, @import("delta_dv.zig").portable_magic)));
+        try blob.appendSlice(bitmap);
+        const crc = std.hash.Crc32.hash(blob.items[body_start..]);
+        try blob.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u32, crc)));
+        try file.appendSlice(blob.items);
+        if (n > 0) try fw.writeByte(',');
+        try fw.print("{{\"type\":\"deletion-vector-v1\",\"fields\":[{d}],\"snapshot-id\":-1,\"sequence-number\":-1,\"offset\":{d},\"length\":{d},\"properties\":{{\"referenced-data-file\":", .{ dv_field_id, offset, blob.items.len });
+        try std.json.Stringify.value(l.data.recorded, .{}, fw);
+        try fw.print(",\"cardinality\":\"{d}\"}}}}", .{xs.len});
+        try entries.append(.{
+            .content = 1,
+            .path = recorded,
+            .format = "PUFFIN",
+            .spec = l.data.spec,
+            .part = try partOf(arena, t, l.data),
+            .rows = @intCast(xs.len),
+            .size = 0,
+            .referenced = l.data.recorded,
+            .offset = @intCast(offset),
+            .length = @intCast(blob.items.len),
+        });
+        n += 1;
+    }
+    try fw.writeAll("],\"properties\":{\"created-by\":\"basalt\"}}");
+    const payload = footer.written();
+    try file.appendSlice("PFA1");
+    try file.appendSlice(payload);
+    try file.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(i32, @intCast(payload.len))));
+    try file.appendSlice(&.{ 0, 0, 0, 0 });
+    try file.appendSlice("PFA1");
+    for (entries.items) |*e| e.size = file.items.len;
+    try iw.writeFile(arena, try std.mem.concat(arena, u8, &.{ t.plan.files_root, rel }), file.items);
+    return .{ .entries = entries.items, .dropped = dropped.items, .touched = touched, .rows = rows };
+}
+
+/// An UPDATE's new rows, written as they are found: each batch the table's
+/// columns, then the row's file and position, which are left out.
+pub const Writer = struct {
+    t: *const Target,
+    sink: *iw.Sink,
+    schema: types.Schema,
+
+    pub fn begin(gpa: std.mem.Allocator, arena: std.mem.Allocator, t: *const Target) !*Writer {
+        const fields = t.layout.schema.fields[0..t.width];
+        const p = try iw.plan(arena, t.plan.target, .append, false, null, t.plan.codec, .{ .fields = fields });
+        const self = try arena.create(Writer);
+        self.* = .{ .t = t, .sink = try iw.Sink.open(gpa, arena, p), .schema = .{ .fields = fields } };
+        return self;
+    }
+
+    pub fn put(self: *Writer, arena: std.mem.Allocator, b: Batch) !void {
+        try self.sink.writeBatch(arena, .{ .schema = &self.schema, .columns = b.columns[0..self.t.width], .len = b.len });
+    }
+
+    /// The new rows' files and the old rows' deletes, committed as one snapshot.
+    pub fn finish(self: *Writer, arena: std.mem.Allocator, hits: []const std.DynamicBitSetUnmanaged) !Done {
+        const data = try self.sink.entries();
+        const d = try deletes(arena, self.t, hits);
+        if (d.rows == 0) return .{ .rows = 0, .files = 0 };
+        _ = try iw.commit(arena, self.t.plan, .{ .operation = "overwrite", .data = data, .deletes = d.entries, .dropped = d.dropped, .touched = d.touched, .deleted_rows = @intCast(d.rows) });
+        return .{ .rows = d.rows, .files = data.len + d.entries.len };
+    }
+
+    pub fn abort(self: *Writer) void {
+        self.sink.abort();
+    }
+};

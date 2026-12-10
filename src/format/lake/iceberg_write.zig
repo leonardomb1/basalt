@@ -182,7 +182,8 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
         if (partition_by != null and !(by_catalog and create)) return refuse("`partition_by` partitions a table the write creates; {s} exists, partitioned as its metadata says", .{name});
         const sid = int64(m.get("current-schema-id")) orelse 0;
         const schema_json = try schemaOf(m, sid, name);
-        const cols = try existingCols(arena, name, schema_json, schema_in);
+        const own = if (schema_in.fields.len > 0) schema_in else try tableSchema(arena, name, schema_json);
+        const cols = try existingCols(arena, name, schema_json, own);
         const spec_id = int64(m.get("default-spec-id")) orelse 0;
         p.* = .{
             .name = name,
@@ -271,6 +272,15 @@ fn recordRoot(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
     const abs = try table.absoluteRoot(arena, target);
     const uri = if (std.mem.indexOf(u8, abs, "://") != null) abs else try std.mem.concat(arena, u8, &.{ "file:", abs });
     return std.mem.trimRight(u8, uri, "/");
+}
+
+/// The table's own columns as rows of them are typed: what a DELETE or an UPDATE
+/// plans its write with.
+fn tableSchema(arena: std.mem.Allocator, name: []const u8, schema_json: std.json.Value) !types.Schema {
+    const tf = try itypes.fields(arena, name, "", schema_json, 0);
+    const out = try arena.alloc(types.Schema.Field, tf.len);
+    for (out, tf) |*o, f| o.* = .{ .name = f.name, .ty = f.ty };
+    return .{ .fields = out };
 }
 
 fn dirOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
@@ -777,8 +787,8 @@ const Written = struct {
     upper: []const Bound,
 };
 
-const Pair = struct { id: i32, n: i64 };
-const Bound = struct { id: i32, bytes: []const u8 };
+pub const Pair = struct { id: i32, n: i64 };
+pub const Bound = struct { id: i32, bytes: []const u8 };
 
 const Open = struct {
     mem: *std.heap.ArenaAllocator,
@@ -792,6 +802,7 @@ const Open = struct {
 
 pub const Sink = struct {
     gpa: std.mem.Allocator,
+    plan_arena: std.mem.Allocator,
     mem: std.heap.ArenaAllocator,
     plan: *const Plan,
     file_schema: types.Schema,
@@ -807,7 +818,7 @@ pub const Sink = struct {
 
     pub fn open(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan) !*Sink {
         const self = try plan_arena.create(Sink);
-        self.* = .{ .gpa = gpa, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .file_schema = undefined, .phys = &.{}, .ids = &.{} };
+        self.* = .{ .gpa = gpa, .plan_arena = plan_arena, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .file_schema = undefined, .phys = &.{}, .ids = &.{} };
         errdefer self.mem.deinit();
         const a = self.mem.allocator();
         const fields = try a.alloc(types.Schema.Field, p.cols.len);
@@ -999,7 +1010,32 @@ pub const Sink = struct {
         defer self.destroy();
         errdefer self.discard();
         while (self.files.count() > 0) try self.finishFile(self.files.keys()[0]);
-        self.committed = try commit(self.mem.allocator(), self.plan, self.done.items);
+        const a = self.mem.allocator();
+        const made = try a.alloc(Entry, self.done.items.len);
+        for (made, self.done.items) |*e, w| e.* = entryOf(self.plan, w);
+        self.committed = try commit(a, self.plan, .{
+            .operation = if (self.plan.mode == .append) "append" else "overwrite",
+            .data = made,
+            .keep = self.plan.mode == .append,
+        });
+    }
+
+    /// Its data files closed and their entries kept, for a commit made with others
+    /// (an UPDATE's); the sink is done after.
+    pub fn entries(self: *Sink) ![]const Entry {
+        while (self.files.count() > 0) try self.finishFile(self.files.keys()[0]);
+        const out = try self.plan_arena.alloc(Entry, self.done.items.len);
+        for (out, self.done.items) |*e, w| {
+            e.* = entryOf(self.plan, w);
+            e.path = try self.plan_arena.dupe(u8, w.path);
+            e.part = try ownValues(self.plan_arena, w.part);
+            e.nulls = try self.plan_arena.dupe(Pair, w.nulls);
+            e.values = try self.plan_arena.dupe(Pair, w.values);
+            e.lower = try ownBounds(self.plan_arena, w.lower);
+            e.upper = try ownBounds(self.plan_arena, w.upper);
+        }
+        self.destroy();
+        return out;
     }
 
     pub fn abort(self: *Sink) void {
@@ -1025,6 +1061,18 @@ pub const Sink = struct {
         self.mem.deinit();
     }
 };
+
+fn ownValues(arena: std.mem.Allocator, vs: []const Value) ![]const Value {
+    const out = try arena.alloc(Value, vs.len);
+    for (out, vs) |*o, v| o.* = try v.own(arena);
+    return out;
+}
+
+fn ownBounds(arena: std.mem.Allocator, bs: []const Bound) ![]const Bound {
+    const out = try arena.alloc(Bound, bs.len);
+    for (out, bs) |*o, b| o.* = .{ .id = b.id, .bytes = try arena.dupe(u8, b.bytes) };
+    return out;
+}
 
 /// The field ids of column `id` of type `t` in the order its Parquet schema lists
 /// its elements: itself, then a struct's fields, a list's `list` group (no id) and
@@ -1085,16 +1133,68 @@ fn boundBytes(arena: std.mem.Allocator, prim: []const u8, v: Value, which: itype
     }
 }
 
-/// Writes the manifest, the manifest list and the metadata of the new snapshot and
-/// commits it, again over the newest state as long as another writer wins; the
-/// snapshot's id.
-fn commit(arena: std.mem.Allocator, p: *const Plan, files: []const Written) !i64 {
+/// A manifest entry a commit adds: a data file, a position delete file, or a
+/// deletion vector (a Puffin blob naming the data file it deletes rows of).
+pub const Entry = struct {
+    content: i64 = 0,
+    path: []const u8,
+    format: []const u8 = "PARQUET",
+    spec: i64,
+    part: []const Value,
+    rows: i64,
+    size: u64,
+    nulls: []const Pair = &.{},
+    values: []const Pair = &.{},
+    lower: []const Bound = &.{},
+    upper: []const Bound = &.{},
+    referenced: ?[]const u8 = null,
+    offset: ?i64 = null,
+    length: ?i64 = null,
+};
+
+/// An entry a commit marks deleted in the manifest listing it: a deletion vector
+/// replaced by one holding its rows and more.
+pub const Dropped = struct { manifest: []const u8, path: []const u8, offset: ?i64 };
+
+/// A data file a commit's deletes were found in: still live, and deleted by the
+/// same vector, for the commit to be made again over another writer's.
+pub const Touched = struct { recorded: []const u8, dv: ?Dropped };
+
+/// What a commit changes: the entries it adds, those it drops, and whether the
+/// table's other files stay (an append, a DELETE, an UPDATE) or go (a REPLACE).
+pub const Change = struct {
+    operation: []const u8,
+    data: []const Entry = &.{},
+    deletes: []const Entry = &.{},
+    dropped: []const Dropped = &.{},
+    touched: []const Touched = &.{},
+    deleted_rows: i64 = 0,
+    keep: bool = true,
+};
+
+fn entryOf(p: *const Plan, w: Written) Entry {
+    return .{ .path = w.path, .spec = p.spec_id, .part = w.part, .rows = w.rows, .size = w.size, .nulls = w.nulls, .values = w.values, .lower = w.lower, .upper = w.upper };
+}
+
+/// Writes the manifests, the manifest list and the metadata of the snapshot
+/// `change` makes and commits it, again over the newest state as long as another
+/// writer wins and the change still applies there; the snapshot's id.
+pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
     const snapshot_id: i64 = @intCast(std.crypto.random.int(u63));
     const v3 = p.format_version == 3;
-    const manifest = if (files.len > 0) try writeManifest(arena, p, files, snapshot_id, v3) else null;
+    var news = std.array_list.Managed(NewManifest).init(arena);
+    if (change.data.len > 0) try news.append(try writeManifest(arena, p, change.data, snapshot_id, v3, 0, p.spec_id, p.parts));
+    var specs = std.AutoArrayHashMapUnmanaged(i64, void).empty;
+    for (change.deletes) |d| try specs.put(arena, d.spec, {});
+    for (specs.keys()) |sid| {
+        var group = std.array_list.Managed(Entry).init(arena);
+        for (change.deletes) |d| if (d.spec == sid) try group.append(d);
+        const parts = if (sid == p.spec_id) p.parts else try specOf(arena, p.name, p.meta.?, sid, p.cols);
+        try news.append(try writeManifest(arena, p, group.items, snapshot_id, v3, 1, sid, parts));
+    }
     var added_rows: i64 = 0;
     var added_size: i64 = 0;
-    for (files) |f| {
+    for (change.data) |f| {
         added_rows += f.rows;
         added_size += @intCast(f.size);
     }
@@ -1109,15 +1209,22 @@ fn commit(arena: std.mem.Allocator, p: *const Plan, files: []const Written) !i64
         const location = if (base) |b| std.mem.trimRight(u8, str(b.get("location")) orelse p.location, "/") else p.location;
         const files_root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, location));
         const record_root = if (p.record_root.len > 0) p.record_root else location;
+        if (attempt > 0 and change.touched.len > 0) try stillApplies(arena, p, base.?, files_root, change.touched);
         var carried: []const Carried = &.{};
-        if (p.mode == .append) if (st.current) |cur| {
-            carried = try carriedManifests(arena, p, base.?, cur);
+        if (change.keep) if (st.current) |cur| {
+            const all = try carriedManifests(arena, p, base.?, cur);
+            const out = try arena.alloc(Carried, all.len);
+            for (all, out) |c, *o| o.* = if (dropsIn(change.dropped, c.path))
+                try rewriteManifest(arena, p, base.?, c, change.dropped, snapshot_id, seq, files_root, record_root)
+            else
+                c;
+            carried = out;
         };
         const list_rel = try msgfmt.allocPrint(arena, "metadata/snap-{d}-{d}-{s}.avro", .{ snapshot_id, attempt + 1, &dlog.uuid() });
-        const list_bytes = try manifestList(arena, p, carried, manifest, snapshot_id, seq, first_row_id, v3);
+        const list_bytes = try manifestList(arena, p, carried, news.items, snapshot_id, seq, first_row_id, v3);
         try writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, list_rel }), list_bytes);
         const list_path = try std.mem.concat(arena, u8, &.{ record_root, "/", list_rel });
-        const snap = try snapshotJson(arena, p, st, snapshot_id, seq, list_path, files.len, added_rows, added_size, carried, first_row_id);
+        const snap = try snapshotJson(arena, p, st, change, snapshot_id, seq, list_path, added_rows, added_size, first_row_id);
         if (p.by_catalog) {
             const s = try catalog.Session.open(arena, p.target);
             const body = try commitBody(arena, st, snap, snapshot_id, base);
@@ -1141,6 +1248,26 @@ fn commit(arena: std.mem.Allocator, p: *const Plan, files: []const Written) !i64
     }
     return refuse("{s}: another writer committed first {d} times in a row; the write was not committed", .{ p.name, dlog.max_attempts });
 }
+
+fn dropsIn(dropped: []const Dropped, manifest: []const u8) bool {
+    for (dropped) |d| if (std.mem.eql(u8, d.manifest, manifest)) return true;
+    return false;
+}
+
+/// Refuses a commit whose deletes another writer's commit has made stale: a data
+/// file they delete rows of is gone, or its rows are now deleted by another vector.
+fn stillApplies(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, root: []const u8, touched: []const Touched) !void {
+    const live = (try iceberg.openLive(arena, p.name, root, meta)).live;
+    for (touched) |t| {
+        const l = for (live) |x| {
+            if (std.mem.eql(u8, x.data.recorded, t.recorded)) break x;
+        } else return refuse("{s}: another writer removed data file `{s}` while basalt changed its rows; run the statement again", .{ p.name, baseName(t.recorded) });
+        const same = if (t.dv) |d| (l.dv != null and std.mem.eql(u8, l.dv.?.recorded, d.path) and l.dv.?.offset == d.offset) else l.dv == null;
+        if (!same) return refuse("{s}: another writer deleted rows of data file `{s}` while basalt changed them; run the statement again", .{ p.name, baseName(t.recorded) });
+    }
+}
+
+pub const writeFile = writeWhole;
 
 fn writeWhole(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     if (!objstore.isUrl(path)) if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
@@ -1174,28 +1301,44 @@ const State = struct {
     }
 };
 
-const NewManifest = struct { path: []const u8, size: i64, files: usize, rows: i64 };
+const NewManifest = struct { path: []const u8, size: i64, files: usize, rows: i64, content: i64, spec: i64 };
 
-/// One manifest of the new data files, every entry ADDED with its sequence number
-/// inherited from the snapshot.
-fn writeManifest(arena: std.mem.Allocator, p: *const Plan, files: []const Written, snapshot_id: i64, v3: bool) !NewManifest {
-    const part_fields = try arena.alloc([]const u8, p.parts.len);
-    for (p.parts, part_fields) |pf, *f| f.* = try partitionAvro(arena, pf, p.cols);
+/// The partition spec `id`'s fields as a manifest's header names them.
+fn specText(arena: std.mem.Allocator, p: *const Plan, id: i64) ![]const u8 {
+    var aw = std.Io.Writer.Allocating.init(arena);
+    if (id == p.spec_id or p.meta == null) {
+        try std.json.Stringify.value((try specJson(arena, p, id)).object.get("fields").?, .{}, &aw.writer);
+        return aw.written();
+    }
+    if (p.meta.?.get("partition-specs")) |list| if (list == .array) for (list.array.items) |sp| {
+        if (sp == .object and int64(sp.object.get("spec-id")) == id) {
+            try std.json.Stringify.value(sp.object.get("fields") orelse std.json.Value{ .array = std.json.Array.init(arena) }, .{}, &aw.writer);
+            return aw.written();
+        }
+    };
+    return "[]";
+}
+
+/// One manifest of `entries` (all of content `content` and spec `spec`), each
+/// ADDED with its sequence number inherited from the snapshot.
+fn writeManifest(arena: std.mem.Allocator, p: *const Plan, entries: []const Entry, snapshot_id: i64, v3: bool, content: i64, spec: i64, parts: []const PartField) !NewManifest {
+    const part_fields = try arena.alloc([]const u8, parts.len);
+    for (parts, part_fields) |pf, *f| f.* = try partitionAvro(arena, pf, p.cols);
     const schema = try iavro.manifestSchema(arena, part_fields, v3);
     var body = std.array_list.Managed(u8).init(arena);
     const e = Enc{ .out = &body };
     var rows: i64 = 0;
-    for (files) |f| {
+    for (entries) |f| {
         rows += f.rows;
         try e.long(1);
         try e.some();
         try e.long(snapshot_id);
         try e.none();
         try e.none();
-        try e.long(0);
+        try e.long(f.content);
         try e.bytes(f.path);
-        try e.bytes("PARQUET");
-        for (f.part) |v| try encodePart(e, v);
+        try e.bytes(f.format);
+        for (0..parts.len) |i| try encodePart(e, if (i < f.part.len) f.part[i] else .null);
         try e.long(f.rows);
         try e.long(@intCast(f.size));
         try e.none();
@@ -1208,25 +1351,41 @@ fn writeManifest(arena: std.mem.Allocator, p: *const Plan, files: []const Writte
         try e.none();
         try e.none();
         try e.none();
-        if (v3) for (0..4) |_| try e.none();
+        if (v3) {
+            try e.none();
+            try optString(e, f.referenced);
+            try optLong(e, f.offset);
+            try optLong(e, f.length);
+        }
     }
-    var spec_text = std.Io.Writer.Allocating.init(arena);
-    try std.json.Stringify.value((try specJson(arena, p, p.spec_id)).object.get("fields").?, .{}, &spec_text.writer);
     var schema_text = std.Io.Writer.Allocating.init(arena);
     try std.json.Stringify.value(p.schema_json, .{}, &schema_text.writer);
-    const fv = try msgfmt.allocPrint(arena, "{d}", .{p.format_version});
     const bytes = try iavro.container(arena, schema, &.{
         .{ "schema", schema_text.written() },
         .{ "schema-id", try msgfmt.allocPrint(arena, "{d}", .{p.schema_id}) },
-        .{ "partition-spec", spec_text.written() },
-        .{ "partition-spec-id", try msgfmt.allocPrint(arena, "{d}", .{p.spec_id}) },
-        .{ "format-version", fv },
-        .{ "content", "data" },
-    }, files.len, body.items);
-    const rel = try msgfmt.allocPrint(arena, "metadata/{s}-m0.avro", .{&dlog.uuid()});
+        .{ "partition-spec", try specText(arena, p, spec) },
+        .{ "partition-spec-id", try msgfmt.allocPrint(arena, "{d}", .{spec}) },
+        .{ "format-version", try msgfmt.allocPrint(arena, "{d}", .{p.format_version}) },
+        .{ "content", if (content == 0) "data" else "deletes" },
+    }, entries.len, body.items);
+    const rel = try msgfmt.allocPrint(arena, "metadata/{s}-m{d}.avro", .{ &dlog.uuid(), content });
     const root = if (p.files_root.len > 0) p.files_root else return refuse("{s} has no location to write its manifest under", .{p.name});
     try writeWhole(arena, try std.mem.concat(arena, u8, &.{ root, rel }), bytes);
-    return .{ .path = try std.mem.concat(arena, u8, &.{ p.record_root, "/", rel }), .size = @intCast(bytes.len), .files = files.len, .rows = rows };
+    return .{ .path = try std.mem.concat(arena, u8, &.{ p.record_root, "/", rel }), .size = @intCast(bytes.len), .files = entries.len, .rows = rows, .content = content, .spec = spec };
+}
+
+fn optString(e: Enc, v: ?[]const u8) !void {
+    if (v) |x| {
+        try e.some();
+        try e.bytes(x);
+    } else try e.none();
+}
+
+fn optLong(e: Enc, v: ?i64) !void {
+    if (v) |x| {
+        try e.some();
+        try e.long(x);
+    } else try e.none();
 }
 
 fn counts(e: Enc, ps: []const Pair) !void {
@@ -1251,7 +1410,7 @@ fn bounds(e: Enc, bs: []const Bound) !void {
     try e.end();
 }
 
-/// A manifest of the snapshot an append is made over, carried into the new list.
+/// A manifest of the snapshot a commit is made over, carried into the new list.
 const Carried = struct {
     path: []const u8,
     length: i64,
@@ -1267,14 +1426,20 @@ const Carried = struct {
 
 const Summary = struct { contains_null: bool, contains_nan: ?bool, lower: ?[]const u8, upper: ?[]const u8 };
 
-fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, cur: std.json.ObjectMap) ![]const Carried {
-    const ml = str(cur.get("manifest-list")) orelse return refuse("{s}'s current snapshot has no manifest list; basalt appends to tables of format 2 and 3", .{p.name});
+/// A path the metadata names, as basalt reads it: below the folder written when
+/// it is below the table's recorded location.
+fn localPath(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, recorded: []const u8) ![]const u8 {
     const loc = std.mem.trimRight(u8, str(meta.get("location")) orelse p.location, "/");
     const root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, loc));
-    var mapped = try table.mapPath(arena, p.target, ml);
+    const mapped = try table.mapPath(arena, p.target, recorded);
     const loc_mapped = try dirOf(arena, try table.mapPath(arena, p.target, loc));
-    if (std.mem.startsWith(u8, mapped, loc_mapped)) mapped = try std.mem.concat(arena, u8, &.{ root, mapped[loc_mapped.len..] });
-    const bytes = try table.readWhole(arena, mapped);
+    if (std.mem.startsWith(u8, mapped, loc_mapped)) return std.mem.concat(arena, u8, &.{ root, mapped[loc_mapped.len..] });
+    return mapped;
+}
+
+fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, cur: std.json.ObjectMap) ![]const Carried {
+    const ml = str(cur.get("manifest-list")) orelse return refuse("{s}'s current snapshot has no manifest list; basalt writes tables of format 2 and 3", .{p.name});
+    const bytes = try table.readWhole(arena, try localPath(arena, p, meta, ml));
     var in = std.Io.Reader.fixed(bytes);
     const r = try avro.Reader.open(arena, platform.gpa, &in, .{});
     defer r.close();
@@ -1304,6 +1469,108 @@ fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obj
         }
     }
     return out.items;
+}
+
+/// Manifest `c` written again with each entry `dropped` names marked DELETED by
+/// this snapshot and the rest EXISTING, their sequence numbers made explicit
+/// (an inherited one would read as the new manifest's) and their files' records
+/// copied byte for byte; entries the manifest already marked deleted are left out.
+fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, c: Carried, dropped: []const Dropped, snapshot_id: i64, seq: i64, files_root: []const u8, record_root: []const u8) !Carried {
+    _ = seq;
+    const bytes = try table.readWhole(arena, try localPath(arena, p, meta, c.path));
+    var in = std.Io.Reader.fixed(bytes);
+    const r = try avro.Reader.open(arena, platform.gpa, &in, .{});
+    defer r.close();
+    const root = r.root;
+    if (root.kind != .record or root.fields.len < 5) return refuse("{s} has manifest `{s}` whose entries are not the spec's", .{ p.name, baseName(c.path) });
+    const df = root.fields[4].node;
+    var body = std.array_list.Managed(u8).init(arena);
+    const e = Enc{ .out = &body };
+    var n: usize = 0;
+    var existing: i64 = 0;
+    var deleted: i64 = 0;
+    var existing_rows: i64 = 0;
+    var deleted_rows: i64 = 0;
+    var min_seq: i64 = std.math.maxInt(i64);
+    while (try r.nextRawBlock()) |blk| {
+        var cur = Cursor{ .buf = blk.bytes };
+        for (0..blk.count) |_| {
+            const status = try cur.long();
+            const sid = try optional(&cur);
+            const dseq = try optional(&cur);
+            const fseq = try optional(&cur);
+            const start = cur.pos;
+            var sub = Cursor{ .buf = blk.bytes, .pos = start };
+            var path: []const u8 = "";
+            var offset: ?i64 = null;
+            var rows: i64 = 0;
+            for (df.fields) |f| {
+                if (std.mem.eql(u8, f.name, "file_path")) {
+                    path = try sub.bytes();
+                } else if (std.mem.eql(u8, f.name, "record_count")) {
+                    rows = try sub.long();
+                } else if (std.mem.eql(u8, f.name, "content_offset") and f.node.kind == .@"union") {
+                    offset = try optional(&sub);
+                } else try sub.skip(f.node, 0);
+            }
+            cur.pos = sub.pos;
+            if (status == 2) continue;
+            const data_seq = dseq orelse c.seq;
+            const file_seq = fseq orelse c.seq;
+            const drop = for (dropped) |d| {
+                if (std.mem.eql(u8, d.manifest, c.path) and std.mem.eql(u8, d.path, path) and d.offset == offset) break true;
+            } else false;
+            try e.long(if (drop) 2 else 0);
+            try e.some();
+            try e.long(if (drop) snapshot_id else sid orelse c.added_id);
+            try e.some();
+            try e.long(data_seq);
+            try e.some();
+            try e.long(file_seq);
+            try body.appendSlice(blk.bytes[start..cur.pos]);
+            n += 1;
+            if (drop) {
+                deleted += 1;
+                deleted_rows += rows;
+            } else {
+                existing += 1;
+                existing_rows += rows;
+                min_seq = @min(min_seq, data_seq);
+            }
+        }
+    }
+    var schema_text = std.Io.Writer.Allocating.init(arena);
+    try std.json.Stringify.value(p.schema_json, .{}, &schema_text.writer);
+    const out = try iavro.container(arena, r.header.schema_text, &.{
+        .{ "schema", schema_text.written() },
+        .{ "schema-id", try msgfmt.allocPrint(arena, "{d}", .{p.schema_id}) },
+        .{ "partition-spec", try specText(arena, p, c.spec) },
+        .{ "partition-spec-id", try msgfmt.allocPrint(arena, "{d}", .{c.spec}) },
+        .{ "format-version", try msgfmt.allocPrint(arena, "{d}", .{p.format_version}) },
+        .{ "content", if (c.content == 0) "data" else "deletes" },
+    }, n, body.items);
+    const rel = try msgfmt.allocPrint(arena, "metadata/{s}-m{d}.avro", .{ &dlog.uuid(), c.content });
+    try writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, rel }), out);
+    return .{
+        .path = try std.mem.concat(arena, u8, &.{ record_root, "/", rel }),
+        .length = @intCast(out.len),
+        .spec = c.spec,
+        .content = c.content,
+        .seq = c.seq,
+        .min_seq = if (existing > 0) min_seq else c.seq,
+        .added_id = snapshot_id,
+        .counts = .{ 0, existing, deleted, 0, existing_rows, deleted_rows },
+        .partitions = c.partitions,
+        .first_row_id = c.first_row_id,
+    };
+}
+
+const Cursor = @import("../avro/decode.zig").Cursor;
+
+/// A `["null", long]` union's value.
+fn optional(c: *Cursor) !?i64 {
+    const branch = try c.long();
+    return if (branch == 0) null else try c.long();
 }
 
 fn intOf(v: Value, default: i64) i64 {
@@ -1339,16 +1606,16 @@ fn summaries(arena: std.mem.Allocator, col: ?column.Column, i: usize) !?[]const 
     return out;
 }
 
-fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carried, m: ?NewManifest, snapshot_id: i64, seq: i64, first_row_id: i64, v3: bool) ![]const u8 {
+fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carried, news: []const NewManifest, snapshot_id: i64, seq: i64, first_row_id: i64, v3: bool) ![]const u8 {
     var body = std.array_list.Managed(u8).init(arena);
     const e = Enc{ .out = &body };
     var n: usize = 0;
-    if (m) |x| {
+    for (news) |x| {
         n += 1;
         try e.bytes(x.path);
         try e.long(x.size);
-        try e.long(p.spec_id);
-        try e.long(0);
+        try e.long(x.spec);
+        try e.long(x.content);
         try e.long(seq);
         try e.long(seq);
         try e.long(snapshot_id);
@@ -1360,10 +1627,7 @@ fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carri
         try e.long(0);
         try e.none();
         try e.none();
-        if (v3) {
-            try e.some();
-            try e.long(first_row_id);
-        }
+        if (v3) try optLong(e, if (x.content == 0) first_row_id else null);
     }
     for (carried) |c| {
         n += 1;
@@ -1384,24 +1648,13 @@ fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carri
                     try e.some();
                     try e.boolean(x);
                 } else try e.none();
-                if (s.lower) |x| {
-                    try e.some();
-                    try e.bytes(x);
-                } else try e.none();
-                if (s.upper) |x| {
-                    try e.some();
-                    try e.bytes(x);
-                } else try e.none();
+                try optString(e, s.lower);
+                try optString(e, s.upper);
             }
             try e.end();
         } else try e.none();
         try e.none();
-        if (v3) {
-            if (c.first_row_id) |x| {
-                try e.some();
-                try e.long(x);
-            } else try e.none();
-        }
+        if (v3) try optLong(e, c.first_row_id);
     }
     return iavro.container(arena, iavro.manifestListSchema(v3), &.{
         .{ "snapshot-id", try msgfmt.allocPrint(arena, "{d}", .{snapshot_id}) },
@@ -1410,32 +1663,35 @@ fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carri
     }, n, body.items);
 }
 
-/// The new snapshot: its summary's totals carried from the current snapshot's
-/// (an append) or counted afresh (a REPLACE).
-fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, id: i64, seq: i64, list_path: []const u8, n_files: usize, rows: i64, size: i64, carried: []const Carried, first_row_id: i64) !std.json.Value {
+/// The new snapshot: its summary's totals carried from the current snapshot's,
+/// or counted afresh when the change keeps none of the table's files.
+fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Change, id: i64, seq: i64, list_path: []const u8, rows: i64, size: i64, first_row_id: i64) !std.json.Value {
     var o = std.json.ObjectMap.init(arena);
     try o.put("sequence-number", .{ .integer = seq });
     try o.put("snapshot-id", .{ .integer = id });
     if (st.current) |cur| if (int64(cur.get("snapshot-id"))) |pid| try o.put("parent-snapshot-id", .{ .integer = pid });
     try o.put("timestamp-ms", .{ .integer = std.time.milliTimestamp() });
     var prev = [_]i64{ 0, 0, 0, 0, 0, 0 };
-    if (p.mode == .append) if (st.current) |cur| if (cur.get("summary")) |s| if (s == .object) {
+    if (change.keep) if (st.current) |cur| if (cur.get("summary")) |s| if (s == .object) {
         for ([_][]const u8{ "total-records", "total-data-files", "total-files-size", "total-delete-files", "total-position-deletes", "total-equality-deletes" }, &prev) |k, *x| {
             x.* = if (str(s.object.get(k))) |t| std.fmt.parseInt(i64, t, 10) catch 0 else 0;
         }
     };
-    _ = carried;
+    var del_size: i64 = 0;
+    for (change.deletes) |d| del_size += @intCast(d.size);
     var sum = std.json.ObjectMap.init(arena);
-    try sum.put("operation", .{ .string = if (p.mode == .append) "append" else "overwrite" });
-    try sum.put("added-data-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{n_files}) });
-    try sum.put("added-records", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{rows}) });
-    try sum.put("added-files-size", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{size}) });
-    try sum.put("total-records", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[0] + rows}) });
-    try sum.put("total-data-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[1] + @as(i64, @intCast(n_files))}) });
-    try sum.put("total-files-size", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[2] + size}) });
-    try sum.put("total-delete-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[3]}) });
-    try sum.put("total-position-deletes", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[4]}) });
-    try sum.put("total-equality-deletes", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[5]}) });
+    const n_data: i64 = @intCast(change.data.len);
+    const n_del: i64 = @intCast(change.deletes.len);
+    const n_drop: i64 = @intCast(change.dropped.len);
+    try sum.put("operation", .{ .string = change.operation });
+    for ([_]struct { []const u8, i64 }{
+        .{ "added-data-files", n_data },                              .{ "added-records", rows },
+        .{ "added-files-size", size + del_size },                     .{ "added-delete-files", n_del },
+        .{ "added-position-deletes", change.deleted_rows },           .{ "removed-delete-files", n_drop },
+        .{ "total-records", prev[0] + rows },                         .{ "total-data-files", prev[1] + n_data },
+        .{ "total-files-size", prev[2] + size + del_size },           .{ "total-delete-files", prev[3] + n_del - n_drop },
+        .{ "total-position-deletes", prev[4] + change.deleted_rows }, .{ "total-equality-deletes", prev[5] },
+    }) |kv| try sum.put(kv[0], .{ .string = try msgfmt.allocPrint(arena, "{d}", .{kv[1]}) });
     try sum.put("engine-name", .{ .string = "basalt" });
     try o.put("summary", .{ .object = sum });
     try o.put("manifest-list", .{ .string = list_path });

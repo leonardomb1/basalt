@@ -84,7 +84,7 @@ pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed:
     const t = try Table.init(arena, files_root, name, meta);
     const snap = try t.snapshotAt(at);
     const schema_json = try t.schemaFor(if (at.pinned()) snap else null);
-    const layout = try t.layoutOf(schema_json, snap);
+    const layout = (try t.layoutOf(schema_json, snap)).layout;
     const r = try arena.create(table.Resolved);
     const label = if (snap) |s| try msgfmt.allocPrint(arena, "snapshot {d}, {d} file{s}", .{ int64(s.get("snapshot-id")) orelse 0, layout.files.len, if (layout.files.len == 1) "" else "s" }) else "no snapshot, 0 files";
     r.* = .{ .kind = .iceberg, .root = root, .label = label, .layout = layout };
@@ -278,7 +278,7 @@ const Table = struct {
         return self.meta.get("schema") orelse return refuse("{s} has no schema{s}", .{ self.name, if (want != null) " of the id it names" else "" });
     }
 
-    fn layoutOf(self: *const Table, schema_json: std.json.Value, snap: ?std.json.ObjectMap) !*const Layout {
+    fn layoutOf(self: *const Table, schema_json: std.json.Value, snap: ?std.json.ObjectMap) !Opened {
         const a = self.arena;
         const tfields = try itypes.fields(a, self.name, "", schema_json, 0);
         const fields = try a.alloc(types.Schema.Field, tfields.len);
@@ -288,28 +288,38 @@ const Table = struct {
         if (try self.nameMapping(schema_json)) |m| mapping.fallback = m;
         var leaves: std.AutoHashMapUnmanaged(i32, itypes.Leaf) = .empty;
         try itypes.leaves(a, schema_json, &.{}, &leaves);
-        var files = std.array_list.Managed(Layout.File).init(a);
+        const Both = struct { file: Layout.File, live: Live };
+        var both = std.array_list.Managed(Both).init(a);
         var part_fields: []const usize = &.{};
         if (snap) |s| {
-            const live = try self.scan(s);
-            const idents = try self.identities(schema_json, fields, live.data);
+            const found = try self.scan(s);
+            const idents = try self.identities(schema_json, fields, found.data);
             part_fields = idents.fields;
-            for (live.data, 0..) |*d, k| try files.append(.{
-                .path = d.path,
-                .size = d.size,
-                .parts = idents.parts[k],
-                .stats = try statsJson(a, &leaves, d),
-                .deletes = try self.deletesFor(d, live.deletes, mapping, &leaves),
+            for (found.data, 0..) |*d, k| try both.append(.{
+                .file = .{
+                    .path = d.path,
+                    .size = d.size,
+                    .parts = idents.parts[k],
+                    .stats = try statsJson(a, &leaves, d),
+                    .deletes = try self.deletesFor(d, found.deletes, mapping, &leaves),
+                },
+                .live = .{ .data = d, .dv = vectorOf(d, found.deletes) },
             });
         }
-        std.mem.sortUnstable(Layout.File, files.items, {}, struct {
-            fn lt(_: void, x: Layout.File, y: Layout.File) bool {
-                return std.mem.lessThan(u8, x.path, y.path);
+        std.mem.sortUnstable(Both, both.items, {}, struct {
+            fn lt(_: void, x: Both, y: Both) bool {
+                return std.mem.lessThan(u8, x.file.path, y.file.path);
             }
         }.lt);
+        const files = try a.alloc(Layout.File, both.items.len);
+        const live = try a.alloc(Live, both.items.len);
+        for (both.items, files, live) |pr, *f, *l| {
+            f.* = pr.file;
+            l.* = pr.live;
+        }
         const out = try a.create(Layout);
-        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files.items, .mapping = mapping, .variant_types = try variantTypes(a, schema_json) };
-        return out;
+        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files, .mapping = mapping, .variant_types = try variantTypes(a, schema_json) };
+        return .{ .layout = out, .live = live };
     }
 
     /// The top-level columns every live file's partition holds by identity, and each
@@ -457,6 +467,7 @@ const Table = struct {
                     if (!std.ascii.eqlIgnoreCase(format, "PARQUET"))
                         return refuse("{s} has data file `{s}` in {s}; basalt reads Iceberg data files in Parquet", .{ self.name, baseName(recorded), format });
                     try data.append(.{
+                        .manifest = m.path,
                         .recorded = recorded,
                         .path = try self.path(recorded),
                         .size = if (cell(c_size, i) == .int) @intCast(@max(0, cell(c_size, i).int)) else null,
@@ -478,6 +489,8 @@ const Table = struct {
                     return refuse("{s} has delete file `{s}` in {s}; basalt reads Iceberg delete files in Parquet or Puffin", .{ self.name, baseName(recorded), format });
                 const r = cell(c_ref, i);
                 try dels.append(.{
+                    .manifest = m.path,
+                    .recorded = recorded,
                     .path = try self.path(recorded),
                     .kind = kind,
                     .seq = seq,
@@ -571,13 +584,36 @@ fn variantTypes(arena: std.mem.Allocator, schema_json: std.json.Value) ![]const 
     return if (any) out else &.{};
 }
 
-const Manifest = struct { path: []const u8, content: i64 = 0, seq: i64 = 0, spec: i64 = 0 };
+/// A table's live data files as a write changes them, beside its `Layout` (the
+/// files in the same order): each data file's manifest entry, and the deletion
+/// vector that now deletes rows of it, if one does.
+pub const Opened = struct { layout: *const Layout, live: []const Live };
+
+pub const Live = struct { data: *const DataFile, dv: ?*const DeleteFile };
+
+/// Table `meta` (named `name`, its files below `root`) at its current snapshot,
+/// read with its current schema, as a DELETE or an UPDATE reads it.
+pub fn openLive(arena: std.mem.Allocator, name: []const u8, root: []const u8, meta: std.json.ObjectMap) !Opened {
+    const t = try Table.init(arena, root, name, meta);
+    const snap = try t.snapshotAt(.{});
+    return t.layoutOf(try t.schemaFor(null), snap);
+}
+
+/// The deletion vector among `all` that deletes rows of data file `d`.
+fn vectorOf(d: *const DataFile, all: []const DeleteFile) ?*const DeleteFile {
+    for (all) |*x| if (x.kind == .vector and x.seq >= d.seq) if (x.referenced) |r| if (std.mem.eql(u8, r, d.recorded)) return x;
+    return null;
+}
+
+pub const Manifest = struct { path: []const u8, content: i64 = 0, seq: i64 = 0, spec: i64 = 0 };
 
 const Scan = struct { data: []DataFile, deletes: []const DeleteFile };
 
 const Pair = struct { id: i32, value: Value };
 
-const DataFile = struct {
+pub const DataFile = struct {
+    /// The manifest listing it, as the snapshot's manifest list names it.
+    manifest: []const u8,
     /// The path as the metadata records it, which a delete file names it by.
     recorded: []const u8,
     path: []const u8,
@@ -593,7 +629,11 @@ const DataFile = struct {
     upper: []const Pair,
 };
 
-const DeleteFile = struct {
+pub const DeleteFile = struct {
+    /// The manifest listing it, as the snapshot's manifest list names it.
+    manifest: []const u8,
+    /// The path as the metadata records it, and as basalt reads it.
+    recorded: []const u8,
     path: []const u8,
     kind: Kind,
     seq: i64,
@@ -607,7 +647,7 @@ const DeleteFile = struct {
     lower_path: ?[]const u8,
     upper_path: ?[]const u8,
 
-    const Kind = enum { position, vector, equality };
+    pub const Kind = enum { position, vector, equality };
 };
 
 /// A delete file as one data file takes it: an equality delete with the table's
@@ -618,6 +658,24 @@ const Applied = struct { file: *const DeleteFile, names: []const []const u8 = &.
 fn pathBound(ps: []const Pair) ?[]const u8 {
     for (ps) |p| if (p.id == pos_path_id and p.value == .bytes) return p.value.bytes;
     return null;
+}
+
+/// Deletion vector `x` of data file `file` (of table `name`), its framing checked.
+pub fn readVector(arena: std.mem.Allocator, name: []const u8, file: []const u8, x: *const DeleteFile) !roaring.Bitmap {
+    const fd = FileDeletes{ .name = name, .file = file, .path = "", .size = null, .mapping = undefined, .from = &.{} };
+    const off = std.math.cast(u64, x.offset orelse return fd.bad("names no offset of its deletion vector", .{})) orelse return fd.bad("names a negative deletion vector offset", .{});
+    const len = std.math.cast(usize, x.length orelse return fd.bad("names no length of its deletion vector", .{})) orelse return fd.bad("names a negative deletion vector length", .{});
+    if (len < 12) return fd.bad("names a deletion vector of {d} bytes", .{len});
+    const src = try Bytes.open(arena, x.path);
+    defer src.close();
+    if (off + len > src.size()) return fd.bad("names a deletion vector past the end of `{s}`", .{baseName(x.path)});
+    const blob = try src.range(arena, off, len);
+    const size = std.mem.readInt(u32, blob[0..4], .big);
+    if (size + 8 != len) return fd.bad("has a deletion vector whose length field says {d} bytes in a blob of {d}", .{ size, len });
+    const data = blob[4..][0..size];
+    if (std.mem.readInt(u32, data[0..4], .little) != @import("delta_dv.zig").portable_magic) return fd.bad("has a deletion vector without the portable roaring magic", .{});
+    if (std.hash.Crc32.hash(data) != std.mem.readInt(u32, blob[4 + size ..][0..4], .big)) return fd.bad("has a deletion vector that fails its CRC-32 check: it is corrupt", .{});
+    return roaring.parse(arena, data[4..]) catch |e| return if (e == error.OutOfMemory) e else fd.bad("has a malformed deletion vector", .{});
 }
 
 /// The deletes of one data file, applied as its first row group is read.
@@ -677,22 +735,8 @@ const FileDeletes = struct {
         };
     }
 
-    /// A deletion vector: a Puffin blob framed as Delta's (a big-endian length,
-    /// the portable roaring magic and bitmap, a big-endian CRC-32 of both).
     fn vector(self: *const FileDeletes, arena: std.mem.Allocator, x: *const DeleteFile, gone: []bool) !void {
-        const off = std.math.cast(u64, x.offset orelse return self.bad("names no offset of its deletion vector", .{})) orelse return self.bad("names a negative deletion vector offset", .{});
-        const len = std.math.cast(usize, x.length orelse return self.bad("names no length of its deletion vector", .{})) orelse return self.bad("names a negative deletion vector length", .{});
-        if (len < 12) return self.bad("names a deletion vector of {d} bytes", .{len});
-        const src = try Bytes.open(arena, x.path);
-        defer src.close();
-        if (off + len > src.size()) return self.bad("names a deletion vector past the end of `{s}`", .{baseName(x.path)});
-        const blob = try src.range(arena, off, len);
-        const size = std.mem.readInt(u32, blob[0..4], .big);
-        if (size + 8 != len) return self.bad("has a deletion vector whose length field says {d} bytes in a blob of {d}", .{ size, len });
-        const data = blob[4..][0..size];
-        if (std.mem.readInt(u32, data[0..4], .little) != @import("delta_dv.zig").portable_magic) return self.bad("has a deletion vector without the portable roaring magic", .{});
-        if (std.hash.Crc32.hash(data) != std.mem.readInt(u32, blob[4 + size ..][0..4], .big)) return self.bad("has a deletion vector that fails its CRC-32 check: it is corrupt", .{});
-        const bm = roaring.parse(arena, data[4..]) catch |e| return if (e == error.OutOfMemory) e else self.bad("has a malformed deletion vector", .{});
+        const bm = try readVector(arena, self.name, self.file, x);
         if (bm.end > gone.len) return self.bad("has a deletion vector deleting row {d} of a file of {d} rows", .{ bm.end - 1, gone.len });
         for (try roaring.rowsIn(arena, bm)) |r| gone[@intCast(r)] = true;
     }
@@ -800,7 +844,7 @@ fn partKey(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const u8 
     return buf.items;
 }
 
-const PartValue = struct { name: []const u8, value: Value };
+pub const PartValue = struct { name: []const u8, value: Value };
 
 /// A manifest entry's partition values at row `i`, by partition field name.
 fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const PartValue {

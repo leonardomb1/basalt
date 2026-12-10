@@ -215,6 +215,17 @@ pub const Reader = struct {
         return .{ .schema = &self.schema, .columns = cols, .len = n };
     }
 
+    /// The next block's objects as their encoded bytes, decompressed, and how many
+    /// there are, for a caller that walks them itself (`decode.skip`); null at the
+    /// end of the file. Valid until the next call.
+    pub fn nextRawBlock(self: *Reader) Error!?RawBlock {
+        if (!try self.nextBlock()) return null;
+        defer self.left = 0;
+        return .{ .count = self.left, .bytes = self.m.cur.buf };
+    }
+
+    pub const RawBlock = struct { count: u64, bytes: []const u8 };
+
     /// Reads the next block and decompresses it; false at the end of the file.
     fn nextBlock(self: *Reader) Error!bool {
         const count = (try takeLong(self.in, "a block", true)) orelse return false;

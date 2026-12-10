@@ -297,7 +297,7 @@ pub fn delete(gpa: std.mem.Allocator, arena: std.mem.Allocator, t: *const Target
 
 /// Layout `l` over `files`, each row with its file's place among them and its
 /// position in the file as two more columns.
-fn tagLayout(arena: std.mem.Allocator, l: fit.Layout, files: []const fit.Layout.File) !*fit.Layout {
+pub fn tagLayout(arena: std.mem.Allocator, l: fit.Layout, files: []const fit.Layout.File) !*fit.Layout {
     const nf = l.schema.fields.len;
     const sfields = try arena.alloc(types.Schema.Field, nf + 2);
     @memcpy(sfields[0..nf], l.schema.fields);

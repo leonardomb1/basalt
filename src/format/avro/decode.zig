@@ -103,6 +103,38 @@ pub const Cursor = struct {
     /// The item count of an array or map block, its byte size skipped when negative.
     /// Each item of a type that takes bytes takes at least one, so a count past the
     /// bytes left is corrupt; one of a type that may take none is capped.
+    /// Moves past one value of schema `n` without building it.
+    pub fn skip(c: *Cursor, n: *const Node, depth: usize) Error!void {
+        if (depth > 64) return corrupt("a value nests deeper than 64 levels", .{});
+        switch (n.kind) {
+            .null => {},
+            .boolean => _ = try c.take(1),
+            .int, .long, .@"enum" => _ = try c.long(),
+            .float => _ = try c.take(4),
+            .double => _ = try c.take(8),
+            .bytes, .string => _ = try c.bytes(),
+            .fixed => _ = try c.take(n.size),
+            .record => for (n.fields) |f| try c.skip(f.node, depth + 1),
+            .@"union" => {
+                const i = try c.long();
+                if (i < 0 or i >= n.branches.len) return corrupt("a union's branch {d} is past its {d} branches", .{ i, n.branches.len });
+                try c.skip(n.branches[@intCast(i)], depth + 1);
+            },
+            .array, .map => while (true) {
+                var count = try c.long();
+                if (count == 0) break;
+                if (count < 0) {
+                    count = -count;
+                    _ = try c.long();
+                }
+                for (0..@intCast(count)) |_| {
+                    if (n.kind == .map) _ = try c.bytes();
+                    try c.skip(n.items orelse return corrupt("a container has no item type", .{}), depth + 1);
+                }
+            },
+        }
+    }
+
     pub fn blockCount(c: *Cursor, items: *const Node) Error!usize {
         var n = try c.long();
         if (n < 0) {
