@@ -81,7 +81,8 @@ pub const Words = struct {
     /// else false.
     pub const ooxml_flag: Words = .{ .yes = &.{ .whole("true"), .whole("1") }, .fold = true, .otherwise = false };
 
-    /// A Delta table property (lake/delta_write.zig:439): `true` in any case, else false.
+    /// A Delta or Iceberg table property (lake/delta_write.zig, iceberg_write.zig):
+    /// `true` in any case, else false.
     pub const delta_property: Words = .{ .yes = &.{.whole("true")}, .fold = true, .otherwise = false };
 
     /// A driver's wire cell (cell.zig:110): a first byte of `1`, `t` or `y` in any

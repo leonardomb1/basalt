@@ -2727,7 +2727,7 @@ pub fn logPrevious(arena: std.mem.Allocator, p: *const Plan, m: *std.json.Object
 pub fn deleteOldMetadata(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, dropped: []const []const u8) void {
     if (dropped.len == 0 or p.by_catalog) return;
     const on = property(meta, "write.metadata.delete-after-commit.enabled") orelse return;
-    if (!std.ascii.eqlIgnoreCase(on, "true")) return;
+    if (!(@import("../../exec/textconv.zig").boolText(.delta_property, on) orelse false)) return;
     var client: ?@import("../../net/http_std.zig") = null;
     defer if (client) |*c| c.deinit();
     for (dropped) |f| {
