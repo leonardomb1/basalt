@@ -300,7 +300,7 @@ pub fn parseRetry(self: *Parser, hints: *std.array_list.Managed(ast.Hint)) Error
 /// A read of Iceberg catalog `conn`'s table `parts` (its namespace's levels, then
 /// its name) as the path a lake table read resolves through the catalog:
 /// `iceberg://conn/ns/…/table/`, the connection by the name the program knows it as.
-fn icebergPath(self: *Parser, conn: []const u8, parts: []const []const u8, pos: ast.Pos) Error![]const u8 {
+pub fn icebergPath(self: *Parser, conn: []const u8, parts: []const []const u8, pos: ast.Pos) Error![]const u8 {
     const name = self.resolveName(.conn, conn, pos.file) orelse conn;
     var out = std.array_list.Managed(u8).init(self.arena);
     try out.appendSlice("iceberg://");

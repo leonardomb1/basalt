@@ -357,11 +357,35 @@ fn existingCols(arena: std.mem.Allocator, name: []const u8, schema_json: std.jso
     return out;
 }
 
+/// Whether a scalar of type `in` is cast to `want` as it is written: an integer or a
+/// decimal to a float, an integer to a decimal, a decimal to one of a larger scale.
+fn converts(in: types.Type, want: types.Type) bool {
+    return switch (want.kind) {
+        .float => in.kind == .int or in.kind == .decimal,
+        .decimal => in.kind == .int or (in.kind == .decimal and in.scale < want.scale),
+        else => false,
+    };
+}
+
+/// Column `col` cast to `want`, which it `converts` to; a value that does not fit
+/// (a decimal's digits past its precision) fails naming the column.
+fn castColumn(arena: std.mem.Allocator, col: column.Column, want: types.Type, name: []const u8, table_name: []const u8) !column.Column {
+    var bd = try column.Builder.initCapacity(arena, want, col.len);
+    for (0..col.len) |r| {
+        const v = col.getValue(r);
+        const w = if (v == .null) Value.null else @import("../../exec/eval/cast.zig").castValueTyped(arena, v, want) catch
+            return refuse("column `{s}` of {s} cannot hold a row's value as {s}", .{ name, table_name, try want.name(arena) });
+        try bd.append(w);
+    }
+    return bd.finish();
+}
+
 /// Whether rows of type `in` fill a table column of type `want`: the same kind, a
-/// decimal of the column's scale (its precision checked per value), a struct's,
-/// list's or map's parts alike, and an untyped NULL anywhere.
+/// decimal of the column's scale (its precision checked per value), a scalar it
+/// `converts` to, a struct's, list's or map's parts alike, and an untyped NULL anywhere.
 fn fits(in: types.Type, want: types.Type) bool {
     if (in.unknown) return true;
+    if (converts(in, want)) return true;
     if (in.kind != want.kind) return false;
     return switch (want.kind) {
         .decimal => in.scale == want.scale,
@@ -868,6 +892,7 @@ pub const Sink = struct {
                 continue;
             };
             var src = b.columns[k];
+            if (!c.ty.isNested() and converts(src.ty, c.ty)) src = try castColumn(arena, src, c.ty, c.name, p.name);
             if (c.ty.isNested() and !src.ty.eql(c.ty)) src = try fit.reshape(arena, src, c.ty);
             src.ty = c.ty;
             out.* = if (rows) |x| try column.permute(arena, src, x) else src;
