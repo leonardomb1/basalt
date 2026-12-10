@@ -414,6 +414,7 @@ test {
     _ = @import("iceberg_write.zig");
     _ = @import("iceberg_dml.zig");
     _ = @import("iceberg_maint.zig");
+    _ = @import("history.zig");
     _ = @import("iceberg_types.zig");
     _ = @import("roaring.zig");
 }

@@ -168,6 +168,19 @@ FROM fixed('sftp://bank/retorno/2026-10.ret.gz', 240, TRUE)
 WHERE n > 1;
 ```
 
+## A table's history
+
+`table_history('folder/')` reads a Delta or Iceberg table's versions, the newest
+first: `version`, `snapshot_id` and `parent_id` (an Iceberg table's), `timestamp`,
+`operation`, `parameters` (JSON text), `engine` and `current`, the one a read
+takes. A catalog's Iceberg table is `table_history('lake.sales.orders')`. [Delta
+Lake](formats.md#delta-lake) and [Apache Iceberg](formats.md#apache-iceberg) say
+what each column holds.
+
+```sql
+SELECT version, timestamp, operation FROM table_history('lake/orders/') LIMIT 5;
+```
+
 ## Generated rows
 
 `range(hi)` is the integers `0` to `hi - 1`, and `range(lo, hi)` the integers `lo`

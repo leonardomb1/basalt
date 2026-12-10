@@ -1602,3 +1602,38 @@ test "Delta table_properties: a created table's features turned on and its proto
     try runRefuses(a, &tmp, "LOAD INTO '$B/ex/' WITH (table_properties = 'delta.columnMapping.mode=id') AS SELECT 3 AS id;", "cannot change to `id`");
     try runRefuses(a, &tmp, "LOAD INTO '$B/nf/' WITH (format = 'delta', table_properties = 'delta.feature.fancy=supported') AS SELECT 3 AS id;", "feature `fancy`");
 }
+
+test "Delta restore and table_history: a table taken back to a version's files and schema, each commit in its history" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/rs/' WITH (format = 'delta', table_properties = 'delta.enableDeletionVectors=true') AS SELECT range AS id, 'v' || range AS v FROM range(4);", 1);
+    try load(&tmp, "LOAD INTO '$B/rs/' AS SELECT 10 AS id, 'ten' AS v;", 1);
+    try load(&tmp, "LOAD INTO '$B/rs/' UPSERT ON (id) AS SELECT 1 AS id, 'one' AS v;", 1);
+    try load(&tmp, "LOAD INTO '$B/rs/' REPLACE WITH (merge_schema = true) AS SELECT 99 AS id, 'x' AS v, 1 AS extra;", 1);
+    try load(&tmp, "LET n = 1;\nEXPLAIN ANALYZE CALL delta_restore('$B/rs/', 2);", 1);
+    try testing.expectEqualStrings("id,v,extra\n99,x,1\n", try rows(a, &tmp, "SELECT * FROM '$B/rs/'"));
+    try load(&tmp, "CALL delta_restore('$B/rs/', 2);", 1);
+    try testing.expectEqualStrings("id,v\n0,v0\n1,one\n2,v2\n3,v3\n10,ten\n", try rows(a, &tmp, "SELECT * FROM '$B/rs/' ORDER BY id"));
+    try testing.expectEqualStrings("version,operation,parameters,current\n4,RESTORE,\"{\"\"version\"\":2,\"\"timestamp\"\":null}\",true\n3,WRITE,\"{\"\"mode\"\":\"\"Overwrite\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n2,MERGE,\"{\"\"predicate\"\":\"\"target.`id` = source.`id`\"\"}\",false\n1,WRITE,\"{\"\"mode\"\":\"\"Append\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n0,WRITE,\"{\"\"mode\"\":\"\"Append\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n", try rows(a, &tmp, "SELECT version, operation, parameters, current FROM table_history('$B/rs/')"));
+    try runRefuses(a, &tmp, "CALL delta_restore('$B/rs/', 'not a time');", "is not a time");
+}
+
+test "Iceberg rollback and table_history: the table taken back to a snapshot it descends from, each snapshot in its history" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/rb/' WITH (format = 'iceberg') AS SELECT range AS id FROM range(3);", 1);
+    try load(&tmp, "LOAD INTO '$B/rb/' AS SELECT 10 AS id;", 1);
+    try load(&tmp, "DELETE FROM '$B/rb/' WHERE id = 0;", 1);
+    const h = try rows(a, &tmp, "SELECT snapshot_id FROM table_history('$B/rb/') WHERE version = 2");
+    const id = std.mem.trim(u8, h["snapshot_id\n".len..], "\n");
+    try load(&tmp, try std.fmt.allocPrint(a, "CALL iceberg_rollback('$B/rb/', {s});", .{id}), 1);
+    try testing.expectEqualStrings("id\n0\n1\n2\n10\n", try rows(a, &tmp, "SELECT id FROM '$B/rb/' ORDER BY id"));
+    try testing.expectEqualStrings("version,operation,current\n3,delete,false\n2,append,true\n1,append,false\n", try rows(a, &tmp, "SELECT version, operation, current FROM table_history('$B/rb/')"));
+    try runRefuses(a, &tmp, "CALL iceberg_rollback('$B/rb/', 123);", "is not one the current snapshot descends from");
+}

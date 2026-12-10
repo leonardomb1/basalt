@@ -239,3 +239,84 @@ test "iceberg_maint: kept holds the refs', the main branch's newest and the youn
     for ([_]i64{ 1, 3, 4, 5 }) |id| try std.testing.expect(k.contains(id));
     try std.testing.expect(!k.contains(2));
 }
+
+pub const RolledBack = struct { from: i64, to: i64 };
+
+/// Rolls table `target` back to an earlier snapshot, as Iceberg's
+/// `rollback_to_snapshot` and `rollback_to_timestamp` do: `snapshot_id`, or the
+/// newest snapshot made at or before `before_us`, either one the current snapshot
+/// descends from, made current and the main branch's head in one commit (through
+/// the table's catalog when it has one); no file is written or deleted. `dry` names
+/// the snapshot only.
+pub fn rollback(arena: std.mem.Allocator, target: []const u8, snapshot_id: ?i64, before_us: ?i64, now_ms: i64, dry: bool) !RolledBack {
+    var attempt: usize = 0;
+    while (attempt < dlog.max_attempts) : (attempt += 1) {
+        const p = try iw.plan(arena, target, .append, .{}, .{ .fields = &.{} });
+        const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
+        const cur = int64(meta.get("current-snapshot-id")) orelse return refuse("{s} has no snapshot to roll back from", .{p.name});
+        var parents: std.AutoHashMapUnmanaged(i64, ?i64) = .empty;
+        var times: std.AutoHashMapUnmanaged(i64, i64) = .empty;
+        for (snapshots(meta)) |s| {
+            if (s != .object) continue;
+            const id = int64(s.object.get("snapshot-id")) orelse continue;
+            try parents.put(arena, id, int64(s.object.get("parent-snapshot-id")));
+            try times.put(arena, id, int64(s.object.get("timestamp-ms")) orelse 0);
+        }
+        var to: ?i64 = null;
+        var at: ?i64 = cur;
+        while (at) |id| {
+            if (snapshot_id) |want| {
+                if (id == want) {
+                    to = id;
+                    break;
+                }
+            } else if (before_us) |t| if ((times.get(id) orelse 0) * 1000 <= t) {
+                to = id;
+                break;
+            };
+            at = (parents.get(id) orelse break) orelse break;
+        }
+        const target_id = to orelse return if (snapshot_id) |id|
+            refuse("{s} cannot roll back to snapshot {d}: it is not one the current snapshot descends from", .{ p.name, id })
+        else
+            refuse("{s} has no snapshot the current one descends from made at or before that time", .{p.name});
+        if (dry or target_id == cur) return .{ .from = cur, .to = target_id };
+        if (try setCurrent(arena, p, meta, cur, target_id, now_ms)) return .{ .from = cur, .to = target_id };
+    }
+    return refuse("{s}: another writer committed first {d} times in a row; it was not rolled back", .{ target, dlog.max_attempts });
+}
+
+/// Commits snapshot `to` as the current one and the main branch's head, on the
+/// condition the branch still points at `from`; false when another writer won.
+fn setCurrent(arena: std.mem.Allocator, p: *const iw.Plan, meta: std.json.ObjectMap, from: i64, to: i64, now_ms: i64) !bool {
+    if (p.by_catalog) {
+        var aw = std.Io.Writer.Allocating.init(arena);
+        try aw.writer.print("{{\"requirements\":[{{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":{d}}}],\"updates\":[{{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":{d}}}]}}", .{ from, to });
+        const s = try catalog.Session.open(arena, p.target);
+        return (try s.commit(aw.written())) != null;
+    }
+    var m = try meta.clone();
+    try m.put("current-snapshot-id", .{ .integer = to });
+    try m.put("last-updated-ms", .{ .integer = now_ms });
+    var refs = if (m.get("refs")) |r| (if (r == .object) try r.object.clone() else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
+    var main = std.json.ObjectMap.init(arena);
+    try main.put("snapshot-id", .{ .integer = to });
+    try main.put("type", .{ .string = "branch" });
+    try refs.put("main", .{ .object = main });
+    try m.put("refs", .{ .object = refs });
+    var log = std.json.Array.init(arena);
+    if (m.get("snapshot-log")) |l| if (l == .array) try log.appendSlice(l.array.items);
+    var entry = std.json.ObjectMap.init(arena);
+    try entry.put("timestamp-ms", .{ .integer = now_ms });
+    try entry.put("snapshot-id", .{ .integer = to });
+    try log.append(.{ .object = entry });
+    try m.put("snapshot-log", .{ .array = log });
+    const dropped = try iw.logPrevious(arena, p, &m, meta, p.meta_version, p.meta_location, now_ms);
+    const next = p.meta_version + 1;
+    const bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{});
+    const at = try msgfmt.allocPrint(arena, "{s}metadata/v{d}.metadata.json", .{ p.files_root, next });
+    if (!try dlog.createIfAbsent(arena, at, bytes)) return false;
+    iw.writeFile(arena, try std.mem.concat(arena, u8, &.{ p.files_root, "metadata/version-hint.text" }), try msgfmt.allocPrint(arena, "{d}", .{next})) catch {};
+    iw.deleteOldMetadata(arena, p, m, dropped);
+    return true;
+}

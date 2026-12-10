@@ -38,6 +38,11 @@ pub const Conn = struct {
 const Names = remotefs.Registry(Conn, false);
 pub const register = Names.put;
 
+/// Whether `name` is a declared Iceberg catalog connection.
+pub fn known(name: []const u8) bool {
+    return Names.get(name) != null;
+}
+
 pub fn isUrl(path: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(path, scheme);
 }

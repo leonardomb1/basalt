@@ -20,6 +20,8 @@ CALL p('x');                      -- run a statement function
 CALL delta_optimize('lake/t/');   -- a built-in procedure (Delta maintenance)
 CALL iceberg_expire_snapshots('lake.ns.t');  -- Iceberg maintenance
 CALL iceberg_remove_orphan_files('lake.ns.t');
+CALL delta_restore('lake/t/', 12);  -- or iceberg_rollback(table, snapshot_id)
+SELECT * FROM table_history('lake/t/');  -- a Delta or Iceberg table's versions
 CALL execute_on('pg', $$...$$);   -- SQL run on a database as written (setup)
 FOR EACH ROW OF (...) ... END FOR;
 CASE ... END CASE;                -- plan-time dispatch

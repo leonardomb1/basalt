@@ -23,6 +23,7 @@ pub const signatures = [_]Signature{
     .{ .name = "fixed", .args = &.{ .path, .size, .bool }, .min_args = 2, .usage = "fixed(path, width[, skip_newlines])", .arg_msg = "FIXED takes a file path (text, not a `dir/` folder), a positive integer width of at most 64 MiB and an optional TRUE/FALSE skip_newlines" },
     .{ .name = "split", .args = &.{ .path, .text }, .min_args = 2, .usage = "split(path, terminator)", .arg_msg = "SPLIT takes a file path (text, not a `dir/` folder) and a non-empty text terminator" },
     .{ .name = "chunks", .args = &.{ .path, .size }, .min_args = 2, .usage = "chunks(path, size)", .arg_msg = "CHUNKS takes a file path (text, not a `dir/` folder) and a positive integer size of at most 64 MiB" },
+    .{ .name = "table_history", .args = &.{.text}, .min_args = 1, .usage = "table_history(table)", .arg_msg = "TABLE_HISTORY takes a Delta or Iceberg table as text: its folder, or `conn.namespace.table`" },
 };
 
 /// The signature named `name`, in any case.

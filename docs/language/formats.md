@@ -411,6 +411,23 @@ data files do; nothing is committed; versions older than the retention may then
 no longer be readable. A file's age is its modification time (an object's
 `Last-Modified`).
 
+`CALL delta_restore('folder/', version)` (or a time, `'2026-11-02 06:00:00'`, for
+the version current then) takes the table back to an earlier version, as Delta's
+`RESTORE TABLE` does: one `RESTORE` commit removes the live files that version did
+not read and adds back the ones it read, each as it had it (its deletion vector,
+statistics and row ids), with its schema, partitioning and properties when they
+differ; the protocol is left as it is, and every version stays readable by
+`version`. A file a `delta_vacuum` already deleted fails it, naming the file, and
+a commit another writer makes meanwhile makes it a conflict. Under `EXPLAIN
+ANALYZE` it counts the files it would remove and add back.
+
+`FROM table_history('folder/')` reads the table's history, as Spark's `DESCRIBE
+HISTORY` gives it, the newest version first: `version`, `timestamp` (the commit's
+in-commit timestamp, else its own), `operation` (`WRITE`, `MERGE`, `DELETE`,
+`OPTIMIZE`, `RESTORE`, …), `parameters` (its `operationParameters` as JSON text),
+`engine` and `current`; `snapshot_id` and `parent_id` are NULL. It holds the
+commits the log still holds.
+
 `UPSERT ON (k1, k2)` merges the rows into the table copy-on-write, in one
 commit: a row whose key matches a live row replaces it, a row with a new key is
 inserted, and every file holding a matched row is rewritten and removed while
@@ -765,6 +782,17 @@ failed write left is such a file. Names starting `_` or `.` are left, as Iceberg
 leaves them. When a data file the table reads is not found in the folder's
 listing (its metadata names its files some other way), nothing is deleted. Under
 `EXPLAIN ANALYZE` it counts what it would delete.
+
+`CALL iceberg_rollback(table, snapshot_id)` (or a time, for the newest snapshot
+made at or before it) makes an earlier snapshot the current one and the main
+branch's head, as Iceberg's `rollback_to_snapshot` and `rollback_to_timestamp` do;
+the snapshot must be one the current one descends from. No file is written or
+deleted, and the snapshots after it stay until they are expired.
+`FROM table_history(table)` reads an Iceberg table's snapshots as a Delta table's
+commits read: `version` its sequence number, `snapshot_id`, `parent_id`,
+`timestamp`, `operation` and `engine` from its summary, the rest of the summary as
+JSON text in `parameters`, and `current`. The table is a folder or
+`'conn.namespace.table'`.
 
 Not written: data files in Avro or ORC (as they are not read either).
 

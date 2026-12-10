@@ -20,6 +20,7 @@ const eval = @import("../../exec/eval.zig");
 const records = @import("../../format/records/read.zig");
 const glob = @import("../../store/glob.zig");
 const stream = @import("../../format/stream.zig");
+const history = @import("../../format/lake/history.zig");
 
 pub const TableBuiltin = struct {
     sig: *const signature.Signature,
@@ -64,6 +65,13 @@ pub const table = [_]TableBuiltin{
         .label = "chunks",
         .mode = modeChunks,
         .open = openChunks,
+    },
+    .{
+        .sig = signature.named("table_history"),
+        .schema = .{ .fields = &history.fields },
+        .label = "table_history",
+        .mode = null,
+        .open = openHistory,
     },
 };
 
@@ -119,6 +127,10 @@ pub fn pathArg(b: *const TableBuiltin, args: []const Value) ?[]const u8 {
 }
 
 /// `range(hi)` is `range(0, hi)`.
+fn openHistory(arena: std.mem.Allocator, gpa: std.mem.Allocator, args: []const Value, _: ast.BuiltinRead) anyerror!driver.Source {
+    return history.open(arena, gpa, args[0].string);
+}
+
 fn openRange(arena: std.mem.Allocator, gpa: std.mem.Allocator, args: []const Value, _: ast.BuiltinRead) anyerror!driver.Source {
     _ = arena;
     const lo = if (args.len == 2) args[0].int else 0;

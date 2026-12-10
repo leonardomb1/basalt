@@ -1,9 +1,9 @@
 //! Built-in procedures: what a `CALL` runs when the script declares no FUNCTION
 //! of its name. `delta_vacuum` deletes the files no version of a Delta table within
-//! its retention needs, `delta_optimize` compacts its small files,
-//! `iceberg_expire_snapshots` removes an Iceberg table's old snapshots and the
+//! its retention needs, `delta_optimize` compacts its small files, `delta_restore`
+//! takes it back to an earlier version, `iceberg_expire_snapshots` removes an Iceberg table's old snapshots and the
 //! files only they read, `iceberg_remove_orphan_files` the files under its folder
-//! nothing of it names, and `execute_on`
+//! nothing of it names, `iceberg_rollback` takes it back to an earlier snapshot, and `execute_on`
 //! sends SQL to a database connection as written, for the setup a load needs. Each
 //! says what it did through the script channel `PRINT` writes to.
 
@@ -29,7 +29,10 @@ pub const Proc = struct { name: []const u8, min: usize, max: usize, usage: []con
 pub const procs = [_]Proc{
     .{ .name = "delta_vacuum", .min = 1, .max = 2, .usage = "CALL delta_vacuum('<table folder>/'[, <retention in hours>])" },
     .{ .name = "delta_optimize", .min = 1, .max = 2, .usage = "CALL delta_optimize('<table folder>/'[, '<predicate on partition columns>'])" },
+    .{ .name = "delta_restore", .min = 2, .max = 2, .usage = "CALL delta_restore('<table folder>/', <version> or '<timestamp>')" },
+    .{ .name = "delta_restore", .min = 2, .max = 2, .usage = "CALL delta_restore('<table folder>/', <version> or '<timestamp>')" },
     .{ .name = "iceberg_expire_snapshots", .min = 1, .max = 3, .usage = "CALL iceberg_expire_snapshots('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>[, <snapshots to keep>]])" },
+    .{ .name = "iceberg_rollback", .min = 2, .max = 2, .usage = "CALL iceberg_rollback('<table folder>/' or '<connection>.<namespace>.<table>', <snapshot id> or '<timestamp>')" },
     .{ .name = "iceberg_remove_orphan_files", .min = 1, .max = 2, .usage = "CALL iceberg_remove_orphan_files('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>])" },
     .{ .name = "execute_on", .min = 2, .max = 2, .usage = "CALL execute_on('<connection>', $$<SQL>$$)" },
 };
@@ -78,6 +81,13 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
     if (std.mem.eql(u8, p.name, "execute_on")) return executeOn(env, args, dry);
     if (std.mem.eql(u8, p.name, "iceberg_expire_snapshots")) return expireSnapshots(env, p, args, dry);
     if (std.mem.eql(u8, p.name, "iceberg_remove_orphan_files")) return removeOrphans(env, p, args, dry);
+    if (std.mem.eql(u8, p.name, "iceberg_rollback")) {
+        const target = try icebergArg(env, p, args[0]);
+        const at = try pointArg(env, p, args[1]);
+        const got = ice_maint.rollback(env.arena, target, if (at.version) |v| @intCast(v) else null, at.timestamp_us, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
+        env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_rollback {s}: {s} snapshot {d} back to snapshot {d}", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would take" else "took", got.from, got.to }));
+        return;
+    }
     const root = try folderArg(env, p, args[0]);
     if (std.mem.eql(u8, p.name, "delta_vacuum")) {
         const hours: ?i64 = if (args.len > 1) switch (args[1]) {
@@ -87,6 +97,12 @@ pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: b
         } else null;
         const got = maint.vacuum(env.arena, root, if (hours) |h| h * 3_600_000 else null, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
         env.log.script(try msgfmt.allocPrint(env.arena, "delta_vacuum {s}: {s} {d} file{s}, {s} {d} the table still reads", .{ root, if (dry) "would delete" else "deleted", got.deleted, if (got.deleted == 1) "" else "s", if (dry) "would keep" else "kept", got.kept }));
+        return;
+    }
+    if (std.mem.eql(u8, p.name, "delta_restore")) {
+        const at = try pointArg(env, p, args[1]);
+        const got = maint.restore(env.arena, root, at, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
+        env.log.script(try msgfmt.allocPrint(env.arena, "delta_restore {s}: {s} version {d} to version {d}'s files, removing {d} and adding back {d}", .{ root, if (dry) "would take" else "took", got.from, got.to, got.removed, got.added }));
         return;
     }
     if (std.mem.eql(u8, p.name, "delta_optimize")) {
@@ -133,6 +149,17 @@ fn removeOrphans(env: *Env, p: *const Proc, args: []const Value, dry: bool) !voi
     } else null;
     const got = ice_maint.removeOrphans(env.arena, target, if (hours) |h| h * 3_600_000 else null, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
     env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_remove_orphan_files {s}: {s} {d} file{s} nothing of the table names, kept {d}", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would delete" else "deleted", got.files, if (got.files == 1) "" else "s", got.kept }));
+}
+
+/// A version (a whole number) or a time (text, as `WITH (timestamp = '...')` takes
+/// it) a table is taken back to.
+fn pointArg(env: *Env, p: *const Proc, v: Value) !@import("../format/lake/table.zig").At {
+    return switch (v) {
+        .int => |n| if (n >= 0) .{ .version = @intCast(n) } else planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}`'s version is at least 0", .{p.name})),
+        .string => |t| .{ .timestamp_us = @import("../exec/eval.zig").parseTimestampText(t) orelse return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}`: `{s}` is not a time such as '2026-11-02 06:00:00'", .{ p.name, t })) },
+        .timestamp => |us| .{ .timestamp_us = us },
+        else => planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` takes a version number or a time: {s}", .{ p.name, p.usage })),
+    };
 }
 
 /// An Iceberg table named as text: its folder, or `conn.ns.table` for a table of

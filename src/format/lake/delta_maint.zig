@@ -222,3 +222,113 @@ test "VACUUM never touches the log or a hidden path" {
     try testing.expect(!hidden("x=1/part-0.parquet"));
     try testing.expect(!hidden("deletion_vector_1.bin"));
 }
+
+pub const Restored = struct { from: u64, to: u64, removed: usize, added: usize };
+
+/// RESTORE of `root`'s table to the version `at` names, as Delta's `RESTORE TABLE`
+/// does: one commit removing the live files that version did not read and adding
+/// back the ones it read that are gone, each as that version had it (its deletion
+/// vector, statistics and row ids), and its schema, partitioning and properties
+/// when they differ; the protocol stays as it is. A file a VACUUM deleted fails it,
+/// naming the file; a concurrent commit makes it a conflict. `dry` counts.
+pub fn restore(arena: std.mem.Allocator, root: []const u8, at: table.At, now_ms: i64, dry: bool) !Restored {
+    if (write.storeProblem(root)) |why| return refuse("cannot restore Delta table `{s}`: {s}", .{ root, why });
+    const now = try delta.snapshot(arena, root, .{}, null);
+    try now.checkProtocol();
+    const fields = try write.tableFields(arena, now.name, now.schema_string orelse return refuse("{s} has no metaData action in its log", .{now.name}));
+    try write.writable(now, fields, .replace);
+    const then = try delta.snapshot(arena, root, at, null);
+    if (then.version == now.version) return .{ .from = now.version, .to = then.version, .removed = 0, .added = 0 };
+    var was: std.StringHashMapUnmanaged(void) = .empty;
+    var is: std.StringHashMapUnmanaged(void) = .empty;
+    for (then.files.values()) |f| try was.put(arena, try fileId(arena, f), {});
+    for (now.files.values()) |f| try is.put(arena, try fileId(arena, f), {});
+    var removes = std.array_list.Managed(delta.Add).init(arena);
+    var adds = std.array_list.Managed(delta.Add).init(arena);
+    for (now.files.values()) |f| if (!was.contains(try fileId(arena, f))) try removes.append(f);
+    for (then.files.values()) |f| if (!is.contains(try fileId(arena, f))) try adds.append(f);
+    var client: ?HttpClient = null;
+    defer if (client) |*c| c.deinit();
+    for (adds.items) |f| if ((try table.modifiedMs(arena, try delta.fileKey(arena, now.key_root, try table.percentDecode(arena, f.raw)), &client)) == null)
+        return refuse("{s} cannot be restored to version {d}: its file `{s}` is gone (a VACUUM deleted it)", .{ now.name, then.version, f.raw });
+    const out = Restored{ .from = now.version, .to = then.version, .removed = removes.items.len, .added = adds.items.len };
+    if (dry) return out;
+    const dlog = @import("delta_log.zig");
+    const jsontext = @import("../../exec/jsontext.zig");
+    var aw = std.Io.Writer.Allocating.init(arena);
+    const w = &aw.writer;
+    const txn = dlog.uuid();
+    try w.print("{{\"commitInfo\":{{\"timestamp\":{d},\"operation\":\"RESTORE\",\"operationParameters\":{{\"version\":{d},\"timestamp\":null}}", .{ now_ms, then.version });
+    var ict: ?i64 = null;
+    if (now.property("delta.enableInCommitTimestamps")) |on| if (@import("../../exec/textconv.zig").boolText(.delta_property, on) orelse false) {
+        ict = @max(now_ms, (now.last_ict orelse 0) + 1);
+        try w.print(",\"inCommitTimestamp\":{d}", .{ict.?});
+    };
+    try w.print(",\"isBlindAppend\":false,\"engineInfo\":\"basalt/{s}\",\"txnId\":\"{s}\"}}}}\n", .{ @import("build_options").version, &txn });
+    if (then.meta_raw) |m| if (!std.mem.eql(u8, then.schema_string orelse "", now.schema_string orelse "") or !sameJson(then.meta_raw, now.meta_raw)) {
+        try w.writeAll("{\"metaData\":");
+        try std.json.Stringify.value(m, .{}, w);
+        try w.writeAll("}\n");
+    };
+    for (removes.items) |f| {
+        try w.writeAll("{\"remove\":{\"path\":");
+        try jsontext.string(w, f.raw);
+        try w.print(",\"deletionTimestamp\":{d},\"dataChange\":true,\"extendedFileMetadata\":true,\"partitionValues\":", .{now_ms});
+        if (f.parts) |pv| try std.json.Stringify.value(pv, .{}, w) else try w.writeAll("{}");
+        if (f.size) |s| try w.print(",\"size\":{d}", .{s});
+        if (f.dv) |dv| {
+            try w.writeAll(",\"deletionVector\":");
+            try std.json.Stringify.value(dv, .{}, w);
+        }
+        try w.writeAll("}}\n");
+    }
+    for (adds.items) |f| {
+        try w.writeAll("{\"add\":{\"path\":");
+        try jsontext.string(w, f.raw);
+        try w.writeAll(",\"partitionValues\":");
+        if (f.parts) |pv| try std.json.Stringify.value(pv, .{}, w) else try w.writeAll("{}");
+        if (f.size) |s| try w.print(",\"size\":{d}", .{s});
+        try w.print(",\"modificationTime\":{d},\"dataChange\":true", .{now_ms});
+        if (f.stats) |s| {
+            try w.writeAll(",\"stats\":");
+            try jsontext.string(w, s);
+        }
+        if (f.dv) |dv| {
+            try w.writeAll(",\"deletionVector\":");
+            try std.json.Stringify.value(dv, .{}, w);
+        }
+        if (f.base_row_id) |b| try w.print(",\"baseRowId\":{d}", .{b});
+        if (f.row_version) |v| try w.print(",\"defaultRowCommitVersion\":{d}", .{v});
+        try w.writeAll("}}\n");
+    }
+    const read_set = try arena.alloc([]const u8, now.files.count());
+    for (read_set, now.files.values()) |*r, f| r.* = f.raw;
+    var ts = dlog.TableStore{ .root = root };
+    _ = try dlog.commit(arena, ts.store(), now.name, .{
+        .kind = .replace,
+        .read_version = now.version,
+        .txn_id = &txn,
+        .body = aw.written(),
+        .added = &.{},
+        .read_set = read_set,
+        .key_root = now.key_root,
+        .ict = ict,
+    });
+    return out;
+}
+
+/// A live file as a version reads it: its path and its deletion vector.
+fn fileId(arena: std.mem.Allocator, f: delta.Add) ![]const u8 {
+    const dv = if (f.dv) |d| try std.json.Stringify.valueAlloc(arena, d, .{}) else "";
+    return std.mem.concat(arena, u8, &.{ f.raw, "\x00", dv });
+}
+
+fn sameJson(a: ?std.json.Value, b: ?std.json.Value) bool {
+    var ab: [1 << 16]u8 = undefined;
+    var bb: [1 << 16]u8 = undefined;
+    var aw = std.Io.Writer.fixed(&ab);
+    var bw = std.Io.Writer.fixed(&bb);
+    std.json.Stringify.value(a orelse std.json.Value.null, .{}, &aw) catch return false;
+    std.json.Stringify.value(b orelse std.json.Value.null, .{}, &bw) catch return false;
+    return std.mem.eql(u8, aw.buffered(), bw.buffered());
+}
