@@ -408,3 +408,52 @@ pub const Upsert = struct {
         self.merge.deinit();
     }
 };
+
+fn testIds(a: std.mem.Allocator, schema: *const types.Schema, ids: []const i64) !Batch {
+    var bd = try column.Builder.initCapacity(a, schema.fields[0].ty, ids.len);
+    for (ids) |x| try bd.append(.{ .int = x });
+    return .{ .schema = schema, .columns = try a.dupe(column.Column, &.{try bd.finish()}), .len = ids.len };
+}
+
+fn testWrite(a: std.mem.Allocator, root: []const u8, mode: iw.Mode, create: bool, ids: []const i64) !*iw.Sink {
+    const schema = try a.create(types.Schema);
+    schema.* = .{ .fields = try a.dupe(types.Schema.Field, &.{.{ .name = "id", .ty = types.Type.init(.int).asNullable() }}) };
+    const s = try iw.Sink.open(std.testing.allocator, a, try iw.plan(a, root, mode, create, null, .snappy, schema.*));
+    try s.writeBatch(a, try testIds(a, schema, ids));
+    return s;
+}
+
+test "iceberg_dml: an append another writer beat is committed again on top of its snapshot" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.mem.concat(a, u8, &.{ try tmp.dir.realpathAlloc(a, "."), "/t/" });
+    try (try testWrite(a, root, .append, true, &.{ 1, 2, 3 })).close();
+    const late = try testWrite(a, root, .append, false, &.{10});
+    try (try testWrite(a, root, .append, false, &.{20})).close();
+    try late.close();
+    const latest = (try iw.latest(a, root, "t")).?;
+    try std.testing.expectEqual(@as(u64, 3), latest.version);
+    const live = (try iceberg.openLive(a, "t", root, latest.meta)).live;
+    try std.testing.expectEqual(@as(usize, 3), live.len);
+}
+
+test "iceberg_dml: a DELETE whose file another writer removed fails as a conflict, deleting nothing" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.mem.concat(a, u8, &.{ try tmp.dir.realpathAlloc(a, "."), "/t/" });
+    try (try testWrite(a, root, .append, true, &.{ 1, 2, 3 })).close();
+    const t = try open(a, root, &.{});
+    const hits = try a.alloc(std.DynamicBitSetUnmanaged, t.match.len);
+    for (hits) |*h| h.* = try std.DynamicBitSetUnmanaged.initEmpty(a, 3);
+    hits[0].set(1);
+    try (try testWrite(a, root, .replace, false, &.{7})).close();
+    try std.testing.expectError(table.Error.LakeTableRefused, delete(a, &t, hits));
+    const latest = (try iw.latest(a, root, "t")).?;
+    try std.testing.expectEqual(@as(u64, 2), latest.version);
+}
