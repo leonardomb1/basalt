@@ -627,8 +627,8 @@ snapshot that keeps none of the table's files, so every earlier snapshot stays
 readable with `WITH (snapshot_id = N)`; a write of no rows commits nothing,
 though it still creates a table.
 
-A created table is format version 2 with the rows' schema, field ids from 1, every
-column optional: `INT` as `long`, `FLOAT` as `double`, `DECIMAL(p,s)` as
+A created table is format version 2, or 3 under `WITH (format_version = 3)`, with
+the rows' schema, field ids from 1, every column optional: `INT` as `long`, `FLOAT` as `double`, `DECIMAL(p,s)` as
 `decimal(p,s)`, `TIMESTAMP` as `timestamptz`, `BOOL`, `STRING`, `BYTES`, `DATE` and
 `TIME` as `boolean`, `string`, `binary`, `date` and `time`, a `STRUCT`, `LIST` or
 `MAP` as Iceberg's `struct`, `list` and `map`, and an untyped NULL column as
@@ -638,7 +638,10 @@ transform of one as Spark writes it, `year(c)`, `month(c)`, `day(c)`, `hour(c)`,
 `user_id_bucket`, `s_trunc`); a transform the column's type does not take is
 refused, as is `partition_by` on a table that exists. A catalog's table is
 created when the write plans, and dropped again when that write fails before its
-first commit, so running it again plans it afresh.
+first commit, so running it again plans it afresh. `format_version = 3` on a write
+to a version 2 table upgrades it in that write's commit: the rows written before
+take row ids after the new rows', as Iceberg assigns them on an upgrade. A table is
+never taken back to version 2.
 
 A write to an existing table gives its columns by name, in any order, each of
 the table's type or one that converts to it: an integer or a decimal into a

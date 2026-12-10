@@ -153,7 +153,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{ "format", "version", "timestamp", "changes_from", "changes_to" },
         .write = .{ .change = .{ .refused = "changes a Delta table named by its folder, ending in `/`" } },
-        .write_keys = &.{ "format", "partition_by", "compression", "merge_schema", "overwrite_schema" },
+        .write_keys = &.{ "format", "partition_by", "compression", "merge_schema", "overwrite_schema", "format_version" },
     },
     .{
         .tag = .iceberg,
@@ -166,7 +166,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{ "format", "snapshot_id", "timestamp" },
         .write = .{ .change = .{ .refused = "changes an Iceberg table named by its folder, ending in `/`" } },
-        .write_keys = &.{ "format", "partition_by", "compression" },
+        .write_keys = &.{ "format", "partition_by", "compression", "format_version" },
     },
     .{
         .tag = .avro,

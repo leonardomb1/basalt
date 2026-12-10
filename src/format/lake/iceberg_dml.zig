@@ -71,7 +71,7 @@ pub fn open(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound)
 }
 
 fn open_(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound) !Target {
-    const p = try iw.plan(arena, target, .append, false, null, .snappy, .{ .fields = &.{} });
+    const p = try iw.plan(arena, target, .append, .{}, .{ .fields = &.{} });
     const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
     const opened = try iceberg.openLive(arena, p.name, p.files_root, meta);
     var match = std.array_list.Managed(usize).init(arena);
@@ -284,7 +284,7 @@ pub const Writer = struct {
 
     pub fn begin(gpa: std.mem.Allocator, arena: std.mem.Allocator, t: *const Target) !*Writer {
         const fields = t.layout.schema.fields[0..t.width];
-        const p = try iw.plan(arena, t.plan.target, .append, false, null, t.plan.codec, .{ .fields = fields });
+        const p = try iw.plan(arena, t.plan.target, .append, .{ .codec = t.plan.codec }, .{ .fields = fields });
         const self = try arena.create(Writer);
         self.* = .{ .t = t, .sink = try iw.Sink.open(gpa, arena, p), .schema = .{ .fields = fields } };
         return self;
@@ -321,18 +321,19 @@ pub const Upsert = struct {
     merge: *ddm.Merge,
     out: *iw.Sink,
 
-    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, create: bool, partition_by: ?[]const []const u8, codec: @import("../compress/codecs.zig").Codec, opts: ddm.Opts) !*Upsert {
-        const p = try iw.plan(arena, target, .append, create, partition_by, codec, schema);
-        const t: ?Target = if (p.meta != null) try open_(arena, target, &.{}) else null;
+    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, wo: iw.Options, opts: ddm.Opts) !*Upsert {
+        const p = try iw.plan(arena, target, .append, wo, schema);
+        var t: ?Target = if (p.meta != null) try open_(arena, target, &.{}) else null;
         const keys = if (keys_in.len > 0) keys_in else try identifiers(arena, p);
         const cols = try arena.alloc(dw.Col, p.cols.len);
         for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
         const mp = try arena.create(dw.Plan);
-        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
+        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = wo.codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
         try dw.upsertCols(mp, arena);
         const none = try arena.create(fit.Layout);
         none.* = .{ .name = p.name, .root = p.files_root, .schema = .{ .fields = &.{} }, .files = &.{} };
-        const out_plan = if (t != null) try iw.plan(arena, target, .append, false, null, codec, .{ .fields = &.{} }) else p;
+        const out_plan = if (t != null) try outPlan(arena, p, target, wo.codec) else p;
+        if (t) |*x| x.plan = out_plan;
         const self = try arena.create(Upsert);
         self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, if (t) |x| x.opened.layout else none, opts), .out = undefined };
         errdefer self.merge.deinit();
@@ -394,7 +395,7 @@ pub const Upsert = struct {
         const d = try deletes(a, &at, hits);
         const seen = try a.alloc([]const u8, t.opened.live.len);
         for (seen, t.opened.live) |*s, l| s.* = l.data.recorded;
-        _ = try iw.commit(a, t.plan, .{ .operation = "overwrite", .data = data, .deletes = d.entries, .dropped = d.dropped, .touched = d.touched, .seen = seen, .deleted_rows = @intCast(d.rows) });
+        _ = try iw.commit(a, self.out.plan, .{ .operation = "overwrite", .data = data, .deletes = d.entries, .dropped = d.dropped, .touched = d.touched, .seen = seen, .deleted_rows = @intCast(d.rows) });
     }
 
     fn route(ctx: *anyopaque, a: std.mem.Allocator, b: Batch) anyerror!void {
@@ -409,6 +410,15 @@ pub const Upsert = struct {
     }
 };
 
+/// The plan an UPSERT's merged rows are written and committed by: the table's
+/// columns in its order, as the merge gives them, and what `p` changes of the table.
+fn outPlan(arena: std.mem.Allocator, p: *const iw.Plan, target: []const u8, codec: @import("../compress/codecs.zig").Codec) !*iw.Plan {
+    const q = try iw.plan(arena, target, .append, .{ .codec = codec }, .{ .fields = &.{} });
+    q.evolution = p.evolution;
+    q.format_version = p.format_version;
+    return q;
+}
+
 fn testIds(a: std.mem.Allocator, schema: *const types.Schema, ids: []const i64) !Batch {
     var bd = try column.Builder.initCapacity(a, schema.fields[0].ty, ids.len);
     for (ids) |x| try bd.append(.{ .int = x });
@@ -418,7 +428,7 @@ fn testIds(a: std.mem.Allocator, schema: *const types.Schema, ids: []const i64) 
 fn testWrite(a: std.mem.Allocator, root: []const u8, mode: iw.Mode, create: bool, ids: []const i64) !*iw.Sink {
     const schema = try a.create(types.Schema);
     schema.* = .{ .fields = try a.dupe(types.Schema.Field, &.{.{ .name = "id", .ty = types.Type.init(.int).asNullable() }}) };
-    const s = try iw.Sink.open(std.testing.allocator, a, try iw.plan(a, root, mode, create, null, .snappy, schema.*));
+    const s = try iw.Sink.open(std.testing.allocator, a, try iw.plan(a, root, mode, .{ .create = create }, schema.*));
     try s.writeBatch(a, try testIds(a, schema, ids));
     return s;
 }

@@ -350,7 +350,9 @@ const impls = struct {
             _ = mode;
             const o = env.write_opts.delta;
             if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
-                return writeIceberg(env, w, schema, o.codec, o.partition_by);
+                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version });
+            if (o.sort_by != null or o.format_version != null)
+                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else "format_version", w.target }));
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`UPSERT` into Delta table `{s}` has no key; name it with `UPSERT ON (col)`", .{w.target}));
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
@@ -362,19 +364,19 @@ const impls = struct {
         }
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
-            return .{ .delta = .{ .codec = in.codec, .partition_by = try targets.partitionBy(in.arena, in.hints, in.diag), .evolve = try targets.evolveOf(in.hints, in.diag) } };
+            const ice = try targets.icebergOptions(in);
+            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version } };
         }
     };
 
     pub const iceberg = struct {
         pub fn write(env: *Env, w: ast.Write, schema: types.Schema, mode: driver.FileMode) anyerror!driver.Sink {
             _ = mode;
-            const o = env.write_opts.iceberg;
-            return writeIceberg(env, w, schema, o.codec, o.partition_by);
+            return writeIceberg(env, w, schema, env.write_opts.iceberg);
         }
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
-            return .{ .iceberg = .{ .codec = in.codec, .partition_by = try targets.partitionBy(in.arena, in.hints, in.diag) } };
+            return .{ .iceberg = try targets.icebergOptions(in) };
         }
     };
 
@@ -488,18 +490,20 @@ pub fn warnLog(ctx: *anyopaque, msg: []const u8) void {
 }
 
 /// A write to an Iceberg table: its folder's, or a catalog's.
-fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, codec: pqcodec.Codec, partition_by: ?[]const []const u8) anyerror!driver.Sink {
-    const create = env.fmt_out == .iceberg or @import("../../format/lake/iceberg_catalog.zig").isUrl(w.target);
+fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, opts: iceberg_write.Options) anyerror!driver.Sink {
+    var o = opts;
+    o.create = env.fmt_out == .iceberg or @import("../../format/lake/iceberg_catalog.zig").isUrl(w.target);
+    if (w.insert != null and o.evolve == .keep) o.evolve = .fill;
     const mode: iceberg_write.Mode = switch (w.mode) {
         .append, .default => .append,
         .overwrite => .replace,
         .upsert => |u| {
-            const up = iceberg_dml.Upsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, create, partition_by, codec, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
+            const up = iceberg_dml.Upsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, o, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             return up.sink();
         },
     };
-    const p = iceberg_write.plan(env.arena, w.target, mode, create, partition_by, codec, schema) catch |e|
+    const p = iceberg_write.plan(env.arena, w.target, mode, o, schema) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
     const s = iceberg_write.Sink.open(env.gpa, env.arena, p) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));

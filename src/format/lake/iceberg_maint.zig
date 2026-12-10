@@ -37,7 +37,7 @@ pub const Expired = struct { snapshots: usize, files: usize };
 pub fn expireSnapshots(arena: std.mem.Allocator, target: []const u8, older_than_ms: ?i64, retain_last: ?i64, now_ms: i64, dry: bool) !Expired {
     var attempt: usize = 0;
     while (attempt < dlog.max_attempts) : (attempt += 1) {
-        const p = try iw.plan(arena, target, .append, false, null, .snappy, .{ .fields = &.{} });
+        const p = try iw.plan(arena, target, .append, .{}, .{ .fields = &.{} });
         const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
         const keep = try kept(arena, meta, now_ms - (older_than_ms orelse property(meta, "history.expire.max-snapshot-age-ms") orelse default_age_ms), retain_last orelse property(meta, "history.expire.min-snapshots-to-keep") orelse default_keep);
         var gone = std.array_list.Managed(i64).init(arena);

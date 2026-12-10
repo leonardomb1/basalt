@@ -765,6 +765,35 @@ test "Iceberg write: what is refused, naming why" {
     try refusedWrite(a, &tmp, "LOAD INTO '$B/v2_types/' AS SELECT 3 AS id;", "write it through that catalog's connection");
 }
 
+test "Iceberg format_version: a table created at version 3, a version 2 one upgraded by a write, its older rows given row ids" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/v3/' WITH (format = 'iceberg', format_version = 3) AS SELECT range AS id FROM range(3);",
+        "LOAD INTO '$B/up/' WITH (format = 'iceberg') AS SELECT range AS id FROM range(4);",
+        "LOAD INTO '$B/up/' WITH (format_version = 3) AS SELECT 10 AS id;",
+        "DELETE FROM '$B/up/' WHERE id = 1;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    const v3 = try tmp.dir.readFileAlloc(a, "v3/metadata/v1.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, v3, "\"format-version\":3") != null);
+    try testing.expect(std.mem.indexOf(u8, v3, "\"next-row-id\":3") != null);
+    const up = try tmp.dir.readFileAlloc(a, "up/metadata/v2.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, up, "\"format-version\":3") != null);
+    try testing.expect(std.mem.indexOf(u8, up, "\"next-row-id\":5") != null);
+    try testing.expect(std.mem.indexOf(u8, up, "\"added-rows\":5") != null);
+    try testing.expect(exists(&tmp, "up/metadata/v3.metadata.json"));
+    try testing.expectEqualStrings("id\n0\n2\n3\n10\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/up/' ORDER BY id"));
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v3/' WITH (format_version = 2) AS SELECT 1 AS id;", "cannot take it back to");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v4/' WITH (format = 'iceberg', format_version = 4) AS SELECT 1 AS id;", "`format_version` is 2 or 3");
+}
+
 /// A write `script` refuses, at check or at run, naming `want`.
 fn refusedWrite(a: std.mem.Allocator, tmp: *std.testing.TmpDir, script: []const u8, want: []const u8) !void {
     const r = try runIn(a, tmp, script, 1);

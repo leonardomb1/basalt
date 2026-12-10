@@ -356,12 +356,36 @@ pub const WriteOptions = union(FileFormat) {
     avro: avrowrite.Codec,
 };
 
-/// An Iceberg write's data file codec and, for a table it creates, its partition
-/// columns.
-pub const IcebergOptions = struct {
-    codec: pqcodec.Codec = .snappy,
-    partition_by: ?[]const []const u8 = null,
-};
+/// An Iceberg write's options: its data file codec, the table's partitioning and
+/// sort order, a schema change the rows may make, and the format version.
+pub const IcebergOptions = @import("../../format/lake/iceberg_write.zig").Options;
+
+/// An Iceberg write's options; `create` is the caller's to set.
+pub fn icebergOptions(in: WriteOptionsIn) Error!IcebergOptions {
+    return .{
+        .codec = in.codec,
+        .partition_by = try partitionBy(in.arena, in.hints, in.diag),
+        .sort_by = try listHint(in.arena, in.hints, "sort_by", in.diag),
+        .evolve = try evolveOf(in.hints, in.diag),
+        .format_version = try formatVersion(in.hints, in.diag),
+    };
+}
+
+/// `format_version = 2` or `3`: the Iceberg format version a write creates a table
+/// at, or upgrades one to.
+pub fn formatVersion(hints: []const ast.Hint, diag: *Diag) Error!?i64 {
+    for (hints) |h| {
+        if (!std.mem.eql(u8, h.key, "format_version")) continue;
+        const v: ?i64 = switch (h.value) {
+            .int => |n| n,
+            .str, .ident => |s| std.fmt.parseInt(i64, s, 10) catch null,
+            else => null,
+        };
+        if (v) |x| if (x == 2 or x == 3) return x;
+        return fail(diag, "`format_version` is 2 or 3, the Iceberg format versions basalt writes", .{});
+    }
+    return null;
+}
 
 /// A Delta write's data file codec and, for a table it creates, its partition
 /// columns.
@@ -369,6 +393,10 @@ pub const DeltaOptions = struct {
     codec: pqcodec.Codec = .snappy,
     partition_by: ?[]const []const u8 = null,
     evolve: @import("../../format/lake/delta_write.zig").Evolve = .keep,
+    /// An Iceberg table's options, for a folder that turns out to hold one; a
+    /// Delta table refuses them.
+    sort_by: ?[]const []const u8 = null,
+    format_version: ?i64 = null,
 };
 
 /// `merge_schema = true` (the rows may add columns and leave some out) or
@@ -376,14 +404,20 @@ pub const DeltaOptions = struct {
 pub fn evolveOf(hints: []const ast.Hint, diag: *Diag) Error!@import("../../format/lake/delta_write.zig").Evolve {
     const merge = (try hintBool(hints, "merge_schema", diag)) orelse false;
     const over = (try hintBool(hints, "overwrite_schema", diag)) orelse false;
-    if (merge and over) return fail(diag, "`merge_schema` and `overwrite_schema` are two ways to change a Delta table's schema; give one", .{});
+    if (merge and over) return fail(diag, "`merge_schema` and `overwrite_schema` are two ways to change a table's schema; give one", .{});
     return if (over) .overwrite else if (merge) .merge else .keep;
 }
 
 /// `partition_by = 'c1, c2'`: the columns a created Delta table is partitioned
 /// by, in order.
 pub fn partitionBy(arena: std.mem.Allocator, hints: []const ast.Hint, diag: *Diag) Error!?[]const []const u8 {
-    const s = hintText(hints, "partition_by") orelse return null;
+    return listHint(arena, hints, "partition_by", diag);
+}
+
+/// Option `key`'s comma-separated entries, a comma inside parentheses kept
+/// (`bucket(16, id)`).
+pub fn listHint(arena: std.mem.Allocator, hints: []const ast.Hint, key: []const u8, diag: *Diag) Error!?[]const []const u8 {
+    const s = hintText(hints, key) orelse return null;
     var out = std.array_list.Managed([]const u8).init(arena);
     var depth: usize = 0;
     var start: usize = 0;
@@ -395,12 +429,12 @@ pub fn partitionBy(arena: std.mem.Allocator, hints: []const ast.Hint, diag: *Dia
         }
         if ((ch == ',' and depth == 0) or i == s.len - 1) {
             const n = std.mem.trim(u8, s[start..if (ch == ',' and depth == 0) i else i + 1], " \t");
-            if (n.len == 0) return fail(diag, "`partition_by = '{s}'` names an empty column; list them as `partition_by = 'c1, c2'`", .{s});
+            if (n.len == 0) return fail(diag, "`{s} = '{s}'` names an empty column; list them as `{s} = 'c1, c2'`", .{ key, s, key });
             out.append(n) catch return error.OutOfMemory;
             start = i + 1;
         }
     }
-    if (s.len == 0 or s[s.len - 1] == ',') return fail(diag, "`partition_by = '{s}'` names an empty column; list them as `partition_by = 'c1, c2'`", .{s});
+    if (s.len == 0 or s[s.len - 1] == ',') return fail(diag, "`{s} = '{s}'` names an empty column; list them as `{s} = 'c1, c2'`", .{ key, s, key });
     return out.items;
 }
 

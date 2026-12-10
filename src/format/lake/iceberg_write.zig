@@ -52,6 +52,41 @@ const Enc = iavro.Enc;
 
 pub const Mode = enum { append, replace };
 
+/// How a write treats its table: `create` lets it make one (`format = 'iceberg'`),
+/// of `format_version` (2 by default; 3 upgrades an existing version 2 table),
+/// partitioned by `partition_by` and sorted by `sort_by` (an existing table's spec
+/// or order changed to them), `evolve` letting the rows change its schema.
+pub const Options = struct {
+    create: bool = false,
+    partition_by: ?[]const []const u8 = null,
+    sort_by: ?[]const []const u8 = null,
+    codec: codecs.Codec = .snappy,
+    evolve: Evolve = .keep,
+    format_version: ?i64 = null,
+};
+
+pub const Evolve = @import("delta_write.zig").Evolve;
+
+/// What a write changes of its table's metadata beside adding its snapshot: a
+/// schema, a partition spec or a sort order it adds and makes current, an upgrade
+/// to format version 3; and what the table held when planned, which a commit made
+/// again over another writer's requires unchanged.
+pub const Evolution = struct {
+    schema: ?std.json.Value = null,
+    last_column_id: i64 = 0,
+    spec: ?std.json.Value = null,
+    last_partition_id: i64 = 0,
+    order: ?std.json.Value = null,
+    upgrade: bool = false,
+    base_schema: i64 = 0,
+    base_spec: i64 = 0,
+    base_order: i64 = 0,
+
+    pub fn any(self: Evolution) bool {
+        return self.schema != null or self.spec != null or self.order != null or self.upgrade;
+    }
+};
+
 /// A data file rolls over to a new one past this many bytes.
 const roll_bytes: u64 = 128 << 20;
 /// At most this many data files are open at once, the least recently written
@@ -95,6 +130,14 @@ pub const Transform = union(enum) {
     }
 };
 
+/// A field of a sort order: the column it transforms, and its direction.
+pub const SortField = struct {
+    col: usize,
+    transform: Transform,
+    desc: bool,
+    nulls_first: bool,
+};
+
 /// A partition field of the table's default spec: the column it transforms.
 pub const PartField = struct {
     name: []const u8,
@@ -135,6 +178,10 @@ pub const Plan = struct {
     mode: Mode,
     codec: codecs.Codec,
     by_catalog: bool,
+    evolution: Evolution = .{},
+    /// The sort order the write's data files are sorted by, as `sort-order-id`.
+    order_id: i64 = 0,
+    order: []const SortField = &.{},
 
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
         return msgfmt.allocPrint(arena, "{s} ({s})", .{ self.name, if (self.meta == null) "created" else @tagName(self.mode) });
@@ -150,11 +197,15 @@ pub fn storeProblem(root: []const u8) ?[]const u8 {
 }
 
 /// The write of rows of `schema_in` to `target` (a folder ending `/`, or an
-/// `iceberg://` catalog path): to its table, which `create` (`format = 'iceberg'`)
-/// lets it make, partitioned by `partition_by`'s columns.
-pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: types.Schema) !*Plan {
+/// `iceberg://` catalog path): to its table, which `o.create` (`format = 'iceberg'`)
+/// lets it make, as `o` says.
+pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options, schema_in: types.Schema) !*Plan {
     const name = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{try catalog.shown(arena, target)});
     if (storeProblem(target)) |why| return refuse("{s} cannot be written: {s}", .{ name, why });
+    if (o.format_version) |v| if (v < 2 or v > 3) return refuse("`format_version = {d}`: basalt writes Iceberg tables of format versions 2 and 3", .{v});
+    const create = o.create;
+    const partition_by = o.partition_by;
+    const codec = o.codec;
     var meta: ?std.json.ObjectMap = null;
     var meta_version: u64 = 0;
     var meta_location: []const u8 = "";
@@ -168,7 +219,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
             meta = l.metadata;
             meta_location = l.metadata_location;
         } else if (create) {
-            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by));
+            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.format_version orelse 2));
             meta = made.metadata;
             meta_location = made.metadata_location;
             made_now = true;
@@ -181,6 +232,15 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
     if (meta) |m| {
         const fv = int64(m.get("format-version")) orelse 1;
         if (fv < 2 or fv > 3) return refuse("{s} is Iceberg format version {d}; basalt writes versions 2 and 3", .{ name, fv });
+        var ev = Evolution{
+            .base_schema = int64(m.get("current-schema-id")) orelse 0,
+            .base_spec = int64(m.get("default-spec-id")) orelse 0,
+            .base_order = int64(m.get("default-sort-order-id")) orelse 0,
+        };
+        if (o.format_version) |v| {
+            if (v < fv) return refuse("{s} is Iceberg format version {d}, which `format_version = {d}` cannot take it back to", .{ name, fv, v });
+            ev.upgrade = v > fv;
+        }
         const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
         location = std.mem.trimRight(u8, loc, "/");
         files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
@@ -199,7 +259,8 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
             .meta = m,
             .meta_version = meta_version,
             .meta_location = meta_location,
-            .format_version = fv,
+            .format_version = if (ev.upgrade) 3 else fv,
+            .evolution = ev,
             .schema_json = schema_json,
             .schema_id = sid,
             .spec_id = spec_id,
@@ -228,7 +289,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
         .record_root = location,
         .meta = null,
         .meta_version = 0,
-        .format_version = 2,
+        .format_version = o.format_version orelse 2,
         .schema_json = schema_json,
         .schema_id = 0,
         .spec_id = 0,
@@ -243,7 +304,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bo
 
 /// A catalog's CreateTableRequest for a table of the rows' columns, every one
 /// optional, partitioned by identity on `partition_by`'s.
-fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8) ![]const u8 {
+fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8, format_version: i64) ![]const u8 {
     var next_id: i32 = 0;
     const schema_json = try newSchema(arena, schema_in, &next_id);
     const shown = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{name});
@@ -268,7 +329,7 @@ fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schem
     try std.json.Stringify.value(schema_json, .{}, &aw.writer);
     try aw.writer.writeAll(",\"partition-spec\":");
     try std.json.Stringify.value(std.json.Value{ .object = spec }, .{}, &aw.writer);
-    try aw.writer.writeAll(",\"stage-create\":false,\"properties\":{\"format-version\":\"2\"}}");
+    try aw.writer.print(",\"stage-create\":false,\"properties\":{{\"format-version\":\"{d}\"}}}}", .{format_version});
     return aw.written();
 }
 
@@ -1344,6 +1405,7 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
         const files_root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, location));
         const record_root = if (p.record_root.len > 0) p.record_root else location;
         if (attempt > 0 and (change.touched.len > 0 or change.seen != null)) try stillApplies(arena, p, base.?, files_root, change);
+        if (attempt > 0) try sameShape(p, base.?);
         var carried: []const Carried = &.{};
         if (change.keep) if (st.current) |cur| {
             const all = try carriedManifests(arena, p, base.?, cur);
@@ -1355,13 +1417,13 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
             carried = out;
         };
         const list_rel = try msgfmt.allocPrint(arena, "metadata/snap-{d}-{d}-{s}.avro", .{ snapshot_id, attempt + 1, &dlog.uuid() });
-        const list_bytes = try manifestList(arena, p, carried, news.items, snapshot_id, seq, first_row_id, v3);
-        try writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, list_rel }), list_bytes);
+        const list = try manifestList(arena, p, carried, news.items, snapshot_id, seq, first_row_id, v3);
+        try writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, list_rel }), list.bytes);
         const list_path = try std.mem.concat(arena, u8, &.{ record_root, "/", list_rel });
-        const snap = try snapshotJson(arena, p, st, change, snapshot_id, seq, list_path, added_rows, added_size, first_row_id);
+        const snap = try snapshotJson(arena, p, st, change, snapshot_id, seq, list_path, added_rows, added_size, first_row_id, list.row_ids);
         if (p.by_catalog) {
             const s = try catalog.Session.open(arena, p.target);
-            const body = try commitBody(arena, st, snap, snapshot_id, base);
+            const body = try commitBody(arena, p, st, snap, snapshot_id, base);
             if (try s.commit(body)) |_| return snapshot_id;
             const again = (try s.loadTable()) orelse return refuse("{s} was dropped from its catalog while basalt wrote it", .{p.name});
             base = again.metadata;
@@ -1369,7 +1431,7 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
             continue;
         }
         const next_version = base_version + 1;
-        const meta_bytes = try metadataJson(arena, p, base, snap, snapshot_id, seq, added_rows, base_version, base_location);
+        const meta_bytes = try metadataJson(arena, p, base, snap, snapshot_id, seq, list.row_ids, base_version, base_location);
         const meta_path = try msgfmt.allocPrint(arena, "{s}metadata/v{d}.metadata.json", .{ files_root, next_version });
         if (try dlog.createIfAbsent(arena, meta_path, meta_bytes)) {
             writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, "metadata/version-hint.text" }), try msgfmt.allocPrint(arena, "{d}", .{next_version})) catch {};
@@ -1381,6 +1443,70 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
         base_location = "";
     }
     return refuse("{s}: another writer committed first {d} times in a row; the write was not committed", .{ p.name, dlog.max_attempts });
+}
+
+/// Refuses a commit made again over another writer's that changed what this
+/// write changes too: the table's schema, spec, sort order or format version.
+fn sameShape(p: *const Plan, meta: std.json.ObjectMap) !void {
+    const ev = p.evolution;
+    if (!ev.any()) return;
+    const now = [_]?i64{ int64(meta.get("current-schema-id")), int64(meta.get("default-spec-id")), int64(meta.get("default-sort-order-id")), int64(meta.get("format-version")) };
+    const was = [_]i64{ ev.base_schema, ev.base_spec, ev.base_order, if (ev.upgrade) 2 else p.format_version };
+    for (now, was) |n, w| if ((n orelse 0) != w)
+        return refuse("{s}: another writer changed the table's schema, partitioning, sort order or format version while basalt wrote it; run the statement again", .{p.name});
+}
+
+/// Applies the plan's `Evolution` to metadata `m`: its new schema, spec and sort
+/// order added and made current, the format version raised.
+fn evolve(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !void {
+    const ev = p.evolution;
+    if (ev.upgrade) {
+        try m.put("format-version", .{ .integer = 3 });
+        if (m.get("next-row-id") == null) try m.put("next-row-id", .{ .integer = 0 });
+    }
+    if (ev.schema) |s| {
+        try appendTo(arena, m, "schemas", s);
+        try m.put("current-schema-id", .{ .integer = p.schema_id });
+        try m.put("last-column-id", .{ .integer = ev.last_column_id });
+    }
+    if (ev.spec) |s| {
+        try appendTo(arena, m, "partition-specs", s);
+        try m.put("default-spec-id", .{ .integer = p.spec_id });
+        try m.put("last-partition-id", .{ .integer = ev.last_partition_id });
+    }
+    if (ev.order) |s| {
+        try appendTo(arena, m, "sort-orders", s);
+        try m.put("default-sort-order-id", .{ .integer = p.order_id });
+    }
+}
+
+/// The catalog's updates that make the plan's `Evolution`, each followed by a
+/// comma, and the requirements that the table is still what the write planned over.
+fn evolutionUpdates(p: *const Plan, w: *std.Io.Writer) !void {
+    const ev = p.evolution;
+    if (ev.upgrade) try w.writeAll("{\"action\":\"upgrade-format-version\",\"format-version\":3},");
+    if (ev.schema) |s| {
+        try w.writeAll("{\"action\":\"add-schema\",\"schema\":");
+        try std.json.Stringify.value(s, .{}, w);
+        try w.print(",\"last-column-id\":{d}}},{{\"action\":\"set-current-schema\",\"schema-id\":-1}},", .{ev.last_column_id});
+    }
+    if (ev.spec) |s| {
+        try w.writeAll("{\"action\":\"add-spec\",\"spec\":");
+        try std.json.Stringify.value(s, .{}, w);
+        try w.writeAll("},{\"action\":\"set-default-spec\",\"spec-id\":-1},");
+    }
+    if (ev.order) |s| {
+        try w.writeAll("{\"action\":\"add-sort-order\",\"sort-order\":");
+        try std.json.Stringify.value(s, .{}, w);
+        try w.writeAll("},{\"action\":\"set-default-sort-order\",\"sort-order-id\":-1},");
+    }
+}
+
+fn evolutionRequirements(p: *const Plan, w: *std.Io.Writer) !void {
+    const ev = p.evolution;
+    if (ev.schema != null) try w.print("{{\"type\":\"assert-current-schema-id\",\"current-schema-id\":{d}}},", .{ev.base_schema});
+    if (ev.spec != null) try w.print("{{\"type\":\"assert-default-spec-id\",\"default-spec-id\":{d}}},", .{ev.base_spec});
+    if (ev.order != null) try w.print("{{\"type\":\"assert-default-sort-order-id\",\"default-sort-order-id\":{d}}},", .{ev.base_order});
 }
 
 fn dropsIn(dropped: []const Dropped, manifest: []const u8) bool {
@@ -1747,10 +1873,19 @@ fn summaries(arena: std.mem.Allocator, col: ?column.Column, i: usize) !?[]const 
     return out;
 }
 
-fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carried, news: []const NewManifest, snapshot_id: i64, seq: i64, first_row_id: i64, v3: bool) ![]const u8 {
+/// A manifest list, and how many row ids its data manifests take from the table's
+/// `next-row-id`: a version 3 table's new rows, and the rows of manifests written
+/// before the table was upgraded to version 3, which have no `first_row_id` yet.
+const List = struct { bytes: []const u8, row_ids: i64 };
+
+fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carried, news: []const NewManifest, snapshot_id: i64, seq: i64, first_row_id: i64, v3: bool) !List {
     var body = std.array_list.Managed(u8).init(arena);
     const e = Enc{ .out = &body };
     var n: usize = 0;
+    var next = first_row_id;
+    for (news) |x| if (x.content == 0) {
+        next += x.rows;
+    };
     for (news) |x| {
         n += 1;
         try e.bytes(x.path);
@@ -1795,18 +1930,25 @@ fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carri
             try e.end();
         } else try e.none();
         try e.none();
-        if (v3) try optLong(e, c.first_row_id);
+        if (v3) {
+            var first = c.first_row_id;
+            if (first == null and c.content == 0) {
+                first = next;
+                next += c.counts[3] + c.counts[4];
+            }
+            try optLong(e, first);
+        }
     }
-    return iavro.container(arena, iavro.manifestListSchema(v3), &.{
+    return .{ .bytes = try iavro.container(arena, iavro.manifestListSchema(v3), &.{
         .{ "snapshot-id", try msgfmt.allocPrint(arena, "{d}", .{snapshot_id}) },
         .{ "sequence-number", try msgfmt.allocPrint(arena, "{d}", .{seq}) },
         .{ "format-version", try msgfmt.allocPrint(arena, "{d}", .{p.format_version}) },
-    }, n, body.items);
+    }, n, body.items), .row_ids = if (v3) next - first_row_id else 0 };
 }
 
 /// The new snapshot: its summary's totals carried from the current snapshot's,
 /// or counted afresh when the change keeps none of the table's files.
-fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Change, id: i64, seq: i64, list_path: []const u8, rows: i64, size: i64, first_row_id: i64) !std.json.Value {
+fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Change, id: i64, seq: i64, list_path: []const u8, rows: i64, size: i64, first_row_id: i64, row_ids: i64) !std.json.Value {
     var o = std.json.ObjectMap.init(arena);
     try o.put("sequence-number", .{ .integer = seq });
     try o.put("snapshot-id", .{ .integer = id });
@@ -1839,7 +1981,7 @@ fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Cha
     try o.put("schema-id", .{ .integer = p.schema_id });
     if (p.format_version == 3) {
         try o.put("first-row-id", .{ .integer = first_row_id });
-        try o.put("added-rows", .{ .integer = rows });
+        try o.put("added-rows", .{ .integer = row_ids });
     }
     return .{ .object = o };
 }
@@ -1847,13 +1989,14 @@ fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Cha
 /// The table's next metadata file: `base` (or a new table's) with the snapshot
 /// added and current, its sequence number and row ids advanced, and the file it
 /// replaces logged.
-fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, rows: i64, base_version: u64, base_location: []const u8) ![]const u8 {
+fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, row_ids: i64, base_version: u64, base_location: []const u8) ![]const u8 {
     const now = std.time.milliTimestamp();
     var m = if (base) |b| try b.clone() else try newMetadata(arena, p, now);
+    if (base != null) try evolve(arena, p, &m);
     try m.put("last-sequence-number", .{ .integer = seq });
     try m.put("last-updated-ms", .{ .integer = now });
     try m.put("current-snapshot-id", .{ .integer = id });
-    if (p.format_version == 3) try m.put("next-row-id", .{ .integer = (int64(m.get("next-row-id")) orelse 0) + rows });
+    if (p.format_version == 3) try m.put("next-row-id", .{ .integer = (int64(m.get("next-row-id")) orelse 0) + row_ids });
     try appendTo(arena, &m, "snapshots", snap);
     var log = std.json.ObjectMap.init(arena);
     try log.put("timestamp-ms", .{ .integer = now });
@@ -1928,10 +2071,11 @@ fn newMetadata(arena: std.mem.Allocator, p: *const Plan, now: i64) !std.json.Obj
 /// A catalog commit: the snapshot added and made the branch's head, on the
 /// condition that the branch still points where it did (nowhere, for a table with
 /// no snapshot yet) and the table is the one read.
-fn commitBody(arena: std.mem.Allocator, st: State, snap: std.json.Value, id: i64, base: ?std.json.ObjectMap) ![]const u8 {
+fn commitBody(arena: std.mem.Allocator, p: *const Plan, st: State, snap: std.json.Value, id: i64, base: ?std.json.ObjectMap) ![]const u8 {
     var aw = std.Io.Writer.Allocating.init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"requirements\":[");
+    try evolutionRequirements(p, w);
     if (base) |b| if (str(b.get("table-uuid"))) |u| {
         try w.writeAll("{\"type\":\"assert-table-uuid\",\"uuid\":");
         try std.json.Stringify.value(u, .{}, w);
@@ -1939,7 +2083,9 @@ fn commitBody(arena: std.mem.Allocator, st: State, snap: std.json.Value, id: i64
     };
     try w.writeAll("{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":");
     if (st.current) |cur| try w.print("{d}", .{int64(cur.get("snapshot-id")) orelse 0}) else try w.writeAll("null");
-    try w.writeAll("}],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":");
+    try w.writeAll("}],\"updates\":[");
+    try evolutionUpdates(p, w);
+    try w.writeAll("{\"action\":\"add-snapshot\",\"snapshot\":");
     try std.json.Stringify.value(snap, .{}, w);
     try w.print("}},{{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":{d}}}]}}", .{id});
     return aw.written();
