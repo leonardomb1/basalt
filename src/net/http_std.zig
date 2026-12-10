@@ -583,12 +583,19 @@ pub const Response = struct {
                 } else if (std.ascii.eqlIgnoreCase(header_name, "content-encoding")) {
                     if (res.content_encoding != .identity) return error.HttpHeadersInvalid;
 
-                    const trimmed = mem.trim(u8, header_value, " ");
-
-                    if (http.ContentEncoding.fromString(trimmed)) |ce| {
-                        res.content_encoding = ce;
-                    } else {
-                        return error.HttpContentEncodingUnsupported;
+                    // `aws-chunked` is how an object was uploaded, not how it is sent:
+                    // AWS drops it from a stored object's Content-Encoding, but some
+                    // S3-compatible stores (SeaweedFS) echo it back on a GET.
+                    var codings = mem.tokenizeScalar(u8, header_value, ',');
+                    while (codings.next()) |raw| {
+                        const trimmed = mem.trim(u8, raw, " ");
+                        if (std.ascii.eqlIgnoreCase(trimmed, "aws-chunked")) continue;
+                        if (res.content_encoding != .identity) return error.HttpHeadersInvalid;
+                        if (http.ContentEncoding.fromString(trimmed)) |ce| {
+                            res.content_encoding = ce;
+                        } else {
+                            return error.HttpContentEncodingUnsupported;
+                        }
                     }
                 }
             }
@@ -1895,4 +1902,12 @@ test "a redirect to another port drops the privileged headers, so a signing toke
     const seen = probe.seen[0..probe.seen_len];
     try testing.expect(std.mem.indexOf(u8, seen, "x-basalt-kept") != null);
     try testing.expect(std.mem.indexOf(u8, seen, "x-amz-security-token") == null);
+}
+
+test "a response head's aws-chunked content coding is dropped, as S3 drops it from a stored object" {
+    const plain = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked\r\nContent-Length: 2\r\n\r\n");
+    try std.testing.expectEqual(http.ContentEncoding.identity, plain.content_encoding);
+    const zipped = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked, gzip\r\n\r\n");
+    try std.testing.expectEqual(http.ContentEncoding.gzip, zipped.content_encoding);
+    try std.testing.expectError(error.HttpContentEncodingUnsupported, Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n"));
 }
