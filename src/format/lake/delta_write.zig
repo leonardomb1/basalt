@@ -527,7 +527,7 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
 /// Resolves an UPSERT's key and PARTIAL COLS columns against the table, refusing
 /// a key the table or the rows lack, a listed column that is a key, that the
 /// table or the rows lack, and a name given twice.
-fn upsertCols(p: *Plan, arena: std.mem.Allocator) !void {
+pub fn upsertCols(p: *Plan, arena: std.mem.Allocator) !void {
     const u = switch (p.mode) {
         .upsert => |u| u,
         else => return,

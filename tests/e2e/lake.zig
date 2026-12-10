@@ -651,6 +651,33 @@ test "Iceberg DELETE, UPDATE and INSERT: merge-on-read, position delete files in
     try testing.expect(std.mem.indexOf(u8, v3_meta, "\"removed-delete-files\":\"1\"") != null);
 }
 
+test "Iceberg UPSERT: merged on read, PARTIAL COLS keeping the other columns, a repeated key refused" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    for ([_][]const u8{
+        "LOAD INTO '$B/u2/' WITH (format = 'iceberg', partition_by = 'cat') AS SELECT range AS id, CASE WHEN range % 2 = 0 THEN 'even' ELSE 'odd' END AS cat, 'v' || range AS v FROM range(6);",
+        "LOAD INTO '$B/u2/' UPSERT ON (id) AS SELECT * FROM (VALUES (1, 'odd', 'one'), (4, 'even', 'four'), (9, 'odd', 'nine')) t(id, cat, v);",
+        "LOAD INTO '$B/u2/' UPSERT ON (id) PARTIAL COLS (v) AS SELECT * FROM (VALUES (2, 'TWO'), (10, 'ten')) t(id, v);",
+        "LOAD INTO '$B/v3_dv/' UPSERT ON (id) AS SELECT * FROM (VALUES (4, 'four'), (5, 'five'), (100, 'hundred')) t(id, v);",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,cat,v\n0,even,v0\n1,odd,one\n2,even,TWO\n3,odd,v3\n4,even,four\n5,odd,v5\n9,odd,nine\n10,,ten\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/u2/' ORDER BY id"));
+    try testing.expectEqualStrings("id,v\n1,v1\n2,v2\n4,four\n5,five\n7,v7\n8,v8\n10,v10\n11,v11\n13,v13\n14,v14\n16,v16\n17,v17\n19,v19\n20,v20\n100,hundred\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v3_dv/' ORDER BY id"));
+    const dup = try runIn(a, &tmp, "LOAD INTO '$B/u2/' UPSERT ON (id) AS SELECT * FROM (VALUES (3, 'odd', 'a'), (3, 'odd', 'b')) t(id, cat, v);", 1);
+    try testing.expect(dup.err != null);
+    try testing.expect(std.mem.indexOf(u8, dup.msg, "key (id) = (3) more than once") != null);
+    const bare = try runIn(a, &tmp, "LOAD INTO '$B/u2/' UPSERT AS SELECT 1 AS id, 'odd' AS cat, 'x' AS v;", 1);
+    try testing.expect(bare.err != null);
+    try testing.expect(std.mem.indexOf(u8, bare.msg, "names no identifier fields") != null);
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

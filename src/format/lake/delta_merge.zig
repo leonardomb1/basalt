@@ -160,6 +160,26 @@ pub const Outcome = struct {
 
 pub const ReAdd = struct { add: delta.Add, rows: []const u64 };
 
+/// Where a merge writes the table's rows, in its plan's column order.
+pub const Out = struct {
+    ctx: *anyopaque,
+    route: *const fn (*anyopaque, std.mem.Allocator, Batch) anyerror!void,
+
+    fn ofSink(s: *write.Sink) Out {
+        return .{ .ctx = s, .route = struct {
+            fn f(ctx: *anyopaque, a: std.mem.Allocator, b: Batch) anyerror!void {
+                const sink: *write.Sink = @ptrCast(@alignCast(ctx));
+                return sink.route(a, b);
+            }
+        }.f };
+    }
+};
+
+/// What a merge into a table read by a layout (`Merge.initLake`) changes: the
+/// layout's files it read rows of, as places in it, and each one's positions it
+/// merged, which the table deletes.
+pub const LakeOutcome = struct { touched: []const usize, hits: []const []const u64 };
+
 pub const Merge = struct {
     gpa: std.mem.Allocator,
     mem: std.heap.ArenaAllocator,
@@ -180,6 +200,9 @@ pub const Merge = struct {
     feed: ?*write.Sink = null,
     dv: bool = false,
     hits: []std.ArrayListUnmanaged(u64) = &.{},
+    /// The live files of a table not kept in a Delta log, which the merge prunes
+    /// by the keys' bounds and merges on read.
+    lake: ?*const fit.Layout = null,
 
     pub fn init(gpa: std.mem.Allocator, p: *const write.Plan, opts: Opts) !*Merge {
         const self = try gpa.create(Merge);
@@ -209,6 +232,15 @@ pub const Merge = struct {
         }
         self.bounds = .{ .names = names, .tys = tys, .part = part, .spans = spans, .float32 = f32s };
         if (p.snap) |st| self.dv = write.writesDeletionVectors(st);
+        return self;
+    }
+
+    /// A merge into the table whose live files `layout` reads, merged on read: `p`
+    /// gives its columns, keys and incoming rows, and no Delta state.
+    pub fn initLake(gpa: std.mem.Allocator, p: *const write.Plan, layout: *const fit.Layout, opts: Opts) !*Merge {
+        const self = try init(gpa, p, opts);
+        self.lake = layout;
+        self.dv = true;
         return self;
     }
 
@@ -338,9 +370,53 @@ pub const Merge = struct {
         for (cands.items, hit) |f, h| if (h) try touched.append(f);
         self.hits = try a.alloc(std.ArrayListUnmanaged(u64), touched.items.len);
         for (self.hits) |*h| h.* = .empty;
-        try self.rewrite(out, if (touched.items.len > 0) try self.tagged(a, touched.items) else null);
+        try self.rewrite(Out.ofSink(out), if (touched.items.len > 0) try self.tagged(a, touched.items) else null);
         if (!self.dv) return .{ .removed = touched.items, .read_set = read_set };
         return .{ .removed = touched.items, .read_set = read_set, .readds = try self.vectors(a, touched.items) };
+    }
+
+    /// Merges the spool into the table `initLake` names, writing the merged and
+    /// inserted rows through `out`; the files and positions to delete.
+    pub fn finishLake(self: *Merge, out: Out) !LakeOutcome {
+        if (self.writer) |*w| {
+            self.run = try w.finish();
+            self.writer = null;
+        }
+        const a = self.mem.allocator();
+        const l = self.lake.?;
+        const bounds = try self.keyBounds(a);
+        var cands = std.array_list.Managed(usize).init(a);
+        for (0..l.files.len) |i| if (!l.pruned(i, bounds)) try cands.append(i);
+        const hit = try self.touch(if (cands.items.len > 0) try self.taggedOf(a, l, try pick(a, l, cands.items)) else null, cands.items.len);
+        var touched = std.array_list.Managed(usize).init(a);
+        for (cands.items, hit) |i, h| if (h) try touched.append(i);
+        self.hits = try a.alloc(std.ArrayListUnmanaged(u64), touched.items.len);
+        for (self.hits) |*h| h.* = .empty;
+        try self.rewrite(out, if (touched.items.len > 0) try self.taggedOf(a, l, try pick(a, l, touched.items)) else null);
+        const hits = try a.alloc([]const u64, self.hits.len);
+        for (hits, self.hits) |*o, h| o.* = h.items;
+        return .{ .touched = touched.items, .hits = hits };
+    }
+
+    fn pick(a: std.mem.Allocator, l: *const fit.Layout, at: []const usize) ![]const fit.Layout.File {
+        const out = try a.alloc(fit.Layout.File, at.len);
+        for (out, at) |*o, i| o.* = l.files[i];
+        return out;
+    }
+
+    /// The incoming keys' smallest and largest values as bounds a file's
+    /// statistics and partition values are tested against; a float key holding
+    /// NaN gives no upper bound, as a writer may leave NaN out of its statistics.
+    fn keyBounds(self: *const Merge, a: std.mem.Allocator) ![]const pqstats.Bound {
+        var out = std.array_list.Managed(pqstats.Bound).init(a);
+        for (self.bounds.names, self.bounds.spans) |name, sp| {
+            const lo = sp.min orelse continue;
+            const hi = sp.max.?;
+            try out.append(.{ .column = name, .op = .ge, .value = lo });
+            if (hi == .float and std.math.isNan(hi.float)) continue;
+            try out.append(.{ .column = name, .op = .le, .value = hi });
+        }
+        return out.items;
     }
 
     /// Each touched file's rows deleted once this UPSERT commits: those its
@@ -356,7 +432,12 @@ pub const Merge = struct {
     /// a last column, `tag_name`.
     fn tagged(self: *Merge, a: std.mem.Allocator, adds: []const delta.Add) !*const fit.Layout {
         const fl = try delta.layoutOf(a, self.plan.snap.?, self.plan.root, adds);
-        const base = fl.layout;
+        return self.taggedOf(a, &fl.layout, fl.files);
+    }
+
+    /// `src_files` of layout `base` read as the plan's columns, then each row's
+    /// file (its place in `src_files`) and, merging on read, its position.
+    fn taggedOf(self: *Merge, a: std.mem.Allocator, base: *const fit.Layout, src_files: []const fit.Layout.File) !*const fit.Layout {
         const nc = self.plan.cols.len;
         const nf = nc + self.rowCols();
         const fields = try a.alloc(types.Schema.Field, nf + 1 + @intFromBool(self.dv));
@@ -370,8 +451,8 @@ pub const Merge = struct {
         const part_fields = try a.alloc(usize, base.part_fields.len + 1);
         @memcpy(part_fields[0..base.part_fields.len], base.part_fields);
         part_fields[base.part_fields.len] = nf;
-        const files = try a.alloc(fit.Layout.File, fl.files.len);
-        for (files, fl.files, 0..) |*f, src, i| {
+        const files = try a.alloc(fit.Layout.File, src_files.len);
+        for (files, src_files, 0..) |*f, src, i| {
             const parts = try a.alloc(Value, src.parts.len + 1);
             @memcpy(parts[0..src.parts.len], src.parts);
             for (parts[0..src.parts.len], base.part_fields) |*v, fi| {
@@ -382,7 +463,7 @@ pub const Merge = struct {
             f.* = .{ .path = src.path, .size = src.size, .parts = parts, .deletes = src.deletes, .row_base = src.row_base, .row_version = src.row_version };
         }
         const out = try a.create(fit.Layout);
-        out.* = .{ .name = base.name, .root = base.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files, .mapping = base.mapping, .variant_types = base.variant_types, .raw_variants = true, .pos_field = if (self.dv) nf + 1 else null };
+        out.* = .{ .name = base.name, .root = base.root, .schema = .{ .fields = fields }, .part_fields = part_fields, .files = files, .mapping = base.mapping, .variant_types = base.variant_types, .raw_variants = self.lake == null or base.raw_variants, .pos_field = if (self.dv) nf + 1 else null };
         if (self.rowCols() == 2) {
             const st = self.plan.snap.?;
             out.rows = .{
@@ -506,7 +587,7 @@ pub const Merge = struct {
     /// rows are sorted by partition first, spilling past `--op-memory` as any sort
     /// does, so each partition is written to one file however the join (a spilled
     /// one by hash partition) ordered them.
-    fn rewrite(self: *Merge, out: *write.Sink, lay: ?*const fit.Layout) !void {
+    fn rewrite(self: *Merge, out: Out, lay: ?*const fit.Layout) !void {
         const p = self.plan;
         var pass = std.heap.ArenaAllocator.init(self.gpa);
         defer pass.deinit();
@@ -557,7 +638,7 @@ pub const Merge = struct {
             top = .{ .sort = s };
         };
         while (try top.next(bm.allocator())) |b| {
-            if (self.feed != null) try split(bm.allocator(), out, b) else try out.route(bm.allocator(), b);
+            if (self.feed) |fd| try split(bm.allocator(), fd, b) else try out.route(out.ctx, bm.allocator(), b);
             _ = bm.reset(.retain_capacity);
         }
         if (jn) |j| self.spilled = self.spilled or j.grace != null;

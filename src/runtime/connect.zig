@@ -241,6 +241,7 @@ pub const planSplit = @import("connect/sql_read.zig").planSplit;
 pub const columnFacts = @import("connect/facts.zig").columnFacts;
 pub const factsIfWanted = @import("connect/facts.zig").factsIfWanted;
 pub const resolveUpsertKeys = @import("connect/sink.zig").resolveUpsertKeys;
+pub const icebergKeyed = @import("connect/sink.zig").icebergKeyed;
 pub const guardFileFormat = @import("connect/sink.zig").guardFileFormat;
 pub const openSink = @import("connect/sink.zig").openSink;
 pub const registerSftp = @import("connect/register.zig").registerSftp;

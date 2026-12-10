@@ -46,11 +46,21 @@ const types = @import("../../lang/types.zig");
 const formats = @import("../../format/formats.zig");
 const formats_open = @import("formats_open.zig");
 
+/// Whether `w` is a bare UPSERT into an Iceberg table, which keys on the table's
+/// identifier fields when its source has no primary key to take.
+pub fn icebergKeyed(arena: std.mem.Allocator, w: ast.Write) bool {
+    if (w.mode != .upsert or w.mode.upsert.keys.len > 0) return false;
+    return @import("../../format/lake/iceberg_dml.zig").isTarget(arena, w.target);
+}
+
 /// Bare `upsert` takes its keys from the source table's primary key; a non-table
 /// source gets an error pointing at `upsert on <col>`.
 pub fn resolveUpsertKeys(env: *Env, w: ast.Write) !ast.Write {
     if (w.mode != .upsert or w.mode.upsert.keys.len > 0) return w;
-    const desc = env.pipe.sql_desc orelse return planErr(env.diag, options.bare_upsert_source_msg);
+    const desc = env.pipe.sql_desc orelse {
+        if (icebergKeyed(env.arena, w)) return w;
+        return planErr(env.diag, options.bare_upsert_source_msg);
+    };
     const table = desc.table orelse return planErr(env.diag, options.bare_upsert_query_msg);
     var pctx = SplitCtx{ .gpa = env.gpa, .kind = desc.kind, .cfg = desc.cfg, .base_sql = desc.base_sql, .report = try readReport(env, @tagName(desc.kind)), .prof = env.profile, .pool = env.conn_pool };
     const prober = split.Prober{ .ctx = &pctx, .openFn = proberOpen };

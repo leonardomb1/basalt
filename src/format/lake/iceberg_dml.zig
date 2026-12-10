@@ -27,6 +27,10 @@ const ddml = @import("delta_dml.zig");
 const iceberg = @import("iceberg.zig");
 const iw = @import("iceberg_write.zig");
 const table = @import("table.zig");
+const ddm = @import("delta_merge.zig");
+const dw = @import("delta_write.zig");
+const itypes = @import("iceberg_types.zig");
+const driver = @import("../../exec/driver.zig");
 
 const refuse = table.refuse;
 
@@ -63,6 +67,10 @@ pub fn isTarget(arena: std.mem.Allocator, target: []const u8) bool {
 
 /// `target`'s table at its current snapshot, its files the bounds may hold rows in.
 pub fn open(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound) !Target {
+    return open_(arena, target, bounds);
+}
+
+fn open_(arena: std.mem.Allocator, target: []const u8, bounds: []const Bound) !Target {
     const p = try iw.plan(arena, target, .append, false, null, .snappy, .{ .fields = &.{} });
     const meta = p.meta orelse return refuse("{s} holds no Iceberg table", .{p.name});
     const opened = try iceberg.openLive(arena, p.name, p.files_root, meta);
@@ -297,5 +305,97 @@ pub const Writer = struct {
 
     pub fn abort(self: *Writer) void {
         self.sink.abort();
+    }
+};
+
+/// An UPSERT into an Iceberg table, merged on read by the Delta merge over the
+/// table's live files (`delta_merge.Merge.initLake`): the incoming rows spooled,
+/// matched by key against the files their keys' bounds may hold, the merged and
+/// inserted rows written as new data files and the matched rows deleted, in one
+/// commit. A bare UPSERT keys on the table's identifier fields.
+pub const Upsert = struct {
+    t: Target,
+    plan: *const iw.Plan,
+    merge: *ddm.Merge,
+    out: *iw.Sink,
+
+    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, codec: @import("../compress/codecs.zig").Codec, opts: ddm.Opts) !*Upsert {
+        const t = try open_(arena, target, &.{});
+        const p = try iw.plan(arena, target, .append, false, null, codec, schema);
+        const keys = if (keys_in.len > 0) keys_in else try identifiers(arena, p);
+        const cols = try arena.alloc(dw.Col, p.cols.len);
+        for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
+        const mp = try arena.create(dw.Plan);
+        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
+        try dw.upsertCols(mp, arena);
+        const out_plan = try iw.plan(arena, target, .append, false, null, codec, .{ .fields = &.{} });
+        const self = try arena.create(Upsert);
+        self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, t.opened.layout, opts), .out = undefined };
+        errdefer self.merge.deinit();
+        self.out = try iw.Sink.open(gpa, arena, out_plan);
+        return self;
+    }
+
+    /// The table's identifier fields, what a bare UPSERT matches rows on.
+    fn identifiers(arena: std.mem.Allocator, p: *const iw.Plan) ![]const []const u8 {
+        const ids = if (p.schema_json == .object) p.schema_json.object.get("identifier-field-ids") else null;
+        const list = if (ids) |x| (if (x == .array) x.array.items else &.{}) else &.{};
+        if (list.len == 0) return refuse("`UPSERT` into Iceberg table {s} has no key, and the table names no identifier fields; name it with `UPSERT ON (col)`", .{p.name});
+        const out = try arena.alloc([]const u8, list.len);
+        for (list, out) |x, *o| {
+            const id = itypes.int64(x) orelse return refuse("{s} names an identifier field that is not a field id", .{p.name});
+            o.* = for (p.cols) |c| {
+                if (c.id == id) break c.name;
+            } else return refuse("{s} names identifier field {d}, which is not one of its top-level columns; name the UPSERT's key with `UPSERT ON (col)`", .{ p.name, id });
+        }
+        return out;
+    }
+
+    pub fn sink(self: *Upsert) driver.Sink {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = driver.sinkVTable(Upsert);
+
+    pub fn writeBatch(self: *Upsert, arena: std.mem.Allocator, b: Batch) !void {
+        if (b.len == 0) return;
+        const cols = try arena.dupe(column.Column, b.columns);
+        for (self.plan.cols) |c| if (c.src) |k| {
+            cols[k] = try iw.asTable(arena, self.plan, c, b.columns[k]);
+        };
+        try self.merge.take(.{ .schema = b.schema, .columns = cols, .len = b.len });
+    }
+
+    pub fn close(self: *Upsert) !void {
+        defer self.merge.deinit();
+        errdefer self.out.abort();
+        const a = self.merge.mem.allocator();
+        if (self.merge.rows == 0) return self.out.abort();
+        const done = try self.merge.finishLake(.{ .ctx = self.out, .route = route });
+        const data = try self.out.entries();
+        const t = &self.t;
+        const hits = try a.alloc(std.DynamicBitSetUnmanaged, done.touched.len);
+        for (hits, done.hits) |*h, xs| {
+            var n: usize = 0;
+            for (xs) |x| n = @max(n, x + 1);
+            h.* = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
+            for (xs) |x| h.set(x);
+        }
+        var at = t.*;
+        at.match = done.touched;
+        const d = try deletes(a, &at, hits);
+        const seen = try a.alloc([]const u8, t.opened.live.len);
+        for (seen, t.opened.live) |*s, l| s.* = l.data.recorded;
+        _ = try iw.commit(a, t.plan, .{ .operation = "overwrite", .data = data, .deletes = d.entries, .dropped = d.dropped, .touched = d.touched, .seen = seen, .deleted_rows = @intCast(d.rows) });
+    }
+
+    fn route(ctx: *anyopaque, a: std.mem.Allocator, b: Batch) anyerror!void {
+        const s: *iw.Sink = @ptrCast(@alignCast(ctx));
+        return s.writeBatch(a, b);
+    }
+
+    pub fn abort(self: *Upsert) void {
+        self.out.abort();
+        self.merge.deinit();
     }
 };

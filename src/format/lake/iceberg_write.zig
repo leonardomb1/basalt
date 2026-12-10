@@ -902,10 +902,7 @@ pub const Sink = struct {
                 out.* = try @import("../../exec/op/join.zig").nullColumn(arena, c.ty, n);
                 continue;
             };
-            var src = b.columns[k];
-            if (!c.ty.isNested() and converts(src.ty, c.ty)) src = try castColumn(arena, src, c.ty, c.name, p.name);
-            if (c.ty.isNested() and !src.ty.eql(c.ty)) src = try fit.reshape(arena, src, c.ty);
-            src.ty = c.ty;
+            const src = try asTable(arena, p, c, b.columns[k]);
             out.* = if (rows) |x| try column.permute(arena, src, x) else src;
         }
         const o = try self.fileFor(key, part);
@@ -1062,6 +1059,15 @@ pub const Sink = struct {
     }
 };
 
+/// Incoming column `src` as table column `c` holds its values.
+pub fn asTable(arena: std.mem.Allocator, p: *const Plan, c: Col, src_in: column.Column) !column.Column {
+    var src = src_in;
+    if (!c.ty.isNested() and converts(src.ty, c.ty)) src = try castColumn(arena, src, c.ty, c.name, p.name);
+    if (c.ty.isNested() and !src.ty.eql(c.ty)) src = try fit.reshape(arena, src, c.ty);
+    src.ty = c.ty;
+    return src;
+}
+
 fn ownValues(arena: std.mem.Allocator, vs: []const Value) ![]const Value {
     const out = try arena.alloc(Value, vs.len);
     for (out, vs) |*o, v| o.* = try v.own(arena);
@@ -1168,6 +1174,9 @@ pub const Change = struct {
     deletes: []const Entry = &.{},
     dropped: []const Dropped = &.{},
     touched: []const Touched = &.{},
+    /// The live data files the change was planned over, when another writer's
+    /// added rows may change what it does (an UPSERT's keys may match them).
+    seen: ?[]const []const u8 = null,
     deleted_rows: i64 = 0,
     keep: bool = true,
 };
@@ -1209,7 +1218,7 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
         const location = if (base) |b| std.mem.trimRight(u8, str(b.get("location")) orelse p.location, "/") else p.location;
         const files_root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, location));
         const record_root = if (p.record_root.len > 0) p.record_root else location;
-        if (attempt > 0 and change.touched.len > 0) try stillApplies(arena, p, base.?, files_root, change.touched);
+        if (attempt > 0 and (change.touched.len > 0 or change.seen != null)) try stillApplies(arena, p, base.?, files_root, change);
         var carried: []const Carried = &.{};
         if (change.keep) if (st.current) |cur| {
             const all = try carriedManifests(arena, p, base.?, cur);
@@ -1254,11 +1263,17 @@ fn dropsIn(dropped: []const Dropped, manifest: []const u8) bool {
     return false;
 }
 
-/// Refuses a commit whose deletes another writer's commit has made stale: a data
-/// file they delete rows of is gone, or its rows are now deleted by another vector.
-fn stillApplies(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, root: []const u8, touched: []const Touched) !void {
+/// Refuses a commit another writer's commit has made stale: a data file its
+/// deletes delete rows of is gone, or its rows are now deleted by another vector;
+/// or, for a change that names the files it saw, a data file was added.
+fn stillApplies(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, root: []const u8, change: Change) !void {
     const live = (try iceberg.openLive(arena, p.name, root, meta)).live;
-    for (touched) |t| {
+    if (change.seen) |seen| for (live) |l| {
+        for (seen) |x| {
+            if (std.mem.eql(u8, x, l.data.recorded)) break;
+        } else return refuse("{s}: another writer added rows while basalt upserted into it, which its keys may match; run the statement again", .{p.name});
+    };
+    for (change.touched) |t| {
         const l = for (live) |x| {
             if (std.mem.eql(u8, x.data.recorded, t.recorded)) break x;
         } else return refuse("{s}: another writer removed data file `{s}` while basalt changed its rows; run the statement again", .{ p.name, baseName(t.recorded) });

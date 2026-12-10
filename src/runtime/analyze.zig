@@ -360,6 +360,19 @@ pub const sqlOptionProblem = @import("analyze/options.zig").sqlOptionProblem;
 pub const checkSinkConnection = @import("analyze/options.zig").checkSinkConnection;
 pub const unknownConnectionMsg = @import("analyze/options.zig").unknownConnectionMsg;
 pub const checkBareUpsert = @import("analyze/options.zig").checkBareUpsert;
+
+/// Whether `target` may be an Iceberg table, whose bare UPSERT the run decides
+/// once it can read the identifier fields it keys on: a catalog's table, a remote
+/// folder, or a local one holding `metadata/`.
+fn lakeTarget(target: []const u8) bool {
+    if (@import("../format/lake/iceberg_catalog.zig").isUrl(target)) return true;
+    if (!std.mem.endsWith(u8, target, "/")) return false;
+    if (std.mem.indexOf(u8, target, "://") != null) return true;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const meta = std.fmt.bufPrint(&buf, "{s}metadata", .{target}) catch return false;
+    std.fs.cwd().access(meta, .{}) catch return false;
+    return true;
+}
 const options = @import("analyze/options.zig");
 pub const windowFuncType = @import("analyze/schema.zig").windowFuncType;
 pub const windowOffset = @import("analyze/schema.zig").windowOffset;
@@ -1846,7 +1859,7 @@ const Ctx = struct {
             self.diag.stamp(stages[stages.len - 1].pos);
             return e;
         };
-        checkBareUpsert(stages, self.connections, self.diag) catch |e| {
+        if (!lakeTarget(w.target)) checkBareUpsert(stages, self.connections, self.diag) catch |e| {
             self.diag.stamp(stages[stages.len - 1].pos);
             return e;
         };
