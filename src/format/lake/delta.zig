@@ -32,7 +32,8 @@ const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
-const Layout = @import("../parquet/fit.zig").Layout;
+const fit = @import("../parquet/fit.zig");
+const Layout = fit.Layout;
 const Mapping = @import("../parquet/fit.zig").Mapping;
 const Reader = @import("../parquet/read.zig").Reader;
 const Value = @import("../../exec/value.zig").Value;
@@ -1031,6 +1032,7 @@ pub fn layoutOf(arena: std.mem.Allocator, st: *const State, root: []const u8, ad
     }
 
     const files = try arena.alloc(Layout.File, adds.len);
+    const store = try fit.DeleteStore.create(arena);
     for (files, adds) |*f, a| {
         const decoded = a.path;
         const parts = try arena.alloc(Value, part_fields.len);
@@ -1043,7 +1045,7 @@ pub fn layoutOf(arena: std.mem.Allocator, st: *const State, root: []const u8, ad
         if (a.dv) |dv| {
             const ref = try arena.create(dvs.Ref);
             ref.* = .{ .name = name, .root = root, .file = decoded, .d = try dvs.descriptor(name, decoded, dv) };
-            if (ref.d.cardinality > 0) f.deletes = ref.deletes();
+            if (ref.d.cardinality > 0) f.deletes = try store.share(arena, ref.deletes());
         }
     }
     const out = try arena.create(FileLayout);

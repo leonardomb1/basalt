@@ -292,6 +292,7 @@ const Table = struct {
         var both = std.array_list.Managed(Both).init(a);
         var part_fields: []const usize = &.{};
         if (snap) |s| {
+            const store = try fit.DeleteStore.create(a);
             const found = try self.scan(s);
             const idents = try self.identities(schema_json, fields, found.data);
             part_fields = idents.fields;
@@ -301,7 +302,7 @@ const Table = struct {
                     .size = d.size,
                     .parts = idents.parts[k],
                     .stats = try statsJson(a, &leaves, d),
-                    .deletes = try self.deletesFor(d, found.deletes, mapping, &leaves),
+                    .deletes = if (try self.deletesFor(d, found.deletes, mapping, &leaves)) |x| try store.share(a, x) else null,
                 },
                 .live = .{ .data = d, .dv = vectorOf(d, found.deletes) },
             });

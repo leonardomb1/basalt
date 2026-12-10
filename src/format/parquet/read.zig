@@ -369,7 +369,7 @@ pub const Reader = struct {
     fn deletedRows(self: *Reader, d: Deletes) !*const roaring.Bitmap {
         if (self.deleted == null) {
             const total = try self.rowFirsts();
-            self.deleted = try d.load(d.ctx, self.arena, total);
+            self.deleted = try d.rows(self.arena, total);
         }
         return &self.deleted.?;
     }

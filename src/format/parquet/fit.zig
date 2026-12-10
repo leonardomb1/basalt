@@ -316,7 +316,60 @@ pub fn openMapped(arena: std.mem.Allocator, path: []const u8, size: ?u64, mappin
 pub const Deletes = struct {
     ctx: *const anyopaque,
     load: *const fn (ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap,
+    /// Where every reader of the file finds them once one has loaded them.
+    shared: ?*Shared = null,
+
+    /// The rows, loaded in `arena` or, when shared, by the file's first reader.
+    pub fn rows(self: Deletes, arena: std.mem.Allocator, total: u64) !roaring.Bitmap {
+        const s = self.shared orelse return self.load(self.ctx, arena, total);
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        if (s.rows) |b| return b;
+        const b = try self.load(self.ctx, arena, total);
+        s.rows = try copyBitmap(s.store.safe.allocator(), b);
+        return s.rows.?;
+    }
 };
+
+/// A file's deletes as its readers share them: a table's files are read on lanes,
+/// a reader for each of a file's row groups, and a position delete file named by
+/// many data files is read once for each, not once for each row group too.
+pub const Shared = struct {
+    store: *DeleteStore,
+    mutex: std.Thread.Mutex = .{},
+    rows: ?roaring.Bitmap = null,
+};
+
+/// A table's loaded deletes, kept in its arena behind a lock, as lanes add to it.
+pub const DeleteStore = struct {
+    safe: std.heap.ThreadSafeAllocator,
+
+    pub fn create(arena: std.mem.Allocator) !*DeleteStore {
+        const s = try arena.create(DeleteStore);
+        s.* = .{ .safe = .{ .child_allocator = arena } };
+        return s;
+    }
+
+    /// `d` with a place of its own in the store; made while the table resolves.
+    pub fn share(self: *DeleteStore, arena: std.mem.Allocator, d: Deletes) !Deletes {
+        const s = try arena.create(Shared);
+        s.* = .{ .store = self };
+        var out = d;
+        out.shared = s;
+        return out;
+    }
+};
+
+fn copyBitmap(a: std.mem.Allocator, b: roaring.Bitmap) !roaring.Bitmap {
+    const cs = try a.alloc(roaring.Container, b.containers.len);
+    for (cs, b.containers) |*c, x| {
+        c.* = x;
+        c.data = try a.dupe(u8, x.data);
+    }
+    var out = b;
+    out.containers = cs;
+    return out;
+}
 
 /// How a table's columns are found in its files: each by a physical name or a
 /// field id, a struct's fields likewise, and a list's element or a map's key and
@@ -753,4 +806,31 @@ test "a file's struct fits the table's: a field the file lacks reads NULL, one t
     try testing.expect(got.ty.eql(now_l));
     try testing.expectEqualStrings("[{\"a\":1,\"b\":null},null]", try @import("../../exec/nested.zig").jsonText(a, got.getValue(0).nested));
     try testing.expect(got.getValue(1) == .null);
+}
+
+test "a shared file's deletes are loaded once for all its readers, each given the same rows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Count = struct {
+        var loads: usize = 0;
+        fn load(_: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
+            loads += 1;
+            const gone = try arena.alloc(bool, @intCast(rows));
+            @memset(gone, false);
+            gone[3] = true;
+            return roaring.ofRows(arena, gone);
+        }
+    };
+    Count.loads = 0;
+    const store = try DeleteStore.create(a);
+    const d = try store.share(a, .{ .ctx = undefined, .load = Count.load });
+    for (0..3) |_| {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        const b = try d.rows(scratch.allocator(), 10);
+        try testing.expectEqual(@as(usize, 1), b.count(0, 10));
+        try testing.expectEqual(@as(usize, 1), b.count(3, 1));
+    }
+    try testing.expectEqual(@as(usize, 1), Count.loads);
 }
