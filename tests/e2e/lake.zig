@@ -623,7 +623,7 @@ test "Iceberg write: appends to Spark's tables, partitioned by its transforms, p
     try testing.expect(std.mem.indexOf(u8, v3_meta, "\"next-row-id\":21") != null);
 }
 
-test "Iceberg DELETE and UPDATE: merge-on-read, position delete files in v2, a v3 file's deletion vector replaced by one holding its rows too" {
+test "Iceberg DELETE, UPDATE and INSERT: merge-on-read, position delete files in v2, a v3 file's deletion vector replaced by one holding its rows too" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -636,12 +636,14 @@ test "Iceberg DELETE and UPDATE: merge-on-read, position delete files in v2, a v
         "UPDATE '$B/d2/' SET v = upper(v) WHERE id >= 8;",
         "DELETE FROM '$B/v3_dv/' WHERE id IN (1, 2, 20);",
         "DELETE FROM '$B/v2_posdel/' WHERE v = 'seven';",
+        "INSERT INTO '$B/d2/' SELECT 10 AS id, 'even' AS cat, 'v10' AS v;",
+        "INSERT INTO '$B/d2/' (id, cat) VALUES (11, 'odd');",
     }) |q| {
         const r = try runIn(a, &tmp, q, 1);
         if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
         try testing.expect(r.err == null);
     }
-    try testing.expectEqualStrings("id,cat,v\n0,even,v0\n1,odd,v1\n3,odd,v3\n4,even,v4\n6,even,v6\n8,even,V8\n9,odd,V9\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/d2/' ORDER BY id"));
+    try testing.expectEqualStrings("id,cat,v\n0,even,v0\n1,odd,v1\n3,odd,v3\n4,even,v4\n6,even,v6\n8,even,V8\n9,odd,V9\n10,even,v10\n11,odd,\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/d2/' ORDER BY id"));
     try testing.expectEqualStrings("id\n4\n5\n7\n8\n10\n11\n13\n14\n16\n17\n19\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/v3_dv/' ORDER BY id"));
     try testing.expectEqualStrings("n\n7\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_posdel/'", 1));
     const v3_meta = try tmp.dir.readFileAlloc(a, "v3_dv/metadata/v4.metadata.json", 1 << 20);

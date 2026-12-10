@@ -2617,7 +2617,6 @@ pub fn checkFileSink(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!v
         return fail(diag, "cannot write `{s}`: a folder is written as a Delta or Iceberg table, not as {s} files; drop `format`, or name a file", .{ w.target, formats.of(f).label });
     if (to_file) if (try writeFormat(w, hints, diag)) |f| if (f == .iceberg) {
         if (@import("../format/lake/iceberg_write.zig").storeProblem(w.target)) |why| return fail(diag, "cannot write Iceberg table `{s}`: {s}", .{ w.target, why });
-        if (w.insert != null) return fail(diag, "INSERT into Iceberg table `{s}` is not written by basalt yet; `LOAD INTO` appends to it", .{w.target});
         return;
     };
     if (deltaTarget(w, hints)) {
