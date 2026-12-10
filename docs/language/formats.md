@@ -229,8 +229,9 @@ fixed-length binary that is no UUID or decimal) fails the read naming the
 column, as does a file whose variant is not the struct the protocol defines.
 
 A table using a reader feature basalt does not honour is refused, naming it,
-rather than read into wrong rows: a catalog-managed table, a reader version
-past 3, and any feature basalt does not know. `deletionVectors`,
+rather than read into wrong rows: a catalog-managed table read by its folder
+(through a [Unity Catalog](connections.md) connection it reads), a reader
+version past 3, and any feature basalt does not know. `deletionVectors`,
 `columnMapping`, `timestampNtz`, `vacuumProtocolCheck`, `typeWidening`,
 `variantType`, `variantShredding`, `v2Checkpoint` and `collations` read as
 described (a collated string column reads its text, compared bytewise as basalt

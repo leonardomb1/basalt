@@ -25,6 +25,7 @@ const smb_keys = schema.keyNames(&schema.smb);
 const ftp_keys = schema.keyNames(&schema.ftp);
 const azure_keys = schema.keyNames(&schema.azure);
 const iceberg_keys = schema.keyNames(&schema.iceberg);
+const unity_keys = schema.keyNames(&schema.unity);
 
 const stream_int_keys = [_][]const u8{ "port", "fe_port", "buckets", "replication_num", "connect_timeout", "query_timeout" };
 const stream_str_keys = [_][]const u8{ "host", "fe_host", "be_url", "load_url", "database", "user", "password", "label_prefix", "load_size", "compression" };
@@ -52,6 +53,7 @@ fn connectionKeys(connector: []const u8) ?[]const []const u8 {
     if (fileKeys(connector)) |keys| return keys;
     if (std.mem.eql(u8, connector, "azure")) return &azure_keys;
     if (std.mem.eql(u8, connector, "iceberg")) return &iceberg_keys;
+    if (std.mem.eql(u8, connector, "unity")) return &unity_keys;
     const conn = registry.Connector.parse(connector) orelse return null;
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return &stream_keys;
@@ -92,6 +94,23 @@ pub fn icebergUriMsg(arena: std.mem.Allocator, name: []const u8) Error![]const u
 
 pub fn icebergSecretMsg(arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
     return msgfmt.allocPrint(arena, "iceberg connection `{s}` has a `client_id` but no `client_secret`, which an OAuth token request needs with it", .{name});
+}
+
+pub fn unityUriMsg(arena: std.mem.Allocator, name: []const u8) Error![]const u8 {
+    return msgfmt.allocPrint(arena, "unity connection `{s}` needs a `uri`, its Unity Catalog server's base URL (`uri = 'https://uc.example.com'`)", .{name});
+}
+
+/// A unity connection's keys, each a literal or env()/secret(), a `uri` among them.
+fn unityProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]const u8 {
+    var uri = false;
+    for (c.config) |attr| {
+        if (!containsKey(&unity_keys, attr.key)) return try unknownOptionMsg(arena, c, attr.key);
+        const text = try literalText(arena, attr.value);
+        if (text == null and !isEnvCall(attr.value) and !schema.scriptBound(attr.value)) return literal_cfg_msg;
+        if (std.mem.eql(u8, attr.key, "uri")) uri = true;
+    }
+    if (!uri) return try unityUriMsg(arena, c.name);
+    return null;
 }
 
 /// An iceberg connection's keys, each a literal or env()/secret(), a `uri` among
@@ -229,6 +248,7 @@ pub fn connectionProblem(arena: std.mem.Allocator, c: ast.Connection) Error!?[]c
     if (conn == .http) return httpProblem(arena, c);
     if (conn == .azure) return azureProblem(arena, c);
     if (conn == .iceberg) return icebergProblem(arena, c);
+    if (conn == .unity) return unityProblem(arena, c);
     const keys = fileKeys(c.connector) orelse return null;
     var host: ?[]const u8 = null;
     var host_known = false;

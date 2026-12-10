@@ -106,10 +106,16 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
                     _ = self.advance();
                     try parts.append(try self.parseNameSegment());
                 }
-                const iceberg = if (self.connType(head)) |k| std.ascii.eqlIgnoreCase(k, "iceberg") else false;
+                const kind = self.connType(head);
+                const iceberg = if (kind) |k| std.ascii.eqlIgnoreCase(k, "iceberg") else false;
+                const unity = if (kind) |k| std.ascii.eqlIgnoreCase(k, "unity") else false;
                 if (iceberg) {
                     if (parts.items.len < 2) return self.fail(pos, "`{s}.{s}`: an Iceberg catalog's table is read as `{s}.namespace.table`", .{ head, parts.items[0], head });
                     node = .{ .read = .{ .connector = "csv", .form = .{ .path = try icebergPath(self, head, parts.items, pos) } } };
+                    own = parts.items[parts.items.len - 1];
+                } else if (unity) {
+                    if (parts.items.len < 2 or parts.items.len > 3) return self.fail(pos, "`{s}`: a Unity Catalog table is read as `{s}.catalog.schema.table`", .{ head, head });
+                    node = .{ .read = .{ .connector = "csv", .form = .{ .path = try catalogPath(self, "unity://", head, parts.items, pos) } } };
                     own = parts.items[parts.items.len - 1];
                 } else {
                     node = .{ .read = .{ .connector = head, .form = .{ .table = .{ .parts = try parts.toOwnedSlice() } } } };
@@ -301,12 +307,18 @@ pub fn parseRetry(self: *Parser, hints: *std.array_list.Managed(ast.Hint)) Error
 /// its name) as the path a lake table read resolves through the catalog:
 /// `iceberg://conn/ns/…/table/`, the connection by the name the program knows it as.
 pub fn icebergPath(self: *Parser, conn: []const u8, parts: []const []const u8, pos: ast.Pos) Error![]const u8 {
+    return catalogPath(self, "iceberg://", conn, parts, pos);
+}
+
+/// A catalog table's path: `scheme` (`iceberg://`, `unity://`), the connection, then
+/// the name's parts, each a segment.
+pub fn catalogPath(self: *Parser, scheme: []const u8, conn: []const u8, parts: []const []const u8, pos: ast.Pos) Error![]const u8 {
     const name = self.resolveName(.conn, conn, pos.file) orelse conn;
     var out = std.array_list.Managed(u8).init(self.arena);
-    try out.appendSlice("iceberg://");
+    try out.appendSlice(scheme);
     try out.appendSlice(name);
     for (parts) |p| {
-        if (std.mem.indexOfScalar(u8, p, '/') != null) return self.fail(pos, "Iceberg table name `{s}` holds a `/`, which basalt does not read", .{p});
+        if (std.mem.indexOfScalar(u8, p, '/') != null) return self.fail(pos, "catalog table name `{s}` holds a `/`, which basalt does not read", .{p});
         try out.append('/');
         try out.appendSlice(p);
     }

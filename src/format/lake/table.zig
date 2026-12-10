@@ -89,6 +89,7 @@ pub const Found = struct { kind: Kind, listed: ?[]const []const u8 = null };
 /// holding both a Delta log and Iceberg metadata (Delta UniForm) is read as Delta.
 pub fn detect(arena: std.mem.Allocator, root: []const u8) !?Found {
     if (@import("iceberg_catalog.zig").isUrl(root) or iceberg.isMetadataPath(root)) return .{ .kind = .iceberg };
+    if (@import("unity_catalog.zig").isUrl(root)) return .{ .kind = .delta };
     if (try holdsDelta(arena, root)) |listed| return .{ .kind = .delta, .listed = listed.items };
     if (try holdsIceberg(arena, root)) |listed| return .{ .kind = .iceberg, .listed = listed.items };
     return null;
@@ -416,6 +417,7 @@ test {
     _ = @import("iceberg_maint.zig");
     _ = @import("history.zig");
     _ = @import("delta_uniform.zig");
+    _ = @import("unity_catalog.zig");
     _ = @import("iceberg_types.zig");
     _ = @import("roaring.zig");
 }

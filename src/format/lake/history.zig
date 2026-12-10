@@ -66,18 +66,21 @@ pub fn open(arena: std.mem.Allocator, gpa: std.mem.Allocator, target_in: []const
     return s.source();
 }
 
-/// `conn.ns.table` of a declared Iceberg catalog connection as the path a read of
-/// it takes; any other target as it is.
+/// `conn.ns.table` of a declared Iceberg or Unity Catalog connection as the path a
+/// read of it takes; any other target as it is.
 fn catalogUrl(arena: std.mem.Allocator, t: []const u8) ![]const u8 {
     if (std.mem.indexOfScalar(u8, t, '/') != null) return t;
     const dot = std.mem.indexOfScalar(u8, t, '.') orelse return t;
-    if (!catalog.known(t[0..dot])) return t;
+    const unity = @import("unity_catalog.zig");
+    const scheme = if (catalog.known(t[0..dot])) catalog.scheme else if (unity.known(t[0..dot])) unity.scheme else return t;
     const rest = try arena.dupe(u8, t[dot + 1 ..]);
     std.mem.replaceScalar(u8, rest, '.', '/');
-    return std.mem.concat(arena, u8, &.{ catalog.scheme, t[0..dot], "/", rest, "/" });
+    return std.mem.concat(arena, u8, &.{ scheme, t[0..dot], "/", rest, "/" });
 }
 
-fn deltaRows(arena: std.mem.Allocator, root_in: []const u8) ![]Row {
+fn deltaRows(arena: std.mem.Allocator, target: []const u8) ![]Row {
+    const unity = @import("unity_catalog.zig");
+    const root_in = if (unity.isUrl(target)) try unity.rootOf(arena, target) else target;
     const root = if (std.mem.endsWith(u8, root_in, "/")) root_in else try std.mem.concat(arena, u8, &.{ root_in, "/" });
     const log = try std.mem.concat(arena, u8, &.{ root, delta.log_dir });
     var versions = std.array_list.Managed(u64).init(arena);

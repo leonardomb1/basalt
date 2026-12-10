@@ -133,6 +133,15 @@ pub const Evolve = enum { keep, fill, merge, overwrite };
 
 pub const Property = struct { key: []const u8, value: []const u8 };
 
+pub const Unity = struct {
+    url: []const u8,
+    uuid: []const u8,
+    uri: []const u8,
+    managed: bool,
+    /// The write creates the table, registering it after its first commit.
+    creates: bool = false,
+};
+
 /// `table_properties` entries as properties: `key=value`, the key trimmed.
 pub fn propertiesOf(arena: std.mem.Allocator, entries: []const []const u8) ![]const Property {
     const out = try arena.alloc(Property, entries.len);
@@ -146,7 +155,7 @@ pub fn propertiesOf(arena: std.mem.Allocator, entries: []const []const u8) ![]co
 }
 
 /// The features a reader must know (and a writer), as the protocol lists them.
-const reader_writer_features = [_][]const u8{ "columnMapping", "deletionVectors", "timestampNtz", "typeWidening", "v2Checkpoint", "vacuumProtocolCheck", "variantType", "variantShredding" };
+const reader_writer_features = [_][]const u8{ "columnMapping", "deletionVectors", "timestampNtz", "typeWidening", "v2Checkpoint", "vacuumProtocolCheck", "variantType", "variantShredding", "catalogManaged" };
 
 /// What a legacy protocol's versions imply, as the features a table-features
 /// protocol lists for them.
@@ -240,7 +249,7 @@ pub fn applyProperties(arena: std.mem.Allocator, p: *Plan, props: []const Proper
     }
     var raised = created;
     for (need.items) |f| {
-        if (!oneOf(f, &honoured)) return refuse("{s}: basalt does not write tables with feature `{s}`", .{ p.name, f });
+        if (!oneOf(f, &honoured) and !std.mem.eql(u8, f, "catalogManaged")) return refuse("{s}: basalt does not write tables with feature `{s}`", .{ p.name, f });
         const rw = oneOf(f, &reader_writer_features);
         if (rw and !oneOf(f, rf.items)) {
             try rf.append(f);
@@ -684,6 +693,9 @@ pub const Plan = struct {
     compat: bool = false,
     /// The Parquet field ids of the data files' elements in pre-order, under `compat`.
     element_ids: ?[]const ?i32 = null,
+    /// A Unity Catalog table's: the catalog that commits a managed one, or that
+    /// registers the table this write creates once its first version is written.
+    unity: ?Unity = null,
 
     /// What EXPLAIN and `check` add after the root.
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
@@ -695,6 +707,7 @@ pub const Plan = struct {
 /// Why `root` cannot hold a Delta table basalt commits to, or null: a commit must
 /// be created only if absent, which local disks and object stores do in one step.
 pub fn storeProblem(root: []const u8) ?[]const u8 {
+    if (@import("unity_catalog.zig").isUrl(root)) return null;
     if (table.isHttp(root)) return "a URL cannot be listed or written; write a Delta table to a local folder, s3:// or az://";
     for ([_][]const u8{ "sftp://", "smb://" }) |pre| if (std.mem.startsWith(u8, root, pre))
         return "SFTP and SMB have no create-if-absent write basalt can make a commit with, so two writers could overwrite each other's version; write a Delta table to a local folder, s3:// or az://";
@@ -717,7 +730,52 @@ pub fn plan(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool
 /// writes NULL for the table's columns the rows lack; `overwrite`, under a
 /// REPLACE, gives the table the rows' schema whole, and `partition_by` (or the
 /// table's partitioning, if its columns remain) partitions it.
-pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+pub fn planEvolving(arena: std.mem.Allocator, target: []const u8, mode: Mode, create_in: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+    const unity = @import("unity_catalog.zig");
+    if (unity.isUrl(target)) return planUnity(arena, target, mode, partition_by, codec, schema_in, evolve);
+    return planAt(arena, target, mode, create_in, partition_by, codec, schema_in, evolve);
+}
+
+/// A write to Unity Catalog table `url`: the table at its location, committed
+/// through the catalog when it manages it; or, when the catalog has none of that
+/// name, a managed table this write creates at the location a staging table gives,
+/// with the protocol and properties the catalog asks of a managed table.
+fn planUnity(arena: std.mem.Allocator, url: []const u8, mode: Mode, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+    const unity = @import("unity_catalog.zig");
+    if (try unity.locate(arena, url)) |t| {
+        const p = try planAt(arena, t.root, mode, false, partition_by, codec, schema_in, evolve);
+        p.name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{try unity.shown(arena, url)});
+        if (p.unity == null) p.unity = .{ .url = url, .uuid = t.uuid, .uri = t.uri, .managed = t.managed };
+        return p;
+    }
+    const s = try unity.Session.open(arena, url);
+    const staged = try s.stage();
+    const loc = if (staged.get("location")) |l| (if (l == .string) l.string else "") else "";
+    const id = if (staged.get("table-id")) |l| (if (l == .string) l.string else "") else "";
+    if (loc.len == 0 or id.len == 0) return refuse("Unity Catalog `{s}` answered a staging table with no location or id", .{s.ref.conn});
+    const root = try unity.rootFor(arena, loc);
+    const p = try planAt(arena, root, mode, true, partition_by, codec, schema_in, evolve);
+    p.name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{try unity.shown(arena, url)});
+    var props = std.array_list.Managed(Property).init(arena);
+    if (staged.get("required-properties")) |rp| if (rp == .object) {
+        var it = rp.object.iterator();
+        while (it.next()) |kv| if (kv.value_ptr.* == .string) try props.append(.{ .key = kv.key_ptr.*, .value = kv.value_ptr.string });
+    };
+    for ([_][]const u8{ "catalogManaged", "vacuumProtocolCheck" }) |f| try props.append(.{ .key = try std.mem.concat(arena, u8, &.{ "delta.feature.", f }), .value = "supported" });
+    if (p.cols.len > 0) try applyProperties(arena, p, props.items);
+    p.unity = .{ .url = url, .uuid = id, .uri = loc, .managed = true, .creates = true };
+    return p;
+}
+
+/// `planIn`, a table a Unity Catalog manages committed through it, whatever path
+/// the write named it by.
+fn planAt(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+    const p = try planIn(arena, root, mode, create, partition_by, codec, schema_in, evolve);
+    if (@import("unity_catalog.zig").managedAt(root)) |m| p.unity = .{ .url = m.url, .uuid = m.uuid, .uri = m.uri, .managed = true };
+    return p;
+}
+
+fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{root});
     if (storeProblem(root)) |why| return refuse("cannot write {s}: {s}", .{ name, why });
     if (schema_in) |s| for (s.fields) |f| if (!std.unicode.utf8ValidateSlice(f.name))
@@ -1165,6 +1223,10 @@ pub fn writable(st: *const delta.State, fields: []const Field, mode: Mode) !void
         return refuse("{s} needs Delta writer version {d}; basalt writes writer versions 1 to 7", .{ st.name, st.writer_version });
     if (st.writer_version == 7) for (st.writer_features) |f| {
         if (oneOf(f, &honoured)) continue;
+        if (std.mem.eql(u8, f, "catalogManaged")) {
+            if (st.via_catalog) continue;
+            return refuse("{s} is catalog-managed: its commits are its catalog's to make, so write it through its catalog's connection", .{st.name});
+        }
         return refuse("{s} uses writer feature `{s}`, which basalt does not honour, so it does not write the table", .{ st.name, f });
     };
     _ = fields;
@@ -1918,7 +1980,12 @@ pub const Sink = struct {
             try w.writeAll("{\"domainMetadata\":{\"domain\":\"delta.rowTracking\",\"configuration\":\"{\\\"rowIdHighWaterMark\\\":@@H@@}\",\"removed\":false}}\n");
         for (self.dirs.keys()) |d| try dlog.syncDir(d);
         var ts = dlog.TableStore{ .root = p.root };
-        self.committed = dlog.commit(a, ts.store(), p.name, .{
+        var us = @import("unity_catalog.zig").Store{ .root = p.root, .url = "", .uuid = "", .uri = "" };
+        const store = if (p.unity) |u| (if (u.managed and !u.creates) blk: {
+            us = .{ .root = p.root, .url = u.url, .uuid = u.uuid, .uri = u.uri };
+            break :blk us.store();
+        } else ts.store()) else ts.store();
+        self.committed = dlog.commit(a, store, p.name, .{
             .kind = if (p.snap == null) .create else if (self.compacting != null or self.dml != null) .upsert else switch (p.mode) {
                 .append => .append,
                 .replace => .replace,
@@ -1938,12 +2005,42 @@ pub const Sink = struct {
             return e;
         };
         self.begun.clearRetainingCapacity();
+        if (p.unity) |u| if (u.creates) try self.registerTable(u);
         self.checkpointAfter();
         self.mirrorAfter();
     }
 
     /// The table's checkpoint at the version just committed, when that version is
     /// one the table checkpoints at; a failure is warned of, as the commit stands.
+    /// Registers the managed table this write created in its Unity Catalog, its
+    /// first version written: its columns, partitioning, protocol and properties.
+    fn registerTable(self: *Sink, u: Unity) !void {
+        const p = self.plan;
+        const a = self.mem.allocator();
+        const unity = @import("unity_catalog.zig");
+        const s = try unity.Session.open(a, u.url);
+        var aw = std.Io.Writer.Allocating.init(a);
+        const w = &aw.writer;
+        try w.writeAll("{\"name\":");
+        try std.json.Stringify.value(s.ref.name, .{}, w);
+        try w.writeAll(",\"location\":");
+        try std.json.Stringify.value(u.uri, .{}, w);
+        try w.writeAll(",\"table-type\":\"MANAGED\",\"columns\":");
+        try w.writeAll(p.schema_string);
+        try w.writeAll(",\"partition-columns\":[");
+        for (p.parts, 0..) |k, i| {
+            if (i > 0) try w.writeByte(',');
+            try std.json.Stringify.value(p.cols[k].name, .{}, w);
+        }
+        try w.writeAll("],\"protocol\":");
+        const pr = try std.json.parseFromSliceLeaky(std.json.Value, a, p.protocol orelse return refuse("{s} was created with no protocol to register", .{p.name}), .{});
+        try unity.protocolJson(pr.object.get("protocol").?.object, w);
+        try w.writeAll(",\"properties\":");
+        try std.json.Stringify.value(std.json.Value{ .object = try configuration(a, p, null) }, .{}, w);
+        try w.print(",\"last-commit-timestamp-ms\":{d}}}", .{self.ict orelse std.time.milliTimestamp()});
+        try s.createTable(aw.written());
+    }
+
     /// Writes the committed version as the table's Iceberg mirror where the table
     /// keeps one (UniForm); a failure is a warning, the commit standing.
     fn mirrorAfter(self: *Sink) void {

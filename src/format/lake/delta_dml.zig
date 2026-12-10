@@ -86,7 +86,9 @@ pub const Target = struct {
 /// statistics (`minValues`, `maxValues`, `nullCount`) rule out one of `bounds`, the
 /// conditions' bounds on single columns. `whole_ok` (a DELETE with no subquery)
 /// lets a file whose partition values make every one true go unread.
-pub fn open(arena: std.mem.Allocator, root: []const u8, op: Op, conds: []const *const ast.Expr, bounds: []const Bound, whole_ok: bool) !Target {
+pub fn open(arena: std.mem.Allocator, target: []const u8, op: Op, conds: []const *const ast.Expr, bounds: []const Bound, whole_ok: bool) !Target {
+    const unity = @import("unity_catalog.zig");
+    const root = if (unity.isUrl(target)) try unity.rootOf(arena, target) else target;
     if (write.storeProblem(root)) |why| return refuse("cannot {s} Delta table `{s}`: {s}", .{ if (op == .delete) "delete from" else "update", root, why });
     const st = try delta.snapshot(arena, root, .{}, null);
     try st.checkProtocol();

@@ -48,6 +48,7 @@ pub const ftp = [_]Opt{ .{ .key = "host" }, .{ .key = "port", .kind = .port }, .
 
 pub const azure = [_]Opt{ .{ .key = "account" }, .{ .key = "endpoint" }, .{ .key = "key" }, .{ .key = "sas_token" } };
 pub const iceberg = [_]Opt{ .{ .key = "uri" }, .{ .key = "warehouse" }, .{ .key = "token" }, .{ .key = "client_id" }, .{ .key = "client_secret" }, .{ .key = "oauth_uri" }, .{ .key = "scope" } };
+pub const unity = [_]Opt{ .{ .key = "uri" }, .{ .key = "token" }, .{ .key = "catalog" } };
 
 pub const sql = [_]Opt{
     .{ .key = "host" }, .{ .key = "port", .kind = .port }, .{ .key = "database" }, .{ .key = "user" }, .{ .key = "password" }, .{ .key = "tls" },
@@ -115,6 +116,7 @@ fn tableFor(connector: []const u8) ?Table {
     if (fileTable(connector)) |t| return t;
     if (std.mem.eql(u8, connector, "azure")) return table(&azure);
     if (std.mem.eql(u8, connector, "iceberg")) return table(&iceberg);
+    if (std.mem.eql(u8, connector, "unity")) return table(&unity);
     const conn = registry.Connector.parse(connector) orelse return null;
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return table(&stream);
@@ -423,6 +425,7 @@ test "every table lists its keys in the order unknownOptionMsg names them today"
         .{ "ftp", "host, port, user, password" },
         .{ "azure", "account, endpoint, key, sas_token" },
         .{ "iceberg", "uri, warehouse, token, client_id, client_secret, oauth_uri, scope" },
+        .{ "unity", "uri, token, catalog" },
         .{ "postgres", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "mysql", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token, join_pushdown" },

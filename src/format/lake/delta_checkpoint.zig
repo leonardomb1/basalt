@@ -266,7 +266,7 @@ pub fn write(arena: std.mem.Allocator, root: []const u8, version: u64, now_ms: i
     }
     var out = Written{ .version = version, .rows = rows.total, .bytes = sum.bytes, .adds = whole.adds.count() };
     var cleans = if (s.property("delta.enableExpiredLogCleanup")) |t| !std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " "), "false") else true;
-    for (s.writer_features) |feat| if (std.mem.eql(u8, feat, "checkpointProtection")) {
+    for (s.writer_features) |feat| if (std.mem.eql(u8, feat, "checkpointProtection") or std.mem.eql(u8, feat, "catalogManaged")) {
         cleans = false;
     };
     if (cleans) out.keep_log_ms = retentionWith(s.property("delta.logRetentionDuration"), default_log_retention_ms);

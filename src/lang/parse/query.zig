@@ -386,11 +386,16 @@ pub fn parseWriteTarget(self: *Parser, pos: ast.Pos, what: []const u8) Error!ast
         var parts = std.array_list.Managed([]const u8).init(self.arena);
         try parts.append(try self.parseTargetSegment());
         while (self.eat(.dot)) try parts.append(try self.parseTargetSegment());
-        const iceberg = if (self.connType(written)) |k| std.ascii.eqlIgnoreCase(k, "iceberg") else false;
+        const kind = self.connType(written);
+        const iceberg = if (kind) |k| std.ascii.eqlIgnoreCase(k, "iceberg") else false;
         if (iceberg) {
             if (parts.items.len < 2) return self.fail(pos, "`{s}.{s}`: an Iceberg catalog's table is written as `{s}.namespace.table`", .{ written, parts.items[0], written });
             return .{ .connector = "csv", .form = null, .target = try @import("from.zig").icebergPath(self, written, parts.items, pos), .mode = .default };
         }
+        if (kind) |k| if (std.ascii.eqlIgnoreCase(k, "unity")) {
+            if (parts.items.len < 2 or parts.items.len > 3) return self.fail(pos, "`{s}`: a Unity Catalog table is written as `{s}.catalog.schema.table`", .{ written, written });
+            return .{ .connector = "csv", .form = null, .target = try @import("from.zig").catalogPath(self, "unity://", written, parts.items, pos), .mode = .default };
+        };
         const target = try std.mem.join(self.arena, ".", parts.items);
         write = .{ .connector = conn, .form = null, .target = target, .mode = .default };
     }

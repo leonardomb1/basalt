@@ -224,7 +224,13 @@ fn usage(w: anytype) !void {
         \\             WITH (changes_from = N[, changes_to = M]) its change feed.
         \\             LOAD INTO 'folder/' appends to it, REPLACEs it, or
         \\             UPSERT ON (k) [PARTIAL COLS (c)] merges rows into it; WITH
-        \\             (format = 'delta', partition_by = 'c') creates one
+        \\             (format = 'delta', partition_by = 'c') creates one;
+        \\             table_properties = 'delta.enableChangeDataFeed=true, ...'
+        \\             turns features on (UniForm: delta.enableIcebergCompatV2).
+        \\             conn.catalog.schema.table through CREATE CONNECTION <conn>
+        \\             TYPE unity OPTIONS (uri = '...'), a Unity Catalog, its
+        \\             managed tables committed through it. CALL delta_restore,
+        \\             delta_vacuum, delta_optimize; FROM table_history('<table>')
         \\  iceberg    a folder holding metadata/*.metadata.json reads as the Iceberg
         \\             table (v1-v3, past its deletes): WITH (snapshot_id = N) or
         \\             (timestamp = '...') an older snapshot; a metadata file's path

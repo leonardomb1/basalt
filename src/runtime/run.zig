@@ -784,7 +784,7 @@ pub fn noteLoad(env: *Env, pos: ?ast.Pos, err: ?anyerror, f: LoadFacts) void {
 }
 
 pub fn targetLabel(arena: std.mem.Allocator, w: ast.Write) ![]const u8 {
-    if (std.mem.eql(u8, w.connector, "csv") or w.target.len == 0) return ice_catalog.shown(arena, w.target);
+    if (std.mem.eql(u8, w.connector, "csv") or w.target.len == 0) return @import("../format/lake/unity_catalog.zig").shown(arena, try ice_catalog.shown(arena, w.target));
     return msgfmt.allocPrint(arena, "{s}.{s}", .{ w.connector, w.target });
 }
 
@@ -793,7 +793,7 @@ pub fn moveLabel(arena: std.mem.Allocator, first: ast.Stage, w: ast.Write) ![]co
     const src: []const u8 = switch (first.node) {
         .read => |rd| switch (rd.form) {
             .table => |q| try msgfmt.allocPrint(arena, "{s}.{s}", .{ rd.connector, try std.mem.join(arena, ".", q.parts) }),
-            .path => |p| try ice_catalog.shown(arena, p),
+            .path => |p| try @import("../format/lake/unity_catalog.zig").shown(arena, try ice_catalog.shown(arena, p)),
             .query => try msgfmt.allocPrint(arena, "{s} query", .{rd.connector}),
             else => rd.connector,
         },

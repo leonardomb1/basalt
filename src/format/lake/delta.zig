@@ -302,6 +302,9 @@ pub const State = struct {
     last_ict: ?i64 = null,
     row_hwm: ?i64 = null,
     meta_raw: ?std.json.Value = null,
+    /// Whether the table was found through the catalog that manages it, which may
+    /// then read it as `catalogManaged` asks.
+    via_catalog: bool = false,
     whole: ?*Whole = null,
 
     pub const Whole = struct {
@@ -672,8 +675,10 @@ pub const State = struct {
         if (self.reader_version < 3) return;
         for (self.features) |f| {
             if (oneOf(f, &.{ "columnMapping", "deletionVectors", "timestampNtz", "vacuumProtocolCheck", "v2Checkpoint" })) continue;
-            if (oneOf(f, &.{ "catalogManaged", "catalogOwned-preview" }))
-                return refuse("{s} is catalog-managed (reader feature `{s}`): its newest commits are held by a catalog, not in _delta_log/", .{ self.name, f });
+            if (oneOf(f, &.{ "catalogManaged", "catalogOwned-preview" })) {
+                if (self.via_catalog) continue;
+                return refuse("{s} is catalog-managed (reader feature `{s}`): its newest commits are held by a catalog, not in _delta_log/; read it through its catalog's connection", .{ self.name, f });
+            }
             if (oneOf(f, &.{ "typeWidening", "typeWidening-preview", "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "collations", "collations-preview" })) continue;
             return refuse("{s} needs reader feature `{s}`, which basalt does not know; reading without it could return wrong rows", .{ self.name, f });
         }
@@ -945,7 +950,9 @@ fn primitive(name: []const u8, col: []const u8, t: []const u8) !types.Type {
 
 /// `root`'s table at `at`; `listed` is `_delta_log/`'s listing when detection
 /// already made it.
-pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed_in: ?[]const []const u8) !*const table.Resolved {
+pub fn resolve(arena: std.mem.Allocator, target: []const u8, at: table.At, listed_in: ?[]const []const u8) !*const table.Resolved {
+    const unity = @import("unity_catalog.zig");
+    const root = if (unity.isUrl(target)) try unity.rootOf(arena, target) else target;
     if (at.changes != null) return @import("delta_changes.zig").resolve(arena, root, at, listed_in);
     const st = try snapshot(arena, root, at, listed_in);
     try st.checkProtocol();
@@ -1096,12 +1103,25 @@ pub fn listLog(arena: std.mem.Allocator, root: []const u8, listed_in: ?[]const [
     return .{ .name = name, .log_path = log_path, .log = log, .newest = newest };
 }
 
-fn replay(arena: std.mem.Allocator, root: []const u8, at: table.At, listed_in: ?[]const []const u8, whole: ?*State.Whole) !*State {
+fn replay(arena: std.mem.Allocator, root_in: []const u8, at: table.At, listed_in: ?[]const []const u8, whole: ?*State.Whole) !*State {
     _ = replays.fetchAdd(1, .monotonic);
+    const unity = @import("unity_catalog.zig");
+    const by_url = unity.isUrl(root_in);
+    const root = if (by_url) try unity.rootOf(arena, root_in) else root_in;
     var span = trace.begin(.replay, root);
     defer span.finish();
     span.items = 0;
-    const ls = try listLog(arena, root, listed_in);
+    var ls = try listLog(arena, root, if (by_url) null else listed_in);
+    if (try unity.ratified(arena, root)) |r| {
+        for (r.files) |f| try ls.log.commits.put(arena, f.version, f.path);
+        if (r.latest) |l| {
+            var it = ls.log.commits.keyIterator();
+            var past = std.array_list.Managed(u64).init(arena);
+            while (it.next()) |v| if (v.* > l) try past.append(v.*);
+            for (past.items) |v| _ = ls.log.commits.remove(v);
+            ls.newest = l;
+        }
+    }
     const name = ls.name;
     const log_path = ls.log_path;
     const log = ls.log;
@@ -1111,7 +1131,7 @@ fn replay(arena: std.mem.Allocator, root: []const u8, at: table.At, listed_in: ?
         return refuse("{s} has no version {d} (versions {d} to {d} can be read)", .{ name, target, log.oldest(newest), newest });
     const from = try log.base(target);
 
-    var st = State{ .arena = arena, .name = name, .key_root = try table.absoluteRoot(arena, root), .whole = whole };
+    var st = State{ .arena = arena, .name = name, .key_root = try table.absoluteRoot(arena, root), .whole = whole, .via_catalog = unity.managedAt(root) != null };
     if (from) |c| {
         const files = log.checkpoints.get(c).?;
         var k: u32 = 1;

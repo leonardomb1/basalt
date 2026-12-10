@@ -7,7 +7,7 @@
 #   ./tests/integration/run.sh mysql postgres  several
 #   KEEP=1 ./tests/integration/run.sh azure    leave the stack up afterwards
 #
-# Suite names: mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg
+# Suite names: mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg unity
 # arrow stdout kernel
 # (arrow needs `uv`: it reads the stream back with pyarrow; stdout needs nothing;
 # kernel needs python3 and boots PostgreSQL; azure and s3 need python3, to put the
@@ -18,7 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-ALL_SUITES="mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg arrow stdout kernel"
+ALL_SUITES="mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg unity arrow stdout kernel"
 DEFAULT_SUITES="$ALL_SUITES"
 SUITES="${*:-$DEFAULT_SUITES}"
 
@@ -44,6 +44,7 @@ for s in $SUITES; do
     azure)     services="$services azurite" ;;
     s3)        services="$services s3" ;;
     iceberg)   services="$services s3 iceberg-rest" ;;
+    unity)     mkdir -p /tmp/basalt-it-unity && chmod 777 /tmp/basalt-it-unity; services="$services unity" ;;
     parquet)   services="$services static static-norange pqtls" ;;  # local fixtures, plus HTTP(S)
     kernel)    services="$services postgres" ;;  # the session catalog cache
   esac
@@ -2529,6 +2530,41 @@ PY
   else
     tail -5 "$out/ice_pyiceberg.log"
     report "iceberg-catalog-pyiceberg-read (run error)" bad
+  fi
+fi
+
+# A Unity Catalog's managed Delta table, through its Delta API: created by its
+# first write (a staging table, then registered), appended to, upserted into,
+# deleted from and updated, each commit staged and added through the catalog and
+# then published; read back by name, with its history, and refused by folder, as a
+# catalog-managed table is the catalog's to read.
+if runs unity; then
+  for _ in $(seq 90); do curl -sf http://127.0.0.1:38080/api/2.1/unity-catalog/catalogs >/dev/null && break; sleep 2; done
+  us="it_$$"
+  curl -sf -X POST -H 'Content-Type: application/json' http://127.0.0.1:38080/api/2.1/unity-catalog/schemas -d "{\"name\":\"$us\",\"catalog_name\":\"unity\"}" >/dev/null
+  uc="CREATE CONNECTION uc TYPE unity OPTIONS (uri = 'http://127.0.0.1:38080', catalog = 'unity');"
+  printf 'id,name,val\n1,alpha,10\n2,"beta, gamma",\n12,"beta, gamma",99\n13,delta,70\n20,zeta,5\n' >"$out/uc_want.csv"
+  if brun run -c "$uc LOAD INTO uc.$us.t AS SELECT * FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$uc LOAD INTO uc.$us.t AS SELECT id + 10 AS id, name, val FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$uc LOAD INTO uc.$us.t UPSERT ON (id) AS SELECT 12 AS id, 'beta, gamma' AS name, 99 AS val;" &&
+     brun run -c "$uc DELETE FROM uc.$us.t WHERE id IN (3, 11);" &&
+     brun run -c "$uc UPDATE uc.$us.t SET val = 70 WHERE id = 13;" &&
+     brun run -c "$uc INSERT INTO uc.$us.t (id, name, val) VALUES (20, 'zeta', 5);" &&
+     brun run -c "$uc LOAD INTO '$out/uc_got.csv' AS SELECT * FROM uc.$us.t ORDER BY id;"; then
+    check unity-managed-write "$out/uc_got.csv" "$out/uc_want.csv"
+  else
+    report "unity-managed-write (run error)" bad
+  fi
+  if brun run -c "$uc LOAD INTO '$out/uc_hist.csv' AS SELECT COUNT(*) AS n FROM table_history('uc.$us.t');" && [ "$(tail -1 "$out/uc_hist.csv")" = "6" ]; then
+    report unity-history ok
+  else
+    report unity-history bad
+  fi
+  loc=$(curl -sf "http://127.0.0.1:38080/api/2.1/unity-catalog/delta/v1/catalogs/unity/schemas/$us/tables/t" | python3 -c "import json,sys; print(json.load(sys.stdin)['metadata']['location'].replace('file://',''))")
+  if ! brun run -c "SELECT COUNT(*) FROM '$loc/';" && grep -q "catalog-managed" "$out/last.log"; then
+    report unity-folder-read-refused ok
+  else
+    report unity-folder-read-refused bad
   fi
 fi
 

@@ -9,8 +9,8 @@ CREATE CONNECTION erp TYPE sqlserver OPTIONS (
 ```
 
 The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
-`doris`, `http`, `sftp`, `smb`, `ftp`, `azure` and `iceberg`; any other `TYPE` is
-a plan-time error.
+`doris`, `http`, `sftp`, `smb`, `ftp`, `azure`, `iceberg` and `unity`; any other
+`TYPE` is a plan-time error.
 
 - `postgres`, `mysql`, `sqlserver`: `host port database user password tls`
   (`off`, `require` or `insecure`). `require` verifies the server's certificate
@@ -33,6 +33,7 @@ a plan-time error.
   [Timeouts and dead peers](../connectors/databases.md#timeouts-and-dead-peers).
 - `azure`: `account endpoint key sas_token`, below.
 - `iceberg`: `uri warehouse token client_id client_secret oauth_uri scope`, below.
+- `unity`: `uri token catalog`, below.
 - An option the type does not read is a plan-time error, as is a database
   connection with no `host`.
 - `http`, `sftp`, `smb` and `ftp` have pages of their own: [HTTP APIs](../connectors/http.md),
@@ -128,6 +129,44 @@ requiring the table's uuid and its branch's snapshot), made again over a newer
 snapshot when another writer's comes first; the files go below the location the
 catalog gives the table, written with the storage's own credentials
 ([Writing Iceberg](formats.md#writing-iceberg)).
+
+A `unity` connection is a Unity Catalog (the open-source server, or another that
+offers its Delta API), whose Delta tables read and write as
+`name.catalog.schema.table`, or `name.schema.table` with the connection's
+`catalog`:
+
+```sql
+CREATE CONNECTION uc TYPE unity OPTIONS (uri = 'https://uc.example.com', token = secret('UC_TOKEN'), catalog = 'main');
+LOAD INTO uc.sales.orders AS SELECT * FROM 'orders_2026.parquet';
+DELETE FROM uc.sales.orders WHERE status = 'void';
+SELECT version, operation FROM table_history('uc.sales.orders');
+```
+
+Each statement asks the catalog's Delta API for the table (`GET
+…/api/2.1/unity-catalog/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}`,
+`token` sent as a bearer token) and reads or writes the
+[Delta table](formats.md#delta-lake) at the location it answers with, with the
+storage's own credentials (`AWS_*`, an `az://` connection, a local path), not ones
+the catalog may vend. A table the catalog manages (MANAGED, with the
+`catalogManaged` feature) is the catalog's to commit, as the Delta protocol asks:
+a read takes the commits the catalog has ratified and not yet published from
+`_delta_log/_staged_commits/`, ignoring any published version past the catalog's
+latest; a write stages its commit there, adds it through the catalog
+(`add-commit`, with `set-columns`, `set-properties`, `set-partition-columns` and
+`set-protocol` when the commit changes them, on the condition that the table is
+the one read), and then publishes it, and any earlier ratified one, as
+`_delta_log/<v>.json` in order, telling the catalog. A commit another writer wins
+is made again over the newer version, as a Delta commit by folder is. Such a table
+read or written by its folder rather than through the catalog is refused, and its
+log is never cleaned. An external table is read and written at its location as
+any Delta folder.
+
+A write to a table the catalog does not have creates a managed one: a staging
+table (`POST …/staging-tables`) gives its location and the protocol and
+properties a managed table must carry (deletion vectors, V2 checkpoints, vacuum
+protocol checks, in-commit timestamps, `catalogManaged`), its first version is
+written there with them, and the table is then registered (`POST …/tables`) with
+its columns, partitioning, protocol and properties.
 
 An option's value is a literal, `env('NAME')` / `secret('NAME')`, or the script's
 own: a `$name` that names a PARAM or LET takes its value, and a `${...}` in a text

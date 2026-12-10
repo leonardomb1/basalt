@@ -53,6 +53,7 @@ pub const Connector = enum {
     ftp,
     azure,
     iceberg,
+    unity,
     postgres,
     mysql,
     sqlserver,

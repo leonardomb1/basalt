@@ -93,6 +93,16 @@ services:
     ports: ["38181:8181"]
     depends_on: [s3]
 
+  # Unity Catalog's OSS server for the `unity` suite: its managed tables are stored
+  # under /tmp/basalt-it-unity, mounted at the same path on the host, so basalt
+  # reads and writes the files where the catalog's locations name them.
+  unity:
+    image: unitycatalog/unitycatalog:v0.8.0
+    ports: ["38080:8080"]
+    volumes:
+      - /tmp/basalt-it-unity:/tmp/basalt-it-unity
+      - ./unity.properties:/home/unitycatalog/etc/conf/server.properties:ro
+
   # Static file server for the remote-read tests: serves the committed Parquet
   # fixtures over plain HTTP. nginx honours `Range`, which is the half of the
   # reader worth testing — the whole-object fallback is exercised by pointing

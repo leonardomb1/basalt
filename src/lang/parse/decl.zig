@@ -41,7 +41,7 @@ pub fn parseConnection(self: *Parser, pos: Pos) Error!ast.Connection {
     if (hints.items.len > 0 and !std.mem.eql(u8, connector, "http"))
         return self.fail(hints.items[0].pos, "PAGINATE / RETRY / WITH on a connection are for `http` connections only", .{});
     try self.endStmt();
-    const logs_in = !eqlNoCase(connector, "azure") and !eqlNoCase(connector, "iceberg");
+    const logs_in = !eqlNoCase(connector, "azure") and !eqlNoCase(connector, "iceberg") and !eqlNoCase(connector, "unity");
     if (!has_user and logs_in) try attrs.append(.{ .key = "user", .value = try self.envCall(written, "_USER"), .pos = pos });
     if (!has_pass and logs_in) try attrs.append(.{ .key = "password", .value = try self.envCall(written, "_PASS"), .pos = pos });
     return .{ .name = name, .connector = connector, .config = try attrs.toOwnedSlice(), .pos = pos, .hints = try hints.toOwnedSlice() };

@@ -145,11 +145,24 @@ pub fn icebergConn(env: *Env, conn: ast.Connection) !icecat.Conn {
     return .{ .uri = uri, .warehouse = o.warehouse, .token = o.token, .client_id = o.client_id, .client_secret = o.client_secret, .oauth_uri = o.oauth_uri, .scope = o.scope };
 }
 
-/// `name.namespace.table` asks the connection's catalog for its table.
+/// `name.namespace.table` asks the connection's catalog for its table; a unity
+/// connection's `name.catalog.schema.table` asks its Unity Catalog.
 pub fn registerIceberg(env: *Env, conn: ast.Connection) !void {
+    if (std.mem.eql(u8, conn.connector, "unity")) {
+        var o = UnityOpts{};
+        try schema.bind(UnityOpts, &schema.unity, .refuse, &.{}, &o, conn.config, FileCfg{ .run = .{ .env = env, .connector = conn.connector }, .conn = conn });
+        const uri = o.uri orelse return planErr(env.diag, try options.unityUriMsg(env.arena, conn.name));
+        return @import("../../format/lake/unity_catalog.zig").register(conn.name, .{ .uri = uri, .token = o.token, .catalog = o.catalog });
+    }
     if (!std.mem.eql(u8, conn.connector, "iceberg")) return;
     try icecat.register(conn.name, try icebergConn(env, conn));
 }
+
+const UnityOpts = struct {
+    uri: ?[]const u8 = null,
+    token: ?[]const u8 = null,
+    catalog: ?[]const u8 = null,
+};
 
 /// A password is optional (a key logs in without one).
 pub fn registerSftp(env: *Env, conn: ast.Connection) !void {
