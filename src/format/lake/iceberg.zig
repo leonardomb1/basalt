@@ -41,6 +41,7 @@ const fit = @import("../parquet/fit.zig");
 const folder = @import("../../store/folder.zig");
 const itypes = @import("iceberg_types.zig");
 const catalog = @import("iceberg_catalog.zig");
+const vcol = @import("variant_col.zig");
 const jsontext = @import("../../exec/jsontext.zig");
 const pqread = @import("../parquet/read.zig");
 const roaring = @import("roaring.zig");
@@ -289,7 +290,7 @@ const Table = struct {
             }
         }.lt);
         const out = try a.create(Layout);
-        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .files = files.items, .mapping = mapping };
+        out.* = .{ .name = self.name, .root = self.root, .schema = .{ .fields = fields }, .files = files.items, .mapping = mapping, .variant_types = try variantTypes(a, schema_json) };
         return out;
     }
 
@@ -464,6 +465,22 @@ const Table = struct {
         return old != .array or old.array.items.len == 0;
     }
 };
+
+/// Each top-level column's type in Delta's shape where it holds a variant, null
+/// where not; empty when no column does (`Layout.variant_types`).
+fn variantTypes(arena: std.mem.Allocator, schema_json: std.json.Value) ![]const ?std.json.Value {
+    const fs = (if (schema_json == .object) schema_json.object.get("fields") else null) orelse return &.{};
+    if (fs != .array) return &.{};
+    const out = try arena.alloc(?std.json.Value, fs.array.items.len);
+    var any = false;
+    for (fs.array.items, out) |f, *o| {
+        const t = if (f == .object) f.object.get("type") orelse .null else .null;
+        const shape = try itypes.variantShape(arena, t);
+        o.* = if (vcol.holds(shape)) shape else null;
+        any = any or o.* != null;
+    }
+    return if (any) out else &.{};
+}
 
 const Manifest = struct { path: []const u8, content: i64 = 0, seq: i64 = 0, spec: i64 = 0 };
 

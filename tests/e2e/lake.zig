@@ -457,6 +457,10 @@ test "Iceberg: Spark's tables read as Spark reads them, by field id, past their 
     try testing.expectEqualStrings("a,bee,d,c\n1,one,,\n2,two,,\n3000000000,three,3.5,7\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_evolve/' ORDER BY a"));
     try testing.expectEqualStrings("id,v\n1,v1\n2,v2\n4,v4\n5,v5\n7,v7\n8,v8\n10,v10\n11,v11\n13,v13\n14,v14\n16,v16\n17,v17\n19,v19\n20,v20\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v3_dv/' ORDER BY id"));
     try testing.expectEqualStrings("n\n14\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v3_dv/'"));
+    try testing.expectEqualStrings(
+        "id,v\n1,\"{\"\"a\"\":1,\"\"b\"\":[true,null,\"\"x\"\"],\"\"c\"\":{\"\"d\"\":2.5}}\"\n2,\"[1,2,3]\"\n3,\"\"\"text\"\"\"\n4,12345678901234\n5,null\n6,\n",
+        try lanesAgree(a, &tmp, "SELECT * FROM '$B/v3_variant/' ORDER BY id"),
+    );
     try testing.expectEqualStrings("id,s\n3,banana\n", try lanesAgree(a, &tmp, "SELECT id, s FROM '$B/v2_transforms/' WHERE d >= DATE '2026-02-15'"));
     try testing.expectEqualStrings(
         "id,b,l,f,d,dec,dt,tsz,ntz,s,x,arr,ma\n1,true,9000000000,1.5,2.25,12345678901234567890.123456789,2026-03-01,2026-03-01 12:34:56.789000,2026-03-01 12:34:56.789000,text,1,3,1\n2,,,,,,,,,,,,\n",

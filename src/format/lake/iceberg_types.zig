@@ -47,8 +47,11 @@ pub fn primitive(t: []const u8) ?types.Type {
 pub fn typeOf(arena: std.mem.Allocator, name: []const u8, col: []const u8, t: std.json.Value, depth: usize) anyerror!types.Type {
     if (depth >= types.max_nesting) return refuse("{s} has a schema nested deeper than {d} levels", .{ name, types.max_nesting });
     switch (t) {
-        .string => |s| return primitive(s) orelse
-            refuse("{s} has a column `{s}` of type `{s}`, which basalt does not read", .{ name, col, s }),
+        .string => |s| {
+            if (std.mem.eql(u8, s, "variant")) return types.Type.init(.string);
+            return primitive(s) orelse
+                refuse("{s} has a column `{s}` of type `{s}`, which basalt does not read", .{ name, col, s });
+        },
         .object => |o| {
             const kind = str(o.get("type")) orelse "";
             if (std.mem.eql(u8, kind, "struct")) return .{ .kind = .@"struct", .fields = try fields(arena, name, col, t, depth) };
@@ -117,6 +120,36 @@ fn node(arena: std.mem.Allocator, name: []const u8, fname: []const u8, id: i32, 
         });
     }
     return n;
+}
+
+/// Type `t` in the shape Delta writes types in (`fields` of `name` and `type`, an
+/// array's `elementType`, a map's `keyType` and `valueType`, a primitive's name),
+/// which `variant_col` finds a table's variants by: a variant is read as JSON text
+/// wherever it sits, shredded or not, as a Delta table's is.
+pub fn variantShape(arena: std.mem.Allocator, t: std.json.Value) !std.json.Value {
+    if (t != .object) return t;
+    const o = t.object;
+    const kind = str(o.get("type")) orelse "";
+    var out = std.json.ObjectMap.init(arena);
+    if (std.mem.eql(u8, kind, "struct")) {
+        try out.put("type", .{ .string = "struct" });
+        var fs = std.json.Array.init(arena);
+        for (structFields(t) orelse &.{}) |f| {
+            var fo = std.json.ObjectMap.init(arena);
+            try fo.put("name", objGet(f, "name") orelse .null);
+            try fo.put("type", try variantShape(arena, objGet(f, "type") orelse .null));
+            try fs.append(.{ .object = fo });
+        }
+        try out.put("fields", .{ .array = fs });
+    } else if (std.mem.eql(u8, kind, "list")) {
+        try out.put("type", .{ .string = "array" });
+        try out.put("elementType", try variantShape(arena, o.get("element") orelse .null));
+    } else if (std.mem.eql(u8, kind, "map")) {
+        try out.put("type", .{ .string = "map" });
+        try out.put("keyType", try variantShape(arena, o.get("key") orelse .null));
+        try out.put("valueType", try variantShape(arena, o.get("value") orelse .null));
+    } else return t;
+    return .{ .object = out };
 }
 
 /// A leaf column the manifests bound: its names from the top through structs, the

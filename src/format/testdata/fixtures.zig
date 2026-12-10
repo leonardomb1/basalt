@@ -100,8 +100,8 @@ pub const delta_tables = [_]struct { []const u8, []const u8 }{
     .{ "table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet", @embedFile("delta/table-with-dv-small/part-00000-fae5310a-a37d-4e51-827b-c3d5516560ca-c000.snappy.parquet") },
 };
 
-/// Small Iceberg tables written by Spark (`iceberg/generate.py`), each file as its path
-/// under `iceberg/db/` and its bytes.
+/// Small Iceberg tables written by Spark (`iceberg/generate.py`, `generate_spark4.py`),
+/// each file as its path under `iceberg/db/` and its bytes.
 pub const iceberg_tables = [_]struct { []const u8, []const u8 }{
     .{ "v1_simple/data/00000-0-683f38fb-7f72-4c5c-bb96-9613e2798f55-0-00001.parquet", @embedFile("iceberg/db/v1_simple/data/00000-0-683f38fb-7f72-4c5c-bb96-9613e2798f55-0-00001.parquet") },
     .{ "v1_simple/metadata/2fe48ee8-065d-4a7a-b410-315ce15c0a97-m0.avro", @embedFile("iceberg/db/v1_simple/metadata/2fe48ee8-065d-4a7a-b410-315ce15c0a97-m0.avro") },
@@ -212,4 +212,10 @@ pub const iceberg_tables = [_]struct { []const u8, []const u8 }{
     .{ "v3_dv/metadata/v2.metadata.json", @embedFile("iceberg/db/v3_dv/metadata/v2.metadata.json") },
     .{ "v3_dv/metadata/v3.metadata.json", @embedFile("iceberg/db/v3_dv/metadata/v3.metadata.json") },
     .{ "v3_dv/metadata/version-hint.text", @embedFile("iceberg/db/v3_dv/metadata/version-hint.text") },
+    .{ "v3_variant/data/00000-0-b8cc1188-82c8-4a90-81ac-60b5e622b8ac-0-00001.parquet", @embedFile("iceberg/db/v3_variant/data/00000-0-b8cc1188-82c8-4a90-81ac-60b5e622b8ac-0-00001.parquet") },
+    .{ "v3_variant/metadata/b4a0bb42-c689-4173-b9d3-6534be575cb1-m0.avro", @embedFile("iceberg/db/v3_variant/metadata/b4a0bb42-c689-4173-b9d3-6534be575cb1-m0.avro") },
+    .{ "v3_variant/metadata/snap-7478459303312513287-1-b4a0bb42-c689-4173-b9d3-6534be575cb1.avro", @embedFile("iceberg/db/v3_variant/metadata/snap-7478459303312513287-1-b4a0bb42-c689-4173-b9d3-6534be575cb1.avro") },
+    .{ "v3_variant/metadata/v1.metadata.json", @embedFile("iceberg/db/v3_variant/metadata/v1.metadata.json") },
+    .{ "v3_variant/metadata/v2.metadata.json", @embedFile("iceberg/db/v3_variant/metadata/v2.metadata.json") },
+    .{ "v3_variant/metadata/version-hint.text", @embedFile("iceberg/db/v3_variant/metadata/version-hint.text") },
 };
