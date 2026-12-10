@@ -1253,7 +1253,7 @@ test "Delta UPSERT: a key of a 4-byte float column matches as the table stores i
     try runRefuses(a, &tmp, "LOAD INTO '$B/ft/' UPSERT ON (k) AS SELECT CAST(0.1 AS DOUBLE) AS k, 'a' AS v UNION ALL SELECT CAST(0.100000001 AS DOUBLE) AS k, 'b' AS v;", "more than once");
 }
 
-test "Delta UPSERT: PARTIAL COLS leaving out a column with a default is refused, as basalt does not apply it" {
+test "Delta UPSERT: PARTIAL COLS leaving out a column with a default gives an inserted row the default, a matched one keeps its value" {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1261,9 +1261,9 @@ test "Delta UPSERT: PARTIAL COLS leaving out a column with a default is refused,
     defer tmp.cleanup();
     try handMade(a, &tmp, "dt", "{\\\"name\\\":\\\"id\\\",\\\"type\\\":\\\"long\\\",\\\"nullable\\\":true,\\\"metadata\\\":{}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":\\\"string\\\",\\\"nullable\\\":true,\\\"metadata\\\":{}},{\\\"name\\\":\\\"d\\\",\\\"type\\\":\\\"long\\\",\\\"nullable\\\":true,\\\"metadata\\\":{\\\"CURRENT_DEFAULT\\\":\\\"42\\\"}}");
     try load(&tmp, "LOAD INTO '$B/dt/' AS SELECT 1 AS id, 'a' AS v, 7 AS d;", 1);
-    try harness.expectRefusedAlike(gpa, &tmp, "LOAD INTO '$B/dt/' UPSERT ON (id) PARTIAL COLS (v) AS SELECT 2 AS id, 'ins' AS v;", "column `d` has a default value (`CURRENT_DEFAULT`), which basalt does not apply");
-    try load(&tmp, "LOAD INTO '$B/dt/' UPSERT ON (id) PARTIAL COLS (v) AS SELECT 2 AS id, 'ins' AS v, 9 AS d;", 1);
-    try testing.expectEqualStrings("id,v,d\n1,a,7\n2,ins,9\n", try rows(a, &tmp, "SELECT * FROM '$B/dt/' ORDER BY id"));
+    try load(&tmp, "LOAD INTO '$B/dt/' UPSERT ON (id) PARTIAL COLS (v) AS SELECT * FROM (VALUES (1, 'b'), (2, 'ins')) t(id, v);", 1);
+    try load(&tmp, "LOAD INTO '$B/dt/' UPSERT ON (id) PARTIAL COLS (v) AS SELECT 3 AS id, 'c' AS v, 9 AS d;", 1);
+    try testing.expectEqualStrings("id,v,d\n1,b,7\n2,ins,42\n3,c,9\n", try rows(a, &tmp, "SELECT * FROM '$B/dt/' ORDER BY id"));
 }
 
 test "Delta UPSERT: no rows into a folder with format = 'delta' still creates the table" {
@@ -1636,4 +1636,30 @@ test "Iceberg rollback and table_history: the table taken back to a snapshot it 
     try testing.expectEqualStrings("id\n0\n1\n2\n10\n", try rows(a, &tmp, "SELECT id FROM '$B/rb/' ORDER BY id"));
     try testing.expectEqualStrings("version,operation,current\n3,delete,false\n2,append,true\n1,append,false\n", try rows(a, &tmp, "SELECT version, operation, current FROM table_history('$B/rb/')"));
     try runRefuses(a, &tmp, "CALL iceberg_rollback('$B/rb/', 123);", "is not one the current snapshot descends from");
+}
+
+test "Delta rules: CHECK constraints and invariants hold, generated, identity and default columns filled, the identity's mark raised" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("r/_delta_log");
+    const schema =
+        \\{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{"delta.identity.start":100,"delta.identity.step":10,"delta.identity.allowExplicitInsert":false}},{"name":"name","type":"string","nullable":true,"metadata":{"delta.invariants":"{\"expression\":{\"expression\":\"length(name) < 6\"}}"}},{"name":"amount","type":"integer","nullable":true,"metadata":{}},{"name":"ts","type":"timestamp","nullable":true,"metadata":{}},{"name":"day","type":"date","nullable":true,"metadata":{"delta.generationExpression":"CAST(`ts` AS DATE)"}},{"name":"status","type":"string","nullable":true,"metadata":{"CURRENT_DEFAULT":"'new'"}}]}
+    ;
+    var log = std.Io.Writer.Allocating.init(a);
+    try log.writer.writeAll("{\"commitInfo\":{\"timestamp\":1,\"operation\":\"CREATE TABLE\"}}\n{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"appendOnly\",\"invariants\",\"checkConstraints\",\"generatedColumns\",\"identityColumns\",\"allowColumnDefaults\"]}}\n{\"metaData\":{\"id\":\"x\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":");
+    try std.json.Stringify.value(schema, .{}, &log.writer);
+    try log.writer.writeAll(",\"partitionColumns\":[],\"configuration\":{\"delta.constraints.positive\":\"amount > 0\"},\"createdTime\":1}}\n");
+    try tmp.dir.writeFile(.{ .sub_path = "r/_delta_log/00000000000000000000.json", .data = log.written() });
+    try load(&tmp, "INSERT INTO '$B/r/' (name, amount, ts) VALUES ('a', 5, TIMESTAMP '2026-01-01 10:00:00'), ('b', 7, TIMESTAMP '2026-01-02 23:00:00');", 1);
+    try load(&tmp, "LOAD INTO '$B/r/' AS SELECT 'c' AS name, 3 AS amount, TIMESTAMP '2026-03-04 05:00:00' AS ts, 'given' AS status;", 1);
+    try load(&tmp, "LOAD INTO '$B/r/' UPSERT ON (name) AS SELECT * FROM (VALUES ('a', 50, TIMESTAMP '2026-07-01 00:00:00'), ('z', 1, TIMESTAMP '2026-07-02 00:00:00')) t(name, amount, ts);", 1);
+    try testing.expectEqualStrings("id,name,amount,day,status\n100,a,50,2026-07-01,new\n110,b,7,2026-01-02,new\n120,c,3,2026-03-04,given\n130,z,1,2026-07-02,new\n", try rows(a, &tmp, "SELECT id, name, amount, day, status FROM '$B/r/' ORDER BY id"));
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "r", 3), "highWaterMark\\\":130") != null);
+    try runRefuses(a, &tmp, "INSERT INTO '$B/r/' (name, amount, ts) VALUES ('bad', -1, TIMESTAMP '2026-01-01 10:00:00');", "CHECK constraint `positive` (`amount > 0`)");
+    try runRefuses(a, &tmp, "INSERT INTO '$B/r/' (name, amount, ts) VALUES ('toolong', 1, TIMESTAMP '2026-01-01 10:00:00');", "invariant of `name`");
+    try runRefuses(a, &tmp, "LOAD INTO '$B/r/' AS SELECT 'd' AS name, 1 AS amount, TIMESTAMP '2026-03-04 05:00:00' AS ts, DATE '2020-01-01' AS day;", "is generated as");
+    try runRefuses(a, &tmp, "LOAD INTO '$B/r/' AS SELECT 1 AS id, 'e' AS name, 1 AS amount, TIMESTAMP '2026-03-04 05:00:00' AS ts;", "GENERATED ALWAYS");
 }

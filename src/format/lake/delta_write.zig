@@ -84,6 +84,7 @@ const testing = std.testing;
 
 const refuse = table.refuse;
 const vcol = @import("variant_col.zig");
+const rules_mod = @import("delta_rules.zig");
 
 pub const Mode = union(enum) {
     append,
@@ -548,6 +549,9 @@ pub const Plan = struct {
     /// The `protocol` action the commit writes, its JSON, when the table is created
     /// or the properties need features its protocol lacks.
     protocol: ?[]const u8 = null,
+    /// The table's CHECK constraints, invariants, generated, identity and default
+    /// columns, which its rows are held to (`delta_rules`).
+    rules: ?*const rules_mod.Rules = null,
 
     /// What EXPLAIN and `check` add after the root.
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
@@ -634,6 +638,12 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
     var tree = if (merge_cols) try std.json.parseFromSliceLeaky(std.json.Value, arena, st.schema_string.?, .{}) else std.json.Value.null;
     for (fields, cols, 0..) |f, *c, fi| {
         const src = indexOf(schema, f.name) orelse {
+            if (fillable(f)) {
+                var none = types.Type.init(.string);
+                none.unknown = true;
+                c.* = try tableCol(arena, name, f, none, absent);
+                continue;
+            }
             if (fill) {
                 if (!f.nullable) return refuse("{s}'s column `{s}` is NOT NULL, and the rows lack it; {s} writes NULL for a column the rows lack, which it cannot hold", .{ name, f.name, if (merge_cols) "`merge_schema`" else "an INSERT" });
                 var none = types.Type.init(.string);
@@ -642,8 +652,6 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
                 continue;
             }
             if (!partial) return refuse("{s} has column `{s}`, which the rows lack; a write gives every column of the table a value (`CAST(NULL AS ...) AS {s}` leaves it empty)", .{ name, f.name, f.name });
-            if (f.metadata) |md| if (md.get("CURRENT_DEFAULT") != null)
-                return refuse("{s}'s column `{s}` has a default value (`CURRENT_DEFAULT`), which basalt does not apply, so a row an UPSERT inserts would not take it; give `{s}` in the rows", .{ name, f.name, f.name });
             var none = types.Type.init(.string);
             none.unknown = true;
             c.* = try tableCol(arena, name, f, none, absent);
@@ -685,7 +693,26 @@ pub fn planEvolving(arena: std.mem.Allocator, root: []const u8, mode: Mode, crea
     try upsertCols(p, arena);
     if (st.mappingMode() != null) try applyMapping(arena, p, st);
     p.row = try rowPlan(st, name, schema.fields);
+    const views = try arena.alloc(rules_mod.ColView, p.cols.len);
+    for (views, p.cols) |*v, c| v.* = .{ .name = c.name, .ty = c.ty, .src = if (c.src == absent) null else c.src };
+    p.rules = try rules_mod.of(arena, name, st.config, fields, views);
+    if (p.rules != null and mode == .upsert and p.partial == null) {
+        var lacked = false;
+        for (p.cols) |c| lacked = lacked or c.src == absent;
+        if (lacked) {
+            var kept = std.array_list.Managed(usize).init(arena);
+            for (p.cols, 0..) |c, k| if (c.src != absent and std.mem.indexOfScalar(usize, p.keys, k) == null) try kept.append(k);
+            p.partial = kept.items;
+        }
+    }
     return p;
+}
+
+/// Whether column `f` takes a value of its own when the rows lack it: a generated,
+/// an identity or a defaulted column.
+fn fillable(f: Field) bool {
+    const md = f.metadata orelse return false;
+    return md.get("delta.generationExpression") != null or md.get("delta.identity.start") != null or md.get("delta.identity.step") != null or md.get("CURRENT_DEFAULT") != null;
 }
 
 /// Resolves an UPSERT's key and PARTIAL COLS columns against the table, refusing
@@ -998,27 +1025,7 @@ pub fn writable(st: *const delta.State, fields: []const Field, mode: Mode) !void
         if (oneOf(f, &honoured)) continue;
         return refuse("{s} uses writer feature `{s}`, which basalt does not honour, so it does not write the table", .{ st.name, f });
     };
-    for (fields) |f| {
-        const md = f.metadata orelse continue;
-        var it = md.iterator();
-        while (it.next()) |kv| {
-            const k = kv.key_ptr.*;
-            const what: ?[]const u8 = if (std.mem.eql(u8, k, "delta.invariants"))
-                "an invariant (`delta.invariants`)"
-            else if (std.mem.eql(u8, k, "delta.generationExpression"))
-                "a generation expression"
-            else if (std.mem.startsWith(u8, k, "delta.identity."))
-                "an identity column"
-            else
-                null;
-            if (what) |w| return refuse("{s}'s column `{s}` is {s}, which basalt does not enforce, so it does not write the table", .{ st.name, f.name, w });
-        }
-    }
-    if (st.config) |c| {
-        var it = c.object.iterator();
-        while (it.next()) |kv| if (std.mem.startsWith(u8, kv.key_ptr.*, "delta.constraints."))
-            return refuse("{s} has CHECK constraint `{s}`, which basalt does not enforce, so it does not write the table", .{ st.name, kv.key_ptr.*["delta.constraints.".len..] });
-    }
+    _ = fields;
     if (mode != .append) if (st.property("delta.appendOnly")) |v| if (textconv.boolText(.delta_property, v).?)
         return refuse("{s} is append-only (`delta.appendOnly`), so {s} cannot remove its files", .{ st.name, if (mode == .replace) "a REPLACE" else "an UPSERT" });
 }
@@ -1167,6 +1174,17 @@ pub const Sink = struct {
     /// Set once `close` or `abort` has freed everything, so an `abort` after a
     /// failed `close` does nothing.
     done: bool = false,
+    /// The table's rules, as the rows reach the sink: where each column is in them
+    /// (`views`), which an UPSERT's rows hold only where they gave it (`fill`), the
+    /// identity columns' counters, and whether rows are reshaped to the table's
+    /// column order first (a column the rows lack being built).
+    rules: ?*const rules_mod.Rules = null,
+    views: []const rules_mod.ColView = &.{},
+    fill: []const bool = &.{},
+    next: []?i64 = &.{},
+    reshape: bool = false,
+    /// The rows' row-tracking columns, kept past a reshape.
+    row_src: ?[2]usize = null,
 
     /// A sink on `plan_arena` (which outlives it), its buffers on `gpa`.
     pub fn open(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan, opts: merge.Opts) !*Sink {
@@ -1197,6 +1215,7 @@ pub const Sink = struct {
             self.plan = out;
             self.merging = try merge.Merge.init(gpa, p, opts);
         }
+        if (p.rules) |r| try self.useRules(plan_arena, p, r);
         const extra: usize = if (self.plan.row) |r| (if (r.src != null) 2 else 0) else 0;
         const fields = try a.alloc(types.Schema.Field, p.data.len + extra);
         const phys = try a.alloc(pqwrite.Physical, p.data.len + extra);
@@ -1227,6 +1246,90 @@ pub const Sink = struct {
         };
         try self.header();
         return self;
+    }
+
+    /// Readies the rules of plan `p` for the rows the sink takes: an UPSERT's in
+    /// the table's order already, a column it lacked filled where NULL; others as
+    /// `p` reads them, reshaped to the table's order when a column they lack is
+    /// built, the plan then reading them so.
+    fn useRules(self: *Sink, plan_arena: std.mem.Allocator, p: *const Plan, r: *const rules_mod.Rules) !void {
+        self.rules = r;
+        const views = try plan_arena.alloc(rules_mod.ColView, p.cols.len);
+        const fill = try plan_arena.alloc(bool, p.cols.len);
+        var lacking = false;
+        for (views, fill, p.cols, 0..) |*v, *f, c, k| {
+            const has = c.src != absent;
+            f.* = p.mode == .upsert and !has;
+            v.* = .{ .name = c.name, .ty = c.ty, .src = if (p.mode == .upsert) k else if (has) c.src else null };
+            lacking = lacking or (!has and p.mode != .upsert);
+        }
+        self.views = views;
+        self.fill = fill;
+        self.next = try plan_arena.alloc(?i64, r.identity.len);
+        for (self.next, r.identity) |*n, id| n.* = id.hwm;
+        if (!lacking) return;
+        self.reshape = true;
+        const out = try plan_arena.create(Plan);
+        out.* = self.plan.*;
+        const cols = try plan_arena.dupe(Col, self.plan.cols);
+        for (cols, 0..) |*c, k| c.src = k;
+        out.cols = cols;
+        if (out.row) |*rp| if (rp.src) |s| {
+            self.row_src = s;
+            rp.src = .{ cols.len, cols.len + 1 };
+        };
+        self.plan = out;
+    }
+
+    /// Rows `b` held to the table's rules: its CHECK constraints and invariants
+    /// checked, its generated, identity and default columns filled.
+    fn ruled(self: *Sink, arena: std.mem.Allocator, b: Batch) !Batch {
+        const r = self.rules orelse return b;
+        const got = try rules_mod.apply(arena, r, self.plan.name, self.views, self.fill, b, self.next);
+        if (self.reshape) {
+            const extra: usize = if (self.row_src != null) 2 else 0;
+            const cols = try arena.alloc(column.Column, got.len + extra);
+            @memcpy(cols[0..got.len], got);
+            if (self.row_src) |s| {
+                cols[got.len] = b.columns[s[0]];
+                cols[got.len + 1] = b.columns[s[1]];
+            }
+            return .{ .schema = b.schema, .columns = cols, .len = b.len };
+        }
+        const cols = try arena.dupe(column.Column, b.columns);
+        for (self.views, got) |v, c| if (v.src) |k| {
+            cols[k] = c;
+        };
+        return .{ .schema = b.schema, .columns = cols, .len = b.len };
+    }
+
+    /// Whether the commit's `metaData` waits for `close`: an identity column's
+    /// high-water mark, raised by the rows, goes into it.
+    fn metaWaits(self: *const Sink) bool {
+        const r = self.rules orelse return false;
+        return r.identity.len > 0 and self.plan.snap != null;
+    }
+
+    /// The table's schema with its identity columns' new high-water marks; null
+    /// when no row was numbered.
+    fn raisedSchema(self: *Sink, a: std.mem.Allocator) !?[]const u8 {
+        const r = self.rules orelse return null;
+        var moved = false;
+        for (self.next, r.identity) |n, id| moved = moved or (n != null and !std.meta.eql(n, id.hwm));
+        if (!moved) return null;
+        var tree = try std.json.parseFromSliceLeaky(std.json.Value, a, self.plan.schema_string, .{});
+        const list = tree.object.getPtr("fields").?;
+        for (self.next, r.identity) |n, id| {
+            const v = n orelse continue;
+            const name = self.plan.cols[id.col].name;
+            for (list.array.items) |*fv| {
+                if (fv.* != .object or !std.mem.eql(u8, fv.object.get("name").?.string, name)) continue;
+                var md = if (fv.object.get("metadata")) |m| (if (m == .object) try m.object.clone() else std.json.ObjectMap.init(a)) else std.json.ObjectMap.init(a);
+                try md.put("delta.identity.highWaterMark", .{ .integer = v });
+                try fv.object.put("metadata", .{ .object = md });
+            }
+        }
+        return try std.json.Stringify.valueAlloc(a, tree, .{});
     }
 
     /// Begins the commit with its `commitInfo` (and, creating the table, its
@@ -1287,10 +1390,19 @@ pub const Sink = struct {
             try w.writeAll(",\"configuration\":");
             try std.json.Stringify.value(std.json.Value{ .object = try configuration(a, p, null) }, .{}, w);
             try w.print(",\"createdTime\":{d}}}}}\n", .{now});
-        } else if (p.new_meta) {
+        } else if (p.new_meta and !self.metaWaits()) try self.metaAction(p.schema_string);
+    }
+
+    /// An existing table's `metaData` action, of schema `schema_string`: what the
+    /// table had, with the write's properties and partitioning.
+    fn metaAction(self: *Sink, schema_string: []const u8) !void {
+        const p = self.plan;
+        const a = self.mem.allocator();
+        const w = &self.adds.writer;
+        {
             const st = p.snap.?;
             var o = if (st.meta_raw) |m| (if (m == .object) try m.object.clone() else std.json.ObjectMap.init(a)) else std.json.ObjectMap.init(a);
-            try o.put("schemaString", .{ .string = p.schema_string });
+            try o.put("schemaString", .{ .string = schema_string });
             if (p.max_column_id != null or p.properties.len > 0) {
                 const was = if (o.get("configuration")) |c| (if (c == .object) c.object else null) else if (st.config) |c| (if (c == .object) c.object else null) else null;
                 try o.put("configuration", .{ .object = try configuration(a, p, was) });
@@ -1346,8 +1458,9 @@ pub const Sink = struct {
         return self.routeTo(arena, b, true);
     }
 
-    fn routeTo(self: *Sink, arena: std.mem.Allocator, b: Batch, cdc: bool) !void {
-        if (b.len == 0) return;
+    fn routeTo(self: *Sink, arena: std.mem.Allocator, b_in: Batch, cdc: bool) !void {
+        if (b_in.len == 0) return;
+        const b = if (cdc) b_in else try self.ruled(arena, b_in);
         try self.check(b);
         const p = self.plan;
         if (p.parts.len == 0) return self.writeRows(arena, b, null, &.{}, "", cdc);
@@ -1655,6 +1768,9 @@ pub const Sink = struct {
             try w.writeAll("}}\n");
         }
         if (readds.len > 0) try self.readd(readds, now);
+        if (self.metaWaits()) {
+            if (try self.raisedSchema(a)) |s| try self.metaAction(s) else if (p.new_meta) try self.metaAction(p.schema_string);
+        }
         if (p.row != null and self.row_counts.items.len > 0)
             try w.writeAll("{\"domainMetadata\":{\"domain\":\"delta.rowTracking\",\"configuration\":\"{\\\"rowIdHighWaterMark\\\":@@H@@}\",\"removed\":false}}\n");
         for (self.dirs.keys()) |d| try dlog.syncDir(d);
@@ -1889,7 +2005,7 @@ test "a table's column types: narrower integers and floats, decimals that hold e
     try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "give it as JSON text") != null);
 }
 
-test "writable: writer features by name, enforced column metadata, constraints, append-only" {
+test "writable: writer features by name, append-only" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1904,18 +2020,10 @@ test "writable: writer features by name, enforced column metadata, constraints, 
         try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, f) != null);
     }
     st.writer_features = &.{};
-    var md = std.json.ObjectMap.init(a);
-    try md.put("delta.generationExpression", .{ .string = "a + 1" });
-    try testing.expectError(table.Error.LakeTableRefused, writable(&st, &.{.{ .name = "g", .ty = .{ .string = "long" }, .nullable = true, .metadata = md }}, .append));
-    try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "column `g` is a generation expression") != null);
     var cfg = std.json.ObjectMap.init(a);
     try cfg.put("delta.appendOnly", .{ .string = "true" });
     st.config = .{ .object = cfg };
     try writable(&st, &.{}, .append);
     try testing.expectError(table.Error.LakeTableRefused, writable(&st, &.{}, .replace));
     try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "append-only") != null);
-    try cfg.put("delta.constraints.pos", .{ .string = "x > 0" });
-    st.config = .{ .object = cfg };
-    try testing.expectError(table.Error.LakeTableRefused, writable(&st, &.{}, .append));
-    try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "CHECK constraint `pos`") != null);
 }
