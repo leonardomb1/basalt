@@ -1663,3 +1663,21 @@ test "Delta rules: CHECK constraints and invariants hold, generated, identity an
     try runRefuses(a, &tmp, "LOAD INTO '$B/r/' AS SELECT 'd' AS name, 1 AS amount, TIMESTAMP '2026-03-04 05:00:00' AS ts, DATE '2020-01-01' AS day;", "is generated as");
     try runRefuses(a, &tmp, "LOAD INTO '$B/r/' AS SELECT 1 AS id, 'e' AS name, 1 AS amount, TIMESTAMP '2026-03-04 05:00:00' AS ts;", "GENERATED ALWAYS");
 }
+
+test "Delta checkpointProtection and collations: a protected table written, its log left whole; a collated one read, not written" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const meta = "{\"metaData\":{\"id\":\"x\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":\\\"string\\\",\\\"nullable\\\":true,\\\"metadata\\\":{}}]}\",\"partitionColumns\":[],\"configuration\":{\"delta.checkpointInterval\":\"2\",\"delta.logRetentionDuration\":\"interval 0 seconds\"},\"createdTime\":1}}\n";
+    try tmp.dir.makePath("cp/_delta_log");
+    try tmp.dir.writeFile(.{ .sub_path = "cp/_delta_log/00000000000000000000.json", .data = try std.mem.concat(a, u8, &.{ "{\"commitInfo\":{\"timestamp\":1,\"operation\":\"CREATE TABLE\"}}\n{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":7,\"writerFeatures\":[\"checkpointProtection\",\"appendOnly\"]}}\n", meta }) });
+    for (0..4) |_| try load(&tmp, "LOAD INTO '$B/cp/' AS SELECT 'a' AS s;", 1);
+    try testing.expect(exists(&tmp, "cp/_delta_log/00000000000000000000.json"));
+    try testing.expectEqualStrings("n\n4\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/cp/'"));
+    try tmp.dir.makePath("co/_delta_log");
+    try tmp.dir.writeFile(.{ .sub_path = "co/_delta_log/00000000000000000000.json", .data = try std.mem.concat(a, u8, &.{ "{\"commitInfo\":{\"timestamp\":1,\"operation\":\"CREATE TABLE\"}}\n{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"collations\"],\"writerFeatures\":[\"collations\"]}}\n", meta }) });
+    try testing.expectEqualStrings("n\n0\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/co/'"));
+    try runRefuses(a, &tmp, "LOAD INTO '$B/co/' AS SELECT 'a' AS s;", "writer feature `collations`");
+}

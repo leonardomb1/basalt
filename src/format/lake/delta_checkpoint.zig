@@ -24,7 +24,8 @@
 //! After a checkpoint the expired log is cleaned (`cleanLog`): commits, older
 //! checkpoints and checksum files below the newest checkpoint past
 //! `delta.logRetentionDuration` are deleted, unless `delta.enableExpiredLogCleanup`
-//! is false.
+//! is false or the table protects its checkpoints (writer feature
+//! `checkpointProtection`), whose log basalt leaves whole.
 //!
 //! The columns (`columns`) are typed as `schemaString` would type them, so the
 //! reader's own type mapping and leaf layouts serve; rows (`Rows`) are built a
@@ -264,7 +265,10 @@ pub fn write(arena: std.mem.Allocator, root: []const u8, version: u64, now_ms: i
         try dlog.syncDir(dlog.trimDir(try std.mem.concat(arena, u8, &.{ root, delta.log_dir })));
     }
     var out = Written{ .version = version, .rows = rows.total, .bytes = sum.bytes, .adds = whole.adds.count() };
-    const cleans = if (s.property("delta.enableExpiredLogCleanup")) |t| !std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " "), "false") else true;
+    var cleans = if (s.property("delta.enableExpiredLogCleanup")) |t| !std.ascii.eqlIgnoreCase(std.mem.trim(u8, t, " "), "false") else true;
+    for (s.writer_features) |feat| if (std.mem.eql(u8, feat, "checkpointProtection")) {
+        cleans = false;
+    };
     if (cleans) out.keep_log_ms = retentionWith(s.property("delta.logRetentionDuration"), default_log_retention_ms);
     try pointAt(arena, root, out);
     return out;

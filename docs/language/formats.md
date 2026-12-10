@@ -232,7 +232,9 @@ A table using a reader feature basalt does not honour is refused, naming it,
 rather than read into wrong rows: a catalog-managed table, a reader version
 past 3, and any feature basalt does not know. `deletionVectors`,
 `columnMapping`, `timestampNtz`, `vacuumProtocolCheck`, `typeWidening`,
-`variantType`, `variantShredding` and `v2Checkpoint` read as described; a V2 checkpoint, named by a UUID and written
+`variantType`, `variantShredding`, `v2Checkpoint` and `collations` read as
+described (a collated string column reads its text, compared bytewise as basalt
+compares all text, its files pruned by their bytewise statistics only); a V2 checkpoint, named by a UUID and written
 as JSON or Parquet, is read like a classic one, its `add`s and `remove`s
 inline or in the sidecar files under `_delta_log/_sidecars/` it names, of
 which only those two kinds of action are taken. A live file missing from storage (a
@@ -584,8 +586,8 @@ writer version past 7, a writer feature other than `appendOnly`, `invariants`,
 `checkConstraints`, `changeDataFeed`, `generatedColumns`, `columnMapping`,
 `identityColumns`, `deletionVectors`, `timestampNtz`, `domainMetadata`,
 `vacuumProtocolCheck`, `allowColumnDefaults`, `inCommitTimestamp`, `clustering`,
-`v2Checkpoint`, `rowTracking`, `typeWidening`, `variantType` and
-`variantShredding`, as well as a `REPLACE` or `UPSERT` of a
+`v2Checkpoint`, `rowTracking`, `typeWidening`, `variantType`, `variantShredding`
+and `checkpointProtection` (whose table's log basalt never cleans), as well as a `REPLACE` or `UPSERT` of a
 `delta.appendOnly` table and every reader feature a read refuses. EXPLAIN and
 `check` name the table's version and file count, or that the write creates it,
 and `check` refuses what it can see of a local table: its features, its columns

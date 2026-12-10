@@ -993,7 +993,7 @@ const honoured = [_][]const u8{
     "columnMapping",       "identityColumns",          "deletionVectors",      "timestampNtz",   "domainMetadata",
     "vacuumProtocolCheck", "allowColumnDefaults",      "inCommitTimestamp",    "clustering",     "v2Checkpoint",
     "rowTracking",         "typeWidening",             "typeWidening-preview", "variantType",    "variantType-preview",
-    "variantShredding",    "variantShredding-preview",
+    "variantShredding",    "variantShredding-preview", "checkpointProtection",
 };
 
 /// Statistics `text` with `tightBounds` false, as a file some of whose rows a
