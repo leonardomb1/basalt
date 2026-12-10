@@ -851,21 +851,42 @@ fn encodePart(e: Enc, v: Value) !void {
 }
 
 /// A partition value as a folder name's text.
-fn partText(arena: std.mem.Allocator, v: Value) ![]const u8 {
+/// A partition value as a folder name shows it, as Iceberg's `toHumanString` does:
+/// a year as `1992`, a month `1992-03`, a day `1992-03-04`, an hour `1992-03-04-10`,
+/// any other value as its text; percent-encoded.
+fn partText(arena: std.mem.Allocator, t: Transform, v: Value) ![]const u8 {
     var buf = std.array_list.Managed(u8).init(arena);
     const raw: []const u8 = switch (v) {
         .null => "null",
         .bool => |b| if (b) "true" else "false",
-        .int => |x| try msgfmt.allocPrint(arena, "{d}", .{x}),
+        .int => |x| switch (t) {
+            .year => try msgfmt.allocPrint(arena, "{d:0>4}", .{@as(u64, @intCast(@max(0, 1970 + x)))}),
+            .month => try msgfmt.allocPrint(arena, "{d:0>4}-{d:0>2}", .{ @as(u64, @intCast(@max(0, 1970 + @divFloor(x, 12)))), @as(u64, @intCast(@mod(x, 12) + 1)) }),
+            .hour => blk: {
+                const c = civil.civilFromDays(@divFloor(x, 24));
+                break :blk try msgfmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(@max(0, c.y))), c.m, c.d, @as(u64, @intCast(@mod(x, 24))) });
+            },
+            else => try msgfmt.allocPrint(arena, "{d}", .{x}),
+        },
         .date => |d| blk: {
             const c = civil.civilFromDays(d);
             break :blk try msgfmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(@max(0, c.y))), c.m, c.d });
         },
         .string => |s| s,
-        else => try msgfmt.allocPrint(arena, "{d}", .{std.hash.Wyhash.hash(0, std.mem.asBytes(&v))}),
+        else => try @import("../../exec/eval/format.zig").valueToString(arena, v),
     };
     try percent.encode(&buf, raw);
     return buf.items;
+}
+
+test "a partition folder names its value as Iceberg's human string does" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("1992", try partText(a, .year, .{ .int = 22 }));
+    try std.testing.expectEqualStrings("1969-12", try partText(a, .month, .{ .int = -1 }));
+    try std.testing.expectEqualStrings("2026-01-01-10", try partText(a, .hour, .{ .int = 490906 }));
+    try std.testing.expectEqualStrings("3", try partText(a, .{ .bucket = 4 }, .{ .int = 3 }));
 }
 
 /// A finished data file, as its manifest entry records it.
@@ -1033,7 +1054,7 @@ pub const Sink = struct {
         for (self.plan.parts, part) |pf, v| {
             try percent.encode(&rel, pf.name);
             try rel.append('=');
-            try rel.appendSlice(try partText(a, v));
+            try rel.appendSlice(try partText(a, pf.transform, v));
             try rel.append('/');
         }
         try rel.appendSlice(&dlog.uuid());
