@@ -1613,7 +1613,8 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
     var min_seq: i64 = std.math.maxInt(i64);
     while (try r.nextRawBlock()) |blk| {
         var cur = Cursor{ .buf = blk.bytes };
-        for (0..blk.count) |_| {
+        var k: u64 = 0;
+        while (k < blk.count) : (k += 1) {
             const status = try cur.long();
             const sid = try optional(&cur);
             const dseq = try optional(&cur);

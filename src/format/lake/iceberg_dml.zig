@@ -385,9 +385,9 @@ pub const Upsert = struct {
         const hits = try a.alloc(std.DynamicBitSetUnmanaged, done.touched.len);
         for (hits, done.hits) |*h, xs| {
             var n: usize = 0;
-            for (xs) |x| n = @max(n, x + 1);
+            for (xs) |x| n = @max(n, @as(usize, @intCast(x)) + 1);
             h.* = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
-            for (xs) |x| h.set(x);
+            for (xs) |x| h.set(@intCast(x));
         }
         var at = t.*;
         at.match = done.touched;
