@@ -229,7 +229,11 @@ fn usage(w: anytype) !void {
         \\             table (v1-v3, past its deletes): WITH (snapshot_id = N) or
         \\             (timestamp = '...') an older snapshot; a metadata file's path
         \\             that version; conn.ns.table through CREATE CONNECTION <conn>
-        \\             TYPE iceberg OPTIONS (uri = '...'), a REST catalog
+        \\             TYPE iceberg OPTIONS (uri = '...'), a REST catalog. LOAD
+        \\             INTO appends, REPLACEs or UPSERTs; INSERT, DELETE, UPDATE
+        \\             merge on read; WITH (format = 'iceberg', partition_by =
+        \\             'day(ts), bucket(16, id)') creates one (a catalog's: its
+        \\             first write); CALL iceberg_expire_snapshots('<table>')
         \\  stdin      FROM STDIN reads CSV, or JSON/NDJSON/XML/Avro WITH (format =
         \\             'avro'), piped in; not when the script itself comes from stdin
         \\  archives   file.csv.gz / .csv.zst stream through the codec;

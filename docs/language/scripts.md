@@ -18,6 +18,7 @@ LOAD INTO ... AS <query>;         -- output pipeline(s)
 <query>;                          -- terminal SELECT = print to stdout
 CALL p('x');                      -- run a statement function
 CALL delta_optimize('lake/t/');   -- a built-in procedure (Delta maintenance)
+CALL iceberg_expire_snapshots('lake.ns.t');  -- Iceberg maintenance
 CALL execute_on('pg', $$...$$);   -- SQL run on a database as written (setup)
 FOR EACH ROW OF (...) ... END FOR;
 CASE ... END CASE;                -- plan-time dispatch

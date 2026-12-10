@@ -105,6 +105,15 @@ with neither. The table's files are read with the storage's own credentials
 (`AWS_*`, an `az://` connection), not ones a catalog may vend. A table the
 catalog does not have fails the read, naming it.
 
+A catalog's table is also written: `LOAD INTO lake.sales.orders` creates it
+(`POST …/tables`) when the catalog has none of that name, `INSERT`, `DELETE`,
+`UPDATE` and `UPSERT` change it, and `CALL iceberg_expire_snapshots('lake.sales.orders')`
+expires its snapshots. Each commit is the catalog's (`POST …/tables/{table}`,
+requiring the table's uuid and its branch's snapshot), made again over a newer
+snapshot when another writer's comes first; the files go below the location the
+catalog gives the table, written with the storage's own credentials
+([Writing Iceberg](formats.md#writing-iceberg)).
+
 An option's value is a literal, `env('NAME')` / `secret('NAME')`, or the script's
 own: a `$name` that names a PARAM or LET takes its value, and a `${...}` in a text
 option (or in the connection's `PAGINATE` / `WITH`) is filled in from them, once,

@@ -36,13 +36,18 @@ AS
   (copy-on-write, in one commit); `WITH (format = 'delta')` creates it when the
   folder holds no `_delta_log/`, and `partition_by = 'c1, c2'` partitions the
   table it creates ([Writing Delta](formats.md#writing-delta), where `PARTIAL
-  COLS` and repeated or NULL keys are spelled out).
+  COLS` and repeated or NULL keys are spelled out). One holding an Iceberg
+  table's `metadata/` is that Iceberg table, and `WITH (format = 'iceberg')`
+  creates one; an Iceberg catalog's table, `conn.namespace.table`, is created by
+  its first write. Either takes `APPEND`, `REPLACE` and `UPSERT` (merged on read,
+  in one snapshot; [Writing Iceberg](formats.md#writing-iceberg)).
 - `UPSERT` needs a table to merge into; on a file target it is a plan-time error.
 - `WITH (...)` on a `LOAD INTO` takes `delimiter` (or `delim`) and `format`
   (a file), `sheet` (an Excel file), `compression` (a Parquet file or a Delta
   table's data files: `snappy`, `gzip` or `none`; an Avro file's blocks:
-  `deflate`, `snappy` or `none`), `partition_by` (a Delta table
-  a write creates), `merge_schema` and `overwrite_schema` (a Delta table's
+  `deflate`, `snappy` or `none`), `partition_by` (a Delta or Iceberg table
+  a write creates; for Iceberg a column or `year(c)`, `month(c)`, `day(c)`,
+  `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta table's
   schema changed by the write, [Writing Delta](formats.md#writing-delta)), `array` (a JSON file: one top-level array instead of a row
   a line), `root` and `row` (an XML file's element names), `newline` and
   `encoding` (a `format = 'records'` file, [Records](formats.md#records)) and

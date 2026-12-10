@@ -589,6 +589,98 @@ folder's files plain, deleted rows and replaced files included. A table is also
 read through a REST catalog, as `conn.namespace.table`
 ([Connections](connections.md)).
 
+### Writing Iceberg
+
+An Iceberg table is a table target for [LOAD INTO](load-into.md), `INSERT`,
+`DELETE` and `UPDATE` ([Insert, delete, update](insert-delete-update.md)): a
+folder path (ending in `/`) holding one, or, with `WITH (format = 'iceberg')`,
+one where a write creates it; or a REST catalog's table, `conn.namespace.table`,
+which its first write creates. Local folders, `s3://` and `az://` are written, as
+for Delta; tables of format versions 2 and 3, a version 1 table refused.
+
+```sql
+CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = 'https://catalog.example.com', warehouse = 's3://lake/');
+
+LOAD INTO 's3://lake/events/' WITH (format = 'iceberg',
+  partition_by = 'day(ts), bucket(16, user_id)') AS
+SELECT user_id, ts, kind, amount FROM 'events_2026.csv';
+
+LOAD INTO lake.sales.orders AS                         -- APPEND, the default
+SELECT order_id, country, amount FROM 'orders_late.csv';
+
+LOAD INTO lake.sales.orders UPSERT ON (order_id) PARTIAL COLS (amount) AS
+SELECT order_id, amount FROM 'amounts_corrected.csv';
+
+DELETE FROM lake.sales.orders WHERE country = 'XX';
+UPDATE 's3://lake/events/' SET kind = 'refund' WHERE amount < 0;
+CALL iceberg_expire_snapshots('lake.sales.orders', 72);
+```
+
+Each statement is one snapshot, committed the way the table is kept: a folder's
+table by writing its next `vN.metadata.json` only if none is there (and
+`version-hint.text` after), a catalog's table by the catalog's commit, on the
+condition that its branch still points where the write read it. When another
+writer commits first, the write is committed again over the newer snapshot, as
+long as it still applies there (below); a write's data and manifest files are not
+written twice. `APPEND` adds the rows' files; `REPLACE` is one `overwrite`
+snapshot that keeps none of the table's files, so every earlier snapshot stays
+readable with `WITH (snapshot_id = N)`; a write of no rows commits nothing,
+though it still creates a table.
+
+A created table is format version 2 with the rows' schema, field ids from 1, every
+column optional: `INT` as `long`, `FLOAT` as `double`, `DECIMAL(p,s)` as
+`decimal(p,s)`, `TIMESTAMP` as `timestamptz`, `BOOL`, `STRING`, `BYTES`, `DATE` and
+`TIME` as `boolean`, `string`, `binary`, `date` and `time`, a `STRUCT`, `LIST` or
+`MAP` as Iceberg's `struct`, `list` and `map`, and an untyped NULL column as
+`string`. `partition_by` lists its partition fields: a column (identity), or a
+transform of one as Spark writes it, `year(c)`, `month(c)`, `day(c)`, `hour(c)`,
+`bucket(N, c)` or `truncate(N, c)`, named as Spark names them (`ts_day`,
+`user_id_bucket`, `s_trunc`); a transform the column's type does not take is
+refused, as is `partition_by` on a table that exists. A catalog's table is
+created when the write plans, and dropped again when that write fails before its
+first commit, so running it again plans it afresh.
+
+A write to an existing table gives its columns by name, in any order, each of
+the table's type or one that converts to it: an integer or a decimal into a
+`double`, an integer or a decimal of a smaller scale into a `decimal` (its digits
+checked against the precision), an integer into a 4-byte `int` with its range
+checked; a struct, list or map of the column's shape. One the table lacks is refused, as basalt does not change an
+Iceberg table's schema, and one the rows lack is refused too, except by an
+`INSERT` naming its columns or an `UPSERT ... PARTIAL COLS`. A NULL in a required
+column fails the write naming it. Rows are partitioned by the table's current
+spec, whatever its transforms, their values computed as the spec gives them
+(`bucket` by its Murmur3 hash), and each data file's column bounds, counts and
+partition values go into its manifest, which later reads and `DELETE`s prune by.
+
+`DELETE`, `UPDATE` and `UPSERT` merge on read: no data file is rewritten. The rows
+they change are found as a read finds rows, in the live files whose bounds may hold
+them, and deleted where the table's format version says: in a version 2 table by
+position delete files (one per partition, each listing a data file's path and a
+row's position), in a version 3 table by deletion vectors, one per data file, in a
+Puffin file, a file's earlier vector merged into its new one and replaced. An
+`UPDATE` writes its rows' new values as new data files in the same snapshot, and an
+`UPSERT` writes the incoming rows (merged with the row a key matched, under
+`PARTIAL COLS`) as new files and deletes the rows they replace, keyed as a Delta
+`UPSERT` is: a NULL key or a key two incoming rows share fails it, and a bare
+`UPSERT` keys on the table's identifier fields (`identifier-field-ids`) when its
+source names no primary key. Such a write is committed again over another writer's
+only while the data files it deleted rows of are still live with the same
+deletes, and an `UPSERT` only while no data file was added; otherwise it fails as
+a conflict, to be run again. A version 3 table's new and updated rows get row ids
+from the table's `next-row-id`; an updated row's earlier id is not carried.
+
+`CALL iceberg_expire_snapshots(table[, hours[, keep]])` removes the snapshots older
+than `hours` (else the table's `history.expire.max-snapshot-age-ms`, five days),
+keeping the current one, every branch's and tag's, and the main branch's newest
+`keep` (else `history.expire.min-snapshots-to-keep`, 1), in one commit; then it
+deletes the manifest lists, manifests, and data and delete files only the removed
+snapshots read. The table is a folder or `'conn.namespace.table'`. Under `EXPLAIN
+ANALYZE` it counts what it would remove and removes nothing.
+
+Not written: equality delete files (a DML writes position deletes or vectors,
+and reads a table's existing equality deletes), data files in Avro or ORC, a
+table's schema or partition spec changed, and a table's sort order applied.
+
 ## JSON
 
 `LOAD INTO 'events.ndjson'` (also `.jsonl` and `.json`) writes a JSON object a

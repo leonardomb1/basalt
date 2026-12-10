@@ -1,8 +1,9 @@
 # INSERT, DELETE and UPDATE
 
 These change the rows of a table that already exists: a database table
-(PostgreSQL, MySQL, SQL Server, StarRocks or Doris), a Delta table (a folder,
-`'path/'`), or a single file ([Files](#files)). Each
+(PostgreSQL, MySQL, SQL Server, StarRocks or Doris), a Delta or Iceberg table (a
+folder, `'path/'`, or an Iceberg catalog's `conn.namespace.table`), or a single
+file ([Files](#files)). Each
 statement lands whole or not at all. `LOAD INTO` is the statement that creates,
 replaces and upserts tables and writes files; these leave the table's definition
 alone and change only its rows.
@@ -20,7 +21,7 @@ The query's columns are matched to the table's by name, in any order. A column
 list names them instead, in order: `INSERT INTO t (id, amount) SELECT a, b`
 puts `a` in `id` and `b` in `amount`, and the list and the query must give as many
 columns. `VALUES` rows take a column list, as their columns are only `column1`, …. A column the rows lack gets the table's default on a database, and NULL on
-a Delta table (a NOT NULL one is refused there). A column the table lacks is an
+a Delta or Iceberg table (a NOT NULL or required one is refused there). A column the table lacks is an
 error, as is a table that does not exist: `INSERT` never creates one (`LOAD INTO`
 does).
 
@@ -34,7 +35,7 @@ all there; and the table's defaults, identity columns, triggers and constraints
 apply as to any insert. On SQL Server an identity column the rows give is taken
 as given. If the connection breaks while that last statement runs, the run fails
 saying it cannot know whether the rows landed, rather than sending them twice. On
-a Delta table the rows are one commit, as an `APPEND`.
+a Delta or Iceberg table the rows are one commit, as an `APPEND`.
 
 On StarRocks and Doris the staging table is made by `CREATE TABLE ... AS SELECT`
 over the inserted columns, the rows reach it by Stream Load, and one
@@ -116,6 +117,17 @@ when another writer removed a file the `DELETE` read since it started; appends
 beside it are not a conflict. `EXPLAIN` says how many files it would read, and
 `EXPLAIN ANALYZE` how many rows it would delete, committing nothing.
 
+### On an Iceberg table
+
+basalt finds the rows as on a Delta table, reading only the live files whose
+partition values and column bounds may hold them, and deletes them in one
+snapshot without rewriting a file: a version 2 table gets position delete files,
+a version 3 table a deletion vector per data file, holding its earlier vector's
+rows too ([Writing Iceberg](formats.md#writing-iceberg)). The commit is made again
+over another writer's snapshot while the files it deleted rows of are live with
+the same deletes, and fails as a conflict when they are not. `EXPLAIN` and
+`EXPLAIN ANALYZE` behave as on a Delta table.
+
 ### Either way
 
 A `NOT IN` keeps SQL's rule: when the subquery returns a NULL, no row is
@@ -171,6 +183,10 @@ statistics, are not read. A table keeping a change data feed gets each row's
 the table holds it, so an updated row keeps its other variants' types, and `SET`
 gives one a value as JSON text; a `SET` or `WHERE` may not read a variant
 column yet.
+
+On an Iceberg table the changed rows' new values go to new data files and their
+old rows are deleted as a `DELETE` deletes them, in one `overwrite` snapshot; a
+row whose partition changes moves to its new partition.
 
 `EXPLAIN` and `EXPLAIN ANALYZE` behave as for a `DELETE`: on a database they name
 the statement without staging a row; on a Delta table `EXPLAIN` says how many
