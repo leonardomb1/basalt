@@ -249,6 +249,30 @@ $ basalt kernel                                 # a session a notebook or editor
 for parallel lanes. Exit code `75` means a transient failure worth retrying,
 `1` a permanent one. See [Command line](https://leonardomb1.github.io/basalt/tools/cli.html).
 
+## Interactive
+
+`basalt repl` is a session to explore and move data by hand, with the language
+and the connectors of a script:
+
+![A REPL session: a query completes a table name with Tab, a loop exports one Parquet file per country to S3 with live progress, and a large join opens in the full-screen viewer, sorted, filtered and searched](.github/assets/repl.gif)
+
+- **An editor for the entry** — highlighting as you type, multi-line entries,
+  brackets and quotes that close themselves, undo, history search (`^R`), and a
+  parse error shown with a caret under its column.
+- **Tab completes** keywords, functions, `$params`, paths, a connection's tables
+  and the columns of every table or file the entry names, asked of the source
+  once per session.
+- **Results fit the terminal** — types under the names, values coloured by type,
+  the middle rows and columns elided, and the true size in the footer.
+- **`\view`** opens the last result full-screen: scroll it, sort by a column,
+  filter as you type (`Tea`, `>= 100`, `!= 0`) and find across every column.
+- **A load shows its progress** — what moves where, rows, rate and clock — and
+  a `FOR EACH` reports each target as it finishes.
+- **`\connect`** builds a connection from a form, and `\save` keeps the session's
+  connections in `~/.config/basalt/repl.sql` for the next one.
+
+See [REPL](https://leonardomb1.github.io/basalt/tools/repl.html).
+
 ## Performance
 
 Against DuckDB, ClickHouse Local, Polars and DataFusion on TPC-H scale factor 1 as
@@ -353,8 +377,8 @@ The documentation is an [mdBook](https://rust-lang.github.io/mdBook/) in
 [`docs/`](docs/); `zig build test-docs` checks every SQL example in it and in
 this README.
 
-`tools/demo/record.sh` records the demo at the top of this README again, from a
-release binary.
+`tools/demo/record.sh` records this README's two demos again, from a release
+binary.
 
 Commit subjects and version numbers follow [CONTRIBUTING.md](CONTRIBUTING.md).
 

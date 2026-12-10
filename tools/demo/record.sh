@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Records .github/assets/demo.gif, the README's demo: revenue.sql joins orders in
-# PostgreSQL with a catalog as Parquet in S3 and a rate from a public web API.
-# It starts a PostgreSQL and a SeaweedFS S3 in Docker on 127.0.0.1:15432 and
-# :19000, seeds them with setup.sql, records demo.tape in VHS's image, and removes
+# Records the README's two demos into .github/assets: demo.gif (demo.tape), where
+# revenue.sql joins orders in PostgreSQL with a catalog as Parquet in S3 and a rate
+# from a public web API, and repl.gif (repl.tape), a REPL session over the same
+# data. It starts a PostgreSQL and a SeaweedFS S3 in Docker on 127.0.0.1:15432 and
+# :19000, seeds them with setup.sql, records both tapes in VHS's image, and removes
 # them again. Give it a release binary, as the timings show in the recording:
 #
 #     tools/demo/record.sh ./basalt-x86_64-linux
@@ -25,6 +26,7 @@ docker run -d --name basalt-demo-s3 -p 127.0.0.1:19000:8333 \
   chrislusf/seaweedfs:4.40 server -s3 -dir=/data >/dev/null
 until docker exec basalt-demo-pg pg_isready -h 127.0.0.1 -U demo -d shop >/dev/null 2>&1; do sleep 1; done
 until curl -fs -o /dev/null -X PUT http://127.0.0.1:19000/catalog; do sleep 1; done
+curl -fs -o /dev/null -X PUT http://127.0.0.1:19000/lake
 
 export SHOP_USER=demo SHOP_PASS=demo AWS_ENDPOINT_URL=http://127.0.0.1:19000 \
   AWS_ACCESS_KEY_ID=demo AWS_SECRET_ACCESS_KEY=demo AWS_REGION=us-east-1
@@ -32,8 +34,12 @@ export SHOP_USER=demo SHOP_PASS=demo AWS_ENDPOINT_URL=http://127.0.0.1:19000 \
 
 cp "$bin" "$work/basalt"
 cp "$here/revenue.sql" "$work/"
-mkdir -p "$root/.github/assets"
-docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp -w /work -v "$work":/work -v "$here":/demo:ro \
-  -v "$root/.github/assets":/work/out -v /etc/ssl/certs:/etc/ssl/certs:ro \
-  ghcr.io/charmbracelet/vhs:latest /demo/demo.tape
-ls -l "$root/.github/assets/demo.gif"
+mkdir -p "$work/.config/basalt" "$root/.github/assets"
+printf "CREATE CONNECTION shop TYPE postgres OPTIONS (host = 'localhost', port = 15432, database = 'shop');\n" \
+  > "$work/.config/basalt/repl.sql"
+for tape in demo repl; do
+  docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp -w /work -v "$work":/work \
+    -v "$here":/demo:ro -v "$root/.github/assets":/work/out -v /etc/ssl/certs:/etc/ssl/certs:ro \
+    ghcr.io/charmbracelet/vhs:latest "/demo/$tape.tape"
+done
+ls -l "$root/.github/assets/"
