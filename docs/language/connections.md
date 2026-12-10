@@ -9,8 +9,8 @@ CREATE CONNECTION erp TYPE sqlserver OPTIONS (
 ```
 
 The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
-`doris`, `http`, `sftp`, `smb`, `ftp` and `azure`; any other `TYPE` is a
-plan-time error.
+`doris`, `http`, `sftp`, `smb`, `ftp`, `azure` and `iceberg`; any other `TYPE` is
+a plan-time error.
 
 - `postgres`, `mysql`, `sqlserver`: `host port database user password tls`
   (`off`, `require` or `insecure`). `require` verifies the server's certificate
@@ -32,6 +32,7 @@ plan-time error.
   (seconds, default 60) and `query_timeout` (seconds, default none); see
   [Timeouts and dead peers](../connectors/databases.md#timeouts-and-dead-peers).
 - `azure`: `account endpoint key sas_token`, below.
+- `iceberg`: `uri warehouse token client_id client_secret oauth_uri scope`, below.
 - An option the type does not read is a plan-time error, as is a database
   connection with no `host`.
 - `http`, `sftp`, `smb` and `ftp` have pages of their own: [HTTP APIs](../connectors/http.md),
@@ -78,6 +79,31 @@ a tenant whose secret is unset fails rather than reading with another's key. A
 SAS token is sent in each request's URL, never shown in a message or a log; what
 it allows (a container, read or write, an expiry) is Azure's to enforce, and a
 request it does not allow fails as `AzureAuthFailed`.
+
+An `iceberg` connection is an Iceberg REST catalog (Polaris, Nessie, Lakekeeper,
+Unity Catalog, AWS Glue's or S3 Tables' REST endpoint, Snowflake Open Catalog, the
+Apache reference server), whose tables read as `name.namespace.table`, a
+namespace of several levels as several names:
+
+```sql
+CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = 'https://catalog.example.com',
+  warehouse = 's3://lake/', client_id = env('LAKE_ID'), client_secret = secret('LAKE_SECRET'));
+SELECT country, count(*) AS orders FROM lake.sales.orders GROUP BY ALL;
+SELECT * FROM lake.sales.eu.orders WITH (snapshot_id = 3774582023518655585);
+```
+
+Each read asks the catalog to load the table (`GET …/v1/config`, then
+`…/namespaces/{namespace}/tables/{table}` under the prefix the configuration
+names) and reads the metadata file it answers with, as an
+[Iceberg table](formats.md#apache-iceberg) read by its path does; one copied
+elsewhere and registered is read below the folder its metadata file is in.
+`uri` is required and `warehouse` is sent with the configuration request. The
+catalog is called with `token` as a bearer token, or with one fetched by
+`client_id` and `client_secret` (OAuth 2 client credentials, at `oauth_uri` or
+the catalog's own `v1/oauth/tokens`, for `scope`, `catalog` by default), or
+with neither. The table's files are read with the storage's own credentials
+(`AWS_*`, an `az://` connection), not ones a catalog may vend. A table the
+catalog does not have fails the read, naming it.
 
 An option's value is a literal, `env('NAME')` / `secret('NAME')`, or the script's
 own: a `$name` that names a PARAM or LET takes its value, and a `${...}` in a text

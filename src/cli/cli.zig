@@ -225,6 +225,11 @@ fn usage(w: anytype) !void {
         \\             LOAD INTO 'folder/' appends to it, REPLACEs it, or
         \\             UPSERT ON (k) [PARTIAL COLS (c)] merges rows into it; WITH
         \\             (format = 'delta', partition_by = 'c') creates one
+        \\  iceberg    a folder holding metadata/*.metadata.json reads as the Iceberg
+        \\             table (v1-v3, past its deletes): WITH (snapshot_id = N) or
+        \\             (timestamp = '...') an older snapshot; a metadata file's path
+        \\             that version; conn.ns.table through CREATE CONNECTION <conn>
+        \\             TYPE iceberg OPTIONS (uri = '...'), a REST catalog
         \\  stdin      FROM STDIN reads CSV, or JSON/NDJSON/XML/Avro WITH (format =
         \\             'avro'), piped in; not when the script itself comes from stdin
         \\  archives   file.csv.gz / .csv.zst stream through the codec;

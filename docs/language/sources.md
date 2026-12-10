@@ -54,8 +54,9 @@ under the names its column mapping gives, `WITH (version = N)` (or `timestamp =
 '2026-11-02 06:00:00'`) for an earlier
 version, `WITH (changes_from = N)` (and `changes_to`) for the rows each commit
 since changed — not as its files ([Delta Lake](formats.md#delta-lake)). One holding
-`metadata/*.metadata.json` is an Iceberg table, which basalt does not read yet; it
-is refused rather than read plain, and `WITH (format = 'parquet')` reads its files.
+`metadata/*.metadata.json` is read as the Iceberg table it is, `WITH (snapshot_id
+= N)` or `timestamp` for an earlier snapshot ([Apache Iceberg](formats.md#apache-iceberg));
+`WITH (format = 'parquet')` reads either kind's files plain.
 
 ## JSON and NDJSON
 

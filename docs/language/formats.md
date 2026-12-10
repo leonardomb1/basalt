@@ -538,6 +538,57 @@ well as a `REPLACE` or `UPSERT` of a
 and `check` refuses what it can see of a local table: its features, its columns
 and types, its partitioning, an UPSERT's key and `PARTIAL COLS`.
 
+## Apache Iceberg
+
+A folder holding `metadata/*.metadata.json` is read as the Iceberg table it is,
+format versions 1 to 3: its newest metadata file (the one `version-hint.text`
+names, else the highest numbered, `vN.metadata.json` or the
+`NNNNN-<uuid>.metadata.json` a catalog writes), its current snapshot, and the
+live data files that snapshot's manifests list. A path to one metadata file
+(`…/metadata/v4.metadata.json`) reads the table as that file has it.
+
+```sql ignore
+SELECT country, sum(amount) AS total
+FROM 's3://lake/sales/orders/'
+GROUP BY ALL;
+
+SELECT count(*) FROM 's3://lake/sales/orders/' WITH (snapshot_id = 3774582023518655585);
+SELECT count(*) FROM 's3://lake/sales/orders/' WITH (timestamp = '2026-11-01 08:00:00');
+```
+
+`WITH (snapshot_id = N)` reads an earlier snapshot, and `timestamp` the one that
+was current then (from the table's snapshot log), each with the schema that
+snapshot was written with.
+
+Columns are found in the files by their field ids, nested ones too, so a renamed
+column reads under its new name, a dropped one is not read, and one dropped and
+added again reads NULL from files written before. A file without field ids (one
+a migration or `add_files` took in from plain Parquet) is read by the table's
+name mapping (`schema.name-mapping.default`); without one it fails the read
+naming it, rather than read as all NULLs. A column a file lacks reads as NULL, or
+as its partition's value where every live file's partition holds it by identity
+(a Hive folder's value). A file written before a column widened reads in the
+wider type. A `variant` column reads as its JSON text, as a Delta table's does.
+
+Deleted rows are not returned: a deletion vector (v3, in a Puffin file) or a
+position delete file deletes rows of the data files no newer than it; an
+equality delete file deletes the rows of older data files in its partition (or
+in any, when it was written unpartitioned) whose values in its columns are one
+of its rows, a NULL matching a NULL. Each data file is skipped without opening
+it when its column bounds in the manifest prove no row passes a filter, as a
+Delta file is by its statistics.
+
+Paths in an Iceberg table's metadata are absolute. A table read from another
+place than the one it was written to (copied, downloaded, or mounted elsewhere)
+finds its files below the folder read: every path below the location its
+metadata records is taken below the folder instead.
+
+A table's data files are Parquet; one in Avro or ORC fails the read naming it.
+A table of a format version past 3 is refused. `format = 'parquet'` reads the
+folder's files plain, deleted rows and replaced files included. A table is also
+read through a REST catalog, as `conn.namespace.table`
+([Connections](connections.md)).
+
 ## JSON
 
 `LOAD INTO 'events.ndjson'` (also `.jsonl` and `.json`) writes a JSON object a
