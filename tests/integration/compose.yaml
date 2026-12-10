@@ -78,6 +78,21 @@ services:
       timeout: 2s
       retries: 60
 
+  # The Apache Iceberg REST catalog's reference server, its tables' files on the
+  # S3 store above (`warehouse` bucket, which the suite creates).
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    environment:
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://s3:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+    ports: ["38181:8181"]
+    depends_on: [s3]
+
   # Static file server for the remote-read tests: serves the committed Parquet
   # fixtures over plain HTTP. nginx honours `Range`, which is the half of the
   # reader worth testing — the whole-object fallback is exercised by pointing

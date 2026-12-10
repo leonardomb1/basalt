@@ -7,17 +7,18 @@
 #   ./tests/integration/run.sh mysql postgres  several
 #   KEEP=1 ./tests/integration/run.sh azure    leave the stack up afterwards
 #
-# Suite names: mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 arrow
-# stdout kernel
+# Suite names: mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg
+# arrow stdout kernel
 # (arrow needs `uv`: it reads the stream back with pyarrow; stdout needs nothing;
 # kernel needs python3 and boots PostgreSQL; azure and s3 need python3, to put the
-# Delta table)
+# Delta table; iceberg reads its catalog's tables back with PyIceberg in a python
+# container)
 # Scripts are Basalt SQL (the BSL parser was removed in v0.2.0); connection
 # attrs are passed as `OPTIONS(...)` bodies.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-ALL_SUITES="mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 arrow stdout kernel"
+ALL_SUITES="mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg arrow stdout kernel"
 DEFAULT_SUITES="$ALL_SUITES"
 SUITES="${*:-$DEFAULT_SUITES}"
 
@@ -42,6 +43,7 @@ for s in $SUITES; do
     smb)       services="$services smb" ;;
     azure)     services="$services azurite" ;;
     s3)        services="$services s3" ;;
+    iceberg)   services="$services s3 iceberg-rest" ;;
     parquet)   services="$services static static-norange pqtls" ;;  # local fixtures, plus HTTP(S)
     kernel)    services="$services postgres" ;;  # the session catalog cache
   esac
@@ -2097,6 +2099,56 @@ lakert() { # $1 label, $2 the remote folder the tables were copied to, ending `/
 # each version read back; an UPSERT of no rows creates its table. The
 # commits go through the store's create-if-absent PUT, which a store ignoring
 # `If-None-Match` fails.
+icewrite() { # $1 label, $2 the table as a query names it, $3 as CALL names it, $4 declarations, $5 the create's WITH
+  local t="$2" d="$4" l="$1"
+  printf 'id,name,val\n1,alpha,10\n2,"beta, gamma",\n3,delta,7\n11,alpha,10\n12,"beta, gamma",\n13,delta,7\n' >"$out/iw_all.csv"
+  if brun run -c "$d LOAD INTO $t $5 AS SELECT * FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$d LOAD INTO $t AS SELECT id + 10 AS id, name, val FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_all.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-write-append" "$out/iw_${l}_all.csv" "$out/iw_all.csv"
+  else
+    report "$l-write-append (run error)" bad
+  fi
+  printf 'id,name,val\n1,alpha,10\n2,"beta, gamma",\n3,delta,7\n4,omega,40\n11,alpha,10\n12,"beta, gamma",99\n13,delta,70\n' >"$out/iw_up.csv"
+  if brun run -c "$d LOAD INTO $t UPSERT ON (id) AS SELECT 12 AS id, 'beta, gamma' AS name, 99 AS val UNION ALL SELECT 4 AS id, 'omega' AS name, 40 AS val;" &&
+     brun run -c "$d LOAD INTO $t UPSERT ON (id) PARTIAL COLS (val) AS SELECT 13 AS id, 70 AS val;" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_up.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-write-upsert" "$out/iw_${l}_up.csv" "$out/iw_up.csv"
+  else
+    report "$l-write-upsert (run error)" bad
+  fi
+  printf 'id,name,val\n1,alpha,11\n2,"beta, gamma",\n3,delta,8\n4,omega,41\n11,alpha,11\n12,"beta, gamma",100\n13,delta,71\n' >"$out/iw_sp.csv"
+  if brun run -j 4 --op-memory 1KB -c "$d LOAD INTO $t UPSERT ON (id) AS SELECT id, name, val + 1 AS val FROM $t;" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_sp.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-write-upsert-spilled" "$out/iw_${l}_sp.csv" "$out/iw_sp.csv"
+  else
+    report "$l-write-upsert-spilled (run error)" bad
+  fi
+  printf 'id,name,val\n1,alpha,22\n2,"beta, gamma",\n11,alpha,22\n12,"beta, gamma",100\n13,delta,71\n20,zeta,5\n' >"$out/iw_dml.csv"
+  if brun run -c "$d DELETE FROM $t WHERE name = 'omega';" &&
+     brun run -c "$d DELETE FROM $t WHERE id = 3;" &&
+     brun run -c "$d UPDATE $t SET val = val * 2 WHERE name = 'alpha';" &&
+     brun run -c "$d INSERT INTO $t SELECT 20 AS id, 'zeta' AS name, 5 AS val;" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_dml.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-write-dml" "$out/iw_${l}_dml.csv" "$out/iw_dml.csv"
+  else
+    report "$l-write-dml (run error)" bad
+  fi
+  if brun run -c "$d CALL iceberg_expire_snapshots('$3', 0, 1);" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_exp.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-expire-snapshots" "$out/iw_${l}_exp.csv" "$out/iw_dml.csv"
+  else
+    report "$l-expire-snapshots (run error)" bad
+  fi
+  printf 'id,name,val\n101,alpha,10\n' >"$out/iw_rep.csv"
+  if brun run -j 4 -c "$d LOAD INTO $t REPLACE AS SELECT id + 100 AS id, name, val FROM 'tests/integration/seed.csv' WHERE id = 1;" &&
+     brun run -c "$d LOAD INTO '$out/iw_${l}_rep.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-write-replace" "$out/iw_${l}_rep.csv" "$out/iw_rep.csv"
+  else
+    report "$l-write-replace (run error)" bad
+  fi
+}
+
 lakewrite() { # $1 label, $2 the remote folder to write under, ending `/`
   local t="$2dw_$$/"
   printf 'id,name,val\n1,alpha,10\n2,"beta, gamma",\n3,delta,7\n11,alpha,10\n12,"beta, gamma",\n13,delta,7\n' >"$out/dw_all.csv"
@@ -2400,6 +2452,55 @@ SELECT id, name FROM 's3://basalt-it/bronze/seed.parquet' ORDER BY id;"; then
   fi
   lakewrite s3 "s3://basalt-it/"
   filedml s3 "s3://basalt-it/"
+fi
+
+# Iceberg: a table in a folder on S3, and tables of a REST catalog (the Apache
+# reference server, its files on the same SeaweedFS), each created, appended to,
+# upserted into (PARTIAL COLS, and spilled), changed by DELETE, UPDATE and INSERT,
+# replaced and its snapshots expired; a catalog table keyed by identifier fields
+# takes a bare UPSERT. PyIceberg then reads the catalog's tables back.
+if runs iceberg; then
+  export AWS_ENDPOINT_URL="http://127.0.0.1:39000"
+  export AWS_ACCESS_KEY_ID="minioadmin"
+  export AWS_SECRET_ACCESS_KEY="minioadmin"
+  export AWS_REGION="us-east-1"
+  for b in basalt-it warehouse; do
+    $COMPOSE exec -T s3 sh -c "echo 's3.bucket.create -name $b' | weed shell" >/dev/null 2>&1 || true
+  done
+  for _ in $(seq 60); do curl -sf http://127.0.0.1:38181/v1/config >/dev/null && break; sleep 1; done
+  icewrite iceberg-s3 "'s3://basalt-it/iw_$$/'" "s3://basalt-it/iw_$$/" "" "WITH (format = 'iceberg', partition_by = 'name')"
+  ns="it_$$"
+  curl -sf -X POST -H 'Content-Type: application/json' -d "{\"namespace\":[\"$ns\"]}" http://127.0.0.1:38181/v1/namespaces >/dev/null
+  cat="CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = 'http://127.0.0.1:38181', warehouse = 's3://warehouse/');"
+  icewrite iceberg-catalog "lake.$ns.t" "lake.$ns.t" "$cat" "WITH (partition_by = 'name')"
+  curl -sf -X POST -H 'Content-Type: application/json' http://127.0.0.1:38181/v1/namespaces/$ns/tables -d '{"name":"keyed","schema":{"type":"struct","schema-id":0,"identifier-field-ids":[1],"fields":[{"id":1,"name":"id","required":true,"type":"long"},{"id":2,"name":"v","required":false,"type":"string"}]},"properties":{"format-version":"3"}}' >/dev/null
+  printf 'id,v\n1,one\n2,TWO\n3,three\n' >"$out/ice_keyed.csv"
+  if brun run -c "$cat LOAD INTO lake.$ns.keyed UPSERT AS SELECT * FROM (VALUES (1, 'one'), (2, 'two')) t(id, v);" &&
+     brun run -c "$cat LOAD INTO lake.$ns.keyed UPSERT AS SELECT * FROM (VALUES (2, 'TWO'), (3, 'three')) t(id, v);" &&
+     brun run -c "$cat LOAD INTO '$out/ice_keyed_got.csv' AS SELECT * FROM lake.$ns.keyed ORDER BY id;"; then
+    check iceberg-catalog-bare-upsert "$out/ice_keyed_got.csv" "$out/ice_keyed.csv"
+  else
+    report "iceberg-catalog-bare-upsert (run error)" bad
+  fi
+  net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$($COMPOSE ps -q s3)")
+  if docker run --rm -i --network "$net" -e NS="$ns" python:3.12-slim sh -c "pip install -q --root-user-action=ignore 'pyiceberg[pyarrow]==0.10.0' >/dev/null 2>&1 && python -" >"$out/ice_pyiceberg.csv" 2>"$out/ice_pyiceberg.log" <<'PY'
+import os
+from pyiceberg.catalog import load_catalog
+c = load_catalog("it", type="rest", uri="http://iceberg-rest:8181", warehouse="s3://warehouse/",
+                 **{"s3.endpoint": "http://s3:9000", "s3.access-key-id": "minioadmin",
+                    "s3.secret-access-key": "minioadmin", "s3.region": "us-east-1"})
+for name in ("t", "keyed"):
+    rows = c.load_table((os.environ["NS"], name)).scan().to_arrow().sort_by("id").to_pylist()
+    for r in rows:
+        print(name, *("" if v is None else v for v in r.values()), sep=",")
+PY
+  then
+    { awk -v p=t 'NR > 1 { print p "," $0 }' "$out/iw_iceberg-catalog_rep.csv"; awk -v p=keyed 'NR > 1 { print p "," $0 }' "$out/ice_keyed.csv"; } >"$out/ice_pyiceberg_want.csv"
+    check iceberg-catalog-pyiceberg-read "$out/ice_pyiceberg.csv" "$out/ice_pyiceberg_want.csv"
+  else
+    tail -5 "$out/ice_pyiceberg.log"
+    report "iceberg-catalog-pyiceberg-read (run error)" bad
+  fi
 fi
 
 # Quoted column names, end to end. Headers with spaces are the rule in
