@@ -351,6 +351,8 @@ The documentation is an [mdBook](https://rust-lang.github.io/mdBook/) in
 [`docs/`](docs/); `zig build test-docs` checks every SQL example in it and in
 this README.
 
+Commit subjects and version numbers follow [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
