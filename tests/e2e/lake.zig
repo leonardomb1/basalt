@@ -848,6 +848,43 @@ test "Iceberg schema evolution: merge_schema adds columns and struct fields, ove
     try refusedWrite(a, &tmp, "LOAD INTO '$B/se/' WITH (merge_schema = true) AS SELECT 13 AS id, NULL AS untyped;", "gives it no type");
 }
 
+test "Iceberg sort order: sort_by sets a table's order, each data file written sorted by it and naming it, an earlier order made the default again" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/so/' WITH (format = 'iceberg', partition_by = 'k', sort_by = 'v DESC NULLS LAST, id') AS SELECT range AS id, range % 3 AS k, CASE WHEN range % 4 = 0 THEN NULL ELSE (range * 7) % 10 END AS v FROM range(30);",
+        "LOAD INTO '$B/so/' WITH (sort_by = 'bucket(4, id) DESC') AS SELECT range + 100 AS id, 1 AS k, 5 AS v FROM range(8);",
+        "UPDATE '$B/so/' SET v = v + 1 WHERE k = 2;",
+        "LOAD INTO '$B/so/' WITH (sort_by = 'v desc nulls last, id asc') AS SELECT 200 AS id, 0 AS k, 1 AS v;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    const m = try tmp.dir.readFileAlloc(a, "so/metadata/v4.metadata.json", 1 << 20);
+    for ([_][]const u8{ "\"default-sort-order-id\":1", "{\"transform\":\"identity\",\"source-id\":3,\"direction\":\"desc\",\"null-order\":\"nulls-last\"}", "{\"order-id\":2,\"fields\":[{\"transform\":\"bucket[4]\",\"source-id\":1,\"direction\":\"desc\",\"null-order\":\"nulls-last\"}]}" }) |want| {
+        if (std.mem.indexOf(u8, m, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, m, want) != null);
+    }
+    var dir = try tmp.dir.openDir("so/data/k=0", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var seen: usize = 0;
+    while (try it.next()) |e| {
+        const in_file = try rows(a, &tmp, try std.fmt.allocPrint(a, "SELECT id, v FROM '$B/so/data/k=0/{s}'", .{e.name}), 1);
+        if (std.mem.eql(u8, in_file, "id,v\n200,1\n")) continue;
+        try testing.expectEqualStrings("id,v\n27,9\n21,7\n18,6\n15,5\n9,3\n6,2\n3,1\n0,\n12,\n24,\n", in_file);
+        seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+    try testing.expectEqualStrings("n,s\n39,150\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n, SUM(v) AS s FROM '$B/so/'"));
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/so/' WITH (sort_by = 'v sideways') AS SELECT 1 AS id, 0 AS k, 1 AS v;", "is no column or transform of one with an optional");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/so/' WITH (sort_by = 'nope') AS SELECT 1 AS id, 0 AS k, 1 AS v;", "`sort_by` names `nope`");
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

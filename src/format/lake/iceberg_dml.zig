@@ -339,7 +339,7 @@ pub const Upsert = struct {
         const self = try arena.create(Upsert);
         self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, if (t) |x| x.opened.layout else none, opts), .out = undefined };
         errdefer self.merge.deinit();
-        self.out = try iw.Sink.open(gpa, arena, out_plan);
+        self.out = try iw.Sink.openSorting(gpa, arena, out_plan, .{ .space = opts.space, .op_memory = opts.op_memory, .threads = opts.threads });
         return self;
     }
 

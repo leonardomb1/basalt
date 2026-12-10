@@ -641,7 +641,21 @@ Iceberg's `ALTER TABLE ... ADD PARTITION FIELD` does: when it names other fields
 than the default spec's, the write's commit makes a spec of them the default
 (an earlier spec of the same fields again, else a new one, a field an earlier spec
 had keeping its field id), and its rows are written by it. Files written before
-keep their spec, are read and pruned by it, and their rows deleted in it. A catalog's table is
+keep their spec, are read and pruned by it, and their rows deleted in it.
+
+A table's sort order is applied to what a write adds, as Spark applies it: the
+rows of an `APPEND`, `REPLACE`, `INSERT`, `UPDATE` or `UPSERT` are sorted by the
+partition they go to and then by the order's fields before they are written, so
+each data file holds its rows in that order and names it (`sort_order_id`). The
+sort spills to disk past `--op-memory`, as an `ORDER BY` does; a run with no spill
+space whose rows pass it writes the rest unsorted, its files naming no order. An
+order over a nested column or by a transform basalt does not apply is left, the
+rows written unsorted. `sort_by` sets the order of a table the write creates, or
+changes an existing table's, as Spark's `WRITE ORDERED BY` does: `sort_by = 'v
+DESC NULLS LAST, day(ts), id'`, each entry a column or a transform of one (as
+`partition_by` takes them), `ASC` (the default) or `DESC`, and `NULLS FIRST` or
+`NULLS LAST` (first ascending, last descending, by default). An earlier order of
+the same fields is made the default again rather than added twice. A catalog's table is
 created when the write plans, and dropped again when that write fails before its
 first commit, so running it again plans it afresh. `format_version = 3` on a write
 to a version 2 table upgrades it in that write's commit: the rows written before
@@ -719,8 +733,7 @@ listing (its metadata names its files some other way), nothing is deleted. Under
 `EXPLAIN ANALYZE` it counts what it would delete.
 
 Not written: equality delete files (a DML writes position deletes or vectors,
-and reads a table's existing equality deletes), data files in Avro or ORC, and a
-table's sort order applied.
+and reads a table's existing equality deletes), and data files in Avro or ORC.
 
 ## JSON
 

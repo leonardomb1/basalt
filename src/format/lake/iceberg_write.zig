@@ -33,6 +33,9 @@ const types = @import("../../lang/types.zig");
 const codecs = @import("../compress/codecs.zig");
 const pqwrite = @import("../parquet/write.zig");
 const Output = @import("../output.zig").Output;
+const op = @import("../../exec/op.zig");
+const spill = @import("../../exec/spill.zig");
+const Space = @import("../../exec/space.zig").Space;
 const objstore = @import("../../store/objstore.zig");
 const avro = @import("../avro/read.zig");
 const delta = @import("delta.zig");
@@ -81,6 +84,8 @@ pub const Evolution = struct {
     set_spec: ?i64 = null,
     last_partition_id: i64 = 0,
     order: ?std.json.Value = null,
+    /// The sort order made the default: the one `order` adds, or an earlier one.
+    set_order: ?i64 = null,
     upgrade: bool = false,
     properties: []const Property = &.{},
     /// The id of the schema `schema` adds.
@@ -92,7 +97,7 @@ pub const Evolution = struct {
     /// Whether the write changes the table's shape, which another writer's commit
     /// may have changed too; properties are set over whatever it left.
     pub fn any(self: Evolution) bool {
-        return self.schema != null or self.set_spec != null or self.order != null or self.upgrade;
+        return self.schema != null or self.set_spec != null or self.set_order != null or self.upgrade;
     }
 };
 
@@ -167,6 +172,113 @@ pub const SortField = struct {
     desc: bool,
     nulls_first: bool,
 };
+
+/// The fields of sort order `id` of an existing table; null when basalt cannot
+/// sort by it (a field over a column not at the top level, or a transform it does
+/// not apply), whose rows are written unsorted, as their files then say.
+fn orderOf(arena: std.mem.Allocator, m: std.json.ObjectMap, id: i64, cols: []const Col) !?[]const SortField {
+    if (id == 0) return null;
+    const list = m.get("sort-orders") orelse return null;
+    if (list != .array) return null;
+    for (list.array.items) |so| {
+        if (so != .object or int64(so.object.get("order-id")) != id) continue;
+        const fs = so.object.get("fields") orelse return null;
+        if (fs != .array or fs.array.items.len == 0) return null;
+        const out = try arena.alloc(SortField, fs.array.items.len);
+        for (fs.array.items, out) |f, *o| {
+            if (f != .object) return null;
+            const tr = Transform.parse(str(f.object.get("transform")) orelse "") orelse return null;
+            const src = int64(f.object.get("source-id")) orelse return null;
+            const col = for (cols, 0..) |c, k| {
+                if (c.id == src) break k;
+            } else return null;
+            if (cols[col].ty.isNested()) return null;
+            const desc = std.mem.eql(u8, str(f.object.get("direction")) orelse "asc", "desc");
+            const nulls_first = std.mem.eql(u8, str(f.object.get("null-order")) orelse "nulls-first", "nulls-first");
+            o.* = .{ .col = col, .transform = tr, .desc = desc, .nulls_first = nulls_first };
+        }
+        return out;
+    }
+    return null;
+}
+
+/// A sort order from `sort_by`'s entries: a column or a transform of one (as
+/// `partition_by` takes them), then `ASC` or `DESC` and `NULLS FIRST` or `NULLS
+/// LAST`, nulls first ascending and last descending by default, as Iceberg has it.
+fn newOrder(arena: std.mem.Allocator, name: []const u8, by: []const []const u8, cols: []const Col) ![]SortField {
+    const out = try arena.alloc(SortField, by.len);
+    for (by, out) |b, *o| {
+        const bad = "`sort_by` entry `{s}` is no column or transform of one with an optional `ASC` or `DESC` and `NULLS FIRST` or `NULLS LAST`";
+        const head_end = if (std.mem.indexOfScalar(u8, b, '(') != null) (std.mem.lastIndexOfScalar(u8, b, ')') orelse return refuse(bad, .{b})) + 1 else std.mem.indexOfAny(u8, b, " \t") orelse b.len;
+        const e = partEntry(std.mem.trim(u8, b[0..head_end], " \t")) orelse return refuse(bad, .{b});
+        var words: [3][]const u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.tokenizeAny(u8, b[head_end..], " \t");
+        while (it.next()) |w| : (n += 1) {
+            if (n == words.len) return refuse(bad, .{b});
+            words[n] = w;
+        }
+        var desc = false;
+        var at: usize = 0;
+        if (at < n and (std.ascii.eqlIgnoreCase(words[at], "asc") or std.ascii.eqlIgnoreCase(words[at], "desc"))) {
+            desc = std.ascii.eqlIgnoreCase(words[at], "desc");
+            at += 1;
+        }
+        var nulls_first = !desc;
+        if (at < n) {
+            if (at + 2 != n or !std.ascii.eqlIgnoreCase(words[at], "nulls")) return refuse(bad, .{b});
+            if (std.ascii.eqlIgnoreCase(words[at + 1], "first")) nulls_first = true else if (std.ascii.eqlIgnoreCase(words[at + 1], "last")) nulls_first = false else return refuse(bad, .{b});
+        }
+        const col = for (cols, 0..) |c, k| {
+            if (std.ascii.eqlIgnoreCase(c.name, e.col)) break k;
+        } else return refuse("`sort_by` names `{s}`, which is no column of {s}", .{ e.col, name });
+        const c = cols[col];
+        if (c.ty.isNested()) return refuse("`sort_by` names `{s}`, a nested column, which cannot order {s}", .{ e.col, name });
+        const prim = if (c.json == .string) c.json.string else "";
+        if (!applies(e.transform, prim) or e.transform == .void) return refuse("`sort_by` entry `{s}`: `{s}` is {s}, which `{s}` does not order", .{ b, c.name, prim, try transformName(arena, e.transform) });
+        o.* = .{ .col = col, .transform = e.transform, .desc = desc, .nulls_first = nulls_first };
+    }
+    return out;
+}
+
+fn orderValue(arena: std.mem.Allocator, fields: []const SortField, cols: []const Col, id: i64) !std.json.Value {
+    var fs = std.json.Array.init(arena);
+    for (fields) |f| {
+        var o = std.json.ObjectMap.init(arena);
+        try o.put("transform", .{ .string = try transformName(arena, f.transform) });
+        try o.put("source-id", .{ .integer = cols[f.col].id });
+        try o.put("direction", .{ .string = if (f.desc) "desc" else "asc" });
+        try o.put("null-order", .{ .string = if (f.nulls_first) "nulls-first" else "nulls-last" });
+        try fs.append(.{ .object = o });
+    }
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("order-id", .{ .integer = id });
+    try o.put("fields", .{ .array = fs });
+    return .{ .object = o };
+}
+
+const NewOrder = struct { id: i64, fields: []const SortField };
+
+/// The sort order `by` gives an existing table, when it is not its default one:
+/// an earlier order of the same fields made the default again, or a new one added.
+fn evolveOrder(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, by: []const []const u8, cols: []const Col, ev: *Evolution) !?NewOrder {
+    const want = try newOrder(arena, name, by, cols);
+    const want_json = try orderValue(arena, want, cols, 0);
+    var max_id: i64 = 0;
+    if (m.get("sort-orders")) |list| if (list == .array) for (list.array.items) |so| {
+        if (so != .object) continue;
+        const id = int64(so.object.get("order-id")) orelse continue;
+        max_id = @max(max_id, id);
+        if (id == 0) continue;
+        if (!jsonEql(so.object.get("fields") orelse .null, want_json.object.get("fields").?)) continue;
+        if (id == ev.base_order) return null;
+        ev.set_order = id;
+        return .{ .id = id, .fields = want };
+    };
+    ev.order = try orderValue(arena, want, cols, max_id + 1);
+    ev.set_order = max_id + 1;
+    return .{ .id = max_id + 1, .fields = want };
+}
 
 /// A partition field of the table's default spec: the column it transforms.
 pub const PartField = struct {
@@ -250,7 +362,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             meta = l.metadata;
             meta_location = l.metadata_location;
         } else if (create) {
-            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.format_version orelse 2, props));
+            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.sort_by, o.format_version orelse 2, props));
             meta = made.metadata;
             meta_location = made.metadata_location;
             made_now = true;
@@ -303,6 +415,12 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             spec_id = ns.id;
             parts = ns.parts;
         };
+        var order_id = ev.base_order;
+        var order = try orderOf(arena, m, order_id, cols);
+        if (o.sort_by) |sb| if (!made_now) if (try evolveOrder(arena, name, m, sb, cols, &ev)) |no| {
+            order_id = no.id;
+            order = no.fields;
+        };
         p.* = .{
             .name = name,
             .target = target,
@@ -323,6 +441,8 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             .codec = codec,
             .by_catalog = by_catalog,
             .created = made_now,
+            .order_id = if (order != null) order_id else 0,
+            .order = order orelse &.{},
         };
         return p;
     }
@@ -334,6 +454,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
     const schema_json = try newSchema(arena, schema_in, &next_id);
     const cols = try existingCols(arena, name, schema_json, schema_in, .keep);
     const parts = try newSpec(arena, name, partition_by orelse &.{}, cols);
+    const order = try newOrder(arena, name, o.sort_by orelse &.{}, cols);
     p.* = .{
         .name = name,
         .target = target,
@@ -344,6 +465,8 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         .meta_version = 0,
         .format_version = o.format_version orelse 2,
         .evolution = .{ .properties = props },
+        .order_id = if (order.len > 0) 1 else 0,
+        .order = order,
         .schema_json = schema_json,
         .schema_id = 0,
         .spec_id = 0,
@@ -358,7 +481,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
 
 /// A catalog's CreateTableRequest for a table of the rows' columns, every one
 /// optional, partitioned by identity on `partition_by`'s.
-fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8, format_version: i64, props: []const Property) ![]const u8 {
+fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8, sort_by: ?[]const []const u8, format_version: i64, props: []const Property) ![]const u8 {
     var next_id: i32 = 0;
     const schema_json = try newSchema(arena, schema_in, &next_id);
     const shown = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{name});
@@ -383,6 +506,11 @@ fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schem
     try std.json.Stringify.value(schema_json, .{}, &aw.writer);
     try aw.writer.writeAll(",\"partition-spec\":");
     try std.json.Stringify.value(std.json.Value{ .object = spec }, .{}, &aw.writer);
+    const order = try newOrder(arena, shown, sort_by orelse &.{}, cols);
+    if (order.len > 0) {
+        try aw.writer.writeAll(",\"write-order\":");
+        try std.json.Stringify.value(try orderValue(arena, order, cols, 1), .{}, &aw.writer);
+    }
     try aw.writer.print(",\"stage-create\":false,\"properties\":{{\"format-version\":\"{d}\"", .{format_version});
     for (props) |pr| {
         try aw.writer.writeByte(',');
@@ -1291,8 +1419,18 @@ pub const Sink = struct {
     closed: bool = false,
     /// The snapshot the commit made.
     committed: ?i64 = null,
+    /// The rows held to be written sorted by the table's sort order; null when it
+    /// has none, or when they passed the memory a run with no spill space may hold.
+    sorter: ?*Sorter = null,
+    /// Whether every data file is sorted by the table's sort order.
+    sorted: bool = false,
 
     pub fn open(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan) !*Sink {
+        return openSorting(gpa, plan_arena, p, .{});
+    }
+
+    /// A sink whose rows are sorted with `so`'s spill space and memory.
+    pub fn openSorting(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan, so: SortOpts) !*Sink {
         const self = try plan_arena.create(Sink);
         self.* = .{ .gpa = gpa, .plan_arena = plan_arena, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .file_schema = undefined, .phys = &.{}, .ids = &.{} };
         errdefer self.mem.deinit();
@@ -1308,6 +1446,10 @@ pub const Sink = struct {
         self.file_schema = .{ .fields = fields };
         self.phys = phys;
         self.ids = ids.items;
+        if (p.order.len > 0) {
+            self.sorter = try Sorter.init(gpa, p, &self.file_schema, so);
+            self.sorted = true;
+        }
         return self;
     }
 
@@ -1319,8 +1461,60 @@ pub const Sink = struct {
 
     pub fn writeBatch(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
         if (b.len == 0) return;
-        const p = self.plan;
         try self.check(b);
+        const tb = try self.shape(arena, b);
+        if (self.sorter) |s| {
+            if (try s.take(arena, tb)) return;
+            try self.unsorted(arena);
+        }
+        return self.writeShaped(arena, tb);
+    }
+
+    /// Incoming rows `b` as the table's columns, in its order: each column taken
+    /// as the table holds it, one the rows lack NULL.
+    fn shape(self: *Sink, arena: std.mem.Allocator, b: Batch) !Batch {
+        const p = self.plan;
+        const cols = try arena.alloc(column.Column, p.cols.len);
+        for (p.cols, cols) |c, *out| {
+            const k = c.src orelse {
+                out.* = try @import("../../exec/op/join.zig").nullColumn(arena, c.ty, b.len);
+                continue;
+            };
+            out.* = try asTable(arena, p, c, b.columns[k]);
+        }
+        return .{ .schema = &self.file_schema, .columns = cols, .len = b.len };
+    }
+
+    /// Gives up sorting, for rows past the memory a run with no spill space may
+    /// hold: the rows held so far are written as they came, and the rest after them.
+    fn unsorted(self: *Sink, arena: std.mem.Allocator) !void {
+        const s = self.sorter orelse return;
+        self.sorter = null;
+        self.sorted = false;
+        defer s.deinit();
+        for (s.held.items) |hb| try self.writeShaped(arena, .{ .schema = &self.file_schema, .columns = hb.columns[0..self.file_schema.fields.len], .len = hb.len });
+    }
+
+    /// Writes the held rows sorted, then lets go of them.
+    fn drainSorted(self: *Sink) !void {
+        const s = self.sorter orelse return;
+        self.sorter = null;
+        defer s.deinit();
+        var bm = std.heap.ArenaAllocator.init(self.gpa);
+        defer bm.deinit();
+        const n = self.file_schema.fields.len;
+        try s.sortInto(struct {
+            sink: *Sink,
+            n: usize,
+            fn put(ctx: @This(), a: std.mem.Allocator, b: Batch) !void {
+                try ctx.sink.writeShaped(a, .{ .schema = &ctx.sink.file_schema, .columns = b.columns[0..ctx.n], .len = b.len });
+            }
+        }{ .sink = self, .n = n }, &bm);
+    }
+
+    /// Writes rows `b`, the table's columns, to the data files of their partitions.
+    fn writeShaped(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
+        const p = self.plan;
         if (p.parts.len == 0) return self.writeRows(arena, b, null, &.{});
         var groups: std.StringArrayHashMapUnmanaged(struct { rows: std.ArrayListUnmanaged(usize), part: []const Value }) = .empty;
         var key = std.array_list.Managed(u8).init(arena);
@@ -1329,7 +1523,7 @@ pub const Sink = struct {
             key.clearRetainingCapacity();
             for (p.parts, vals) |pf, *v| {
                 const c = p.cols[pf.col];
-                const raw: Value = if (c.src) |k| b.columns[k].getValue(r) else .null;
+                const raw: Value = b.columns[pf.col].getValue(r);
                 v.* = transformed(pf.transform, c.ty, raw) catch return refuse("column `{s}` of {s} cannot be partitioned by `{s}` ({s})", .{ c.name, p.name, try transformName(arena, pf.transform), try c.ty.name(arena) });
                 try iceberg.valueKey(&key, v.*);
             }
@@ -1373,14 +1567,7 @@ pub const Sink = struct {
         const p = self.plan;
         const n = if (rows) |x| x.len else b.len;
         const cols = try arena.alloc(column.Column, p.cols.len);
-        for (p.cols, cols) |c, *out| {
-            const k = c.src orelse {
-                out.* = try @import("../../exec/op/join.zig").nullColumn(arena, c.ty, n);
-                continue;
-            };
-            const src = try asTable(arena, p, c, b.columns[k]);
-            out.* = if (rows) |x| try column.permute(arena, src, x) else src;
-        }
+        for (cols, b.columns[0..p.cols.len]) |*out, src| out.* = if (rows) |x| try column.permute(arena, src, x) else src;
         const o = try self.fileFor(key, part);
         o.writer.writeBatch(arena, .{ .schema = &self.file_schema, .columns = cols, .len = n }) catch |e| return self.explainWrite(e);
         self.tick += 1;
@@ -1482,10 +1669,11 @@ pub const Sink = struct {
         if (self.closed) return;
         defer self.destroy();
         errdefer self.discard();
+        try self.drainSorted();
         while (self.files.count() > 0) try self.finishFile(self.files.keys()[0]);
         const a = self.mem.allocator();
         const made = try a.alloc(Entry, self.done.items.len);
-        for (made, self.done.items) |*e, w| e.* = entryOf(self.plan, w);
+        for (made, self.done.items) |*e, w| e.* = entryOf(self.plan, w, self.sorted);
         self.committed = try commit(a, self.plan, .{
             .operation = if (self.plan.mode == .append) "append" else "overwrite",
             .data = made,
@@ -1496,10 +1684,11 @@ pub const Sink = struct {
     /// Its data files closed and their entries kept, for a commit made with others
     /// (an UPDATE's); the sink is done after.
     pub fn entries(self: *Sink) ![]const Entry {
+        try self.drainSorted();
         while (self.files.count() > 0) try self.finishFile(self.files.keys()[0]);
         const out = try self.plan_arena.alloc(Entry, self.done.items.len);
         for (out, self.done.items) |*e, w| {
-            e.* = entryOf(self.plan, w);
+            e.* = entryOf(self.plan, w, self.sorted);
             e.path = try self.plan_arena.dupe(u8, w.path);
             e.part = try ownValues(self.plan_arena, w.part);
             e.nulls = try self.plan_arena.dupe(Pair, w.nulls);
@@ -1513,6 +1702,8 @@ pub const Sink = struct {
 
     pub fn abort(self: *Sink) void {
         if (self.closed) return;
+        if (self.sorter) |s| s.deinit();
+        self.sorter = null;
         for (self.files.values()) |o| {
             o.writer.abort();
             o.mem.deinit();
@@ -1535,6 +1726,143 @@ pub const Sink = struct {
         self.mem.deinit();
     }
 };
+
+/// The spill space, memory and threads a sink sorts its rows with.
+pub const SortOpts = struct {
+    space: ?Space = null,
+    op_memory: usize = 2 << 30,
+    threads: usize = 1,
+};
+
+/// The rows of a write held to be sorted by the table's sort order before they are
+/// written: each batch of the table's columns, then its sort keys (the partition
+/// values first, so each partition's rows are together, then the order's fields'
+/// values), spooled to the run's spill space, or held in memory when it has none
+/// up to `op_memory`. Sorted at the end by the external sort, which spills too.
+const Sorter = struct {
+    gpa: std.mem.Allocator,
+    mem: std.heap.ArenaAllocator,
+    plan: *const Plan,
+    schema: types.Schema,
+    keys: []const op.Sort.Key,
+    so: SortOpts,
+    held: std.ArrayListUnmanaged(Batch) = .empty,
+    held_bytes: usize = 0,
+    writer: ?spill.Writer = null,
+    run: ?spill.Run = null,
+
+    fn init(gpa: std.mem.Allocator, p: *const Plan, table_schema: *const types.Schema, so: SortOpts) !*Sorter {
+        const self = try gpa.create(Sorter);
+        self.* = .{ .gpa = gpa, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .schema = undefined, .keys = &.{}, .so = so };
+        const a = self.mem.allocator();
+        const n = table_schema.fields.len;
+        const fields = try a.alloc(types.Schema.Field, n + p.parts.len + p.order.len);
+        @memcpy(fields[0..n], table_schema.fields);
+        const keys = try a.alloc(op.Sort.Key, p.parts.len + p.order.len);
+        for (p.parts, 0..) |pf, i| {
+            fields[n + i] = .{ .name = try msgfmt.allocPrint(a, "\x00part{d}", .{i}), .ty = resultType(pf, p.cols).asNullable() };
+            keys[i] = .{ .idx = n + i, .desc = false, .nulls_first = true };
+        }
+        for (p.order, 0..) |sf, i| {
+            const at = n + p.parts.len + i;
+            fields[at] = .{ .name = try msgfmt.allocPrint(a, "\x00sort{d}", .{i}), .ty = resultType(.{ .name = "", .field_id = 0, .col = sf.col, .transform = sf.transform }, p.cols).asNullable() };
+            keys[p.parts.len + i] = .{ .idx = at, .desc = sf.desc, .nulls_first = sf.nulls_first };
+        }
+        self.schema = .{ .fields = fields };
+        self.keys = keys;
+        return self;
+    }
+
+    fn deinit(self: *Sorter) void {
+        if (self.writer) |*w| w.abort();
+        if (self.run) |r| spill.discard(r);
+        self.mem.deinit();
+        self.gpa.destroy(self);
+    }
+
+    /// Holds rows `b` (the table's columns) with their keys; false when they pass
+    /// the memory it may hold with no spill space, and nothing more is held.
+    fn take(self: *Sorter, arena: std.mem.Allocator, b: Batch) !bool {
+        const p = self.plan;
+        const n = b.columns.len;
+        const cols = try arena.alloc(column.Column, self.schema.fields.len);
+        @memcpy(cols[0..n], b.columns);
+        for (p.parts, 0..) |pf, i| cols[n + i] = try keyColumn(arena, p, pf.col, pf.transform, self.schema.fields[n + i].ty, b);
+        for (p.order, 0..) |sf, i| {
+            const at = n + p.parts.len + i;
+            cols[at] = try keyColumn(arena, p, sf.col, sf.transform, self.schema.fields[at].ty, b);
+        }
+        const kb = Batch{ .schema = &self.schema, .columns = cols, .len = b.len };
+        const a = self.mem.allocator();
+        if (self.so.space) |sp| {
+            if (self.writer == null) self.writer = try spill.Writer.init(sp, a, &self.schema, "iceberg-sort");
+            try self.writer.?.write(kb);
+            return true;
+        }
+        self.held_bytes += kb.heapBytes();
+        if (self.held_bytes > self.so.op_memory) return false;
+        try self.held.append(a, try kb.deepCopy(a));
+        return true;
+    }
+
+    /// Hands the held rows, sorted, to `out.put` a batch at a time.
+    fn sortInto(self: *Sorter, out: anytype, bm: *std.heap.ArenaAllocator) !void {
+        if (self.writer) |*w| {
+            self.run = try w.finish();
+            self.writer = null;
+        }
+        const a = self.mem.allocator();
+        const replay = try a.create(Replay);
+        replay.* = .{ .s = self, .schema = self.schema };
+        if (self.run) |r| replay.reader = try spill.Reader.open(r);
+        defer replay.close();
+        const scan = try a.create(op.Scan);
+        scan.* = .{ .src = replay.source() };
+        const sort = try a.create(op.Sort);
+        sort.* = .{ .child = .{ .scan = scan }, .in_schema = &self.schema, .keys = self.keys, .threads = self.so.threads, .space = self.so.space, .spill_at = self.so.op_memory, .gpa = self.gpa };
+        defer sort.release();
+        const top = op.Op{ .sort = sort };
+        while (try top.next(bm.allocator())) |b| {
+            try out.put(bm.allocator(), b);
+            _ = bm.reset(.retain_capacity);
+        }
+    }
+
+    const Replay = struct {
+        s: *Sorter,
+        schema: types.Schema,
+        reader: ?spill.Reader = null,
+        i: usize = 0,
+
+        pub fn next(self: *Replay, arena: std.mem.Allocator) !?Batch {
+            if (self.reader) |*r| return r.next(arena);
+            if (self.i >= self.s.held.items.len) return null;
+            self.i += 1;
+            return self.s.held.items[self.i - 1];
+        }
+
+        pub fn close(self: *Replay) void {
+            if (self.reader) |*r| r.close();
+            self.reader = null;
+        }
+
+        fn source(self: *Replay) driver.Source {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable = driver.sourceVTable(Replay);
+    };
+};
+
+/// Column `col` of rows `b` under transform `t`, as a sort key of type `ty`.
+fn keyColumn(arena: std.mem.Allocator, p: *const Plan, col: usize, t: Transform, ty: types.Type, b: Batch) !column.Column {
+    const src = b.columns[col];
+    if (t == .identity) return src;
+    const c = p.cols[col];
+    var bd = try column.Builder.initCapacity(arena, ty, b.len);
+    for (0..b.len) |r| try bd.append(transformed(t, c.ty, src.getValue(r)) catch return refuse("column `{s}` of {s} cannot be ordered by `{s}` ({s})", .{ c.name, p.name, try transformName(arena, t), try c.ty.name(arena) }));
+    return bd.finish();
+}
 
 /// Drops the table `p` created in its catalog, for a write that failed before its
 /// first commit, so running it again plans it afresh (a `partition_by` with it).
@@ -1642,6 +1970,10 @@ pub const Entry = struct {
     referenced: ?[]const u8 = null,
     offset: ?i64 = null,
     length: ?i64 = null,
+    /// The sort order its rows are sorted by.
+    sort_order: ?i64 = null,
+    /// An equality delete file's columns, by field id.
+    equality_ids: []const i32 = &.{},
 };
 
 /// An entry a commit marks deleted in the manifest listing it: a deletion vector
@@ -1667,8 +1999,8 @@ pub const Change = struct {
     keep: bool = true,
 };
 
-fn entryOf(p: *const Plan, w: Written) Entry {
-    return .{ .path = w.path, .spec = p.spec_id, .part = w.part, .rows = w.rows, .size = w.size, .nulls = w.nulls, .values = w.values, .lower = w.lower, .upper = w.upper };
+fn entryOf(p: *const Plan, w: Written, sorted: bool) Entry {
+    return .{ .path = w.path, .spec = p.spec_id, .part = w.part, .rows = w.rows, .size = w.size, .nulls = w.nulls, .values = w.values, .lower = w.lower, .upper = w.upper, .sort_order = if (sorted) p.order_id else null };
 }
 
 /// Writes the manifests, the manifest list and the metadata of the snapshot
@@ -1775,10 +2107,8 @@ fn applyEvolution(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectM
         try m.put("default-spec-id", .{ .integer = id });
         try m.put("last-partition-id", .{ .integer = ev.last_partition_id });
     }
-    if (ev.order) |s| {
-        try appendTo(arena, m, "sort-orders", s);
-        try m.put("default-sort-order-id", .{ .integer = p.order_id });
-    }
+    if (ev.order) |s| try appendTo(arena, m, "sort-orders", s);
+    if (ev.set_order) |id| try m.put("default-sort-order-id", .{ .integer = id });
     try setProperties(arena, m, ev.properties);
 }
 
@@ -1818,14 +2148,14 @@ fn evolutionUpdates(p: *const Plan, w: *std.Io.Writer) !void {
         try w.writeAll("{\"action\":\"add-sort-order\",\"sort-order\":");
         try std.json.Stringify.value(s, .{}, w);
         try w.writeAll("},{\"action\":\"set-default-sort-order\",\"sort-order-id\":-1},");
-    }
+    } else if (ev.set_order) |id| try w.print("{{\"action\":\"set-default-sort-order\",\"sort-order-id\":{d}}},", .{id});
 }
 
 fn evolutionRequirements(p: *const Plan, w: *std.Io.Writer) !void {
     const ev = p.evolution;
     if (ev.schema != null) try w.print("{{\"type\":\"assert-current-schema-id\",\"current-schema-id\":{d}}},", .{ev.base_schema});
     if (ev.set_spec != null) try w.print("{{\"type\":\"assert-default-spec-id\",\"default-spec-id\":{d}}},", .{ev.base_spec});
-    if (ev.order != null) try w.print("{{\"type\":\"assert-default-sort-order-id\",\"default-sort-order-id\":{d}}},", .{ev.base_order});
+    if (ev.set_order != null) try w.print("{{\"type\":\"assert-default-sort-order-id\",\"default-sort-order-id\":{d}}},", .{ev.base_order});
 }
 
 fn dropsIn(dropped: []const Dropped, manifest: []const u8) bool {
@@ -1934,8 +2264,13 @@ fn writeManifest(arena: std.mem.Allocator, p: *const Plan, entries: []const Entr
         try bounds(e, f.upper);
         try e.none();
         try e.none();
-        try e.none();
-        try e.none();
+        if (f.equality_ids.len > 0) {
+            try e.some();
+            try e.block(f.equality_ids.len);
+            for (f.equality_ids) |id| try e.long(id);
+            try e.end();
+        } else try e.none();
+        try optLong(e, f.sort_order);
         if (v3) {
             try e.none();
             try optString(e, f.referenced);
@@ -2410,12 +2745,10 @@ fn newMetadata(arena: std.mem.Allocator, p: *const Plan, now: i64) !std.json.Obj
     try specs.append(try specJson(arena, p, 0));
     try m.put("partition-specs", .{ .array = specs });
     try m.put("last-partition-id", .{ .integer = 999 + @as(i64, @intCast(p.parts.len)) });
-    try m.put("default-sort-order-id", .{ .integer = 0 });
-    var order = std.json.ObjectMap.init(arena);
-    try order.put("order-id", .{ .integer = 0 });
-    try order.put("fields", .{ .array = std.json.Array.init(arena) });
+    try m.put("default-sort-order-id", .{ .integer = p.order_id });
     var orders = std.json.Array.init(arena);
-    try orders.append(.{ .object = order });
+    try orders.append(try orderValue(arena, &.{}, p.cols, 0));
+    if (p.order_id != 0) try orders.append(try orderValue(arena, p.order, p.cols, p.order_id));
     try m.put("sort-orders", .{ .array = orders });
     var props = std.json.ObjectMap.init(arena);
     try props.put("write.parquet.compression-codec", .{ .string = @tagName(p.codec) });

@@ -505,7 +505,7 @@ fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, opts: iceberg_wri
     };
     const p = iceberg_write.plan(env.arena, w.target, mode, o, schema) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
-    const s = iceberg_write.Sink.open(env.gpa, env.arena, p) catch |e|
+    const s = iceberg_write.Sink.openSorting(env.gpa, env.arena, p, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads }) catch |e|
         return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
     return s.sink();
 }
