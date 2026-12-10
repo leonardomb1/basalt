@@ -21,7 +21,7 @@ runs:
 
     - name: Cache Zig
       id: zig-cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/.zig
         key: zig-${{ inputs.version }}-${{ steps.arch.outputs.zig }}-linux-sha256
