@@ -568,6 +568,31 @@ test "the joins held before a turned last join choose their sides by the rule ev
     try testing.expect(std.mem.count(u8, want.?, "\n") == 2);
 }
 
+test "a Delta or Iceberg table turns a join around as a Parquet file does, its rows estimated from its log, and gives the same rows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "big.parquet" }), 300_000, 10_000);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "mid.parquet" }), 40_000, 1000);
+    try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "cv,seg\n0,x\n1,y\n2,x\n3,y\n4,x\n5,y\n6,x\n7,y\n8,x\n9,y\n" });
+    const load = "LOAD INTO '$B/bd/' WITH (format = 'delta') AS SELECT * FROM '$B/big.parquet';\nLOAD INTO '$B/bi/' WITH (format = 'iceberg') AS SELECT * FROM '$B/big.parquet';";
+    _ = try printedBy(a, tmp.dir, try std.mem.replaceOwned(u8, a, load, "$B", base), 1, false);
+    const q = "SELECT o.g, COUNT(*) AS n, SUM(b.v) AS t FROM '$B/c.csv' c JOIN '$B/mid.parquet' o ON o.v = c.cv JOIN $T b ON b.id = o.id WHERE c.seg = 'x' GROUP BY o.g";
+    var want: ?[]const u8 = null;
+    for ([_][]const u8{ "'$B/big.parquet'", "'$B/bd/'", "'$B/bi/'" }) |t| {
+        const text = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, q, "$T", t), "$B", base);
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, text }), 4, true);
+        errdefer std.debug.print("{s}\n", .{printed});
+        try testing.expect(std.mem.indexOf(u8, printed, "that join turned around") != null);
+        _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s} ORDER BY o.g;", .{ base, text }), 4, false);
+        const got = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+        if (want) |x| try testing.expectEqualStrings(x, got) else want = got;
+    }
+}
+
 /// `out.csv`'s header and its rows in reverse order, the order of the rows being a
 /// union's, so a test reads one spelling of them.
 fn sortedOut(a: std.mem.Allocator, dir: std.fs.Dir) ![]const u8 {

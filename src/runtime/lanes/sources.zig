@@ -31,6 +31,7 @@ const op = @import("../../exec/op.zig");
 const Reader = @import("morsels.zig").Reader;
 const chainAt = @import("../plan.zig").chainAt;
 const chainOps = @import("../plan.zig").chainOps;
+const recordsOf = @import("../plan/estimate.zig").recordsOf;
 const types = @import("../../lang/types.zig");
 
 /// One open Parquet reader as a lane source, its row groups handed on in
@@ -268,9 +269,10 @@ fn recordSplitFile(env: *Env, call: ast.BuiltinRead, w: ast.Write) anyerror!?*cs
 
 /// The rows the filtered read `pre` (a read, then map stages) is estimated to leave
 /// of its `total`: its first morsel, or its first `limit` rows of it, run through it
-/// on this thread, the pass rate scaled up. A read the lanes cannot split counts as
-/// passing every row.
-pub fn passingRows(env: *Env, pre: []const ast.Stage, w: ast.Write, opts: RunOptions, total: u64, limit: u64) !u64 {
+/// on this thread, the pass rate scaled up. A table's total is first cut to the rows
+/// of the files its partitions leave (`reachedRows`), as its first morsel is one of
+/// them. A read the lanes cannot split counts as passing every row.
+pub fn passingRows(env: *Env, pre: []const ast.Stage, w: ast.Write, opts: RunOptions, total_in: u64, limit: u64) !u64 {
     const src_base = env.sources.items.len;
     defer {
         for (env.sources.items[src_base..]) |sc| sc.close();
@@ -280,10 +282,11 @@ pub fn passingRows(env: *Env, pre: []const ast.Stage, w: ast.Write, opts: RunOpt
     var mapped: ?*csv.MappedCsv = null;
     defer if (mapped) |mc| mc.close();
     const m: Morsels = if (try parquetSplit(env, rd, pre[0].hints, pre[1..], w, opts)) |pm| pm else blk: {
-        mapped = (try csvSplitFile(env, rd, pre[0].hints, w)) orelse return total;
+        mapped = (try csvSplitFile(env, rd, pre[0].hints, w)) orelse return total_in;
         break :blk Morsels.ofCsv(mapped.?, &mapped.?.schema, opts.morsel_bytes);
     };
     if (m.count() == 0) return 0;
+    const total = @min(total_in, reachedRows(&m) orelse total_in);
     const recs = (try chainAt(env, m.schema().*, pre[1..])).recs;
     var ar = std.heap.ArenaAllocator.init(env.gpa);
     defer ar.deinit();
@@ -303,4 +306,19 @@ pub fn passingRows(env: *Env, pre: []const ast.Stage, w: ast.Write, opts: RunOpt
     const n = seen.load(.monotonic);
     if (n == 0) return total;
     return @intCast(std.math.mulWide(u64, kept, total) / n);
+}
+
+/// The rows a table's morsels reach, summed over the files' log entries; null for
+/// other morsels or when an entry carries no count. A file's items are adjacent.
+fn reachedRows(m: *const Morsels) ?u64 {
+    if (m.* != .parquet) return null;
+    const lay = m.parquet.layout orelse return null;
+    var n: u64 = 0;
+    var last: ?u32 = null;
+    for (m.parquet.items) |it| {
+        if (last == it.file) continue;
+        last = it.file;
+        n += recordsOf(lay.files[it.file].stats) orelse return null;
+    }
+    return n;
 }

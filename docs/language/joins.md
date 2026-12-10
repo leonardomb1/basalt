@@ -226,12 +226,14 @@ projects and joins keeps its source's order, as [Queries](queries.md) promises.
 
 The estimates are cheap and taken when the query is planned: a Parquet file's
 row count from its footer, a CSV, TSV or JSON-lines file's from its size and the
-lines in its first 64 KiB, another local file's size, a SQL table's catalog
+lines in its first 64 KiB, another local file's size, a Delta or Iceberg table's
+row counts and sizes as its log records them for its live files, local or remote,
+a SQL table's catalog
 statistics (PostgreSQL's `pg_class.reltuples`, MySQL, StarRocks and Doris's
 `information_schema.TABLES.TABLE_ROWS`, SQL Server's `sys.partitions`), asked once
 per run. A side's `WHERE` keeps its table's estimate. Rows are compared with
 rows, else bytes with bytes; a side that cannot be estimated — a remote file, a
-folder, a SQL query, a REST read, a side that aggregates or joins before this
+plain folder, a SQL query, a REST read, a side that aggregates or joins before this
 join, a table never analyzed — keeps the join as written. A left side whose
 estimated bytes pass the join's spill threshold is not moved into memory.
 
@@ -240,8 +242,8 @@ indexes its left rows, streams the right side through them, and emits the left
 rows that matched nothing once the right side ends, with nulls for the right
 columns, as written. Semi, anti, cross and `NOT IN` joins always index their
 right side. Where a pipeline's joins run in parallel lanes (see above), the first
-join of a `GROUP BY` pipeline whose right side is a local Parquet or CSV read is
-turned around the same way: its left side is indexed once and the lanes read the
+join of a `GROUP BY` pipeline whose right side is a local Parquet or CSV read, or
+a Delta or Iceberg table, is turned around the same way: its left side is indexed once and the lanes read the
 right side, the unmatched left rows folded in last, so the result is the same at
 every `-j`. A head the lanes cannot cut (a Parquet file of one row group, a CSV
 that quotes a newline) runs in parallel this way too, when its first join turns:
@@ -265,7 +267,8 @@ alone, such as an `IN` on the orders, would lose its
 the filtered head is read into memory first, and indexed if it stays under that
 cap (TPC-H Q12: 31K of 6M lineitem rows indexed, the 1.5M orders streamed). It
 is tried only when the head's first row group or chunk passes rows at a rate that
-stays under the cap, and also at `-j 1`, on one worker, where plain `EXPLAIN` adds
+stays under the cap (for a partitioned table, the rate over the files its
+partitions leave), and also at `-j 1`, on one worker, where plain `EXPLAIN` adds
 it to the serial path as an `unless`. When the joins end in `EXISTS`, `NOT EXISTS` or
 `IN` (semi and anti joins, not `NOT IN`) over files estimated past four times the
 cap's rows, what comes before them is read into memory first the same way, and

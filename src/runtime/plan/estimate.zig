@@ -6,13 +6,14 @@
 //! A side is estimated from its head read once its bindings are inlined: a local
 //! Parquet file by its footer's row count, a local line-per-row text file (CSV,
 //! TSV, JSON lines) by its size and the newlines in its first 64 KiB, any other
-//! local file by its size alone, a SQL table by its catalog's statistics
+//! local file by its size alone, a Delta or Iceberg table by the row counts and
+//! sizes its log records for its live files, a SQL table by its catalog's statistics
 //! (`pg_class.reltuples`, `information_schema.TABLES.TABLE_ROWS`, `sys.partitions`),
 //! and a materialized binding by its rows. Between the read and the join only
 //! filters, selects and a limit may stand: a filter keeps the raw estimate (its
 //! selectivity is not modelled), a limit caps it, and anything else (a join, an
 //! aggregate, a union) makes the side unknown. A remote file, a SQL query, a REST
-//! read or a folder is unknown too.
+//! read or a plain folder is unknown too.
 //!
 //! A catalog answer is a statistic, not a count: a table never analyzed reports
 //! nothing or a negative or zero count, all read as unknown. Each table is asked
@@ -30,6 +31,8 @@ const catalog = @import("../connect/catalog_cache.zig");
 const Facts = @import("../pushdown.zig").Facts;
 const pooledSql = @import("../connect.zig").pooledSql;
 const lookupLabel = @import("../connect/sql_read.zig").lookupLabel;
+const lake = @import("../../format/lake/table.zig");
+const resolveFolder = @import("../connect/source.zig").resolveFolder;
 const observe = @import("../connect/observe.zig");
 const footerOf = @import("../../format/parquet/folder.zig").parseFooterOf;
 const inlineHeadBindings = @import("../plan.zig").inlineHeadBindings;
@@ -68,7 +71,7 @@ pub fn ofSide(env: *Env, stages_in: []const ast.Stage) Estimate {
     if (stages_in.len == 0) return .{};
     const stages = inlineHeadBindings(env, stages_in) catch return .{};
     var est: Estimate = switch (stages[0].node) {
-        .read => |rd| ofRead(env, rd),
+        .read => |rd| ofRead(env, rd, stages[0].hints),
         .ref => |name| if (env.materialized.get(name)) |m| blk: {
             var n: u64 = 0;
             for (m.batches) |b| n += b.len;
@@ -86,12 +89,43 @@ pub fn ofSide(env: *Env, stages_in: []const ast.Stage) Estimate {
     return est;
 }
 
-pub fn ofRead(env: *Env, rd: ast.Read) Estimate {
+pub fn ofRead(env: *Env, rd: ast.Read, hints: []const ast.Hint) Estimate {
     return switch (rd.form) {
-        .path => |p| if (std.mem.eql(u8, rd.connector, "csv")) ofFile(p) else .{},
+        .path => |p| if (!std.mem.eql(u8, rd.connector, "csv")) .{} else if (lake.isTablePath(p)) ofTable(env, p, hints) else ofFile(p),
         .table => .{ .rows = sqlRows(env, rd) },
         else => .{},
     };
+}
+
+/// A lake table's rows and bytes, summed over its live files' log entries; rows
+/// unknown when an entry carries no count. Resolved as its read is, through the
+/// run's memo; a failure is unknown and leaves the run's diagnostics as they were.
+fn ofTable(env: *Env, path: []const u8, hints: []const ast.Hint) Estimate {
+    const saved = env.diag.*;
+    const fr = (resolveFolder(env, path, hints) catch {
+        env.diag.* = saved;
+        return .{};
+    }) orelse return .{};
+    const t = fr.table orelse return .{};
+    var rows: ?u64 = 0;
+    var bytes: ?u64 = 0;
+    for (t.layout.files) |f| {
+        if (rows) |r| rows = if (recordsOf(f.stats)) |n| r + n else null;
+        if (bytes) |b| bytes = if (f.size) |n| b + n else null;
+    }
+    return .{ .rows = rows, .bytes = bytes };
+}
+
+/// The `numRecords` of a file's statistics text.
+pub fn recordsOf(stats: ?[]const u8) ?u64 {
+    const text = stats orelse return null;
+    const key = "\"numRecords\":";
+    const at = std.mem.indexOf(u8, text, key) orelse return null;
+    var i = at + key.len;
+    while (i < text.len and text[i] == ' ') i += 1;
+    const start = i;
+    while (i < text.len and std.ascii.isDigit(text[i])) i += 1;
+    return std.fmt.parseInt(u64, text[start..i], 10) catch null;
 }
 
 /// A local file's size, and its rows where the format tells them cheaply.
@@ -380,8 +414,8 @@ test "estimate: a SQL table whose catalog cannot be asked is unknown, asked once
     try testing.expect(t.rows.state == .ready and !t.rows.keep and t.facts.state == .absent);
     try testing.expectEqual(@as(?u64, null), sqlRows(&env, rd));
     try testing.expectEqual(@as(usize, 0), diag.msg.len);
-    try testing.expect(!ofRead(&env, .{ .connector = "pg", .form = .{ .query = "SELECT 1" } }).known());
-    try testing.expect(!ofRead(&env, .{ .connector = "nope", .form = .{ .table = .{ .parts = &.{"t"} } } }).known());
+    try testing.expect(!ofRead(&env, .{ .connector = "pg", .form = .{ .query = "SELECT 1" } }, &.{}).known());
+    try testing.expect(!ofRead(&env, .{ .connector = "nope", .form = .{ .table = .{ .parts = &.{"t"} } } }, &.{}).known());
 }
 
 test "estimate: describe rounds to k, M and G" {
@@ -392,4 +426,11 @@ test "estimate: describe rounds to k, M and G" {
     try testing.expectEqualStrings("1.2k rows", try describe(a, 1234, .rows));
     try testing.expectEqualStrings("3.4M bytes", try describe(a, 3_400_000, .bytes));
     try testing.expectEqualStrings("5.6G rows", try describe(a, 5_600_000_000, .rows));
+}
+
+test "recordsOf reads a log entry's numRecords, and nothing from an entry without one" {
+    try testing.expectEqual(@as(?u64, 42), recordsOf("{\"numRecords\":42,\"minValues\":{}}"));
+    try testing.expectEqual(@as(?u64, 7), recordsOf("{\"minValues\":{},\"numRecords\": 7}"));
+    try testing.expectEqual(@as(?u64, null), recordsOf("{\"minValues\":{}}"));
+    try testing.expectEqual(@as(?u64, null), recordsOf(null));
 }

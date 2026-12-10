@@ -1104,11 +1104,12 @@ fn cutsHead(span: []const ast.Stage) bool {
     return false;
 }
 
-/// Whether `rst` is a local CSV or Parquet file read through map stages alone.
+/// Whether `rst` is a local CSV or Parquet file, or a folder (a Delta or Iceberg
+/// table's estimate comes from its log), read through map stages alone.
 fn fileSide(rst: []const ast.Stage) bool {
     if (rst.len == 0 or rst[0].node != .read or rst[0].hints.len > 0) return false;
     const rd = rst[0].node.read;
-    if (!connect.isLocalCsvRead(rd) and !connect.isParquetFileRead(rd)) return false;
+    if (!connect.isLocalCsvRead(rd) and !connect.isParquetFileRead(rd) and !connect.isFolderRead(rd)) return false;
     for (rst[1..]) |x| if (!analyze.isMap(x.node, false)) return false;
     return true;
 }
