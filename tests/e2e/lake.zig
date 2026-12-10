@@ -919,6 +919,34 @@ test "Iceberg row lineage: an UPDATE's and an UPSERT's rows keep their row ids i
     try testing.expect(std.mem.indexOf(u8, m, "\"next-row-id\":7") != null);
 }
 
+test "Iceberg UPSERT by equality deletes: the table not read, its keys' older rows deleted in their partition, the new rows kept" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/eq/' WITH (format = 'iceberg', partition_by = 'bucket(4, id)') AS SELECT range AS id, 'v' || range AS v FROM range(10);",
+        "LOAD INTO '$B/eq/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (1, 'one'), (5, 'five'), (42, 'new')) t(id, v);",
+        "LOAD INTO '$B/eq/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (1, 'ONE')) t(id, v);",
+        "LOAD INTO '$B/eq3/' WITH (format = 'iceberg', format_version = 3, equality_deletes = true) UPSERT ON (id) AS SELECT range AS id, 'v' || range AS v FROM range(3);",
+        "LOAD INTO '$B/eq3/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT 2 AS id, 'two' AS v;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,v\n0,v0\n1,ONE\n2,v2\n3,v3\n4,v4\n5,five\n6,v6\n7,v7\n8,v8\n9,v9\n42,new\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/eq/' ORDER BY id"));
+    try testing.expectEqualStrings("id,v\n0,v0\n1,v1\n2,two\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/eq3/' ORDER BY id"));
+    const m = try tmp.dir.readFileAlloc(a, "eq/metadata/v3.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, m, "\"total-equality-deletes\":\"4\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m, "\"total-delete-files\":\"4\"") != null);
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (id) PARTIAL COLS (v) WITH (equality_deletes = true) AS SELECT 1 AS id, 'x' AS v;", "leave out `equality_deletes`");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (v) WITH (equality_deletes = true) AS SELECT 1 AS id, 'x' AS v;", "is not in the UPSERT's key");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' UPSERT ON (id) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (3, 'a'), (3, 'b')) t(id, v);", "has a key more than once");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/eq/' WITH (equality_deletes = true) AS SELECT 3 AS id, 'a' AS v;", "this write is no UPSERT");
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

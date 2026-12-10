@@ -68,6 +68,8 @@ pub const Options = struct {
     format_version: ?i64 = null,
     /// Table properties the write sets, `key=value` each.
     properties: ?[]const []const u8 = null,
+    /// An UPSERT deletes the rows its keys replace by equality, reading nothing.
+    equality: bool = false,
 };
 
 pub const Evolve = @import("delta_write.zig").Evolve;
@@ -2021,6 +2023,8 @@ pub const Change = struct {
     /// added rows may change what it does (an UPSERT's keys may match them).
     seen: ?[]const []const u8 = null,
     deleted_rows: i64 = 0,
+    /// The rows of the equality delete files it adds.
+    equality_rows: i64 = 0,
     keep: bool = true,
 };
 
@@ -2647,12 +2651,13 @@ fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Cha
     const n_drop: i64 = @intCast(change.dropped.len);
     try sum.put("operation", .{ .string = change.operation });
     for ([_]struct { []const u8, i64 }{
-        .{ "added-data-files", n_data },                              .{ "added-records", rows },
-        .{ "added-files-size", size + del_size },                     .{ "added-delete-files", n_del },
-        .{ "added-position-deletes", change.deleted_rows },           .{ "removed-delete-files", n_drop },
-        .{ "total-records", prev[0] + rows },                         .{ "total-data-files", prev[1] + n_data },
-        .{ "total-files-size", prev[2] + size + del_size },           .{ "total-delete-files", prev[3] + n_del - n_drop },
-        .{ "total-position-deletes", prev[4] + change.deleted_rows }, .{ "total-equality-deletes", prev[5] },
+        .{ "added-data-files", n_data },                               .{ "added-records", rows },
+        .{ "added-files-size", size + del_size },                      .{ "added-delete-files", n_del },
+        .{ "added-position-deletes", change.deleted_rows },            .{ "removed-delete-files", n_drop },
+        .{ "added-equality-deletes", change.equality_rows },           .{ "total-records", prev[0] + rows },
+        .{ "total-data-files", prev[1] + n_data },                     .{ "total-files-size", prev[2] + size + del_size },
+        .{ "total-delete-files", prev[3] + n_del - n_drop },           .{ "total-position-deletes", prev[4] + change.deleted_rows },
+        .{ "total-equality-deletes", prev[5] + change.equality_rows },
     }) |kv| try sum.put(kv[0], .{ .string = try msgfmt.allocPrint(arena, "{d}", .{kv[1]}) });
     try sum.put("engine-name", .{ .string = "basalt" });
     try o.put("summary", .{ .object = sum });

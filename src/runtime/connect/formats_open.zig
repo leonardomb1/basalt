@@ -350,9 +350,9 @@ const impls = struct {
             _ = mode;
             const o = env.write_opts.delta;
             if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
-                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties });
-            if (o.sort_by != null or o.format_version != null or o.properties != null)
-                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else "table_properties", w.target }));
+                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties, .equality = o.equality });
+            if (o.sort_by != null or o.format_version != null or o.properties != null or o.equality)
+                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else if (o.properties != null) "table_properties" else "equality_deletes", w.target }));
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`UPSERT` into Delta table `{s}` has no key; name it with `UPSERT ON (col)`", .{w.target}));
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
@@ -365,7 +365,7 @@ const impls = struct {
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
             const ice = try targets.icebergOptions(in);
-            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version, .properties = ice.properties } };
+            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version, .properties = ice.properties, .equality = ice.equality } };
         }
     };
 
@@ -494,10 +494,17 @@ fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, opts: iceberg_wri
     var o = opts;
     o.create = env.fmt_out == .iceberg or @import("../../format/lake/iceberg_catalog.zig").isUrl(w.target);
     if (w.insert != null and o.evolve == .keep) o.evolve = .fill;
+    if (o.equality and w.mode != .upsert)
+        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`equality_deletes` is how an UPSERT into `{s}` deletes the rows its keys replace; this write is no UPSERT", .{w.target}));
     const mode: iceberg_write.Mode = switch (w.mode) {
         .append, .default => .append,
         .overwrite => .replace,
         .upsert => |u| {
+            if (o.equality) {
+                const eq = iceberg_dml.EqUpsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, o, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads }) catch |e|
+                    return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+                return eq.sink();
+            }
             const up = iceberg_dml.Upsert.open(env.gpa, env.arena, w.target, schema, u.keys, u.partial, o, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             return up.sink();

@@ -374,7 +374,7 @@ pub const Upsert = struct {
     }
 
     /// The table's identifier fields, what a bare UPSERT matches rows on.
-    fn identifiers(arena: std.mem.Allocator, p: *const iw.Plan) ![]const []const u8 {
+    pub fn identifiers(arena: std.mem.Allocator, p: *const iw.Plan) ![]const []const u8 {
         const ids = if (p.schema_json == .object) p.schema_json.object.get("identifier-field-ids") else null;
         const list = if (ids) |x| (if (x == .array) x.array.items else &.{}) else &.{};
         if (list.len == 0) return refuse("`UPSERT` into Iceberg table {s} has no key, and the table names no identifier fields; name it with `UPSERT ON (col)`", .{p.name});
@@ -439,6 +439,153 @@ pub const Upsert = struct {
         self.out.abort();
         iw.dropCreated(self.merge.mem.allocator(), self.plan);
         self.merge.deinit();
+    }
+};
+
+/// An UPSERT that deletes by equality, as Flink's upsert writes do: the table is not
+/// read. The incoming rows are written as new data files, and their keys as
+/// equality delete files (one per partition, the key columns' field ids as their
+/// `equality_ids`) in the same commit, which delete every older row of an equal key
+/// in that partition; the new rows, of the commit's own sequence number, stay. A
+/// key must hold every partition column, so an older row of it is in the same
+/// partition; a NULL key and a key two incoming rows share are refused.
+pub const EqUpsert = struct {
+    plan: *const iw.Plan,
+    out: *iw.Sink,
+    keys: []const usize,
+    mem: std.heap.ArenaAllocator,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    groups: std.StringArrayHashMapUnmanaged(Group) = .empty,
+    rows: u64 = 0,
+
+    const Group = struct { part: []const Value, keys: std.ArrayListUnmanaged([]const Value) = .empty };
+
+    pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, wo: iw.Options, so: iw.SortOpts) !*EqUpsert {
+        const p = try iw.plan(arena, target, .append, wo, schema);
+        if (partial != null) return refuse("`UPSERT ... PARTIAL COLS` into {s} keeps a matched row's other columns, which an UPSERT by equality deletes does not read; leave out `equality_deletes`", .{p.name});
+        const names = if (keys_in.len > 0) keys_in else try Upsert.identifiers(arena, p);
+        const keys = try arena.alloc(usize, names.len);
+        for (names, keys) |n, *k| {
+            k.* = for (p.cols, 0..) |c, i| {
+                if (std.ascii.eqlIgnoreCase(c.name, n)) break i;
+            } else return refuse("`UPSERT ON ({s})`: {s} has no column `{s}`", .{ n, p.name, n });
+            const c = p.cols[k.*];
+            if (c.src == null) return refuse("`UPSERT ON ({s})`: the rows have no `{s}`", .{ n, n });
+            if (c.ty.isNested()) return refuse("`UPSERT ON ({s})`: `{s}` is nested, which an equality delete cannot match on", .{ n, n });
+        }
+        for (p.parts) |pf| if (std.mem.indexOfScalar(usize, keys, pf.col) == null)
+            return refuse("{s} is partitioned by `{s}`, whose column `{s}` is not in the UPSERT's key: an equality delete deletes rows in its own partition, so a key's older row elsewhere would stay; key on it too, or leave out `equality_deletes`", .{ p.name, pf.name, p.cols[pf.col].name });
+        const self = try arena.create(EqUpsert);
+        self.* = .{ .plan = p, .out = try iw.Sink.openSorting(gpa, arena, p, so), .keys = keys, .mem = std.heap.ArenaAllocator.init(gpa) };
+        return self;
+    }
+
+    pub fn sink(self: *EqUpsert) driver.Sink {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = driver.sinkVTable(EqUpsert);
+
+    pub fn writeBatch(self: *EqUpsert, arena: std.mem.Allocator, b: Batch) !void {
+        if (b.len == 0) return;
+        const p = self.plan;
+        const a = self.mem.allocator();
+        var buf = std.array_list.Managed(u8).init(arena);
+        const vals = try arena.alloc(Value, self.keys.len);
+        const part = try arena.alloc(Value, p.parts.len);
+        const key_cols = try arena.alloc(column.Column, self.keys.len);
+        for (self.keys, key_cols) |k, *kc| kc.* = try iw.asTable(arena, p, p.cols[k], b.columns[p.cols[k].src.?]);
+        for (0..b.len) |r| {
+            buf.clearRetainingCapacity();
+            for (self.keys, vals, key_cols) |k, *v, kc| {
+                const c = p.cols[k];
+                v.* = kc.getValue(r);
+                if (v.* == .null) return refuse("column `{s}` is a key of this UPSERT into {s}, but a row holds NULL in it; a key matches rows only when it has a value", .{ c.name, p.name });
+                try iceberg.valueKey(&buf, v.*);
+            }
+            const gop = try self.seen.getOrPut(a, buf.items);
+            if (gop.found_existing) return refuse("this UPSERT into {s} has a key more than once among its rows; each key is upserted once", .{p.name});
+            gop.key_ptr.* = try a.dupe(u8, buf.items);
+            buf.clearRetainingCapacity();
+            for (p.parts, part) |pf, *v| {
+                const at = std.mem.indexOfScalar(usize, self.keys, pf.col).?;
+                v.* = try iw.transformed(pf.transform, p.cols[pf.col].ty, vals[at]);
+                try iceberg.valueKey(&buf, v.*);
+            }
+            const g = try self.groups.getOrPut(a, buf.items);
+            if (!g.found_existing) {
+                g.key_ptr.* = try a.dupe(u8, buf.items);
+                const own = try a.alloc(Value, part.len);
+                for (own, part) |*o, v| o.* = try v.own(a);
+                g.value_ptr.* = .{ .part = own };
+            }
+            const row = try a.alloc(Value, vals.len);
+            for (row, vals) |*o, v| o.* = try v.own(a);
+            try g.value_ptr.keys.append(a, row);
+        }
+        self.rows += b.len;
+        try self.out.writeBatch(arena, b);
+    }
+
+    pub fn close(self: *EqUpsert) !void {
+        defer self.mem.deinit();
+        const a = self.mem.allocator();
+        errdefer self.out.abort();
+        errdefer iw.dropCreated(a, self.plan);
+        if (self.rows == 0) return self.out.abort();
+        const data = try self.out.entries();
+        if (self.plan.meta == null) {
+            _ = try iw.commit(a, self.plan, .{ .operation = "append", .data = data });
+            return;
+        }
+        var dels = std.array_list.Managed(iw.Entry).init(a);
+        for (self.groups.values()) |g| try dels.append(try self.deleteFile(a, g));
+        _ = try iw.commit(a, self.plan, .{ .operation = "overwrite", .data = data, .deletes = dels.items, .equality_rows = @intCast(self.rows) });
+    }
+
+    /// One equality delete file of group `g`'s keys: the key columns as the table
+    /// types them, with their field ids.
+    fn deleteFile(self: *EqUpsert, a: std.mem.Allocator, g: Group) !iw.Entry {
+        const p = self.plan;
+        const fields = try a.alloc(types.Schema.Field, self.keys.len);
+        const phys = try a.alloc(pqwrite.Physical, self.keys.len);
+        const ids = try a.alloc(?i32, self.keys.len);
+        const eq = try a.alloc(i32, self.keys.len);
+        const cols = try a.alloc(column.Column, self.keys.len);
+        for (self.keys, fields, phys, ids, eq, cols, 0..) |k, *f, *ph, *id, *e, *col, j| {
+            const c = p.cols[k];
+            f.* = .{ .name = c.name, .ty = c.ty };
+            ph.* = c.phys;
+            id.* = c.id;
+            e.* = c.id;
+            var bd = try column.Builder.initCapacity(a, c.ty, g.keys.items.len);
+            for (g.keys.items) |row| try bd.append(row[j]);
+            col.* = try bd.finish();
+        }
+        const schema = types.Schema{ .fields = fields };
+        const rel = try msgfmt.allocPrint(a, "data/{s}-eq-deletes.parquet", .{&dlog.uuid()});
+        const full = try std.mem.concat(a, u8, &.{ p.files_root, rel });
+        if (!@import("../../store/objstore.zig").isUrl(full)) if (std.fs.path.dirname(full)) |dir| try std.fs.cwd().makePath(dir);
+        const w = try pqwrite.Writer.openPhysical(a, full, schema, p.codec, .truncate, phys);
+        w.element_ids = ids;
+        w.writeBatch(a, .{ .schema = &schema, .columns = cols, .len = g.keys.items.len }) catch |e| {
+            w.abort();
+            return e;
+        };
+        const sum = try w.closeSummary(a);
+        const values = try a.alloc(iw.Pair, self.keys.len);
+        const nulls = try a.alloc(iw.Pair, self.keys.len);
+        for (values, nulls, eq) |*v, *n, id| {
+            v.* = .{ .id = id, .n = sum.rows };
+            n.* = .{ .id = id, .n = 0 };
+        }
+        return .{ .content = 2, .path = try std.mem.concat(a, u8, &.{ p.record_root, "/", rel }), .spec = p.spec_id, .part = g.part, .rows = sum.rows, .size = sum.bytes, .values = values, .nulls = nulls, .equality_ids = eq };
+    }
+
+    pub fn abort(self: *EqUpsert) void {
+        self.out.abort();
+        iw.dropCreated(self.mem.allocator(), self.plan);
+        self.mem.deinit();
     }
 };
 

@@ -708,6 +708,20 @@ asks of a writer: a new row takes its row id from the table's `next-row-id`, and
 row an `UPDATE` or `UPSERT` rewrites keeps its id, written in its new file's
 `_row_id` column, its `_last_updated_sequence_number` left to be the commit's.
 
+`WITH (equality_deletes = true)` makes an `UPSERT` delete by equality, as Flink's
+upsert writes do, reading nothing of the table: the incoming rows are written as
+new data files and their keys as equality delete files, one per partition, the
+key columns' field ids as their `equality_ids`, in the same commit. Each deletes
+the rows of an equal key in its partition from every older data file, so a key's
+row is replaced wherever it was, and the rows written with it stay, being of the
+commit's own sequence number. The key must hold every column the table is
+partitioned by, so an older row of a key is in the partition its new row goes to;
+a NULL key, a key two incoming rows share and `PARTIAL COLS` (which reads the
+row it keeps) are refused. Committed again over another writer's, the upsert
+still replaces any row of its keys that writer added. A replaced row of a version
+3 table takes a new row id, its old one unread. Readers apply such deletes as they
+read, each against the older files of its partition.
+
 `table_properties = 'key=value, …'` sets table properties in the write's commit, a
 created table starting with them, as Spark's `TBLPROPERTIES` does. Each commit
 keeps the newest `write.metadata.previous-versions-max` (100) earlier metadata
@@ -734,8 +748,7 @@ leaves them. When a data file the table reads is not found in the folder's
 listing (its metadata names its files some other way), nothing is deleted. Under
 `EXPLAIN ANALYZE` it counts what it would delete.
 
-Not written: equality delete files (a DML writes position deletes or vectors,
-and reads a table's existing equality deletes), and data files in Avro or ORC.
+Not written: data files in Avro or ORC (as they are not read either).
 
 ## JSON
 
