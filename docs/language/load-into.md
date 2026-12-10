@@ -47,8 +47,9 @@ AS
   table's data files: `snappy`, `gzip` or `none`; an Avro file's blocks:
   `deflate`, `snappy` or `none`), `partition_by` (a Delta or Iceberg table
   a write creates, or an Iceberg table's partitioning changed; for Iceberg a column or `year(c)`, `month(c)`, `day(c)`,
-  `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta table's
-  schema changed by the write, [Writing Delta](formats.md#writing-delta)), `format_version` (2 or 3:
+  `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta or Iceberg table's
+  schema changed by the write, [Writing Delta](formats.md#writing-delta),
+  [Writing Iceberg](formats.md#writing-iceberg)), `format_version` (2 or 3:
   an Iceberg table a write creates, or a version 2 one it upgrades,
   [Writing Iceberg](formats.md#writing-iceberg)), `table_properties` (an Iceberg
   table's properties the write sets, `'key=value, …'`), `array` (a JSON file: one top-level array instead of a row

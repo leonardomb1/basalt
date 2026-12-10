@@ -322,7 +322,9 @@ pub const Upsert = struct {
     out: *iw.Sink,
 
     pub fn open(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, schema: types.Schema, keys_in: []const []const u8, partial: ?[]const []const u8, wo: iw.Options, opts: ddm.Opts) !*Upsert {
-        const p = try iw.plan(arena, target, .append, wo, schema);
+        var po = wo;
+        if (partial != null and po.evolve == .keep) po.evolve = .fill;
+        const p = try iw.plan(arena, target, .append, po, schema);
         var t: ?Target = if (p.meta != null) try open_(arena, target, &.{}) else null;
         const keys = if (keys_in.len > 0) keys_in else try identifiers(arena, p);
         const cols = try arena.alloc(dw.Col, p.cols.len);
@@ -332,7 +334,7 @@ pub const Upsert = struct {
         try dw.upsertCols(mp, arena);
         const none = try arena.create(fit.Layout);
         none.* = .{ .name = p.name, .root = p.files_root, .schema = .{ .fields = &.{} }, .files = &.{} };
-        const out_plan = if (t != null) try outPlan(arena, p, target, wo.codec) else p;
+        const out_plan = if (t != null) try outPlan(arena, p) else p;
         if (t) |*x| x.plan = out_plan;
         const self = try arena.create(Upsert);
         self.* = .{ .t = t, .plan = p, .merge = try ddm.Merge.initLake(gpa, mp, if (t) |x| x.opened.layout else none, opts), .out = undefined };
@@ -410,14 +412,17 @@ pub const Upsert = struct {
     }
 };
 
-/// The plan an UPSERT's merged rows are written and committed by: the table's
-/// columns in its order, as the merge gives them, and what `p` changes of the table.
-fn outPlan(arena: std.mem.Allocator, p: *const iw.Plan, target: []const u8, codec: @import("../compress/codecs.zig").Codec) !*iw.Plan {
-    const q = try iw.plan(arena, target, .append, .{ .codec = codec }, .{ .fields = &.{} });
-    q.evolution = p.evolution;
-    q.format_version = p.format_version;
-    q.spec_id = p.spec_id;
-    q.parts = p.parts;
+/// The plan an UPSERT's merged rows are written and committed by: `p`'s, each
+/// column taken from its own place, as the merge gives the table's columns in order.
+fn outPlan(arena: std.mem.Allocator, p: *const iw.Plan) !*iw.Plan {
+    const q = try arena.create(iw.Plan);
+    q.* = p.*;
+    const cols = try arena.alloc(iw.Col, p.cols.len);
+    for (cols, p.cols, 0..) |*o, c, i| {
+        o.* = c;
+        o.src = i;
+    }
+    q.cols = cols;
     return q;
 }
 

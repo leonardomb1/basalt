@@ -83,6 +83,8 @@ pub const Evolution = struct {
     order: ?std.json.Value = null,
     upgrade: bool = false,
     properties: []const Property = &.{},
+    /// The id of the schema `schema` adds.
+    schema_id: i64 = 0,
     base_schema: i64 = 0,
     base_spec: i64 = 0,
     base_order: i64 = 0,
@@ -274,13 +276,30 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
         location = std.mem.trimRight(u8, loc, "/");
         files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
-        const sid = int64(m.get("current-schema-id")) orelse 0;
-        const schema_json = try schemaOf(m, sid, name);
+        var sid = int64(m.get("current-schema-id")) orelse 0;
+        var schema_json = try schemaOf(m, sid, name);
         const own = if (schema_in.fields.len > 0) schema_in else try tableSchema(arena, name, schema_json);
-        const cols = try existingCols(arena, name, schema_json, own);
+        switch (o.evolve) {
+            .merge => if (try mergedSchema(arena, name, m, schema_json, own, &ev)) |ns| {
+                schema_json = ns;
+                sid = ev.schema_id;
+            },
+            .overwrite => {
+                if (mode != .replace) return refuse("`overwrite_schema` gives {s} the rows' schema on a REPLACE; an APPEND keeps its schema, and `merge_schema` adds to it", .{name});
+                if (try replacedSchema(arena, name, m, schema_json, own, &ev)) |ns| {
+                    schema_json = ns;
+                    sid = ev.schema_id;
+                }
+            },
+            .keep, .fill => {},
+        }
+        const cols = try existingCols(arena, name, schema_json, own, o.evolve);
         var spec_id = int64(m.get("default-spec-id")) orelse 0;
-        var parts = try specOf(arena, name, m, spec_id, cols);
-        if (partition_by) |by| if (!made_now) if (try evolveSpec(arena, name, m, by, cols, &ev)) |ns| {
+        const keeps_spec = ev.schema == null or try specSources(m, spec_id, cols);
+        var parts = if (keeps_spec) try specOf(arena, name, m, spec_id, cols) else &.{};
+        const none: []const []const u8 = &.{};
+        const by: ?[]const []const u8 = partition_by orelse if (keeps_spec) null else none;
+        if (by) |b| if (!made_now) if (try evolveSpec(arena, name, m, b, cols, &ev)) |ns| {
             spec_id = ns.id;
             parts = ns.parts;
         };
@@ -313,7 +332,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
     files_root = try dirOf(arena, try table.mapPath(arena, target, location));
     var next_id: i32 = 0;
     const schema_json = try newSchema(arena, schema_in, &next_id);
-    const cols = try existingCols(arena, name, schema_json, schema_in);
+    const cols = try existingCols(arena, name, schema_json, schema_in, .keep);
     const parts = try newSpec(arena, name, partition_by orelse &.{}, cols);
     p.* = .{
         .name = name,
@@ -343,7 +362,7 @@ fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schem
     var next_id: i32 = 0;
     const schema_json = try newSchema(arena, schema_in, &next_id);
     const shown = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{name});
-    const cols = try existingCols(arena, shown, schema_json, schema_in);
+    const cols = try existingCols(arena, shown, schema_json, schema_in, .keep);
     const parts = try newSpec(arena, shown, partition_by orelse &.{}, cols);
     var fs = std.json.Array.init(arena);
     for (parts) |pf| {
@@ -446,8 +465,9 @@ fn schemaOf(m: std.json.ObjectMap, id: i64, name: []const u8) !std.json.Value {
 
 /// The table's columns, each filled from the input column of its name (case
 /// aside); an input column the table lacks, one of a type the table's column
-/// cannot hold, and a required column the input lacks are refused.
-fn existingCols(arena: std.mem.Allocator, name: []const u8, schema_json: std.json.Value, in: types.Schema) ![]const Col {
+/// cannot hold, and a required column the input lacks are refused, and an
+/// optional one too unless `evolve` lets the rows leave it out (written NULL).
+fn existingCols(arena: std.mem.Allocator, name: []const u8, schema_json: std.json.Value, in: types.Schema, evolve: Evolve) ![]const Col {
     const fs = (if (schema_json == .object) schema_json.object.get("fields") else null) orelse return refuse("{s} has a schema with no fields", .{name});
     if (fs != .array) return refuse("{s} has a schema with no fields", .{name});
     const out = try arena.alloc(Col, fs.array.items.len);
@@ -467,12 +487,13 @@ fn existingCols(arena: std.mem.Allocator, name: []const u8, schema_json: std.jso
             used[k] = true;
             break;
         };
-        if (src) |k| if (!fits(in.fields[k].ty, ty))
+        if (src) |k| if (!fits(in.fields[k].ty, ty, evolve != .keep))
             return refuse("column `{s}` is {s} in {s}, which the rows' {s} does not fit", .{ fname, try ty.name(arena), name, try in.fields[k].ty.name(arena) });
         if (src == null and required) return refuse("column `{s}` is required in {s}, but the rows have no `{s}`", .{ fname, name, fname });
+        if (src == null and evolve == .keep) return refuse("{s} has a column `{s}` the rows lack; name the columns an INSERT gives, or let the write leave it NULL with `WITH (merge_schema = true)`", .{ name, fname });
         c.* = .{ .name = fname, .id = id, .json = jt, .ty = ty, .required = required, .src = src, .phys = try physOf(arena, jt) };
     }
-    for (in.fields, used) |f, u| if (!u) return refuse("{s} has no column `{s}`; basalt does not add columns to an Iceberg table yet", .{ name, f.name });
+    for (in.fields, used) |f, u| if (!u) return refuse("{s} has no column `{s}`; `WITH (merge_schema = true)` adds it", .{ name, f.name });
     return out;
 }
 
@@ -501,23 +522,204 @@ fn castColumn(arena: std.mem.Allocator, col: column.Column, want: types.Type, na
 
 /// Whether rows of type `in` fill a table column of type `want`: the same kind, a
 /// decimal of the column's scale (its precision checked per value), a scalar it
-/// `converts` to, a struct's, list's or map's parts alike, and an untyped NULL anywhere.
-fn fits(in: types.Type, want: types.Type) bool {
+/// `converts` to, a struct's, list's or map's parts alike, and an untyped NULL
+/// anywhere. `loose` takes a struct's fields by name, in any order, some left out.
+fn fits(in: types.Type, want: types.Type, loose: bool) bool {
     if (in.unknown) return true;
     if (converts(in, want)) return true;
     if (in.kind != want.kind) return false;
     return switch (want.kind) {
         .decimal => in.scale == want.scale,
-        .array => fits(column.childType(in), column.childType(want)),
-        .map, .@"struct" => blk: {
+        .array => fits(column.childType(in), column.childType(want), loose),
+        .map => blk: {
             const wf = want.fields orelse break :blk true;
             const inf = in.fields orelse break :blk false;
             if (wf.len != inf.len) break :blk false;
-            for (wf, inf) |w, i| if (!std.mem.eql(u8, w.name, i.name) or !fits(i.ty, w.ty)) break :blk false;
+            for (wf, inf) |w, i| if (!fits(i.ty, w.ty, loose)) break :blk false;
+            break :blk true;
+        },
+        .@"struct" => blk: {
+            const wf = want.fields orelse break :blk true;
+            const inf = in.fields orelse break :blk false;
+            if (!loose) {
+                if (wf.len != inf.len) break :blk false;
+                for (wf, inf) |w, i| if (!std.mem.eql(u8, w.name, i.name) or !fits(i.ty, w.ty, false)) break :blk false;
+                break :blk true;
+            }
+            for (inf) |i| {
+                const w = for (wf) |w| {
+                    if (std.mem.eql(u8, w.name, i.name)) break w;
+                } else break :blk false;
+                if (!fits(i.ty, w.ty, true)) break :blk false;
+            }
             break :blk true;
         },
         else => true,
     };
+}
+
+/// The table's schema with the columns and struct fields the rows have and it
+/// lacks added (optional, at the end, ids past `last-column-id`), as a new schema
+/// the write makes current (`ev`); null when the rows add nothing.
+fn mergedSchema(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, schema_json: std.json.Value, in: types.Schema, ev: *Evolution) !?std.json.Value {
+    var next: i32 = std.math.cast(i32, int64(m.get("last-column-id")) orelse 0) orelse return refuse("{s} has a `last-column-id` past an int", .{name});
+    const old = (if (schema_json == .object) schema_json.object.get("fields") else null) orelse return null;
+    if (old != .array) return null;
+    var fields = std.json.Array.init(arena);
+    try fields.appendSlice(old.array.items);
+    var changed = false;
+    for (in.fields) |f| {
+        const at = for (fields.items, 0..) |x, i| {
+            if (x == .object) if (str(x.object.get("name"))) |n| if (std.ascii.eqlIgnoreCase(n, f.name)) break i;
+        } else null;
+        if (at) |i| {
+            if (try mergedType(arena, f.name, fields.items[i].object.get("type") orelse .null, f.ty, &next, 0)) |t| {
+                var o = try fields.items[i].object.clone();
+                try o.put("type", t);
+                fields.items[i] = .{ .object = o };
+                changed = true;
+            }
+        } else {
+            if (f.ty.unknown) return refuse("{s} has no column `{s}`, and the rows' NULL gives it no type to add it by; CAST it", .{ name, f.name });
+            try fields.append(try newField(arena, f.name, f.ty, &next, 0));
+            changed = true;
+        }
+    }
+    if (!changed) return null;
+    return try nextSchema(arena, m, schema_json, fields, next, ev);
+}
+
+/// Iceberg type `t` with the struct fields type `in` has and it lacks added, at any
+/// depth (a list's element, a map's value); null when `in` adds none.
+fn mergedType(arena: std.mem.Allocator, name: []const u8, t: std.json.Value, in: types.Type, next: *i32, depth: usize) anyerror!?std.json.Value {
+    if (t != .object or in.unknown) return null;
+    if (depth >= types.max_nesting) return null;
+    const o = t.object;
+    const kind = str(o.get("type")) orelse return null;
+    var out = try o.clone();
+    if (std.mem.eql(u8, kind, "struct") and in.kind == .@"struct") {
+        const old = o.get("fields") orelse return null;
+        if (old != .array) return null;
+        var fields = std.json.Array.init(arena);
+        try fields.appendSlice(old.array.items);
+        var changed = false;
+        for (in.fields orelse &.{}) |f| {
+            const at = for (fields.items, 0..) |x, i| {
+                if (x == .object) if (str(x.object.get("name"))) |n| if (std.mem.eql(u8, n, f.name)) break i;
+            } else null;
+            if (at) |i| {
+                if (try mergedType(arena, name, fields.items[i].object.get("type") orelse .null, f.ty, next, depth + 1)) |nt| {
+                    var fo = try fields.items[i].object.clone();
+                    try fo.put("type", nt);
+                    fields.items[i] = .{ .object = fo };
+                    changed = true;
+                }
+            } else {
+                try fields.append(try newField(arena, f.name, f.ty, next, depth + 1));
+                changed = true;
+            }
+        }
+        if (!changed) return null;
+        try out.put("fields", .{ .array = fields });
+        return .{ .object = out };
+    }
+    if (std.mem.eql(u8, kind, "list") and in.kind == .array) {
+        const e = try mergedType(arena, name, o.get("element") orelse .null, column.childType(in), next, depth + 1) orelse return null;
+        try out.put("element", e);
+        return .{ .object = out };
+    }
+    if (std.mem.eql(u8, kind, "map") and in.kind == .map) {
+        const kv = in.fields orelse return null;
+        if (kv.len != 2) return null;
+        const v = try mergedType(arena, name, o.get("value") orelse .null, kv[1].ty, next, depth + 1) orelse return null;
+        try out.put("value", v);
+        return .{ .object = out };
+    }
+    return null;
+}
+
+/// The rows' schema as the table's new one, for a REPLACE under `overwrite_schema`:
+/// a top-level column of the table's name and type keeps its field id, as Iceberg
+/// keeps it on a replace, any other column numbered past `last-column-id`; null
+/// when it is the table's schema as it stands.
+fn replacedSchema(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, schema_json: std.json.Value, in: types.Schema, ev: *Evolution) !?std.json.Value {
+    var next: i32 = std.math.cast(i32, int64(m.get("last-column-id")) orelse 0) orelse return refuse("{s} has a `last-column-id` past an int", .{name});
+    const old: []const std.json.Value = if (schema_json == .object) (if (schema_json.object.get("fields")) |x| (if (x == .array) x.array.items else &.{}) else &.{}) else &.{};
+    var fields = std.json.Array.init(arena);
+    var same = old.len == in.fields.len;
+    for (in.fields, 0..) |f, k| {
+        var scratch: i32 = 0;
+        const fresh = try newField(arena, f.name, f.ty, &scratch, 0);
+        const want_type = fresh.object.get("type").?;
+        const kept = for (old) |x| {
+            if (x != .object) continue;
+            const n = str(x.object.get("name")) orelse continue;
+            if (!std.ascii.eqlIgnoreCase(n, f.name)) continue;
+            if (!jsonEql(x.object.get("type") orelse .null, want_type)) break null;
+            break x;
+        } else null;
+        if (kept) |x| {
+            try fields.append(x);
+            if (k >= old.len or !jsonEql(old[k], x)) same = false;
+        } else {
+            try fields.append(try newField(arena, f.name, f.ty, &next, 0));
+            same = false;
+        }
+    }
+    if (same) return null;
+    return try nextSchema(arena, m, schema_json, fields, next, ev);
+}
+
+/// A schema of `fields` added to the table's (`ev`) with the next schema id, its
+/// identifier fields kept where they still name a column.
+fn nextSchema(arena: std.mem.Allocator, m: std.json.ObjectMap, schema_json: std.json.Value, fields: std.json.Array, last: i32, ev: *Evolution) !std.json.Value {
+    var max_id: i64 = 0;
+    if (m.get("schemas")) |list| if (list == .array) for (list.array.items) |s| {
+        if (s == .object) max_id = @max(max_id, int64(s.object.get("schema-id")) orelse 0);
+    };
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("type", .{ .string = "struct" });
+    try o.put("schema-id", .{ .integer = max_id + 1 });
+    if (schema_json == .object) if (schema_json.object.get("identifier-field-ids")) |ids| if (ids == .array) {
+        var kept = std.json.Array.init(arena);
+        for (ids.array.items) |id| for (fields.items) |f| {
+            if (f == .object and int64(f.object.get("id")) == int64(id)) try kept.append(id);
+        };
+        if (kept.items.len > 0) try o.put("identifier-field-ids", .{ .array = kept });
+    };
+    try o.put("fields", .{ .array = fields });
+    ev.schema = .{ .object = o };
+    ev.schema_id = max_id + 1;
+    ev.last_column_id = @max(last, int64(m.get("last-column-id")) orelse 0);
+    return ev.schema.?;
+}
+
+fn jsonEql(a: std.json.Value, b: std.json.Value) bool {
+    var ab: [4096]u8 = undefined;
+    var bb: [4096]u8 = undefined;
+    var aw = std.Io.Writer.fixed(&ab);
+    var bw = std.Io.Writer.fixed(&bb);
+    std.json.Stringify.value(a, .{}, &aw) catch return false;
+    std.json.Stringify.value(b, .{}, &bw) catch return false;
+    return std.mem.eql(u8, aw.buffered(), bw.buffered());
+}
+
+/// Whether every source column of spec `id` is among `cols`.
+fn specSources(m: std.json.ObjectMap, id: i64, cols: []const Col) !bool {
+    const list = m.get("partition-specs") orelse return true;
+    if (list != .array) return true;
+    for (list.array.items) |sp| {
+        if (sp != .object or int64(sp.object.get("spec-id")) != id) continue;
+        const fs = sp.object.get("fields") orelse return true;
+        if (fs != .array) return true;
+        for (fs.array.items) |f| {
+            const src = int64(if (f == .object) f.object.get("source-id") else null) orelse return false;
+            for (cols) |c| {
+                if (c.id == src) break;
+            } else return false;
+        }
+    }
+    return true;
 }
 
 /// The Parquet layout of a column of Iceberg type `t`: `int` as INT32, `float` as
@@ -1557,7 +1759,7 @@ fn sameShape(p: *const Plan, meta: std.json.ObjectMap) !void {
 
 /// Applies the plan's `Evolution` to metadata `m`: its new schema, spec and sort
 /// order added and made current, the format version raised.
-fn evolve(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !void {
+fn applyEvolution(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !void {
     const ev = p.evolution;
     if (ev.upgrade) {
         try m.put("format-version", .{ .integer = 3 });
@@ -2111,7 +2313,7 @@ const NewMeta = struct { bytes: []const u8, meta: std.json.ObjectMap, dropped: [
 fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, row_ids: i64, base_version: u64, base_location: []const u8) !NewMeta {
     const now = std.time.milliTimestamp();
     var m = if (base) |b| try b.clone() else try newMetadata(arena, p, now);
-    if (base != null) try evolve(arena, p, &m);
+    if (base != null) try applyEvolution(arena, p, &m);
     try m.put("last-sequence-number", .{ .integer = seq });
     try m.put("last-updated-ms", .{ .integer = now });
     try m.put("current-snapshot-id", .{ .integer = id });

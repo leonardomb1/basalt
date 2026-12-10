@@ -46,7 +46,7 @@ either way the table is left as it was. Into a StarRocks Primary Key table or a 
 table a row whose key is already there replaces it, as their own `INSERT` does.
 
 `INSERT` takes the options of a `LOAD INTO` to its target after the column list,
-`WITH (merge_schema = true)` on a Delta table among them, and a query starting
+`WITH (merge_schema = true)` on a Delta or Iceberg table among them, and a query starting
 with `WITH` is its own: `INSERT INTO t WITH q AS (...) SELECT ...`. Into a
 file, see [Files](#files).
 

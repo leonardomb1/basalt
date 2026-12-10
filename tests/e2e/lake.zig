@@ -812,6 +812,42 @@ test "Iceberg partition evolution: partition_by on a table adds a spec or makes 
     try testing.expectEqualStrings("id\n13\n22\n23\n30\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/pe/' WHERE ts >= TIMESTAMP '2026-01-04 00:00:00' ORDER BY id"));
 }
 
+test "Iceberg schema evolution: merge_schema adds columns and struct fields, overwrite_schema replaces the schema, a column the rows lack refused without them" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/se/' WITH (format = 'iceberg', partition_by = 'k') AS SELECT range AS id, range % 2 AS k, CAST('{\"a\":' || range || '}' AS STRUCT(a INT)) AS st FROM range(3);",
+        "LOAD INTO '$B/se/' WITH (merge_schema = true) AS SELECT 10 AS id, 0 AS k, CAST('{\"b\":\"x\",\"a\":10}' AS STRUCT(b STRING, a INT)) AS st, 'new' AS extra;",
+        "LOAD INTO '$B/se/' WITH (merge_schema = true) AS SELECT 11 AS id, 1 AS k;",
+        "LOAD INTO '$B/se/' UPSERT ON (id) WITH (merge_schema = true) AS SELECT 1 AS id, 1 AS k, 'up' AS extra, DATE '2026-01-01' AS d;",
+        "INSERT INTO '$B/se/' (id, k) VALUES (12, 0);",
+        "LOAD INTO '$B/ow/' WITH (format = 'iceberg', partition_by = 'k') AS SELECT range AS id, range % 2 AS k, 'v' AS v FROM range(3);",
+        "LOAD INTO '$B/ow/' REPLACE WITH (overwrite_schema = true) AS SELECT 'x' || range AS id, range AS n, 'w' AS v FROM range(2);",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,k,st,extra,d\n0,0,\"{\"\"a\"\":0,\"\"b\"\":null}\",,\n1,1,,up,2026-01-01\n2,0,\"{\"\"a\"\":2,\"\"b\"\":null}\",,\n10,0,\"{\"\"a\"\":10,\"\"b\"\":\"\"x\"\"}\",new,\n11,1,,,\n12,0,,,\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/se/' ORDER BY id"));
+    const se = try tmp.dir.readFileAlloc(a, "se/metadata/v5.metadata.json", 1 << 20);
+    for ([_][]const u8{ "\"current-schema-id\":2", "\"last-column-id\":7", "{\"id\":5,\"name\":\"b\",\"required\":false,\"type\":\"string\"}", "{\"id\":7,\"name\":\"d\",\"required\":false,\"type\":\"date\"}" }) |want| {
+        if (std.mem.indexOf(u8, se, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, se, want) != null);
+    }
+    try testing.expectEqualStrings("id,n,v\nx0,0,w\nx1,1,w\n", try rows(a, &tmp, "SELECT * FROM '$B/ow/' ORDER BY id", 1));
+    const ow = try tmp.dir.readFileAlloc(a, "ow/metadata/v2.metadata.json", 1 << 20);
+    for ([_][]const u8{ "{\"id\":4,\"name\":\"id\",\"required\":false,\"type\":\"string\"}", "{\"id\":3,\"name\":\"v\",\"required\":false,\"type\":\"string\"}", "\"default-spec-id\":1" }) |want| {
+        if (std.mem.indexOf(u8, ow, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, ow, want) != null);
+    }
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/se/' AS SELECT 13 AS id, 1 AS k;", "has a column `st` the rows lack");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/se/' WITH (overwrite_schema = true) AS SELECT 13 AS id;", "`overwrite_schema` gives");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/se/' WITH (merge_schema = true) AS SELECT 13 AS id, NULL AS untyped;", "gives it no type");
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

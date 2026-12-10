@@ -652,10 +652,25 @@ A write to an existing table gives its columns by name, in any order, each of
 the table's type or one that converts to it: an integer or a decimal into a
 `double`, an integer or a decimal of a smaller scale into a `decimal` (its digits
 checked against the precision), an integer into a 4-byte `int` with its range
-checked; a struct, list or map of the column's shape. One the table lacks is refused, as basalt does not change an
-Iceberg table's schema, and one the rows lack is refused too, except by an
-`INSERT` naming its columns or an `UPSERT ... PARTIAL COLS`. A NULL in a required
-column fails the write naming it. Rows are partitioned by the table's current
+checked; a struct, list or map of the column's shape. One the table lacks is
+refused, and one the rows lack is refused too, except by an `INSERT` naming its
+columns or an `UPSERT ... PARTIAL COLS`, which write it NULL. A NULL in a required
+column fails the write naming it.
+
+`WITH (merge_schema = true)` lets an `APPEND` or `UPSERT` change the schema, as
+Spark's `mergeSchema` does for Iceberg: a column the rows have and the table lacks
+is added, optional, at the end, and a struct field likewise to its struct at any
+depth (inside a list's element or a map's value too, the rows' struct giving its
+fields by name, in any order), each with a new field id past the table's
+`last-column-id`; a column the rows lack is written NULL (refused for a required
+one). Under an `UPSERT` a matched row is replaced whole, so a column the rows lack
+becomes NULL there too unless `PARTIAL COLS` keeps it. The commit adds the new
+schema and makes it current, so earlier snapshots keep reading by theirs. A
+column's type is never changed. `WITH (overwrite_schema = true)` on a `REPLACE`
+gives the table the rows' schema whole, a column of the same name and type keeping
+its field id as Iceberg keeps it on a replace; the table stays partitioned by its
+spec when the rows still have its columns, else is unpartitioned, unless
+`partition_by` says otherwise. The two options are exclusive. Rows are partitioned by the table's current
 spec, whatever its transforms, their values computed as the spec gives them
 (`bucket` by its Murmur3 hash), and each data file's column bounds, counts and
 partition values go into its manifest, which later reads and `DELETE`s prune by.
@@ -704,8 +719,8 @@ listing (its metadata names its files some other way), nothing is deleted. Under
 `EXPLAIN ANALYZE` it counts what it would delete.
 
 Not written: equality delete files (a DML writes position deletes or vectors,
-and reads a table's existing equality deletes), data files in Avro or ORC, a
-table's schema changed, and a table's sort order applied.
+and reads a table's existing equality deletes), data files in Avro or ORC, and a
+table's sort order applied.
 
 ## JSON
 
