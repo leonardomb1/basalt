@@ -266,7 +266,9 @@ fn usage(w: anytype) !void {
         \\  or AZURE_STORAGE_SAS_TOKEN (and AZURE_BLOB_ENDPOINT to point at an emulator),
         \\  an azure connection its own key or sas_token; S3 uses AWS_ACCESS_KEY_ID /
         \\  AWS_SECRET_ACCESS_KEY (+ AWS_SESSION_TOKEN, AWS_REGION, and AWS_ENDPOINT_URL
-        \\  for MinIO and friends).
+        \\  for MinIO and friends). HTTP(S) goes through HTTPS_PROXY / HTTP_PROXY /
+        \\  ALL_PROXY (user:password@ in the URL for proxy auth) except NO_PROXY hosts;
+        \\  BASALT_CA_BUNDLE or SSL_CERT_FILE adds an internal CA to the system's.
         \\
         \\options:
         \\  -p, --param k=v    bind a PARAM declared by the script (repeatable)

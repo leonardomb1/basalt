@@ -460,11 +460,49 @@ const BodyEnd = struct {
 
 pub fn initClient(gpa: std.mem.Allocator) HttpClient {
     var client = HttpClient{ .allocator = gpa };
+    useProxies(&client);
     const env = trust.envBundle(gpa) orelse return client;
     defer gpa.free(env.path);
     trust.roots(gpa, &client.ca_bundle, env.path) catch return client;
     client.next_https_rescan_certs = false;
     return client;
+}
+
+/// The environment's proxies, read once: `HTTPS_PROXY` (else `ALL_PROXY`) for HTTPS,
+/// `HTTP_PROXY` (else `ALL_PROXY`) for HTTP, each also in lower case, and the hosts
+/// `NO_PROXY` reaches directly. Kept for the process, as every client points at them.
+const Proxies = struct {
+    http: ?*HttpClient.Proxy = null,
+    https: ?*HttpClient.Proxy = null,
+    no: []const []const u8 = &.{},
+};
+
+var proxies: Proxies = .{};
+var proxies_once = std.once(loadProxies);
+
+fn loadProxies() void {
+    var mem = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    const a = mem.allocator();
+    var probe = HttpClient{ .allocator = a };
+    probe.initDefaultProxies(a) catch return;
+    proxies.http = probe.http_proxy;
+    proxies.https = probe.https_proxy;
+    for ([_][]const u8{ "no_proxy", "NO_PROXY" }) |name| {
+        const text = std.process.getEnvVarOwned(a, name) catch continue;
+        var list = std.array_list.Managed([]const u8).init(a);
+        var it = std.mem.tokenizeScalar(u8, text, ',');
+        while (it.next()) |e| list.append(e) catch return;
+        proxies.no = list.items;
+        break;
+    }
+}
+
+/// Points `client` at the environment's proxies.
+pub fn useProxies(client: *HttpClient) void {
+    proxies_once.call();
+    client.http_proxy = proxies.http;
+    client.https_proxy = proxies.https;
+    client.no_proxy = proxies.no;
 }
 
 pub const Mode = enum { none, page, offset, cursor };

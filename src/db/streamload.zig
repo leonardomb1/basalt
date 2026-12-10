@@ -421,7 +421,7 @@ pub const StreamLoadSink = struct {
             .buffer = std.array_list.Managed(u8).init(gpa),
             .headers = std.array_list.Managed(std.http.Header).init(gpa),
             .run_id = if (cfg.run_id != 0) cfg.run_id else @intCast(std.time.milliTimestamp()),
-            .client = HttpClient{ .allocator = gpa },
+            .client = @import("../net/http_client.zig").initClient(gpa),
             .opened = now,
             .txn_started = now,
         };

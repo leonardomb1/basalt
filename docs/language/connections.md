@@ -62,6 +62,20 @@ or a minimal container image needs. A handshake that fails says which it was: no
 CA certificate found at all (install `ca-certificates`, or name a file), or a
 server chain the ones found do not verify.
 
+**Proxies:** every HTTP and HTTPS request goes through the proxy the environment
+names, as curl's do: `HTTPS_PROXY` for HTTPS, `HTTP_PROXY` for HTTP, `ALL_PROXY`
+for either when its own is not set (each also in lower case), as a URL
+(`http://proxy.corp:3128`, credentials as `http://user:password@proxy.corp:3128`,
+sent as the proxy's basic authorization). The request opens a tunnel with
+`CONNECT` and runs TLS to the server inside it, so the certificate checked is the
+server's, and its name is resolved by the proxy, not the machine. `NO_PROXY` lists
+the hosts reached directly, comma-separated: a host, which takes its subdomains
+too (`corp.example` or `.corp.example`), an IP address as written, or `*` for
+every host; a port on an entry is ignored. A proxy that asks for credentials
+fails the request as `ProxyAuthenticationRequired`, one that will not open the
+tunnel as `ProxyTunnelRefused`; an HTTPS request is never sent to a proxy
+unencrypted. A database, SFTP, SMB or FTP connection does not use them.
+
 An `azure` connection gives one storage account its own credential, so each
 tenant's paths carry the SAS token issued for it:
 

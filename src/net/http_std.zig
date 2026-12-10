@@ -8,6 +8,10 @@
 //! - `privileged_headers` are sent, which std never did, and survive a redirect
 //!   only to the same scheme, host and port, as `objstore.exchange` decides its
 //!   own; std kept them for a subdomain.
+//! - Through a proxy (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`), HTTPS runs TLS to the
+//!   destination inside the `CONNECT` tunnel, which std left as plain text; the
+//!   `CONNECT` carries the proxy's credentials; HTTPS never falls back to sending its
+//!   request to the proxy in the clear; and `no_proxy` hosts are reached directly.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -68,6 +72,10 @@ http_proxy: ?*Proxy = null,
 /// This field cannot be modified while the client has active connections.
 /// Pointer to externally-owned memory.
 https_proxy: ?*Proxy = null,
+/// Hosts reached directly whatever the proxies: `NO_PROXY`'s entries, each a host
+/// (`.example.com` or `example.com` also its subdomains, an IP address as it is
+/// written) or `*` for every host.
+no_proxy: []const []const u8 = &.{},
 
 /// A Least-Recently-Used cache of open connections to be reused.
 pub const ConnectionPool = struct {
@@ -1399,6 +1407,11 @@ pub const ConnectTcpError = Allocator.Error || error{
     HostLacksNetworkAddresses,
     UnexpectedConnectFailure,
     TlsInitializationFailed,
+    TunnelNotSupported,
+    /// The proxy asked for credentials (HTTP 407): none in its URL, or not these.
+    ProxyAuthenticationRequired,
+    /// The proxy would not open a tunnel to the host.
+    ProxyTunnelRefused,
 };
 
 /// Reuses a `Connection` if one matching `host` and `port` is already open.
@@ -1508,17 +1521,18 @@ pub fn connectProxied(
     proxy: *Proxy,
     proxied_host: []const u8,
     proxied_port: u16,
+    protocol: Protocol,
 ) !*Connection {
     if (!proxy.supports_connect) return error.TunnelNotSupported;
 
     if (client.connection_pool.findConnection(.{
         .host = proxied_host,
         .port = proxied_port,
-        .protocol = proxy.protocol,
+        .protocol = protocol,
     })) |node| return node;
 
     var maybe_valid = false;
-    (tunnel: {
+    const failed = tunnel: {
         const connection = try client.connectTcpOptions(.{
             .host = proxy.host,
             .port = proxy.port,
@@ -1531,6 +1545,7 @@ pub fn connectProxied(
             client.connection_pool.release(connection);
         }
 
+        const auth = [_]http.Header{.{ .name = "proxy-authorization", .value = proxy.authorization orelse "" }};
         var req = client.request(.CONNECT, .{
             .scheme = "http",
             .host = .{ .raw = proxied_host },
@@ -1538,6 +1553,7 @@ pub fn connectProxied(
         }, .{
             .redirect_behavior = .unhandled,
             .connection = connection,
+            .extra_headers = if (proxy.authorization != null) &auth else &.{},
         }) catch |err| {
             break :tunnel err;
         };
@@ -1551,17 +1567,35 @@ pub fn connectProxied(
             break :tunnel error.ServerError;
         }
 
+        if (response.head.status == .proxy_auth_required) break :tunnel error.ProxyAuthenticationRequired;
         if (response.head.status != .ok) break :tunnel error.ConnectionRefused;
 
         req.connection = null;
 
         connection.closing = false;
 
-        return connection;
-    }) catch {
-        proxy.supports_connect = maybe_valid;
-        return error.TunnelNotSupported;
+        if (protocol == .plain) return connection;
+        if (disable_tls) return error.TlsInitializationFailed;
+        const stream = connection.getStream();
+        {
+            client.connection_pool.mutex.lock();
+            defer client.connection_pool.mutex.unlock();
+            client.connection_pool.used.remove(&connection.pool_node);
+        }
+        const plain: *Connection.Plain = @alignCast(@fieldParentPtr("connection", connection));
+        plain.destroy();
+        const tc = Connection.Tls.create(client, proxied_host, proxied_port, stream) catch |err| {
+            stream.close();
+            return err;
+        };
+        client.connection_pool.addUsed(&tc.connection);
+        return &tc.connection;
     };
+    if (failed == error.TlsInitializationFailed) return error.TlsInitializationFailed;
+    if (failed == error.OutOfMemory) return error.OutOfMemory;
+    if (failed == error.ProxyAuthenticationRequired) return error.ProxyAuthenticationRequired;
+    proxy.supports_connect = maybe_valid;
+    return error.TunnelNotSupported;
 }
 
 pub const ConnectError = ConnectTcpError || RequestError;
@@ -1590,8 +1624,15 @@ pub fn connect(
         return client.connectTcp(host, port, protocol);
     }
 
+    if (bypassesProxy(client.no_proxy, host)) return client.connectTcp(host, port, protocol);
+
+    if (protocol == .tls) return connectProxied(client, proxy, host, port, .tls) catch |err| switch (err) {
+        error.TunnelNotSupported => error.ProxyTunnelRefused,
+        else => |e| e,
+    };
+
     if (proxy.supports_connect) tunnel: {
-        return connectProxied(client, proxy, host, port) catch |err| switch (err) {
+        return connectProxied(client, proxy, host, port, .plain) catch |err| switch (err) {
             error.TunnelNotSupported => break :tunnel,
             else => |e| return e,
         };
@@ -1600,6 +1641,39 @@ pub fn connect(
     const connection = try client.connectTcp(proxy.host, proxy.port, proxy.protocol);
     connection.proxied = true;
     return connection;
+}
+
+/// Whether `host` is one of the `no_proxy` entries: the same host, a subdomain of an
+/// entry (with or without its leading dot), or any host for `*`; case aside, a
+/// trailing port on an entry ignored.
+pub fn bypassesProxy(no_proxy: []const []const u8, host_in: []const u8) bool {
+    const host = mem.trimRight(u8, mem.trim(u8, host_in, "[]"), ".");
+    for (no_proxy) |raw| {
+        var e = mem.trim(u8, raw, " \t");
+        if (e.len == 0) continue;
+        if (mem.eql(u8, e, "*")) return true;
+        if (e[0] != '[') if (mem.lastIndexOfScalar(u8, e, ':')) |c| if (mem.indexOfScalar(u8, e, ':') == c) {
+            e = e[0..c];
+        };
+        e = mem.trimRight(u8, mem.trim(u8, e, "[]"), ".");
+        const bare = if (e.len > 0 and e[0] == '.') e[1..] else e;
+        if (bare.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, bare)) return true;
+        if (host.len > bare.len and host[host.len - bare.len - 1] == '.' and std.ascii.eqlIgnoreCase(host[host.len - bare.len ..], bare)) return true;
+    }
+    return false;
+}
+
+test "a no_proxy entry takes its host and subdomains, `*` every host" {
+    const list = [_][]const u8{ ".corp.example", "minio:9000", "10.0.0.5", " internal " };
+    try testing.expect(bypassesProxy(&list, "s3.corp.example"));
+    try testing.expect(bypassesProxy(&list, "corp.example"));
+    try testing.expect(bypassesProxy(&list, "MINIO"));
+    try testing.expect(bypassesProxy(&list, "10.0.0.5"));
+    try testing.expect(bypassesProxy(&list, "internal"));
+    try testing.expect(!bypassesProxy(&list, "notcorp.example"));
+    try testing.expect(!bypassesProxy(&list, "s3.amazonaws.com"));
+    try testing.expect(bypassesProxy(&.{"*"}, "anything"));
 }
 
 pub const RequestError = ConnectTcpError || error{
