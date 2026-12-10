@@ -9,9 +9,10 @@
 //! a Delta file is by its statistics; and its deleted rows dropped as it is read.
 //!
 //! A row is deleted by a deletion vector (v3: a Puffin blob of the same framing as
-//! Delta's, `delete_vector`) or a position delete file (v2: Parquet rows of a data
-//! file's path and a row's position) that is no older than the data file. Equality
-//! delete files are refused, naming the table, until basalt applies them.
+//! Delta's) or a position delete file (v2: Parquet rows of a data file's path and a
+//! row's position) no older than its data file, or by an equality delete file
+//! (Parquet rows of some columns' values; a row holding the same values, NULL equal
+//! to NULL, is deleted) newer than it and in its partition, or in none.
 //!
 //! Paths in an Iceberg table's metadata are absolute. A table read from elsewhere
 //! than the place it was written (copied, downloaded, or mounted under another
@@ -256,7 +257,7 @@ const Table = struct {
                 .path = d.path,
                 .size = d.size,
                 .stats = try statsJson(a, &leaves, d),
-                .deletes = try self.deletesFor(d, live.deletes),
+                .deletes = try self.deletesFor(d, live.deletes, mapping, &leaves),
             });
         }
         std.mem.sortUnstable(Layout.File, files.items, {}, struct {
@@ -325,6 +326,8 @@ const Table = struct {
             const c_ref = columnAt(b, "data_file.referenced_data_file");
             const c_off = columnAt(b, "data_file.content_offset");
             const c_len = columnAt(b, "data_file.content_size_in_bytes");
+            const c_part = columnAt(b, "data_file.partition");
+            const c_eq = columnAt(b, "data_file.equality_ids");
             for (0..b.len) |i| {
                 const status = intOr(cell(c_status, i), 1);
                 if (status == 2) continue;
@@ -347,19 +350,27 @@ const Table = struct {
                         .size = if (cell(c_size, i) == .int) @intCast(@max(0, cell(c_size, i).int)) else null,
                         .rows = intOr(cell(c_count, i), -1),
                         .seq = seq,
+                        .spec = m.spec,
+                        .part = try partKey(a, c_part, i),
                         .nulls = try pairs(a, c_nulls, i),
                         .lower = try pairs(a, c_lower, i),
                         .upper = try pairs(a, c_upper, i),
                     });
                     continue;
                 }
-                if (content == 2)
-                    return refuse("{s} has equality delete file `{s}`, which basalt does not apply yet; read without it the table would return rows it deleted", .{ self.name, baseName(recorded) });
+                if (content != 1 and content != 2)
+                    return refuse("{s} has manifest `{s}` with a file of content {d}, which the Iceberg spec does not define", .{ self.name, baseName(m.path), content });
+                const kind: DeleteFile.Kind = if (content == 2) .equality else if (std.ascii.eqlIgnoreCase(format, "PUFFIN")) .vector else .position;
+                if (kind != .vector and !std.ascii.eqlIgnoreCase(format, "PARQUET"))
+                    return refuse("{s} has delete file `{s}` in {s}; basalt reads Iceberg delete files in Parquet or Puffin", .{ self.name, baseName(recorded), format });
                 const r = cell(c_ref, i);
                 try dels.append(.{
                     .path = try self.path(recorded),
-                    .puffin = std.ascii.eqlIgnoreCase(format, "PUFFIN"),
+                    .kind = kind,
                     .seq = seq,
+                    .spec = m.spec,
+                    .part = try partKey(a, c_part, i),
+                    .eq_ids = try ints(a, c_eq, i),
                     .referenced = if (r == .string) try a.dupe(u8, r.string) else null,
                     .offset = if (cell(c_off, i) == .int) cell(c_off, i).int else null,
                     .length = if (cell(c_len, i) == .int) cell(c_len, i).int else null,
@@ -380,24 +391,54 @@ const Table = struct {
     }
 
     /// The deletes a data file's rows take: the deletion vectors and position
-    /// delete files that name it and are no older than it.
-    fn deletesFor(self: *const Table, d: *const DataFile, all: []const DeleteFile) !?fit.Deletes {
-        var mine = std.array_list.Managed(*const DeleteFile).init(self.arena);
+    /// delete files that name it and are no older than it, and the equality delete
+    /// files newer than it in its partition or in none.
+    fn deletesFor(self: *const Table, d: *const DataFile, all: []const DeleteFile, mapping: *const fit.Mapping, leaves: *const std.AutoHashMapUnmanaged(i32, itypes.Leaf)) !?fit.Deletes {
+        var mine = std.array_list.Managed(Applied).init(self.arena);
         for (all) |*x| {
-            if (x.seq < d.seq) continue;
-            if (x.referenced) |r| {
-                if (!std.mem.eql(u8, r, d.recorded)) continue;
-            } else {
-                if (x.puffin) continue;
-                if (x.lower_path) |lo| if (std.mem.order(u8, d.recorded, lo) == .lt) continue;
-                if (x.upper_path) |hi| if (std.mem.order(u8, d.recorded, hi) == .gt) continue;
+            switch (x.kind) {
+                .equality => {
+                    if (x.seq <= d.seq) continue;
+                    if (!self.unpartitioned(x.spec) and (x.spec != d.spec or !std.mem.eql(u8, x.part, d.part))) continue;
+                    const names = try self.arena.alloc([]const u8, x.eq_ids.len);
+                    for (x.eq_ids, names) |id, *n| {
+                        const leaf = leaves.get(id) orelse return refuse("{s} has equality delete file `{s}` on field id {d}, which is no column of the table's schema", .{ self.name, baseName(x.path), id });
+                        if (leaf.path.len != 1) return refuse("{s} has equality delete file `{s}` on a struct's field, which basalt does not apply yet; read without it the table would return rows it deleted", .{ self.name, baseName(x.path) });
+                        n.* = leaf.path[0];
+                    }
+                    if (names.len == 0) return refuse("{s} has equality delete file `{s}` that names no columns", .{ self.name, baseName(x.path) });
+                    try mine.append(.{ .file = x, .names = names });
+                },
+                .vector, .position => {
+                    if (x.seq < d.seq) continue;
+                    if (x.referenced) |r| {
+                        if (!std.mem.eql(u8, r, d.recorded)) continue;
+                    } else {
+                        if (x.kind == .vector) continue;
+                        if (x.lower_path) |lo| if (std.mem.order(u8, d.recorded, lo) == .lt) continue;
+                        if (x.upper_path) |hi| if (std.mem.order(u8, d.recorded, hi) == .gt) continue;
+                    }
+                    try mine.append(.{ .file = x });
+                },
             }
-            try mine.append(x);
         }
         if (mine.items.len == 0) return null;
         const ctx = try self.arena.create(FileDeletes);
-        ctx.* = .{ .name = self.name, .file = d.recorded, .from = mine.items };
+        ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items };
         return .{ .ctx = ctx, .load = FileDeletes.load };
+    }
+
+    /// Whether partition spec `id` partitions nothing, so a delete file written
+    /// under it applies to the whole table.
+    fn unpartitioned(self: *const Table, id: i64) bool {
+        if (self.meta.get("partition-specs")) |list| if (list == .array) for (list.array.items) |spec| {
+            if (spec != .object or int64(spec.object.get("spec-id")) != id) continue;
+            const f = spec.object.get("fields") orelse return true;
+            return f != .array or f.array.items.len == 0;
+        };
+        if (id != 0) return false;
+        const old = self.meta.get("partition-spec") orelse return true;
+        return old != .array or old.array.items.len == 0;
     }
 };
 
@@ -414,6 +455,9 @@ const DataFile = struct {
     size: ?u64,
     rows: i64,
     seq: i64,
+    spec: i64,
+    /// Its partition's values, as `partKey` lays them out.
+    part: []const u8,
     nulls: []const Pair,
     lower: []const Pair,
     upper: []const Pair,
@@ -421,15 +465,24 @@ const DataFile = struct {
 
 const DeleteFile = struct {
     path: []const u8,
-    puffin: bool,
+    kind: Kind,
     seq: i64,
+    spec: i64,
+    part: []const u8,
+    eq_ids: []const i32,
     referenced: ?[]const u8,
     offset: ?i64,
     length: ?i64,
     rows: i64,
     lower_path: ?[]const u8,
     upper_path: ?[]const u8,
+
+    const Kind = enum { position, vector, equality };
 };
+
+/// A delete file as one data file takes it: an equality delete with the table's
+/// names of the columns it compares.
+const Applied = struct { file: *const DeleteFile, names: []const []const u8 = &.{} };
 
 /// A position delete file's bound on the data file paths it names, when it has one.
 fn pathBound(ps: []const Pair) ?[]const u8 {
@@ -440,18 +493,58 @@ fn pathBound(ps: []const Pair) ?[]const u8 {
 /// The deletes of one data file, applied as its first row group is read.
 const FileDeletes = struct {
     name: []const u8,
+    /// The data file as the metadata records it, and as basalt reads it.
     file: []const u8,
-    from: []const *const DeleteFile,
+    path: []const u8,
+    size: ?u64,
+    mapping: *const fit.Mapping,
+    from: []const Applied,
 
     fn load(ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
         const self: *const FileDeletes = @ptrCast(@alignCast(ctx));
         const n = std.math.cast(usize, rows) orelse return error.OutOfMemory;
         const gone = try arena.alloc(bool, n);
         @memset(gone, false);
-        for (self.from) |x| {
-            if (x.puffin) try self.vector(arena, x, gone) else try self.positions(arena, x, gone);
-        }
+        for (self.from) |x| switch (x.file.kind) {
+            .vector => try self.vector(arena, x.file, gone),
+            .position => try self.positions(arena, x.file, gone),
+            .equality => try self.equal(arena, x, gone),
+        };
         return roaring.ofRows(arena, gone);
+    }
+
+    /// An equality delete file: every row of the data file whose values in the
+    /// file's columns are one of its rows, NULL matching NULL.
+    fn equal(self: *const FileDeletes, arena: std.mem.Allocator, x: Applied, gone: []bool) !void {
+        var keys = std.StringHashMapUnmanaged(void).empty;
+        var buf = std.array_list.Managed(u8).init(arena);
+        {
+            const r = fit.openMapped(arena, x.file.path, null, self.mapping, x.names) catch |e| {
+                if (e == error.OutOfMemory) return e;
+                return self.bad("could not read equality delete file `{s}` ({s})", .{ baseName(x.file.path), @errorName(e) });
+            };
+            defer r.close();
+            const at = try indexes(arena, r.schema, x.names);
+            while (try r.next(arena)) |b| for (0..b.len) |i| {
+                buf.clearRetainingCapacity();
+                try rowKey(&buf, b, at, i);
+                try keys.put(arena, try arena.dupe(u8, buf.items), {});
+            };
+        }
+        if (keys.count() == 0) return;
+        const r = fit.openMapped(arena, self.path, self.size, self.mapping, x.names) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            return self.bad("could not read the file's own columns to apply equality delete file `{s}` ({s})", .{ baseName(x.file.path), @errorName(e) });
+        };
+        defer r.close();
+        const at = try indexes(arena, r.schema, x.names);
+        var row: usize = 0;
+        while (try r.next(arena)) |b| for (0..b.len) |i| {
+            defer row += 1;
+            buf.clearRetainingCapacity();
+            try rowKey(&buf, b, at, i);
+            if (row < gone.len and keys.contains(buf.items)) gone[row] = true;
+        };
     }
 
     /// A deletion vector: a Puffin blob framed as Delta's (a big-endian length,
@@ -527,6 +620,72 @@ fn pairs(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const Pair 
         const k = kf[0].getValue(j);
         if (k != .int) continue;
         out[n] = .{ .id = std.math.cast(i32, k.int) orelse continue, .value = try kf[1].getValue(j).own(arena) };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Where each of `names` is in a reader's schema, null for a column the file lacks
+/// (added to the table after it was written), whose values are all NULL.
+fn indexes(arena: std.mem.Allocator, schema: types.Schema, names: []const []const u8) ![]const ?usize {
+    const out = try arena.alloc(?usize, names.len);
+    for (names, out) |n, *o| o.* = schema.indexOf(n);
+    return out;
+}
+
+/// Row `i`'s values in the columns `at` gives, as bytes two rows share exactly
+/// when their values are equal: a tag per value, then its bytes.
+fn rowKey(buf: *std.array_list.Managed(u8), b: Batch, at: []const ?usize, i: usize) !void {
+    for (at) |k| try valueKey(buf, if (k) |x| b.columns[x].getValue(i) else .null);
+}
+
+fn valueKey(buf: *std.array_list.Managed(u8), v: Value) !void {
+    try buf.append(@intFromEnum(v));
+    switch (v) {
+        .null => {},
+        .bool => |x| try buf.append(@intFromBool(x)),
+        .int => |x| try buf.appendSlice(&std.mem.toBytes(x)),
+        .float => |x| try buf.appendSlice(&std.mem.toBytes(if (x == 0) @as(f64, 0) else x)),
+        .decimal => |d| {
+            try buf.appendSlice(&std.mem.toBytes(d.unscaled));
+            try buf.append(d.scale);
+        },
+        .string, .bytes => |s| {
+            try buf.appendSlice(&std.mem.toBytes(@as(u64, s.len)));
+            try buf.appendSlice(s);
+        },
+        .date => |x| try buf.appendSlice(&std.mem.toBytes(x)),
+        .time, .timestamp => |x| try buf.appendSlice(&std.mem.toBytes(x)),
+        .nested => return error.UnsupportedEqualityDelete,
+    }
+}
+
+/// A manifest entry's partition (a struct of the spec's fields) at row `i`, laid
+/// out as `valueKey` does, so two entries of a spec in one partition match.
+fn partKey(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const u8 {
+    const c = col orelse return "";
+    if (c.ty.kind != .@"struct" or c.getValue(i) == .null) return "";
+    var buf = std.array_list.Managed(u8).init(arena);
+    for (c.data.nested.body.fields) |f| try valueKey(&buf, try f.getValue(i).own(arena));
+    return buf.items;
+}
+
+/// A manifest's `list<int>` at row `i`.
+fn ints(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const i32 {
+    const c = col orelse return &.{};
+    if (c.getValue(i) == .null) return &.{};
+    const l = switch (c.data.nested.body) {
+        .list => |x| x,
+        else => return &.{},
+    };
+    const lo: usize = @intCast(l.offsets[i]);
+    const hi: usize = @intCast(l.offsets[i + 1]);
+    const out = try arena.alloc(i32, hi - lo);
+    var n: usize = 0;
+    for (lo..hi) |j| {
+        const v = l.child.getValue(j);
+        if (v != .int) continue;
+        out[n] = std.math.cast(i32, v.int) orelse continue;
         n += 1;
     }
     return out[0..n];

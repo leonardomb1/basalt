@@ -298,6 +298,18 @@ pub const Layout = struct {
     }
 };
 
+/// File `path` read through `mapping`, its footer renamed to the table's names,
+/// projected to `names`: what reads a data or delete file's own columns aside
+/// from the table's scan.
+pub fn openMapped(arena: std.mem.Allocator, path: []const u8, size: ?u64, mapping: *const Mapping, names: []const []const u8) !*Reader {
+    const src = try Bytes.openSized(arena, path, size);
+    errdefer src.close();
+    var footer_start: u64 = 0;
+    var md = try parseFooterOf(arena, src, path, &footer_start);
+    md.schema = try mapping.rename(arena, md.schema);
+    return Reader.openParsed(arena, src, md, footer_start, path, names);
+}
+
 /// The rows a table deletes from one of its files, loaded when the file's first
 /// row group is read: `load` is given the file's row count, and refuses a
 /// deletion past it.

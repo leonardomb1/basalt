@@ -464,6 +464,18 @@ test "Iceberg: Spark's tables read as Spark reads them, by field id, past their 
     );
 }
 
+test "Iceberg: equality deletes drop the rows they match, NULL matching NULL, in their partition or in none, only rows older than they are" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    try testing.expectEqualStrings("id,cat,v\n1,a,x\n2,a,again\n3,b,x\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_eqdel/' ORDER BY id, v"));
+    try testing.expectEqualStrings("id,cat\n1,b\n2,a\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/v2_eqpart/' ORDER BY id, cat"));
+    try testing.expectEqualStrings("n\n3\n", try lanesAgree(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_eqdel/'"));
+}
+
 test "Iceberg: a snapshot read by its id or by the time it was current, with the schema it was written by" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

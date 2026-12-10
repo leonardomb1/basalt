@@ -141,4 +141,46 @@ sql("INSERT INTO fx.db.v3_dv SELECT id, concat('v', id) FROM range(1, 21) AS t(i
 sql("DELETE FROM fx.db.v3_dv WHERE id % 3 = 0")
 expect("v3_dv")
 
+# Equality deletes, which Spark does not write: through Iceberg's own writer. A global
+# delete by `id` (the table unpartitioned), one by two columns, and an id written
+# again after the deletes, which they must not delete (a newer sequence number).
+jvm = spark._jvm
+
+
+def eq_delete(name, cols, rows, partition=None):
+    t = jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, f"fx.db.{name}")
+    schema = t.schema()
+    ids = spark.sparkContext._gateway.new_array(jvm.int, len(cols))
+    for i, c in enumerate(cols):
+        ids[i] = schema.findField(c).fieldId()
+    del_schema = schema.select(cols)
+    factory = jvm.org.apache.iceberg.data.GenericAppenderFactory(schema, t.spec(), ids, del_schema, None)
+    out = t.io().newOutputFile(t.locationProvider().newDataLocation(f"eq-{'-'.join(cols)}-{len(rows)}.parquet"))
+    enc = jvm.org.apache.iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput(out)
+    w = factory.newEqDeleteWriter(enc, jvm.org.apache.iceberg.FileFormat.PARQUET, partition)
+    for r in rows:
+        rec = jvm.org.apache.iceberg.data.GenericRecord.create(del_schema)
+        for c, v in zip(cols, r):
+            rec.setField(c, v)
+        w.write(rec)
+    w.close()
+    t.newRowDelta().addDeletes(w.toDeleteFile()).commit()
+
+
+table("v2_eqdel", "id INT, cat STRING, v STRING", "TBLPROPERTIES ('format-version'='2')")
+sql("INSERT INTO fx.db.v2_eqdel VALUES (1, 'a', 'x'), (2, 'a', 'y'), (3, 'b', 'x'), (4, 'b', 'y'), (5, 'c', 'z'), (6, NULL, 'x')")
+eq_delete("v2_eqdel", ["id"], [[2], [5]])
+eq_delete("v2_eqdel", ["cat", "v"], [["b", "y"], [None, "x"]])
+sql("INSERT INTO fx.db.v2_eqdel VALUES (2, 'a', 'again')")
+expect("v2_eqdel")
+
+# An equality delete scoped to one partition: `id = 1` deletes cat = 'a''s row only.
+table("v2_eqpart", "id INT, cat STRING", "PARTITIONED BY (cat) TBLPROPERTIES ('format-version'='2')")
+sql("INSERT INTO fx.db.v2_eqpart VALUES (1, 'a'), (1, 'b'), (2, 'a')")
+tp = jvm.org.apache.iceberg.spark.Spark3Util.loadIcebergTable(spark._jsparkSession, "fx.db.v2_eqpart")
+key = jvm.org.apache.iceberg.PartitionKey(tp.spec(), tp.schema())
+key.set(0, "a")
+eq_delete("v2_eqpart", ["id"], [[1]], key)
+expect("v2_eqpart")
+
 spark.stop()
