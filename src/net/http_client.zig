@@ -464,6 +464,8 @@ pub const Request = struct {
     body: ?[]const u8 = null,
     method: Method = .get,
     content_type: ?[]const u8 = null,
+    /// Sent as given, an `Authorization` among them; at most `max_headers`.
+    headers: []const std.http.Header = &.{},
 };
 
 /// A REST read's method, written in any case. Only post, put and patch send a body.
@@ -949,6 +951,11 @@ pub const HttpSource = struct {
         slot.url = try sa.dupe(u8, req.url);
         if (req.body) |b| slot.req_body = try sa.dupe(u8, b);
         if (req.content_type) |ct| slot.content_type = try sa.dupe(u8, ct);
+        if (req.headers.len > max_headers) return error.TooManyHeaders;
+        for (req.headers) |h| {
+            slot.hdrs[slot.nh] = .{ .name = try sa.dupe(u8, h.name), .value = try sa.dupe(u8, h.value) };
+            slot.nh += 1;
+        }
         return slot;
     }
 

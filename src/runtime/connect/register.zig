@@ -5,6 +5,7 @@
 const Env = @import("../env.zig").Env;
 const ast = @import("../../lang/ast.zig");
 const azure = @import("../../store/azure.zig");
+const icecat = @import("../../format/lake/iceberg_catalog.zig");
 const ftp = @import("../../store/ftp.zig");
 const options = @import("../analyze/options.zig");
 const planErr = @import("../env.zig").planErr;
@@ -121,6 +122,33 @@ pub fn azureConn(env: *Env, conn: ast.Connection) !azure.Conn {
 pub fn registerAzure(env: *Env, conn: ast.Connection) !void {
     if (!std.mem.eql(u8, conn.connector, "azure")) return;
     try azure.register(conn.name, try azureConn(env, conn));
+}
+
+/// An iceberg connection's options as they bind, every one optional.
+const IcebergOpts = struct {
+    uri: ?[]const u8 = null,
+    warehouse: ?[]const u8 = null,
+    token: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    oauth_uri: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+};
+
+/// A catalog's `uri`, and a `client_secret` beside any `client_id`; an
+/// env()/secret() left unset counts as none given.
+pub fn icebergConn(env: *Env, conn: ast.Connection) !icecat.Conn {
+    var o = IcebergOpts{};
+    try schema.bind(IcebergOpts, &schema.iceberg, .refuse, &.{}, &o, conn.config, FileCfg{ .run = .{ .env = env, .connector = conn.connector }, .conn = conn });
+    const uri = o.uri orelse return planErr(env.diag, try options.icebergUriMsg(env.arena, conn.name));
+    if (o.client_id != null and o.client_secret == null) return planErr(env.diag, try options.icebergSecretMsg(env.arena, conn.name));
+    return .{ .uri = uri, .warehouse = o.warehouse, .token = o.token, .client_id = o.client_id, .client_secret = o.client_secret, .oauth_uri = o.oauth_uri, .scope = o.scope };
+}
+
+/// `name.namespace.table` asks the connection's catalog for its table.
+pub fn registerIceberg(env: *Env, conn: ast.Connection) !void {
+    if (!std.mem.eql(u8, conn.connector, "iceberg")) return;
+    try icecat.register(conn.name, try icebergConn(env, conn));
 }
 
 /// A password is optional (a key logs in without one).

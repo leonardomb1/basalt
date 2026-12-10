@@ -88,6 +88,7 @@ pub const Found = struct { kind: Kind, listed: ?[]const []const u8 = null };
 /// folder costs a listing of each absent prefix, one request apiece. A folder
 /// holding both a Delta log and Iceberg metadata (Delta UniForm) is read as Delta.
 pub fn detect(arena: std.mem.Allocator, root: []const u8) !?Found {
+    if (@import("iceberg_catalog.zig").isUrl(root)) return .{ .kind = .iceberg };
     if (try holdsDelta(arena, root)) |listed| return .{ .kind = .delta, .listed = listed.items };
     if (try holdsIceberg(arena, root)) |listed| return .{ .kind = .iceberg, .listed = listed.items };
     return null;
@@ -407,6 +408,7 @@ test {
     _ = @import("delta_types.zig");
     _ = @import("delta_write.zig");
     _ = @import("iceberg.zig");
+    _ = @import("iceberg_catalog.zig");
     _ = @import("iceberg_types.zig");
     _ = @import("roaring.zig");
 }

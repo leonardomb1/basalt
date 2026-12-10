@@ -504,6 +504,35 @@ test "Iceberg: a folder of metadata basalt cannot read is refused rather than re
     try testing.expectEqualStrings("id\n1\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/ice/' WITH (format = 'parquet') ORDER BY id", 1));
 }
 
+test "Iceberg: a REST catalog's table, read as `conn.namespace.table`, from the metadata file the catalog names, with its token" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const meta_at = try std.fmt.allocPrint(a, "{s}/v2_posdel/metadata/v4.metadata.json", .{base});
+    const meta_json = try tmp.dir.readFileAlloc(a, "v2_posdel/metadata/v4.metadata.json", 1 << 20);
+    const load = try std.fmt.allocPrint(a, "{{\"metadata-location\":\"{s}\",\"metadata\":{s}}}", .{ meta_at, meta_json });
+    const loaded = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ load.len, load });
+    const config = basalt.http_fake.FakeServer.reply("200 OK", "content-type: application/json\r\n", "{\"defaults\":{},\"overrides\":{}}");
+    const missing = basalt.http_fake.FakeServer.reply("404 Not Found", "content-type: application/json\r\n", "{\"error\":{\"message\":\"Table does not exist: sales.nope\",\"code\":404}}");
+    var srv: basalt.http_fake.FakeServer = undefined;
+    try srv.start(&.{ config, loaded, config, missing });
+    defer srv.stop();
+    const uri = try srv.url(a, "");
+    const decl = try std.fmt.allocPrint(a, "CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = '{s}', token = 'tok-1');", .{uri});
+    const r = try runIn(a, &tmp, try std.fmt.allocPrint(a, "{s} LOAD INTO '$B/out.csv' AS SELECT * FROM lake.sales.orders ORDER BY id;", .{decl}), 1);
+    if (r.err != null) std.debug.print("run failed: {s}\n", .{r.msg});
+    try testing.expectEqualStrings("id,v\n1,v1\n3,v3\n4,v4\n6,v6\n7,seven\n8,v8\n9,v9\n10,v10\n", r.out);
+    try testing.expect(std.mem.startsWith(u8, srv.line(1), "GET /v1/namespaces/sales/tables/orders "));
+    try testing.expect(std.mem.indexOf(u8, srv.headOf(1), "Authorization: Bearer tok-1") != null);
+    const gone = try runIn(a, &tmp, try std.fmt.allocPrint(a, "{s} LOAD INTO '$B/out.csv' AS SELECT * FROM lake.sales.nope;", .{decl}), 1);
+    try testing.expect(gone.err != null);
+    try testing.expect(std.mem.indexOf(u8, gone.msg, "Iceberg catalog `lake` has no table `sales.nope`") != null);
+}
+
 /// The Iceberg fixture tables (`src/format/testdata/iceberg/`), each under its name.
 fn icebergTables(tmp: *std.testing.TmpDir) !void {
     for (basalt.fixtures.iceberg_tables) |f| try put(tmp, f[0], f[1]);

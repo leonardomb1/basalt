@@ -106,8 +106,15 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
                     _ = self.advance();
                     try parts.append(try self.parseNameSegment());
                 }
-                node = .{ .read = .{ .connector = head, .form = .{ .table = .{ .parts = try parts.toOwnedSlice() } } } };
-                own = node.read.form.table.last();
+                const iceberg = if (self.connType(head)) |k| std.ascii.eqlIgnoreCase(k, "iceberg") else false;
+                if (iceberg) {
+                    if (parts.items.len < 2) return self.fail(pos, "`{s}.{s}`: an Iceberg catalog's table is read as `{s}.namespace.table`", .{ head, parts.items[0], head });
+                    node = .{ .read = .{ .connector = "csv", .form = .{ .path = try icebergPath(self, head, parts.items, pos) } } };
+                    own = parts.items[parts.items.len - 1];
+                } else {
+                    node = .{ .read = .{ .connector = head, .form = .{ .table = .{ .parts = try parts.toOwnedSlice() } } } };
+                    own = node.read.form.table.last();
+                }
             }
         } else if (self.isLet(head)) {
             node = .{ .ref = head };
@@ -288,4 +295,21 @@ pub fn parseRetry(self: *Parser, hints: *std.array_list.Managed(ast.Hint)) Error
         _ = try self.expect(.rparen);
         try hints.append(.{ .key = "retry_statuses", .value = .{ .str = try codes.toOwnedSlice() }, .pos = pos });
     }
+}
+
+/// A read of Iceberg catalog `conn`'s table `parts` (its namespace's levels, then
+/// its name) as the path a lake table read resolves through the catalog:
+/// `iceberg://conn/ns/…/table/`, the connection by the name the program knows it as.
+fn icebergPath(self: *Parser, conn: []const u8, parts: []const []const u8, pos: ast.Pos) Error![]const u8 {
+    const name = self.resolveName(.conn, conn, pos.file) orelse conn;
+    var out = std.array_list.Managed(u8).init(self.arena);
+    try out.appendSlice("iceberg://");
+    try out.appendSlice(name);
+    for (parts) |p| {
+        if (std.mem.indexOfScalar(u8, p, '/') != null) return self.fail(pos, "Iceberg table name `{s}` holds a `/`, which basalt does not read", .{p});
+        try out.append('/');
+        try out.appendSlice(p);
+    }
+    try out.append('/');
+    return out.items;
 }

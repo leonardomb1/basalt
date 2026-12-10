@@ -100,6 +100,7 @@ const guardFileFormat = @import("connect.zig").guardFileFormat;
 const registerSftp = @import("connect.zig").registerSftp;
 const registerFtp = @import("connect.zig").registerFtp;
 const registerAzure = @import("connect.zig").registerAzure;
+const registerIceberg = @import("connect.zig").registerIceberg;
 const registerSmb = @import("connect.zig").registerSmb;
 const openSink = @import("connect.zig").openSink;
 const SinkGuard = @import("../exec/guard.zig").SinkGuard;
@@ -249,6 +250,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
         try registerSmb(&env, c.*);
         try registerFtp(&env, c.*);
         try registerAzure(&env, c.*);
+        try registerIceberg(&env, c.*);
     }
 
     var batch_arena = std.heap.ArenaAllocator.init(gpa);
@@ -473,6 +475,7 @@ fn runStmt(env: *Env, s: *const ast.Stmt, opts: RunOptions, stats: *Stats, lanes
             try registerSmb(env, c);
             try registerFtp(env, c);
             try registerAzure(env, c);
+            try registerIceberg(env, c);
         },
         .let_const => |l| try runScalarLet(env, l, false, opts, lanes_used, batch_arena),
         .let_table, .param, .func, .kind => unreachable,

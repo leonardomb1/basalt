@@ -19,6 +19,9 @@
 //! path) finds its files under the folder read: every path below the location the
 //! metadata records is taken below the folder instead.
 //!
+//! A table is also read through a REST catalog (`iceberg_catalog.zig`), which names
+//! its current metadata file instead of the newest one in its folder.
+//!
 //! A table is pinned with `snapshot_id = N` or `timestamp = '…'` (the snapshot that
 //! was current then, from the table's snapshot log), and read with that snapshot's
 //! schema.
@@ -37,6 +40,7 @@ const dtypes = @import("delta_types.zig");
 const fit = @import("../parquet/fit.zig");
 const folder = @import("../../store/folder.zig");
 const itypes = @import("iceberg_types.zig");
+const catalog = @import("iceberg_catalog.zig");
 const jsontext = @import("../../exec/jsontext.zig");
 const pqread = @import("../parquet/read.zig");
 const roaring = @import("roaring.zig");
@@ -66,9 +70,13 @@ pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed:
     const name = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{root});
     if (at.changes != null) return refuse("{s}: `changes_from` reads a Delta table's change data feed; an Iceberg table has none basalt reads", .{name});
     if (at.version != null) return refuse("{s}: `version` pins a Delta table; an Iceberg table is pinned by `snapshot_id` or `timestamp`", .{name});
-    const meta_path = try latestMetadata(arena, root, listed, name);
-    const meta = try parseMetadata(arena, meta_path, name);
-    const t = try Table.init(arena, root, name, meta);
+    var files_root = root;
+    const meta = if (catalog.isUrl(root)) blk: {
+        const loaded = try catalog.load(arena, root);
+        files_root = try catalogRoot(arena, root, name, loaded);
+        break :blk loaded.metadata;
+    } else try parseMetadata(arena, try latestMetadata(arena, root, listed, name), name);
+    const t = try Table.init(arena, files_root, name, meta);
     const snap = try t.snapshotAt(at);
     const schema_json = try t.schemaFor(if (at.pinned()) snap else null);
     const layout = try t.layoutOf(schema_json, snap);
@@ -76,6 +84,21 @@ pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed:
     const label = if (snap) |s| try msgfmt.allocPrint(arena, "snapshot {d}, {d} file{s}", .{ int64(s.get("snapshot-id")) orelse 0, layout.files.len, if (layout.files.len == 1) "" else "s" }) else "no snapshot, 0 files";
     r.* = .{ .kind = .iceberg, .root = root, .label = label, .layout = layout };
     return r;
+}
+
+/// Where a catalog table's files are read below: the location its metadata records,
+/// or, when the metadata file the catalog names is not under it (the table was
+/// copied or moved, then registered), the folder holding that file's `metadata/`.
+fn catalogRoot(arena: std.mem.Allocator, url: []const u8, name: []const u8, loaded: catalog.Loaded) ![]const u8 {
+    const loc = str(loaded.metadata.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
+    const mapped = try table.mapPath(arena, url, loc);
+    const at = if (std.mem.endsWith(u8, mapped, "/")) mapped else try std.mem.concat(arena, u8, &.{ mapped, "/" });
+    if (loaded.metadata_location.len == 0) return at;
+    const file = try table.mapPath(arena, url, loaded.metadata_location);
+    if (std.mem.startsWith(u8, file, at)) return at;
+    const dir = file[0 .. std.mem.lastIndexOfScalar(u8, file, '/') orelse return at];
+    if (!std.mem.endsWith(u8, dir, "/metadata")) return at;
+    return file[0 .. dir.len - "metadata".len];
 }
 
 /// The newest metadata file under `root`: the one `version-hint.text` names when
