@@ -60,53 +60,110 @@ pub const Loaded = struct { metadata_location: []const u8, metadata: std.json.Ob
 
 /// The table `url` names, loaded from its catalog.
 pub fn load(arena: std.mem.Allocator, url: []const u8) !Loaded {
-    const ref = (try parseUrl(arena, url)) orelse return refuse("`{s}` names no catalog table: an Iceberg catalog's table is read as `conn.namespace.table`", .{url});
-    const conn = Names.get(ref.conn) orelse return refuse("`{s}` is no Iceberg catalog connection: declare it with CREATE CONNECTION {s} TYPE iceberg OPTIONS (uri = '…')", .{ ref.conn, ref.conn });
-    const shown = try std.mem.join(arena, ".", ref.namespace);
-    var headers = std.array_list.Managed(std.http.Header).init(arena);
-    if (try bearer(arena, ref.conn, conn)) |b| try headers.append(.{ .name = "Authorization", .value = b });
-    const base = std.mem.trimRight(u8, conn.uri, "/");
-    var prefix: []const u8 = "";
-    {
-        var cfg_url = try std.mem.concat(arena, u8, &.{ base, "/v1/config" });
-        if (conn.warehouse) |w| cfg_url = try std.mem.concat(arena, u8, &.{ cfg_url, "?warehouse=", try percent.encodeAlloc(arena, w, "") });
-        const reply = try get(arena, ref.conn, cfg_url, headers.items);
-        if (reply.code != 200) return status(ref.conn, "its configuration", reply);
-        const v = std.json.parseFromSliceLeaky(std.json.Value, arena, reply.body, .{}) catch
-            return refuse("Iceberg catalog `{s}` answered its configuration with no JSON", .{ref.conn});
-        if (v == .object) for ([_][]const u8{ "overrides", "defaults" }) |k| {
-            const m = v.object.get(k) orelse continue;
-            if (m != .object) continue;
-            if (m.object.get("prefix")) |p| if (p == .string and prefix.len == 0) {
-                prefix = p.string;
+    const s = try Session.open(arena, url);
+    return (try s.loadTable()) orelse refuse("Iceberg catalog `{s}` has no table `{s}`", .{ s.ref.conn, s.shown });
+}
+
+/// A catalog reached for one table: its base URL, the prefix its configuration
+/// names, and the header that authenticates every call.
+pub const Session = struct {
+    arena: std.mem.Allocator,
+    ref: Ref,
+    /// `namespace.table`, as messages name it.
+    shown: []const u8,
+    headers: []const std.http.Header,
+    /// The table's URL (`…/v1/{prefix}/namespaces/{ns}/tables/{t}`) and its
+    /// namespace's (`…/namespaces/{ns}/tables`, where one is created).
+    table_url: []const u8,
+    tables_url: []const u8,
+
+    pub fn open(arena: std.mem.Allocator, url: []const u8) !Session {
+        const ref = (try parseUrl(arena, url)) orelse return refuse("`{s}` names no catalog table: an Iceberg catalog's table is `conn.namespace.table`", .{url});
+        const conn = Names.get(ref.conn) orelse return refuse("`{s}` is no Iceberg catalog connection: declare it with CREATE CONNECTION {s} TYPE iceberg OPTIONS (uri = '…')", .{ ref.conn, ref.conn });
+        var headers = std.array_list.Managed(std.http.Header).init(arena);
+        if (try bearer(arena, ref.conn, conn)) |b| try headers.append(.{ .name = "Authorization", .value = b });
+        const base = std.mem.trimRight(u8, conn.uri, "/");
+        var prefix: []const u8 = "";
+        {
+            var cfg_url = try std.mem.concat(arena, u8, &.{ base, "/v1/config" });
+            if (conn.warehouse) |w| cfg_url = try std.mem.concat(arena, u8, &.{ cfg_url, "?warehouse=", try percent.encodeAlloc(arena, w, "") });
+            const reply = try get(arena, ref.conn, cfg_url, headers.items);
+            if (reply.code != 200) return status(ref.conn, "its configuration", reply);
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena, reply.body, .{}) catch
+                return refuse("Iceberg catalog `{s}` answered its configuration with no JSON", .{ref.conn});
+            if (v == .object) for ([_][]const u8{ "overrides", "defaults" }) |k| {
+                const m = v.object.get(k) orelse continue;
+                if (m != .object) continue;
+                if (m.object.get("prefix")) |p| if (p == .string and prefix.len == 0) {
+                    prefix = p.string;
+                };
             };
+        }
+        var path = std.array_list.Managed(u8).init(arena);
+        try path.appendSlice(base);
+        try path.appendSlice("/v1/");
+        if (prefix.len > 0) {
+            try percent.encode(&path, prefix);
+            try path.append('/');
+        }
+        try path.appendSlice("namespaces/");
+        for (ref.namespace, 0..) |level, i| {
+            if (i > 0) try path.appendSlice("%1F");
+            try percent.encode(&path, level);
+        }
+        try path.appendSlice("/tables");
+        const tables_url = try arena.dupe(u8, path.items);
+        try path.append('/');
+        try percent.encode(&path, ref.name);
+        return .{
+            .arena = arena,
+            .ref = ref,
+            .shown = try std.mem.concat(arena, u8, &.{ try std.mem.join(arena, ".", ref.namespace), ".", ref.name }),
+            .headers = headers.items,
+            .table_url = path.items,
+            .tables_url = tables_url,
         };
     }
-    var path = std.array_list.Managed(u8).init(arena);
-    try path.appendSlice(base);
-    try path.appendSlice("/v1/");
-    if (prefix.len > 0) {
-        try percent.encode(&path, prefix);
-        try path.append('/');
+
+    /// The table, null when the catalog has none of that name.
+    pub fn loadTable(self: *const Session) !?Loaded {
+        const reply = try get(self.arena, self.ref.conn, self.table_url, self.headers);
+        if (reply.code == 404) return null;
+        if (reply.code != 200) return status(self.ref.conn, "table loading", reply);
+        return try self.loaded(reply.body, "loading");
     }
-    try path.appendSlice("namespaces/");
-    for (ref.namespace, 0..) |level, i| {
-        if (i > 0) try path.appendSlice("%1F");
-        try percent.encode(&path, level);
+
+    /// Creates the table from `body` (a CreateTableRequest's JSON), answering it
+    /// as loaded.
+    pub fn createTable(self: *const Session, body: []const u8) !Loaded {
+        const reply = try self.post(self.tables_url, body);
+        if (reply.code != 200) return status(self.ref.conn, "creating the table", reply);
+        return try self.loaded(reply.body, "creating");
     }
-    try path.appendSlice("/tables/");
-    try percent.encode(&path, ref.name);
-    const reply = try get(arena, ref.conn, path.items, headers.items);
-    if (reply.code == 404) return refuse("Iceberg catalog `{s}` has no table `{s}.{s}`", .{ ref.conn, shown, ref.name });
-    if (reply.code != 200) return status(ref.conn, "table loading", reply);
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, reply.body, .{}) catch
-        return refuse("Iceberg catalog `{s}` answered loading `{s}.{s}` with no JSON", .{ ref.conn, shown, ref.name });
-    if (v != .object) return refuse("Iceberg catalog `{s}` answered loading `{s}.{s}` with no JSON object", .{ ref.conn, shown, ref.name });
-    const loc = v.object.get("metadata-location");
-    const meta = v.object.get("metadata");
-    if (meta == null or meta.? != .object) return refuse("Iceberg catalog `{s}` loaded `{s}.{s}` without its metadata", .{ ref.conn, shown, ref.name });
-    return .{ .metadata_location = if (loc != null and loc.? == .string) loc.?.string else "", .metadata = meta.?.object };
-}
+
+    /// Commits `body` (a CommitTableRequest's JSON) to the table: the new metadata,
+    /// or null when a requirement failed (409: another writer committed first).
+    pub fn commit(self: *const Session, body: []const u8) !?Loaded {
+        const reply = try self.post(self.table_url, body);
+        if (reply.code == 409) return null;
+        if (reply.code != 200) return status(self.ref.conn, "the commit", reply);
+        return try self.loaded(reply.body, "committing to");
+    }
+
+    fn post(self: *const Session, url: []const u8, body: []const u8) !http_client.Reply {
+        return send(self.arena, self.ref.conn, .{ .url = url, .method = .post, .content_type = "application/json", .body = body, .headers = self.headers });
+    }
+
+    fn loaded(self: *const Session, body: []const u8, comptime what: []const u8) !Loaded {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, self.arena, body, .{}) catch
+            return refuse("Iceberg catalog `{s}` answered " ++ what ++ " `{s}` with no JSON", .{ self.ref.conn, self.shown });
+        if (v != .object) return refuse("Iceberg catalog `{s}` answered " ++ what ++ " `{s}` with no JSON object", .{ self.ref.conn, self.shown });
+        const loc = v.object.get("metadata-location");
+        const meta = v.object.get("metadata");
+        if (meta == null or meta.? != .object) return refuse("Iceberg catalog `{s}` answered " ++ what ++ " `{s}` without its metadata", .{ self.ref.conn, self.shown });
+        return .{ .metadata_location = if (loc != null and loc.? == .string) loc.?.string else "", .metadata = meta.?.object };
+    }
+};
 
 /// The bearer header value `conn` authenticates with: its token, or one fetched with
 /// its client credentials; null for a catalog that wants none.

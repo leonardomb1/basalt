@@ -410,6 +410,8 @@ test {
     _ = @import("delta_write.zig");
     _ = @import("iceberg.zig");
     _ = @import("iceberg_catalog.zig");
+    _ = @import("iceberg_avro.zig");
+    _ = @import("iceberg_write.zig");
     _ = @import("iceberg_types.zig");
     _ = @import("roaring.zig");
 }

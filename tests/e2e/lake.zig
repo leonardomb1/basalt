@@ -550,6 +550,104 @@ test "Iceberg: a REST catalog's table, read as `conn.namespace.table`, from the 
     try testing.expect(std.mem.indexOf(u8, gone.msg, "Iceberg catalog `lake` has no table `sales.nope`") != null);
 }
 
+test "Iceberg write: a table created, appended to and replaced, each a snapshot read back as written" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.csv", .data = "id,name\n1,one\n2,two\n" });
+    var r = try runIn(a, &tmp, "LOAD INTO '$B/t/' WITH (format = 'iceberg') AS SELECT id, name FROM '$B/a.csv';", 1);
+    try testing.expect(r.err == null);
+    r = try runIn(a, &tmp, "LOAD INTO '$B/t/' AS SELECT id + 10 AS id, upper(name) AS name FROM '$B/a.csv';", 1);
+    try testing.expect(r.err == null);
+    try testing.expectEqualStrings("id,name\n1,one\n2,two\n11,ONE\n12,TWO\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/t/' ORDER BY id"));
+    try testing.expectEqualStrings("n\n2\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/t/metadata/v1.metadata.json'", 1));
+    r = try runIn(a, &tmp, "LOAD INTO '$B/t/' REPLACE AS SELECT 99 AS id, 'last' AS name;", 1);
+    try testing.expect(r.err == null);
+    try testing.expectEqualStrings("id,name\n99,last\n", try rows(a, &tmp, "SELECT * FROM '$B/t/'", 1));
+    try testing.expectEqualStrings("n\n4\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/t/metadata/v2.metadata.json'", 1));
+    const hint = try tmp.dir.readFileAlloc(a, "t/metadata/version-hint.text", 64);
+    try testing.expectEqualStrings("3", hint);
+}
+
+test "Iceberg write: a table partitioned by its rows, each partition its own folder, read back pruned" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.csv", .data = "id,cat\n1,x\n2,y\n3,x\n4,\n" });
+    const r = try runIn(a, &tmp, "LOAD INTO '$B/p/' WITH (format = 'iceberg', partition_by = 'cat') AS SELECT id, cat FROM '$B/a.csv';", 1);
+    try testing.expect(r.err == null);
+    var dir = try tmp.dir.openDir("p/data", .{ .iterate = true });
+    defer dir.close();
+    var names = std.array_list.Managed([]const u8).init(a);
+    var it = dir.iterate();
+    while (try it.next()) |e| try names.append(try a.dupe(u8, e.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    try testing.expectEqualStrings("cat=null|cat=x|cat=y", try std.mem.join(a, "|", names.items));
+    try testing.expectEqualStrings("id\n1\n3\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/p/' WHERE cat = 'x' ORDER BY id"));
+    try testing.expectEqualStrings("id\n4\n", try rows(a, &tmp, "SELECT id FROM '$B/p/' WHERE cat IS NULL", 1));
+}
+
+test "Iceberg write: appends to Spark's tables, partitioned by its transforms, past its deletes, a v3 one's row ids advanced" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    for ([_][]const u8{
+        "LOAD INTO '$B/v2_parts/' AS SELECT 7 AS id, TIMESTAMP '2026-01-05 08:00:00' AS ts, 'z' AS cat, CAST(1.25 AS DECIMAL(10,2)) AS amount;",
+        "LOAD INTO '$B/v2_transforms/' AS SELECT 5 AS id, 'avocado' AS s, DATE '2026-03-10' AS d, TIMESTAMP '2026-03-10 07:30:00' AS ts;",
+        "LOAD INTO '$B/v3_dv/' AS SELECT 21 AS id, 'v21' AS v;",
+        "LOAD INTO '$B/v2_posdel/' AS SELECT 11 AS id, 'v11' AS v;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("write failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id,cat\n2,b\n4,c\n5,b\n6,\n7,z\n", try lanesAgree(a, &tmp, "SELECT id, cat FROM '$B/v2_parts/' ORDER BY id"));
+    try testing.expectEqualStrings("id\n7\n", try rows(a, &tmp, "SELECT id FROM '$B/v2_parts/' WHERE ts >= TIMESTAMP '2026-01-04 00:00:00'", 1));
+    try testing.expectEqualStrings("n\n5\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_transforms/'", 1));
+    var dir = try tmp.dir.openDir("v2_transforms/data/id_bucket=3/s_trunc=av", .{});
+    dir.close();
+    try testing.expectEqualStrings("n\n15\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v3_dv/'", 1));
+    try testing.expectEqualStrings("id,v\n10,v10\n11,v11\n", try rows(a, &tmp, "SELECT * FROM '$B/v2_posdel/' WHERE id >= 10 ORDER BY id", 1));
+    const v3_meta = try tmp.dir.readFileAlloc(a, "v3_dv/metadata/v4.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, v3_meta, "\"next-row-id\":21") != null);
+}
+
+test "Iceberg write: what is refused, naming why" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try icebergTables(&tmp);
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v3_dv/' AS SELECT 1 AS id, 'x' AS v, 2 AS extra;", "has no column `extra`");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v1_simple/' AS SELECT 9 AS id, 'x' AS name;", "is Iceberg format version 1; basalt writes versions 2 and 3");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/none/' WITH (format = 'iceberg', partition_by = 'nope') AS SELECT 1 AS id;", "`partition_by` names `nope`");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v3_dv/' WITH (partition_by = 'id') AS SELECT 1 AS id, 'x' AS v;", "`partition_by` partitions a table the write creates");
+    try tmp.dir.rename("v2_types/metadata/v2.metadata.json", "v2_types/metadata/00002-a1b2.metadata.json");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v2_types/' AS SELECT 3 AS id;", "write it through that catalog's connection");
+}
+
+/// A write `script` refuses, at check or at run, naming `want`.
+fn refusedWrite(a: std.mem.Allocator, tmp: *std.testing.TmpDir, script: []const u8, want: []const u8) !void {
+    const r = try runIn(a, tmp, script, 1);
+    const msg = r.check_msg orelse (if (r.err != null) r.msg else "");
+    if (std.mem.indexOf(u8, msg, want) == null) {
+        std.debug.print("want `{s}` in `{s}`\n", .{ want, msg });
+        return error.TestUnexpectedResult;
+    }
+}
+
 /// The Iceberg fixture tables (`src/format/testdata/iceberg/`), each under its name.
 fn icebergTables(tmp: *std.testing.TmpDir) !void {
     for (basalt.fixtures.iceberg_tables) |f| try put(tmp, f[0], f[1]);

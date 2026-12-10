@@ -171,6 +171,31 @@ fn createLocal(arena: std.mem.Allocator, root: []const u8, at: []const u8, versi
     return true;
 }
 
+/// File `at` made with `bytes` only if none is there, as a commit is: locally a
+/// synced hidden file hard-linked to the name, in an object store a conditional
+/// PUT the store must honour; true when it was made, false when one was there.
+pub fn createIfAbsent(arena: std.mem.Allocator, at: []const u8, bytes: []const u8) !bool {
+    if (objstore.isUrl(at)) return createObject(arena, at, bytes);
+    const dir_path = std.fs.path.dirname(at) orelse ".";
+    try std.fs.cwd().makePath(dir_path);
+    var dir = try std.fs.cwd().openDir(dir_path, .{ .iterate = true });
+    defer dir.close();
+    const tmp = try msgfmt.allocPrint(arena, ".{s}.{s}.tmp", .{ std.fs.path.basename(at), &uuid() });
+    {
+        const f = try dir.createFile(tmp, .{ .exclusive = true });
+        defer f.close();
+        try f.writeAll(bytes);
+        try platform.syncFile(f);
+    }
+    defer dir.deleteFile(tmp) catch {};
+    std.posix.linkat(dir.fd, tmp, dir.fd, std.fs.path.basename(at), 0) catch |e| switch (e) {
+        error.PathAlreadyExists => return false,
+        else => return e,
+    };
+    platform.syncDir(dir.fd) catch |e| return unsynced(arena, at, e);
+    return true;
+}
+
 fn unsynced(arena: std.mem.Allocator, at: []const u8, e: anyerror) anyerror {
     return eval.explain(Error.DeltaCommitUnsynced, try msgfmt.allocPrint(arena, "`{s}` was committed, but syncing its folder to disk failed ({s}), so a crash could lose it; its data files are kept", .{ at, @errorName(e) }));
 }

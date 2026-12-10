@@ -582,6 +582,11 @@ pub const Writer = struct {
     group_rows: usize = row_group_rows,
     group_bytes: usize = row_group_bytes,
     field_ids: ?*const std.StringHashMapUnmanaged(i32) = null,
+    /// Each schema element's field id in the order the footer lists them (the
+    /// root left out, a list's `list` and a map's `key_value` groups included),
+    /// null where it has none: an Iceberg table's, whose names repeat across
+    /// structs. When set it is used in place of `field_ids`.
+    element_ids: ?[]const ?i32 = null,
 
     pub const isPath = pqdecode.Reader.isPath;
 
@@ -846,6 +851,13 @@ pub const Writer = struct {
         return m.get(name);
     }
 
+    /// The field id of the footer's element `at` (from 0, the root left out), named
+    /// `name`: `element_ids`' when set, else `fieldId`'s.
+    fn elementId(self: *const Writer, at: usize, name: []const u8) ?i32 {
+        if (self.element_ids) |ids| return if (at < ids.len) ids[at] else null;
+        return self.fieldId(name);
+    }
+
     pub fn closeSummary(self: *Writer, out: std.mem.Allocator) !Summary {
         return (try self.finish(out)).?;
     }
@@ -953,18 +965,21 @@ pub const Writer = struct {
         for (self.lays) |lay| elements += if (lay.shape) |sh| sh.elements.len else 1;
         try w.listBegin(2, .@"struct", elements);
         try writeSchemaRoot(&w, self.schema.fields.len);
+        var at: usize = 0;
         for (self.schema.fields, self.lays) |f, lay| {
             const sh = lay.shape orelse {
-                try writeSchemaLeaf(&w, leafElement(f.name, self.maps[lay.first]), self.fieldId(f.name));
+                try writeSchemaLeaf(&w, leafElement(f.name, self.maps[lay.first]), self.elementId(at, f.name));
+                at += 1;
                 continue;
             };
             var leaf = lay.first;
             for (sh.elements) |e| {
+                defer at += 1;
                 if (e.num_children > 0) {
-                    try writeSchemaGroup(&w, e, self.fieldId(e.name));
+                    try writeSchemaGroup(&w, e, self.elementId(at, e.name));
                     continue;
                 }
-                try writeSchemaLeaf(&w, leafElement(e.name, self.maps[leaf]), self.fieldId(e.name));
+                try writeSchemaLeaf(&w, leafElement(e.name, self.maps[leaf]), self.elementId(at, e.name));
                 leaf += 1;
             }
         }

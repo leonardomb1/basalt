@@ -2613,8 +2613,13 @@ pub fn checkFileSink(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!v
     const encodes = to_file and ast.nameIn(formats.of((try formatFromHints(hints, diag)) orelse formatOfPath(w.target) orelse .csv).write_keys, "encoding");
     if (hintText(hints, "encoding") != null and !encodes)
         return fail(diag, "`encoding` applies to a read and to a CSV or records file written; this sink always writes UTF-8", .{});
-    if (to_file) if (try writeFormat(w, hints, diag)) |f| if (folder.isFolder(w.target) and f != .delta)
-        return fail(diag, "cannot write `{s}`: a folder is written as a Delta table, not as {s} files; drop `format`, or name a file", .{ w.target, formats.of(f).label });
+    if (to_file) if (try writeFormat(w, hints, diag)) |f| if (folder.isFolder(w.target) and f != .delta and f != .iceberg)
+        return fail(diag, "cannot write `{s}`: a folder is written as a Delta or Iceberg table, not as {s} files; drop `format`, or name a file", .{ w.target, formats.of(f).label });
+    if (to_file) if (try writeFormat(w, hints, diag)) |f| if (f == .iceberg) {
+        if (@import("../format/lake/iceberg_write.zig").storeProblem(w.target)) |why| return fail(diag, "cannot write Iceberg table `{s}`: {s}", .{ w.target, why });
+        if (w.insert != null) return fail(diag, "INSERT into Iceberg table `{s}` is not written by basalt yet; `LOAD INTO` appends to it", .{w.target});
+        return;
+    };
     if (deltaTarget(w, hints)) {
         if (delta_write.storeProblem(w.target)) |why| return fail(diag, "cannot write Delta table `{s}`: {s}", .{ w.target, why });
         return;

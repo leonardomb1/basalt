@@ -40,6 +40,9 @@ const avroread = @import("../../format/avro/read.zig");
 const avrowrite = @import("../../format/avro/write.zig");
 const recordswrite = @import("../../format/records/write.zig");
 const delta_write = @import("../../format/lake/delta_write.zig");
+const iceberg_write = @import("../../format/lake/iceberg_write.zig");
+const lake = @import("../../format/lake/table.zig");
+const pqcodec = @import("../../format/compress/codecs.zig");
 
 pub const FileFormat = formats.FileFormat;
 
@@ -345,6 +348,8 @@ const impls = struct {
         pub fn write(env: *Env, w: ast.Write, schema: types.Schema, mode: driver.FileMode) anyerror!driver.Sink {
             _ = mode;
             const o = env.write_opts.delta;
+            if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
+                return writeIceberg(env, w, schema, o.codec, o.partition_by);
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`UPSERT` into Delta table `{s}` has no key; name it with `UPSERT ON (col)`", .{w.target}));
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
@@ -362,14 +367,13 @@ const impls = struct {
 
     pub const iceberg = struct {
         pub fn write(env: *Env, w: ast.Write, schema: types.Schema, mode: driver.FileMode) anyerror!driver.Sink {
-            _ = schema;
             _ = mode;
-            return planErr(env.diag, try msgfmt.allocPrint(env.arena, "basalt does not write Iceberg table `{s}` yet", .{w.target}));
+            const o = env.write_opts.iceberg;
+            return writeIceberg(env, w, schema, o.codec, o.partition_by);
         }
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
-            _ = in;
-            return .{ .iceberg = {} };
+            return .{ .iceberg = .{ .codec = in.codec, .partition_by = try targets.partitionBy(in.arena, in.hints, in.diag) } };
         }
     };
 
@@ -480,4 +484,18 @@ fn xmlOpenFailed(env: *Env, path: []const u8, e: anyerror) anyerror {
 pub fn warnLog(ctx: *anyopaque, msg: []const u8) void {
     const log: *obs.Logger = @ptrCast(@alignCast(ctx));
     log.log(.warn, "{s}", .{msg});
+}
+
+/// A write to an Iceberg table: its folder's, or a catalog's.
+fn writeIceberg(env: *Env, w: ast.Write, schema: types.Schema, codec: pqcodec.Codec, partition_by: ?[]const []const u8) anyerror!driver.Sink {
+    const mode: iceberg_write.Mode = switch (w.mode) {
+        .append, .default => .append,
+        .overwrite => .replace,
+        .upsert => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "UPSERT into Iceberg table `{s}` is not written by basalt yet; APPEND and REPLACE are", .{w.target})),
+    };
+    const p = iceberg_write.plan(env.arena, w.target, mode, env.fmt_out == .iceberg, partition_by, codec, schema) catch |e|
+        return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+    const s = iceberg_write.Sink.open(env.gpa, env.arena, p) catch |e|
+        return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+    return s.sink();
 }

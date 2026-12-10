@@ -769,7 +769,7 @@ fn rowKey(buf: *std.array_list.Managed(u8), b: Batch, at: []const ?usize, i: usi
     for (at) |k| try valueKey(buf, if (k) |x| b.columns[x].getValue(i) else .null);
 }
 
-fn valueKey(buf: *std.array_list.Managed(u8), v: Value) !void {
+pub fn valueKey(buf: *std.array_list.Managed(u8), v: Value) !void {
     try buf.append(@intFromEnum(v));
     switch (v) {
         .null => {},

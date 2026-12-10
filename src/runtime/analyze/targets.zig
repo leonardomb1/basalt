@@ -187,12 +187,28 @@ pub fn sampleHint(hints: []const ast.Hint) ?usize {
     return null;
 }
 
-/// The format a file write names, else a folder's (a Delta table), else the
-/// extension's; null when none says.
+/// The format a file write names, else a folder's (an Iceberg table's when a catalog
+/// path or a local folder holding one, else a Delta table's), else the extension's;
+/// null when none says. A remote folder holding an Iceberg table is found so as the
+/// write opens.
 pub fn writeFormat(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!?FileFormat {
     if (try formatFromHints(hints, diag)) |f| return f;
-    if (folder.isFolder(w.target)) return .delta;
+    if (@import("../../format/lake/iceberg_catalog.zig").isUrl(w.target)) return .iceberg;
+    if (folder.isFolder(w.target)) return if (localIceberg(w.target)) .iceberg else .delta;
     return formatOfPath(w.target);
+}
+
+/// Whether local folder `root` holds an Iceberg table and no Delta log.
+fn localIceberg(root: []const u8) bool {
+    if (std.mem.indexOf(u8, root, "://") != null) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const log = std.fmt.bufPrint(&buf, "{s}_delta_log", .{root}) catch return false;
+    if (std.fs.cwd().access(log, .{})) |_| return false else |_| {}
+    var dir = std.fs.cwd().openDir(std.fmt.bufPrint(&buf, "{s}metadata", .{root}) catch return false, .{ .iterate = true }) catch return false;
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch return false) |e| if (@import("../../format/lake/iceberg.zig").metadataNumber(e.name) != null) return true;
+    return false;
 }
 
 /// Whether a file write goes to a Delta table: a folder, or `format = 'delta'`.
@@ -213,7 +229,7 @@ pub fn parquetCodecFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag)
     if (!file)
         return fail(diag, "`compression` applies to a Parquet or Avro file target only; a starrocks or doris load is compressed by the connection's `compression` option", .{});
     if (fmt == .avro) return .snappy;
-    if (fmt != .parquet and fmt != .delta)
+    if (fmt != .parquet and fmt != .delta and fmt != .iceberg)
         return fail(diag, "`compression` applies to a Parquet or Avro file target only; a CSV file is gzipped by a `.gz` suffix", .{});
     if (std.ascii.eqlIgnoreCase(s, "snappy")) return .snappy;
     if (std.ascii.eqlIgnoreCase(s, "gzip")) return .gzip;
@@ -336,8 +352,15 @@ pub const WriteOptions = union(FileFormat) {
     xml: xmlwrite.Names,
     records: recordswrite.Options,
     delta: DeltaOptions,
-    iceberg: void,
+    iceberg: IcebergOptions,
     avro: avrowrite.Codec,
+};
+
+/// An Iceberg write's data file codec and, for a table it creates, its partition
+/// columns.
+pub const IcebergOptions = struct {
+    codec: pqcodec.Codec = .snappy,
+    partition_by: ?[]const []const u8 = null,
 };
 
 /// A Delta write's data file codec and, for a table it creates, its partition

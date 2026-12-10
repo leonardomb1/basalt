@@ -166,7 +166,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{ "format", "snapshot_id", "timestamp" },
         .write = .{ .change = .{ .refused = "changes an Iceberg table named by its folder, ending in `/`" } },
-        .write_keys = &.{"format"},
+        .write_keys = &.{ "format", "partition_by", "compression" },
     },
     .{
         .tag = .avro,

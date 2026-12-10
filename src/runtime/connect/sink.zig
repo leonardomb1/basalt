@@ -65,7 +65,7 @@ pub fn resolveUpsertKeys(env: *Env, w: ast.Write) !ast.Write {
 
 fn fileWriteMode(env: *Env, w: ast.Write) !driver.FileMode {
     if (w.mode != .append) return .truncate;
-    if (env.write_opts == .delta) return .append;
+    if (env.write_opts == .delta or env.write_opts == .iceberg) return .append;
     if (env.write_opts == .json and env.write_opts.json == .array) return planErr(env.diag, try msgfmt.allocPrint(env.arena, analyze.json_array_append_fmt, .{w.target}));
     const why = analyze.appendUnsupported(w.target, env.fmt_out) orelse return .append;
     return planErr(env.diag, try msgfmt.allocPrint(env.arena, analyze.append_unsupported_fmt, .{ w.target, why }));

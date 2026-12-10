@@ -1,0 +1,1551 @@
+//! Writing an Iceberg table (format versions 2 and 3): `LOAD INTO` a table's folder,
+//! or a catalog's `conn.namespace.table`, appends rows to it or REPLACEs them, and
+//! creates the table when it has none (`format = 'iceberg'`, `partition_by`).
+//!
+//! The rows go to Parquet data files under `data/`, routed to their partition by
+//! the table's default spec (identity, year, month, day, hour, bucket[N],
+//! truncate[W], void), each file's columns carrying the table's field ids and its
+//! row count, NULL counts and bounds kept for its manifest entry. Closing writes one
+//! manifest of the new files, a manifest list of it and (appending) the snapshot's
+//! other manifests, and the new snapshot in a new metadata file; then commits it:
+//! - by its folder, as `metadata/vN.metadata.json` made only if absent (a local
+//!   hard link, an object store's conditional PUT), `version-hint.text` after;
+//! - through a catalog, as a commit asserting the branch still points where it did.
+//! A commit that loses to another writer's is made again over the new state, as an
+//! append still applies there; a REPLACE is made again too, as it keeps nothing.
+//! A version 3 table's new rows take row ids from its `next-row-id`.
+//!
+//! A table whose metadata a catalog writes (`NNNNN-<uuid>.metadata.json`) is
+//! written through that catalog only: a commit by folder would not be seen by it.
+
+const std = @import("std");
+const platform = @import("../../base/platform.zig");
+const msgfmt = @import("../../base/msgfmt.zig");
+const percent = @import("../../base/percent.zig");
+const civil = @import("../../base/civil.zig");
+const decimal = @import("../../base/decimal.zig");
+const Batch = @import("../../exec/batch.zig").Batch;
+const Value = @import("../../exec/value.zig").Value;
+const column = @import("../../exec/column.zig");
+const driver = @import("../../exec/driver.zig");
+const eval = @import("../../exec/eval.zig");
+const types = @import("../../lang/types.zig");
+const codecs = @import("../compress/codecs.zig");
+const pqwrite = @import("../parquet/write.zig");
+const Output = @import("../output.zig").Output;
+const objstore = @import("../../store/objstore.zig");
+const avro = @import("../avro/read.zig");
+const delta = @import("delta.zig");
+const dlog = @import("delta_log.zig");
+const fit = @import("../parquet/fit.zig");
+const iceberg = @import("iceberg.zig");
+const iavro = @import("iceberg_avro.zig");
+const catalog = @import("iceberg_catalog.zig");
+const itypes = @import("iceberg_types.zig");
+const table = @import("table.zig");
+const testing = std.testing;
+
+const refuse = table.refuse;
+const str = itypes.str;
+const int64 = itypes.int64;
+const Enc = iavro.Enc;
+
+pub const Mode = enum { append, replace };
+
+/// A data file rolls over to a new one past this many bytes.
+const roll_bytes: u64 = 128 << 20;
+/// At most this many data files are open at once, the least recently written
+/// closed to make room.
+const max_open = 16;
+
+/// One of the table's top-level columns, and the input column that fills it.
+pub const Col = struct {
+    name: []const u8,
+    id: i32,
+    /// Its schema type, as the table's metadata has it.
+    json: std.json.Value,
+    ty: types.Type,
+    required: bool,
+    /// The input column it takes its values from; null for one the rows lack.
+    src: ?usize,
+    phys: pqwrite.Physical,
+};
+
+pub const Transform = union(enum) {
+    identity,
+    year,
+    month,
+    day,
+    hour,
+    bucket: u32,
+    truncate: u32,
+    void,
+
+    pub fn parse(t: []const u8) ?Transform {
+        const Simple = enum { identity, year, month, day, hour, void };
+        if (std.meta.stringToEnum(Simple, t)) |x| return switch (x) {
+            inline else => |tag| @field(Transform, @tagName(tag)),
+        };
+        for ([_][]const u8{ "bucket[", "truncate[" }) |pre| if (std.mem.startsWith(u8, t, pre) and std.mem.endsWith(u8, t, "]")) {
+            const n = std.fmt.parseInt(u32, t[pre.len .. t.len - 1], 10) catch return null;
+            if (n == 0) return null;
+            return if (pre[0] == 'b') .{ .bucket = n } else .{ .truncate = n };
+        };
+        return null;
+    }
+};
+
+/// A partition field of the table's default spec: the column it transforms.
+pub const PartField = struct {
+    name: []const u8,
+    field_id: i32,
+    /// Its source column's place in `Plan.cols`.
+    col: usize,
+    transform: Transform,
+};
+
+pub const Plan = struct {
+    /// How messages name the table: "Iceberg table `s3://b/t/`".
+    name: []const u8,
+    /// The target as written: a folder, or a catalog's `iceberg://` path.
+    target: []const u8,
+    /// The table's location as its metadata records it, no trailing `/`; where the
+    /// write puts its files, as basalt writes paths (ending in `/`) and as the
+    /// metadata records them (no trailing `/`): the location, or by folder the
+    /// folder written, which a table copied or moved elsewhere is not at.
+    location: []const u8,
+    files_root: []const u8,
+    record_root: []const u8,
+    /// The table's metadata, null when the write creates it.
+    meta: ?std.json.ObjectMap,
+    /// The version of its folder's newest metadata file (`vN`); 0 when created.
+    meta_version: u64,
+    /// The catalog's metadata file the write starts from, recorded in the new one's
+    /// log; empty by folder.
+    meta_location: []const u8 = "",
+    format_version: i64,
+    schema_json: std.json.Value,
+    schema_id: i64,
+    spec_id: i64,
+    cols: []const Col,
+    parts: []const PartField,
+    mode: Mode,
+    codec: codecs.Codec,
+    by_catalog: bool,
+
+    pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
+        return msgfmt.allocPrint(arena, "{s} ({s})", .{ self.name, if (self.meta == null) "created" else @tagName(self.mode) });
+    }
+};
+
+/// Why a write to `root` cannot be made where it is, null when it can: a table's
+/// metadata is made only if absent, which an object store, Azure or a local folder
+/// does and SFTP, SMB, FTP and HTTP do not.
+pub fn storeProblem(root: []const u8) ?[]const u8 {
+    if (catalog.isUrl(root)) return null;
+    return @import("delta_write.zig").storeProblem(root);
+}
+
+/// The write of rows of `schema_in` to `target` (a folder ending `/`, or an
+/// `iceberg://` catalog path): to its table, which `create` (`format = 'iceberg'`)
+/// lets it make, partitioned by `partition_by`'s columns.
+pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: types.Schema) !*Plan {
+    const name = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{target});
+    if (storeProblem(target)) |why| return refuse("{s} cannot be written: {s}", .{ name, why });
+    var meta: ?std.json.ObjectMap = null;
+    var meta_version: u64 = 0;
+    var meta_location: []const u8 = "";
+    var location: []const u8 = "";
+    var files_root: []const u8 = "";
+    const by_catalog = catalog.isUrl(target);
+    if (by_catalog) {
+        const s = try catalog.Session.open(arena, target);
+        if (try s.loadTable()) |l| {
+            meta = l.metadata;
+            meta_location = l.metadata_location;
+        } else if (create) {
+            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by));
+            meta = made.metadata;
+            meta_location = made.metadata_location;
+        }
+    } else if (try latest(arena, target, name)) |m| {
+        meta = m.meta;
+        meta_version = m.version;
+    }
+    const p = try arena.create(Plan);
+    if (meta) |m| {
+        const fv = int64(m.get("format-version")) orelse 1;
+        if (fv < 2 or fv > 3) return refuse("{s} is Iceberg format version {d}; basalt writes versions 2 and 3", .{ name, fv });
+        const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
+        location = std.mem.trimRight(u8, loc, "/");
+        files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
+        if (partition_by != null and !(by_catalog and create)) return refuse("`partition_by` partitions a table the write creates; {s} exists, partitioned as its metadata says", .{name});
+        const sid = int64(m.get("current-schema-id")) orelse 0;
+        const schema_json = try schemaOf(m, sid, name);
+        const cols = try existingCols(arena, name, schema_json, schema_in);
+        const spec_id = int64(m.get("default-spec-id")) orelse 0;
+        p.* = .{
+            .name = name,
+            .target = target,
+            .location = location,
+            .files_root = files_root,
+            .record_root = if (by_catalog) location else try recordRoot(arena, target),
+            .meta = m,
+            .meta_version = meta_version,
+            .meta_location = meta_location,
+            .format_version = fv,
+            .schema_json = schema_json,
+            .schema_id = sid,
+            .spec_id = spec_id,
+            .cols = cols,
+            .parts = try specOf(arena, name, m, spec_id, cols),
+            .mode = mode,
+            .codec = codec,
+            .by_catalog = by_catalog,
+        };
+        return p;
+    }
+    if (!create) return refuse("{s} holds no Iceberg table; `WITH (format = 'iceberg')` creates one", .{name});
+    const abs = try table.absoluteRoot(arena, target);
+    location = std.mem.trimRight(u8, if (std.mem.indexOf(u8, abs, "://") != null) abs else try std.mem.concat(arena, u8, &.{ "file:", abs }), "/");
+    files_root = try dirOf(arena, try table.mapPath(arena, target, location));
+    var next_id: i32 = 0;
+    const schema_json = try newSchema(arena, schema_in, &next_id);
+    const cols = try existingCols(arena, name, schema_json, schema_in);
+    const parts = try newSpec(arena, name, partition_by orelse &.{}, cols);
+    p.* = .{
+        .name = name,
+        .target = target,
+        .location = location,
+        .files_root = files_root,
+        .record_root = location,
+        .meta = null,
+        .meta_version = 0,
+        .format_version = 2,
+        .schema_json = schema_json,
+        .schema_id = 0,
+        .spec_id = 0,
+        .cols = cols,
+        .parts = parts,
+        .mode = mode,
+        .codec = codec,
+        .by_catalog = false,
+    };
+    return p;
+}
+
+/// A catalog's CreateTableRequest for a table of the rows' columns, every one
+/// optional, partitioned by identity on `partition_by`'s.
+fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8) ![]const u8 {
+    var next_id: i32 = 0;
+    const schema_json = try newSchema(arena, schema_in, &next_id);
+    const shown = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{name});
+    const cols = try existingCols(arena, shown, schema_json, schema_in);
+    const parts = try newSpec(arena, shown, partition_by orelse &.{}, cols);
+    var fs = std.json.Array.init(arena);
+    for (parts) |pf| {
+        var o = std.json.ObjectMap.init(arena);
+        try o.put("name", .{ .string = pf.name });
+        try o.put("transform", .{ .string = "identity" });
+        try o.put("source-id", .{ .integer = cols[pf.col].id });
+        try o.put("field-id", .{ .integer = pf.field_id });
+        try fs.append(.{ .object = o });
+    }
+    var spec = std.json.ObjectMap.init(arena);
+    try spec.put("spec-id", .{ .integer = 0 });
+    try spec.put("fields", .{ .array = fs });
+    var aw = std.Io.Writer.Allocating.init(arena);
+    try aw.writer.writeAll("{\"name\":");
+    try std.json.Stringify.value(name, .{}, &aw.writer);
+    try aw.writer.writeAll(",\"schema\":");
+    try std.json.Stringify.value(schema_json, .{}, &aw.writer);
+    try aw.writer.writeAll(",\"partition-spec\":");
+    try std.json.Stringify.value(std.json.Value{ .object = spec }, .{}, &aw.writer);
+    try aw.writer.writeAll(",\"stage-create\":false,\"properties\":{\"format-version\":\"2\"}}");
+    return aw.written();
+}
+
+/// Folder `target` as a table's metadata records a path below it: absolute, a
+/// local one as a `file:` URI, no trailing `/`.
+fn recordRoot(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
+    const abs = try table.absoluteRoot(arena, target);
+    const uri = if (std.mem.indexOf(u8, abs, "://") != null) abs else try std.mem.concat(arena, u8, &.{ "file:", abs });
+    return std.mem.trimRight(u8, uri, "/");
+}
+
+fn dirOf(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return if (std.mem.endsWith(u8, path, "/")) path else std.mem.concat(arena, u8, &.{ path, "/" });
+}
+
+const Latest = struct { meta: std.json.ObjectMap, version: u64 };
+
+/// The newest metadata of the table in folder `root`, null for a folder with none;
+/// a table a catalog writes (its files named `NNNNN-<uuid>.metadata.json`) is refused.
+fn latest(arena: std.mem.Allocator, root: []const u8, name: []const u8) !?Latest {
+    const dir = try std.mem.concat(arena, u8, &.{ root, iceberg.metadata_dir });
+    const names = listNames(arena, dir) catch |e| return if (table.absent(e)) null else e;
+    var best: ?[]const u8 = null;
+    var best_n: u64 = 0;
+    for (names) |p| {
+        const base = baseName(p);
+        const n = iceberg.metadataNumber(base) orelse continue;
+        if (base[0] != 'v') return refuse("{s} has its metadata written by a catalog (`{s}`); write it through that catalog's connection, as a commit by folder would not reach the catalog", .{ name, base });
+        if (best == null or n > best_n) {
+            best = base;
+            best_n = n;
+        }
+    }
+    const b = best orelse return null;
+    if (std.mem.endsWith(u8, b, ".gz")) return refuse("{s} has gzipped metadata (`{s}`), which basalt does not write", .{ name, b });
+    const text = try table.readWhole(arena, try std.mem.concat(arena, u8, &.{ dir, b }));
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch
+        return refuse("{s} has metadata file `{s}` that is not JSON", .{ name, b });
+    if (v != .object) return refuse("{s} has metadata file `{s}` that is not a JSON object", .{ name, b });
+    return .{ .meta = v.object, .version = best_n };
+}
+
+fn listNames(arena: std.mem.Allocator, dir: []const u8) ![]const []const u8 {
+    if (std.mem.indexOf(u8, dir, "://") != null) return @import("../../store/folder.zig").listRaw(arena, dir);
+    var d = try std.fs.cwd().openDir(dir, .{ .iterate = true });
+    defer d.close();
+    var out = std.array_list.Managed([]const u8).init(arena);
+    var it = d.iterate();
+    while (try it.next()) |e| if (e.kind == .file) try out.append(try arena.dupe(u8, e.name));
+    return out.items;
+}
+
+fn baseName(p: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
+}
+
+fn schemaOf(m: std.json.ObjectMap, id: i64, name: []const u8) !std.json.Value {
+    if (m.get("schemas")) |list| if (list == .array) for (list.array.items) |s| {
+        if (s == .object and int64(s.object.get("schema-id")) == id) return s;
+    };
+    return m.get("schema") orelse refuse("{s} has no schema of the id it names as current", .{name});
+}
+
+/// The table's columns, each filled from the input column of its name (case
+/// aside); an input column the table lacks, one of a type the table's column
+/// cannot hold, and a required column the input lacks are refused.
+fn existingCols(arena: std.mem.Allocator, name: []const u8, schema_json: std.json.Value, in: types.Schema) ![]const Col {
+    const fs = (if (schema_json == .object) schema_json.object.get("fields") else null) orelse return refuse("{s} has a schema with no fields", .{name});
+    if (fs != .array) return refuse("{s} has a schema with no fields", .{name});
+    const out = try arena.alloc(Col, fs.array.items.len);
+    const used = try arena.alloc(bool, in.fields.len);
+    @memset(used, false);
+    for (fs.array.items, out) |f, *c| {
+        if (f != .object) return refuse("{s} has a schema field that is not an object", .{name});
+        const fname = str(f.object.get("name")) orelse return refuse("{s} has a schema field with no name", .{name});
+        const id = std.math.cast(i32, int64(f.object.get("id")) orelse -1) orelse -1;
+        if (id < 0) return refuse("{s} has a column `{s}` with no field id", .{ name, fname });
+        const jt = f.object.get("type") orelse .null;
+        const ty = (try itypes.typeOf(arena, name, fname, jt, 0)).asNullable();
+        const required = (f.object.get("required") orelse std.json.Value{ .bool = false }) == .bool and f.object.get("required").?.bool;
+        var src: ?usize = null;
+        for (in.fields, 0..) |inf, k| if (!used[k] and std.ascii.eqlIgnoreCase(inf.name, fname)) {
+            src = k;
+            used[k] = true;
+            break;
+        };
+        if (src) |k| if (!fits(in.fields[k].ty, ty))
+            return refuse("column `{s}` is {s} in {s}, which the rows' {s} does not fit", .{ fname, try ty.name(arena), name, try in.fields[k].ty.name(arena) });
+        if (src == null and required) return refuse("column `{s}` is required in {s}, but the rows have no `{s}`", .{ fname, name, fname });
+        c.* = .{ .name = fname, .id = id, .json = jt, .ty = ty, .required = required, .src = src, .phys = try physOf(arena, jt) };
+    }
+    for (in.fields, used) |f, u| if (!u) return refuse("{s} has no column `{s}`; basalt does not add columns to an Iceberg table yet", .{ name, f.name });
+    return out;
+}
+
+/// Whether rows of type `in` fill a table column of type `want`: the same kind, a
+/// decimal of the column's scale (its precision checked per value), a struct's,
+/// list's or map's parts alike, and an untyped NULL anywhere.
+fn fits(in: types.Type, want: types.Type) bool {
+    if (in.unknown) return true;
+    if (in.kind != want.kind) return false;
+    return switch (want.kind) {
+        .decimal => in.scale == want.scale,
+        .array => fits(column.childType(in), column.childType(want)),
+        .map, .@"struct" => blk: {
+            const wf = want.fields orelse break :blk true;
+            const inf = in.fields orelse break :blk false;
+            if (wf.len != inf.len) break :blk false;
+            for (wf, inf) |w, i| if (!std.mem.eql(u8, w.name, i.name) or !fits(i.ty, w.ty)) break :blk false;
+            break :blk true;
+        },
+        else => true,
+    };
+}
+
+/// The Parquet layout of a column of Iceberg type `t`: `int` as INT32, `float` as
+/// FLOAT, `timestamptz` adjusted to UTC; a nested type's leaves in its shape's order.
+fn physOf(arena: std.mem.Allocator, t: std.json.Value) !pqwrite.Physical {
+    switch (t) {
+        .string => |s| {
+            if (std.mem.eql(u8, s, "int")) return .{ .int_bits = 32 };
+            if (std.mem.eql(u8, s, "float")) return .{ .float32 = true };
+            if (std.mem.eql(u8, s, "timestamptz") or std.mem.eql(u8, s, "timestamptz_ns")) return .{ .utc = true };
+            return .{};
+        },
+        .object => |o| {
+            var leaves = std.array_list.Managed(pqwrite.Physical).init(arena);
+            try leavesOf(arena, t, &leaves);
+            _ = o;
+            return .{ .leaves = leaves.items };
+        },
+        else => return .{},
+    }
+}
+
+fn leavesOf(arena: std.mem.Allocator, t: std.json.Value, out: *std.array_list.Managed(pqwrite.Physical)) anyerror!void {
+    if (t != .object) return out.append(try physOf(arena, t));
+    const o = t.object;
+    const kind = str(o.get("type")) orelse "";
+    if (std.mem.eql(u8, kind, "struct")) {
+        const fs = o.get("fields") orelse return;
+        if (fs != .array) return;
+        for (fs.array.items) |f| if (f == .object) try leavesOf(arena, f.object.get("type") orelse .null, out);
+    } else if (std.mem.eql(u8, kind, "list")) {
+        try leavesOf(arena, o.get("element") orelse .null, out);
+    } else if (std.mem.eql(u8, kind, "map")) {
+        try leavesOf(arena, o.get("key") orelse .null, out);
+        try leavesOf(arena, o.get("value") orelse .null, out);
+    }
+}
+
+/// A new table's schema from the rows' types, every field optional, ids from 1.
+fn newSchema(arena: std.mem.Allocator, in: types.Schema, next: *i32) !std.json.Value {
+    var fs = std.json.Array.init(arena);
+    for (in.fields) |f| try fs.append(try newField(arena, f.name, f.ty, next, 0));
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("type", .{ .string = "struct" });
+    try o.put("schema-id", .{ .integer = 0 });
+    try o.put("fields", .{ .array = fs });
+    return .{ .object = o };
+}
+
+fn newField(arena: std.mem.Allocator, name: []const u8, t: types.Type, next: *i32, depth: usize) anyerror!std.json.Value {
+    next.* += 1;
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("id", .{ .integer = next.* });
+    try o.put("name", .{ .string = name });
+    try o.put("required", .{ .bool = false });
+    try o.put("type", try newType(arena, name, t, next, depth));
+    return .{ .object = o };
+}
+
+fn newType(arena: std.mem.Allocator, name: []const u8, t: types.Type, next: *i32, depth: usize) anyerror!std.json.Value {
+    if (depth >= types.max_nesting) return refuse("column `{s}` nests deeper than {d} levels", .{ name, types.max_nesting });
+    if (t.unknown) return .{ .string = "string" };
+    switch (t.kind) {
+        .bool => return .{ .string = "boolean" },
+        .int => return .{ .string = "long" },
+        .float => return .{ .string = "double" },
+        .decimal => return .{ .string = try dtypes_decimal(arena, t) },
+        .string => return .{ .string = "string" },
+        .bytes => return .{ .string = "binary" },
+        .date => return .{ .string = "date" },
+        .time => return .{ .string = "time" },
+        .timestamp => return .{ .string = "timestamptz" },
+        .@"struct" => {
+            var fs = std.json.Array.init(arena);
+            for (t.fields orelse &.{}) |f| try fs.append(try newField(arena, f.name, f.ty, next, depth + 1));
+            var o = std.json.ObjectMap.init(arena);
+            try o.put("type", .{ .string = "struct" });
+            try o.put("fields", .{ .array = fs });
+            return .{ .object = o };
+        },
+        .array => {
+            next.* += 1;
+            const eid = next.*;
+            var o = std.json.ObjectMap.init(arena);
+            try o.put("type", .{ .string = "list" });
+            try o.put("element-id", .{ .integer = eid });
+            try o.put("element", try newType(arena, name, column.childType(t), next, depth + 1));
+            try o.put("element-required", .{ .bool = false });
+            return .{ .object = o };
+        },
+        .map => {
+            const kv = t.fields orelse &.{};
+            if (kv.len != 2) return refuse("column `{s}` is a map without a key and a value", .{name});
+            next.* += 1;
+            const kid = next.*;
+            next.* += 1;
+            const vid = next.*;
+            var o = std.json.ObjectMap.init(arena);
+            try o.put("type", .{ .string = "map" });
+            try o.put("key-id", .{ .integer = kid });
+            try o.put("key", try newType(arena, name, kv[0].ty, next, depth + 1));
+            try o.put("value-id", .{ .integer = vid });
+            try o.put("value", try newType(arena, name, kv[1].ty, next, depth + 1));
+            try o.put("value-required", .{ .bool = false });
+            return .{ .object = o };
+        },
+    }
+}
+
+/// A decimal's Iceberg type name, at the precision a new Delta table gives it.
+fn dtypes_decimal(arena: std.mem.Allocator, t: types.Type) ![]const u8 {
+    const d = @import("delta_types.zig").createdDecimal(t) orelse return refuse("a decimal whose scale {d} exceeds its precision cannot be an Iceberg column", .{t.scale});
+    return msgfmt.allocPrint(arena, "decimal({d}, {d})", .{ d.precision, d.scale });
+}
+
+/// The default spec of an existing table, each field's source a top-level column.
+fn specOf(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, id: i64, cols: []const Col) ![]const PartField {
+    const list = m.get("partition-specs") orelse return &.{};
+    if (list != .array) return &.{};
+    const spec = for (list.array.items) |sp| {
+        if (sp == .object and int64(sp.object.get("spec-id")) == id) break sp.object;
+    } else return refuse("{s} has no partition spec {d}, which it names as its default", .{ name, id });
+    const fs = spec.get("fields") orelse return &.{};
+    if (fs != .array) return &.{};
+    const out = try arena.alloc(PartField, fs.array.items.len);
+    for (fs.array.items, out) |f, *o| {
+        if (f != .object) return refuse("{s} has a partition field that is not an object", .{name});
+        const pname = str(f.object.get("name")) orelse return refuse("{s} has a partition field with no name", .{name});
+        const tname = str(f.object.get("transform")) orelse "";
+        const tr = Transform.parse(tname) orelse return refuse("{s} is partitioned by `{s}`, a transform basalt does not write", .{ name, tname });
+        const src = int64(f.object.get("source-id")) orelse return refuse("{s} has a partition field `{s}` with no source column", .{ name, pname });
+        const col = for (cols, 0..) |c, k| {
+            if (c.id == src) break k;
+        } else return refuse("{s} is partitioned by `{s}` over a column that is not at its top level, which basalt does not write", .{ name, pname });
+        o.* = .{ .name = pname, .field_id = std.math.cast(i32, int64(f.object.get("field-id")) orelse 1000) orelse 1000, .col = col, .transform = tr };
+    }
+    return out;
+}
+
+/// A new table's spec: identity on each of `by`'s columns, field ids from 1000.
+fn newSpec(arena: std.mem.Allocator, name: []const u8, by: []const []const u8, cols: []const Col) ![]const PartField {
+    const out = try arena.alloc(PartField, by.len);
+    for (by, out, 0..) |b, *o, i| {
+        const col = for (cols, 0..) |c, k| {
+            if (std.ascii.eqlIgnoreCase(c.name, b)) break k;
+        } else return refuse("`partition_by` names `{s}`, which is no column of the rows written to {s}", .{ b, name });
+        if (cols[col].ty.isNested()) return refuse("`partition_by` names `{s}`, a nested column, which cannot partition {s}", .{ b, name });
+        o.* = .{ .name = cols[col].name, .field_id = @intCast(1000 + i), .col = col, .transform = .identity };
+    }
+    return out;
+}
+
+fn specJson(arena: std.mem.Allocator, p: *const Plan, id: i64) !std.json.Value {
+    var fs = std.json.Array.init(arena);
+    for (p.parts) |pf| {
+        var o = std.json.ObjectMap.init(arena);
+        try o.put("name", .{ .string = pf.name });
+        try o.put("transform", .{ .string = try transformName(arena, pf.transform) });
+        try o.put("source-id", .{ .integer = p.cols[pf.col].id });
+        try o.put("field-id", .{ .integer = pf.field_id });
+        try fs.append(.{ .object = o });
+    }
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("spec-id", .{ .integer = id });
+    try o.put("fields", .{ .array = fs });
+    return .{ .object = o };
+}
+
+fn transformName(arena: std.mem.Allocator, t: Transform) ![]const u8 {
+    return switch (t) {
+        .bucket => |n| msgfmt.allocPrint(arena, "bucket[{d}]", .{n}),
+        .truncate => |n| msgfmt.allocPrint(arena, "truncate[{d}]", .{n}),
+        else => @tagName(t),
+    };
+}
+
+/// Partition value of `v` (a value of column type `ty`) under transform `t`: NULL
+/// stays NULL, a temporal value counts whole years, months, days or hours from
+/// 1970, `bucket[N]` hashes the value's bytes (Murmur3, as the spec gives them),
+/// `truncate[W]` floors a number to a multiple of W or cuts text to W characters.
+pub fn transformed(t: Transform, ty: types.Type, v: Value) !Value {
+    if (v == .null) return .null;
+    switch (t) {
+        .identity => return v,
+        .void => return .null,
+        .year, .month, .day, .hour => {
+            const us: i64 = switch (v) {
+                .date => |d| @as(i64, d) * civil.us_per_day,
+                .timestamp => |x| x,
+                else => return error.IcebergTransformType,
+            };
+            const days = civil.dayOf(us);
+            return switch (t) {
+                .day => .{ .date = std.math.cast(i32, days) orelse return error.IcebergTransformType },
+                .hour => .{ .int = @divFloor(us, 3600 * civil.us_per_sec) },
+                else => blk: {
+                    const d = civil.civilFromDays(days);
+                    const years = d.y - 1970;
+                    break :blk .{ .int = if (t == .year) years else years * 12 + @as(i64, d.m) - 1 };
+                },
+            };
+        },
+        .bucket => |n| {
+            var buf: [16]u8 = undefined;
+            const bytes: []const u8 = switch (v) {
+                .int => |x| blk: {
+                    std.mem.writeInt(i64, buf[0..8], x, .little);
+                    break :blk buf[0..8];
+                },
+                .date => |x| blk: {
+                    std.mem.writeInt(i64, buf[0..8], x, .little);
+                    break :blk buf[0..8];
+                },
+                .time, .timestamp => |x| blk: {
+                    std.mem.writeInt(i64, buf[0..8], x, .little);
+                    break :blk buf[0..8];
+                },
+                .string, .bytes => |s| s,
+                .decimal => |d| blk: {
+                    const m = decimal.minimalBigEndian(d.unscaled);
+                    const len = m.bytes.len - m.start;
+                    @memcpy(buf[0..len], m.bytes[m.start..]);
+                    break :blk buf[0..len];
+                },
+                else => return error.IcebergTransformType,
+            };
+            const h: u32 = murmur3(bytes);
+            return .{ .int = @mod(@as(i64, h & 0x7fffffff), @as(i64, n)) };
+        },
+        .truncate => |w| switch (v) {
+            .int => |x| return .{ .int = x - @mod(x, @as(i64, w)) },
+            .decimal => |d| {
+                var out = d;
+                const u = d.unscaled;
+                out.unscaled = u - @mod(u, @as(i128, w));
+                return .{ .decimal = out };
+            },
+            .string => |s| {
+                var n: usize = 0;
+                var chars: u32 = 0;
+                while (n < s.len and chars < w) : (chars += 1) n += std.unicode.utf8ByteSequenceLength(s[n]) catch 1;
+                return .{ .string = s[0..@min(n, s.len)] };
+            },
+            .bytes => |s| return .{ .bytes = s[0..@min(s.len, w)] },
+            else => {
+                _ = ty;
+                return error.IcebergTransformType;
+            },
+        },
+    }
+}
+
+/// Murmur3's x86 32-bit hash with seed 0, as Iceberg's bucket transform takes it
+/// (std's `Murmur3_32` gives other values for the same bytes).
+fn murmur3(data: []const u8) u32 {
+    const c1: u32 = 0xcc9e2d51;
+    const c2: u32 = 0x1b873593;
+    var h: u32 = 0;
+    const blocks = data.len / 4;
+    for (0..blocks) |i| {
+        var k = std.mem.readInt(u32, data[i * 4 ..][0..4], .little);
+        k *%= c1;
+        k = std.math.rotl(u32, k, 15);
+        k *%= c2;
+        h ^= k;
+        h = std.math.rotl(u32, h, 13);
+        h = h *% 5 +% 0xe6546b64;
+    }
+    const tail = data[blocks * 4 ..];
+    var k: u32 = 0;
+    if (tail.len >= 3) k ^= @as(u32, tail[2]) << 16;
+    if (tail.len >= 2) k ^= @as(u32, tail[1]) << 8;
+    if (tail.len >= 1) {
+        k ^= tail[0];
+        k *%= c1;
+        k = std.math.rotl(u32, k, 15);
+        k *%= c2;
+        h ^= k;
+    }
+    h ^= @truncate(data.len);
+    h ^= h >> 16;
+    h *%= 0x85ebca6b;
+    h ^= h >> 13;
+    h *%= 0xc2b2ae35;
+    h ^= h >> 16;
+    return h;
+}
+
+/// The basalt type a partition field's values are.
+fn resultType(pf: PartField, cols: []const Col) types.Type {
+    return switch (pf.transform) {
+        .identity, .truncate => cols[pf.col].ty,
+        .day => types.Type.init(.date),
+        .void => cols[pf.col].ty,
+        else => types.Type.init(.int),
+    };
+}
+
+/// A partition field as the manifest's `partition` record holds it, Avro field JSON.
+fn partitionAvro(arena: std.mem.Allocator, pf: PartField, cols: []const Col) ![]const u8 {
+    const src = cols[pf.col];
+    const prim = if (src.json == .string) src.json.string else "";
+    const t: []const u8 = switch (pf.transform) {
+        .year, .month, .hour, .bucket => "\"int\"",
+        .day => "{\"type\":\"int\",\"logicalType\":\"date\"}",
+        .identity, .truncate, .void => try avroPrim(arena, prim),
+    };
+    var aw = std.Io.Writer.Allocating.init(arena);
+    try aw.writer.writeAll("{\"name\":");
+    try std.json.Stringify.value(pf.name, .{}, &aw.writer);
+    try aw.writer.print(",\"type\":[\"null\",{s}],\"default\":null,\"field-id\":{d}}}", .{ t, pf.field_id });
+    return aw.written();
+}
+
+fn avroPrim(arena: std.mem.Allocator, prim: []const u8) ![]const u8 {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "boolean", "\"boolean\"" },                                                                        .{ "int", "\"int\"" },                                                                                 .{ "long", "\"long\"" },
+        .{ "float", "\"float\"" },                                                                            .{ "double", "\"double\"" },                                                                           .{ "string", "\"string\"" },
+        .{ "binary", "\"bytes\"" },                                                                           .{ "date", "{\"type\":\"int\",\"logicalType\":\"date\"}" },                                            .{ "time", "{\"type\":\"long\",\"logicalType\":\"time-micros\"}" },
+        .{ "timestamp", "{\"type\":\"long\",\"logicalType\":\"timestamp-micros\",\"adjust-to-utc\":false}" }, .{ "timestamptz", "{\"type\":\"long\",\"logicalType\":\"timestamp-micros\",\"adjust-to-utc\":true}" },
+    }) |c| if (std.mem.eql(u8, prim, c[0])) return c[1];
+    if (itypes.primitive(prim)) |t| if (t.kind == .decimal)
+        return msgfmt.allocPrint(arena, "{{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":{d},\"scale\":{d}}}", .{ t.precision, t.scale });
+    return refuse("a partition over a `{s}` column, which basalt does not write", .{prim});
+}
+
+/// A partition value in Avro, after its union branch.
+fn encodePart(e: Enc, v: Value) !void {
+    switch (v) {
+        .null => return e.none(),
+        else => try e.some(),
+    }
+    switch (v) {
+        .bool => |b| try e.boolean(b),
+        .int, .time, .timestamp => |x| try e.long(x),
+        .date => |d| try e.long(d),
+        .float => |f| try e.out.appendSlice(&std.mem.toBytes(f)),
+        .string, .bytes => |s| try e.bytes(s),
+        .decimal => |d| {
+            const m = decimal.minimalBigEndian(d.unscaled);
+            try e.bytes(m.bytes[m.start..]);
+        },
+        else => return error.IcebergTransformType,
+    }
+}
+
+/// A partition value as a folder name's text.
+fn partText(arena: std.mem.Allocator, v: Value) ![]const u8 {
+    var buf = std.array_list.Managed(u8).init(arena);
+    const raw: []const u8 = switch (v) {
+        .null => "null",
+        .bool => |b| if (b) "true" else "false",
+        .int => |x| try msgfmt.allocPrint(arena, "{d}", .{x}),
+        .date => |d| blk: {
+            const c = civil.civilFromDays(d);
+            break :blk try msgfmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u64, @intCast(@max(0, c.y))), c.m, c.d });
+        },
+        .string => |s| s,
+        else => try msgfmt.allocPrint(arena, "{d}", .{std.hash.Wyhash.hash(0, std.mem.asBytes(&v))}),
+    };
+    try percent.encode(&buf, raw);
+    return buf.items;
+}
+
+/// A finished data file, as its manifest entry records it.
+const Written = struct {
+    /// Its path as the metadata records it.
+    path: []const u8,
+    size: u64,
+    rows: i64,
+    part: []const Value,
+    nulls: []const Pair,
+    values: []const Pair,
+    lower: []const Bound,
+    upper: []const Bound,
+};
+
+const Pair = struct { id: i32, n: i64 };
+const Bound = struct { id: i32, bytes: []const u8 };
+
+const Open = struct {
+    mem: *std.heap.ArenaAllocator,
+    writer: *pqwrite.Writer,
+    /// As the metadata records it, and as basalt writes it.
+    path: []const u8,
+    full: []const u8,
+    part: []const Value,
+    used: u64,
+};
+
+pub const Sink = struct {
+    gpa: std.mem.Allocator,
+    mem: std.heap.ArenaAllocator,
+    plan: *const Plan,
+    file_schema: types.Schema,
+    phys: []const pqwrite.Physical,
+    ids: []const ?i32,
+    files: std.StringArrayHashMapUnmanaged(*Open) = .empty,
+    done: std.ArrayListUnmanaged(Written) = .empty,
+    begun: std.ArrayListUnmanaged([]const u8) = .empty,
+    tick: u64 = 0,
+    closed: bool = false,
+    /// The snapshot the commit made.
+    committed: ?i64 = null,
+
+    pub fn open(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan) !*Sink {
+        const self = try plan_arena.create(Sink);
+        self.* = .{ .gpa = gpa, .mem = std.heap.ArenaAllocator.init(gpa), .plan = p, .file_schema = undefined, .phys = &.{}, .ids = &.{} };
+        errdefer self.mem.deinit();
+        const a = self.mem.allocator();
+        const fields = try a.alloc(types.Schema.Field, p.cols.len);
+        const phys = try a.alloc(pqwrite.Physical, p.cols.len);
+        var ids = std.array_list.Managed(?i32).init(a);
+        for (p.cols, fields, phys) |c, *f, *ph| {
+            f.* = .{ .name = c.name, .ty = c.ty };
+            ph.* = c.phys;
+            try elementIds(&ids, c.id, c.json);
+        }
+        self.file_schema = .{ .fields = fields };
+        self.phys = phys;
+        self.ids = ids.items;
+        return self;
+    }
+
+    pub fn sink(self: *Sink) driver.Sink {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable = driver.sinkVTable(Sink);
+
+    pub fn writeBatch(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
+        if (b.len == 0) return;
+        const p = self.plan;
+        try self.check(b);
+        if (p.parts.len == 0) return self.writeRows(arena, b, null, &.{});
+        var groups: std.StringArrayHashMapUnmanaged(struct { rows: std.ArrayListUnmanaged(usize), part: []const Value }) = .empty;
+        var key = std.array_list.Managed(u8).init(arena);
+        const vals = try arena.alloc(Value, p.parts.len);
+        for (0..b.len) |r| {
+            key.clearRetainingCapacity();
+            for (p.parts, vals) |pf, *v| {
+                const c = p.cols[pf.col];
+                const raw: Value = if (c.src) |k| b.columns[k].getValue(r) else .null;
+                v.* = transformed(pf.transform, c.ty, raw) catch return refuse("column `{s}` of {s} cannot be partitioned by `{s}` ({s})", .{ c.name, p.name, try transformName(arena, pf.transform), try c.ty.name(arena) });
+                try iceberg.valueKey(&key, v.*);
+            }
+            const gop = try groups.getOrPut(arena, key.items);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try arena.dupe(u8, key.items);
+                const own = try arena.alloc(Value, vals.len);
+                for (own, vals) |*o, v| o.* = try v.own(arena);
+                gop.value_ptr.* = .{ .rows = .empty, .part = own };
+            }
+            try gop.value_ptr.rows.append(arena, r);
+        }
+        for (groups.keys(), groups.values()) |k, g| try self.writeRowsKeyed(arena, b, g.rows.items, g.part, k);
+    }
+
+    /// Refuses a NULL in a required column, and an integer outside an `int` column's range.
+    fn check(self: *Sink, b: Batch) !void {
+        for (self.plan.cols) |c| {
+            const k = c.src orelse continue;
+            const col = b.columns[k];
+            const narrow = c.phys.int_bits < 64 and col.data == .i64;
+            if (!c.required and !narrow) continue;
+            for (0..b.len) |r| {
+                if (!col.validity.get(r)) {
+                    if (c.required) return refuse("column `{s}` is required in {s}, but a row holds NULL in it", .{ c.name, self.plan.name });
+                    continue;
+                }
+                if (!narrow) continue;
+                const x = col.data.i64[r];
+                if (x < std.math.minInt(i32) or x > std.math.maxInt(i32))
+                    return refuse("column `{s}` is `int` in {s}, which cannot hold {d}", .{ c.name, self.plan.name, x });
+            }
+        }
+    }
+
+    fn writeRows(self: *Sink, arena: std.mem.Allocator, b: Batch, rows: ?[]const usize, part: []const Value) !void {
+        return self.writeRowsKeyed(arena, b, rows, part, "");
+    }
+
+    fn writeRowsKeyed(self: *Sink, arena: std.mem.Allocator, b: Batch, rows: ?[]const usize, part: []const Value, key: []const u8) !void {
+        const p = self.plan;
+        const n = if (rows) |x| x.len else b.len;
+        const cols = try arena.alloc(column.Column, p.cols.len);
+        for (p.cols, cols) |c, *out| {
+            const k = c.src orelse {
+                out.* = try @import("../../exec/op/join.zig").nullColumn(arena, c.ty, n);
+                continue;
+            };
+            var src = b.columns[k];
+            if (c.ty.isNested() and !src.ty.eql(c.ty)) src = try fit.reshape(arena, src, c.ty);
+            src.ty = c.ty;
+            out.* = if (rows) |x| try column.permute(arena, src, x) else src;
+        }
+        const o = try self.fileFor(key, part);
+        o.writer.writeBatch(arena, .{ .schema = &self.file_schema, .columns = cols, .len = n }) catch |e| return self.explainWrite(e);
+        self.tick += 1;
+        o.used = self.tick;
+        if (o.writer.offset >= roll_bytes) try self.finishFile(key);
+    }
+
+    fn explainWrite(self: *Sink, e: anyerror) anyerror {
+        if (e == error.OutOfMemory) return e;
+        const why = eval.peekFailure(e) orelse @errorName(e);
+        return refuse("writing a data file of {s} failed ({s})", .{ self.plan.name, why });
+    }
+
+    fn fileFor(self: *Sink, key: []const u8, part: []const Value) !*Open {
+        if (self.files.get(key)) |o| return o;
+        if (self.files.count() >= max_open) {
+            var oldest: usize = 0;
+            for (self.files.values(), 0..) |o, i| if (o.used < self.files.values()[oldest].used) {
+                oldest = i;
+            };
+            try self.finishFile(self.files.keys()[oldest]);
+        }
+        const mem = try self.gpa.create(std.heap.ArenaAllocator);
+        mem.* = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer {
+            mem.deinit();
+            self.gpa.destroy(mem);
+        }
+        const a = mem.allocator();
+        var rel = std.array_list.Managed(u8).init(a);
+        try rel.appendSlice("data/");
+        for (self.plan.parts, part) |pf, v| {
+            try percent.encode(&rel, pf.name);
+            try rel.append('=');
+            try rel.appendSlice(try partText(a, v));
+            try rel.append('/');
+        }
+        try rel.appendSlice(&dlog.uuid());
+        try rel.appendSlice(".parquet");
+        const full = try std.mem.concat(a, u8, &.{ self.plan.files_root, rel.items });
+        const recorded = try std.mem.concat(a, u8, &.{ self.plan.record_root, "/", rel.items });
+        if (!objstore.isUrl(full)) if (std.fs.path.dirname(full)) |d| try std.fs.cwd().makePath(d);
+        const writer = try pqwrite.Writer.openPhysical(a, full, self.file_schema, self.plan.codec, .truncate, self.phys);
+        writer.element_ids = self.ids;
+        try self.begun.append(self.mem.allocator(), try self.mem.allocator().dupe(u8, full));
+        const kept = try a.alloc(Value, part.len);
+        for (kept, part) |*k, v| k.* = try v.own(a);
+        const o = try a.create(Open);
+        o.* = .{ .mem = mem, .writer = writer, .path = recorded, .full = full, .part = kept, .used = self.tick };
+        try self.files.put(self.mem.allocator(), try self.mem.allocator().dupe(u8, key), o);
+        return o;
+    }
+
+    /// Closes a data file, syncs a local one, and keeps its manifest entry.
+    fn finishFile(self: *Sink, key: []const u8) !void {
+        const o = self.files.get(key).?;
+        _ = self.files.orderedRemove(key);
+        defer {
+            o.mem.deinit();
+            self.gpa.destroy(o.mem);
+        }
+        const a = self.mem.allocator();
+        const sum = o.writer.closeSummary(o.mem.allocator()) catch |e| {
+            o.writer.abort();
+            return self.explainWrite(e);
+        };
+        if (!objstore.isUrl(o.full)) {
+            const f = try std.fs.cwd().openFile(o.full, .{});
+            defer f.close();
+            try platform.syncFile(f);
+        }
+        var nulls = std.array_list.Managed(Pair).init(a);
+        var values = std.array_list.Managed(Pair).init(a);
+        var lower = std.array_list.Managed(Bound).init(a);
+        var upper = std.array_list.Managed(Bound).init(a);
+        for (self.plan.cols, sum.columns) |c, cs| {
+            if (c.json != .string) continue;
+            try nulls.append(.{ .id = c.id, .n = cs.nulls });
+            try values.append(.{ .id = c.id, .n = sum.rows });
+            if (!cs.bounded) continue;
+            if (cs.min) |v| if (try boundBytes(a, c.json.string, v, .lower)) |bb| try lower.append(.{ .id = c.id, .bytes = bb });
+            if (cs.max) |v| if (try boundBytes(a, c.json.string, v, .upper)) |bb| try upper.append(.{ .id = c.id, .bytes = bb });
+        }
+        const part = try a.alloc(Value, o.part.len);
+        for (part, o.part) |*x, v| x.* = try v.own(a);
+        try self.done.append(a, .{
+            .path = try a.dupe(u8, o.path),
+            .size = sum.bytes,
+            .rows = sum.rows,
+            .part = part,
+            .nulls = nulls.items,
+            .values = values.items,
+            .lower = lower.items,
+            .upper = upper.items,
+        });
+    }
+
+    pub fn close(self: *Sink) !void {
+        if (self.closed) return;
+        defer self.destroy();
+        errdefer self.discard();
+        while (self.files.count() > 0) try self.finishFile(self.files.keys()[0]);
+        self.committed = try commit(self.mem.allocator(), self.plan, self.done.items);
+    }
+
+    pub fn abort(self: *Sink) void {
+        if (self.closed) return;
+        for (self.files.values()) |o| {
+            o.writer.abort();
+            o.mem.deinit();
+            self.gpa.destroy(o.mem);
+        }
+        self.files.clearRetainingCapacity();
+        self.discard();
+        self.destroy();
+    }
+
+    /// Removes the local data files a failed write made; remote ones stay, orphaned
+    /// (no metadata names them), as a failed Delta write's do.
+    fn discard(self: *Sink) void {
+        for (self.begun.items) |f| if (!objstore.isUrl(f)) std.fs.cwd().deleteFile(f) catch {};
+    }
+
+    fn destroy(self: *Sink) void {
+        self.closed = true;
+        self.mem.deinit();
+    }
+};
+
+/// The field ids of column `id` of type `t` in the order its Parquet schema lists
+/// its elements: itself, then a struct's fields, a list's `list` group (no id) and
+/// element, a map's `key_value` group (no id), key and value.
+fn elementIds(out: *std.array_list.Managed(?i32), id: ?i32, t: std.json.Value) !void {
+    try out.append(id);
+    if (t != .object) return;
+    const o = t.object;
+    const kind = str(o.get("type")) orelse "";
+    if (std.mem.eql(u8, kind, "struct")) {
+        const fs = o.get("fields") orelse return;
+        if (fs != .array) return;
+        for (fs.array.items) |f| if (f == .object)
+            try elementIds(out, std.math.cast(i32, int64(f.object.get("id")) orelse -1), f.object.get("type") orelse .null);
+    } else if (std.mem.eql(u8, kind, "list")) {
+        try out.append(null);
+        try elementIds(out, std.math.cast(i32, int64(o.get("element-id")) orelse -1), o.get("element") orelse .null);
+    } else if (std.mem.eql(u8, kind, "map")) {
+        try out.append(null);
+        try elementIds(out, std.math.cast(i32, int64(o.get("key-id")) orelse -1), o.get("key") orelse .null);
+        try elementIds(out, std.math.cast(i32, int64(o.get("value-id")) orelse -1), o.get("value") orelse .null);
+    }
+}
+
+/// A file's bound of a column of Iceberg primitive `prim`, in the spec's
+/// single-value binary form; null for a type basalt keeps none for. A string past
+/// 16 characters keeps a cut minimum and no maximum, so each still bounds it.
+fn boundBytes(arena: std.mem.Allocator, prim: []const u8, v: Value, which: itypes.Which) !?[]const u8 {
+    const eq = std.mem.eql;
+    switch (v) {
+        .bool => |b| return try arena.dupe(u8, &.{@intFromBool(b)}),
+        .int => |x| {
+            if (eq(u8, prim, "int")) return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(i32, std.math.cast(i32, x) orelse return null)));
+            return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(i64, x)));
+        },
+        .float => |f| {
+            if (std.math.isNan(f)) return null;
+            if (eq(u8, prim, "float")) return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(@as(f32, @floatCast(f))))));
+            return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(u64, @bitCast(f))));
+        },
+        .date => |d| return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(i32, d))),
+        .time, .timestamp => |x| {
+            const raw = if (std.mem.endsWith(u8, prim, "_ns")) x *| 1000 else x;
+            return try arena.dupe(u8, &std.mem.toBytes(std.mem.nativeToLittle(i64, raw)));
+        },
+        .decimal => |d| {
+            const m = decimal.minimalBigEndian(d.unscaled);
+            return try arena.dupe(u8, m.bytes[m.start..]);
+        },
+        .string => |s| {
+            var n: usize = 0;
+            var chars: usize = 0;
+            while (n < s.len and chars < 16) : (chars += 1) n += std.unicode.utf8ByteSequenceLength(s[n]) catch 1;
+            if (n < s.len and which == .upper) return null;
+            return try arena.dupe(u8, s[0..@min(n, s.len)]);
+        },
+        else => return null,
+    }
+}
+
+/// Writes the manifest, the manifest list and the metadata of the new snapshot and
+/// commits it, again over the newest state as long as another writer wins; the
+/// snapshot's id.
+fn commit(arena: std.mem.Allocator, p: *const Plan, files: []const Written) !i64 {
+    const snapshot_id: i64 = @intCast(std.crypto.random.int(u63));
+    const v3 = p.format_version == 3;
+    const manifest = if (files.len > 0) try writeManifest(arena, p, files, snapshot_id, v3) else null;
+    var added_rows: i64 = 0;
+    var added_size: i64 = 0;
+    for (files) |f| {
+        added_rows += f.rows;
+        added_size += @intCast(f.size);
+    }
+    var base = p.meta;
+    var base_version = p.meta_version;
+    var base_location = p.meta_location;
+    var attempt: usize = 0;
+    while (attempt < dlog.max_attempts) : (attempt += 1) {
+        const st = State.of(base);
+        const seq = st.last_seq + 1;
+        const first_row_id = st.next_row_id;
+        const location = if (base) |b| std.mem.trimRight(u8, str(b.get("location")) orelse p.location, "/") else p.location;
+        const files_root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, location));
+        const record_root = if (p.record_root.len > 0) p.record_root else location;
+        var carried: []const Carried = &.{};
+        if (p.mode == .append) if (st.current) |cur| {
+            carried = try carriedManifests(arena, p, base.?, cur);
+        };
+        const list_rel = try msgfmt.allocPrint(arena, "metadata/snap-{d}-{d}-{s}.avro", .{ snapshot_id, attempt + 1, &dlog.uuid() });
+        const list_bytes = try manifestList(arena, p, carried, manifest, snapshot_id, seq, first_row_id, v3);
+        try writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, list_rel }), list_bytes);
+        const list_path = try std.mem.concat(arena, u8, &.{ record_root, "/", list_rel });
+        const snap = try snapshotJson(arena, p, st, snapshot_id, seq, list_path, files.len, added_rows, added_size, carried, first_row_id);
+        if (p.by_catalog) {
+            const s = try catalog.Session.open(arena, p.target);
+            const body = try commitBody(arena, st, snap, snapshot_id, base);
+            if (try s.commit(body)) |_| return snapshot_id;
+            const again = (try s.loadTable()) orelse return refuse("{s} was dropped from its catalog while basalt wrote it", .{p.name});
+            base = again.metadata;
+            base_location = again.metadata_location;
+            continue;
+        }
+        const next_version = base_version + 1;
+        const meta_bytes = try metadataJson(arena, p, base, snap, snapshot_id, seq, added_rows, base_version, base_location);
+        const meta_path = try msgfmt.allocPrint(arena, "{s}metadata/v{d}.metadata.json", .{ files_root, next_version });
+        if (try dlog.createIfAbsent(arena, meta_path, meta_bytes)) {
+            writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, "metadata/version-hint.text" }), try msgfmt.allocPrint(arena, "{d}", .{next_version})) catch {};
+            return snapshot_id;
+        }
+        const again = (try latest(arena, p.target, p.name)) orelse return refuse("{s} lost its metadata while basalt wrote it", .{p.name});
+        base = again.meta;
+        base_version = again.version;
+        base_location = "";
+    }
+    return refuse("{s}: another writer committed first {d} times in a row; the write was not committed", .{ p.name, dlog.max_attempts });
+}
+
+fn writeWhole(arena: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    if (!objstore.isUrl(path)) if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
+    const o = try Output.open(arena, path, "application/octet-stream", .truncate);
+    o.writer().writeAll(bytes) catch |e| {
+        o.abort();
+        return e;
+    };
+    try o.finish();
+}
+
+/// What a commit reads of the metadata it is made over.
+const State = struct {
+    last_seq: i64 = 0,
+    next_row_id: i64 = 0,
+    current: ?std.json.ObjectMap = null,
+
+    fn of(meta: ?std.json.ObjectMap) State {
+        const m = meta orelse return .{};
+        var st = State{ .last_seq = int64(m.get("last-sequence-number")) orelse 0, .next_row_id = int64(m.get("next-row-id")) orelse 0 };
+        var cur = int64(m.get("current-snapshot-id"));
+        if (cur == null or cur.? == -1) {
+            if (m.get("refs")) |refs| if (refs == .object) if (refs.object.get("main")) |main| if (main == .object) {
+                cur = int64(main.object.get("snapshot-id"));
+            };
+        }
+        if (cur) |id| if (m.get("snapshots")) |list| if (list == .array) for (list.array.items) |s| {
+            if (s == .object and int64(s.object.get("snapshot-id")) == id) st.current = s.object;
+        };
+        return st;
+    }
+};
+
+const NewManifest = struct { path: []const u8, size: i64, files: usize, rows: i64 };
+
+/// One manifest of the new data files, every entry ADDED with its sequence number
+/// inherited from the snapshot.
+fn writeManifest(arena: std.mem.Allocator, p: *const Plan, files: []const Written, snapshot_id: i64, v3: bool) !NewManifest {
+    const part_fields = try arena.alloc([]const u8, p.parts.len);
+    for (p.parts, part_fields) |pf, *f| f.* = try partitionAvro(arena, pf, p.cols);
+    const schema = try iavro.manifestSchema(arena, part_fields, v3);
+    var body = std.array_list.Managed(u8).init(arena);
+    const e = Enc{ .out = &body };
+    var rows: i64 = 0;
+    for (files) |f| {
+        rows += f.rows;
+        try e.long(1);
+        try e.some();
+        try e.long(snapshot_id);
+        try e.none();
+        try e.none();
+        try e.long(0);
+        try e.bytes(f.path);
+        try e.bytes("PARQUET");
+        for (f.part) |v| try encodePart(e, v);
+        try e.long(f.rows);
+        try e.long(@intCast(f.size));
+        try e.none();
+        try counts(e, f.values);
+        try counts(e, f.nulls);
+        try e.none();
+        try bounds(e, f.lower);
+        try bounds(e, f.upper);
+        try e.none();
+        try e.none();
+        try e.none();
+        try e.none();
+        if (v3) for (0..4) |_| try e.none();
+    }
+    var spec_text = std.Io.Writer.Allocating.init(arena);
+    try std.json.Stringify.value((try specJson(arena, p, p.spec_id)).object.get("fields").?, .{}, &spec_text.writer);
+    var schema_text = std.Io.Writer.Allocating.init(arena);
+    try std.json.Stringify.value(p.schema_json, .{}, &schema_text.writer);
+    const fv = try msgfmt.allocPrint(arena, "{d}", .{p.format_version});
+    const bytes = try iavro.container(arena, schema, &.{
+        .{ "schema", schema_text.written() },
+        .{ "schema-id", try msgfmt.allocPrint(arena, "{d}", .{p.schema_id}) },
+        .{ "partition-spec", spec_text.written() },
+        .{ "partition-spec-id", try msgfmt.allocPrint(arena, "{d}", .{p.spec_id}) },
+        .{ "format-version", fv },
+        .{ "content", "data" },
+    }, files.len, body.items);
+    const rel = try msgfmt.allocPrint(arena, "metadata/{s}-m0.avro", .{&dlog.uuid()});
+    const root = if (p.files_root.len > 0) p.files_root else return refuse("{s} has no location to write its manifest under", .{p.name});
+    try writeWhole(arena, try std.mem.concat(arena, u8, &.{ root, rel }), bytes);
+    return .{ .path = try std.mem.concat(arena, u8, &.{ p.record_root, "/", rel }), .size = @intCast(bytes.len), .files = files.len, .rows = rows };
+}
+
+fn counts(e: Enc, ps: []const Pair) !void {
+    if (ps.len == 0) return e.none();
+    try e.some();
+    try e.block(ps.len);
+    for (ps) |x| {
+        try e.long(x.id);
+        try e.long(x.n);
+    }
+    try e.end();
+}
+
+fn bounds(e: Enc, bs: []const Bound) !void {
+    if (bs.len == 0) return e.none();
+    try e.some();
+    try e.block(bs.len);
+    for (bs) |x| {
+        try e.long(x.id);
+        try e.bytes(x.bytes);
+    }
+    try e.end();
+}
+
+/// A manifest of the snapshot an append is made over, carried into the new list.
+const Carried = struct {
+    path: []const u8,
+    length: i64,
+    spec: i64,
+    content: i64,
+    seq: i64,
+    min_seq: i64,
+    added_id: i64,
+    counts: [6]i64,
+    partitions: ?[]const Summary,
+    first_row_id: ?i64,
+};
+
+const Summary = struct { contains_null: bool, contains_nan: ?bool, lower: ?[]const u8, upper: ?[]const u8 };
+
+fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, cur: std.json.ObjectMap) ![]const Carried {
+    const ml = str(cur.get("manifest-list")) orelse return refuse("{s}'s current snapshot has no manifest list; basalt appends to tables of format 2 and 3", .{p.name});
+    const loc = std.mem.trimRight(u8, str(meta.get("location")) orelse p.location, "/");
+    const root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, loc));
+    var mapped = try table.mapPath(arena, p.target, ml);
+    const loc_mapped = try dirOf(arena, try table.mapPath(arena, p.target, loc));
+    if (std.mem.startsWith(u8, mapped, loc_mapped)) mapped = try std.mem.concat(arena, u8, &.{ root, mapped[loc_mapped.len..] });
+    const bytes = try table.readWhole(arena, mapped);
+    var in = std.Io.Reader.fixed(bytes);
+    const r = try avro.Reader.open(arena, platform.gpa, &in, .{});
+    defer r.close();
+    var out = std.array_list.Managed(Carried).init(arena);
+    const cell = delta.cell;
+    const at = delta.columnAt;
+    while (try r.next(arena)) |b| {
+        const c_path = at(b, "manifest_path");
+        const c_parts = at(b, "partitions");
+        const names = [_][]const u8{ "added_files_count", "existing_files_count", "deleted_files_count", "added_rows_count", "existing_rows_count", "deleted_rows_count" };
+        for (0..b.len) |i| {
+            var cs: [6]i64 = undefined;
+            for (names, &cs) |n, *x| x.* = intOf(cell(at(b, n), i), 0);
+            const fr = cell(at(b, "first_row_id"), i);
+            try out.append(.{
+                .path = try arena.dupe(u8, cell(c_path, i).string),
+                .length = intOf(cell(at(b, "manifest_length"), i), 0),
+                .spec = intOf(cell(at(b, "partition_spec_id"), i), 0),
+                .content = intOf(cell(at(b, "content"), i), 0),
+                .seq = intOf(cell(at(b, "sequence_number"), i), 0),
+                .min_seq = intOf(cell(at(b, "min_sequence_number"), i), 0),
+                .added_id = intOf(cell(at(b, "added_snapshot_id"), i), 0),
+                .counts = cs,
+                .partitions = try summaries(arena, c_parts, i),
+                .first_row_id = if (fr == .int) fr.int else null,
+            });
+        }
+    }
+    return out.items;
+}
+
+fn intOf(v: Value, default: i64) i64 {
+    return if (v == .int) v.int else default;
+}
+
+fn summaries(arena: std.mem.Allocator, col: ?column.Column, i: usize) !?[]const Summary {
+    const c = col orelse return null;
+    if (c.getValue(i) == .null) return null;
+    const l = switch (c.data.nested.body) {
+        .list => |x| x,
+        else => return null,
+    };
+    const kids = switch (l.child.data.nested.body) {
+        .fields => |fs| fs,
+        else => return null,
+    };
+    if (kids.len < 4) return null;
+    const lo: usize = @intCast(l.offsets[i]);
+    const hi: usize = @intCast(l.offsets[i + 1]);
+    const out = try arena.alloc(Summary, hi - lo);
+    for (lo..hi, out) |j, *s| {
+        const nan = kids[1].getValue(j);
+        const lb = kids[2].getValue(j);
+        const ub = kids[3].getValue(j);
+        s.* = .{
+            .contains_null = kids[0].getValue(j) == .bool and kids[0].getValue(j).bool,
+            .contains_nan = if (nan == .bool) nan.bool else null,
+            .lower = if (lb == .bytes) try arena.dupe(u8, lb.bytes) else null,
+            .upper = if (ub == .bytes) try arena.dupe(u8, ub.bytes) else null,
+        };
+    }
+    return out;
+}
+
+fn manifestList(arena: std.mem.Allocator, p: *const Plan, carried: []const Carried, m: ?NewManifest, snapshot_id: i64, seq: i64, first_row_id: i64, v3: bool) ![]const u8 {
+    var body = std.array_list.Managed(u8).init(arena);
+    const e = Enc{ .out = &body };
+    var n: usize = 0;
+    if (m) |x| {
+        n += 1;
+        try e.bytes(x.path);
+        try e.long(x.size);
+        try e.long(p.spec_id);
+        try e.long(0);
+        try e.long(seq);
+        try e.long(seq);
+        try e.long(snapshot_id);
+        try e.long(@intCast(x.files));
+        try e.long(0);
+        try e.long(0);
+        try e.long(x.rows);
+        try e.long(0);
+        try e.long(0);
+        try e.none();
+        try e.none();
+        if (v3) {
+            try e.some();
+            try e.long(first_row_id);
+        }
+    }
+    for (carried) |c| {
+        n += 1;
+        try e.bytes(c.path);
+        try e.long(c.length);
+        try e.long(c.spec);
+        try e.long(c.content);
+        try e.long(c.seq);
+        try e.long(c.min_seq);
+        try e.long(c.added_id);
+        for (c.counts) |x| try e.long(x);
+        if (c.partitions) |ps| {
+            try e.some();
+            try e.block(ps.len);
+            for (ps) |s| {
+                try e.boolean(s.contains_null);
+                if (s.contains_nan) |x| {
+                    try e.some();
+                    try e.boolean(x);
+                } else try e.none();
+                if (s.lower) |x| {
+                    try e.some();
+                    try e.bytes(x);
+                } else try e.none();
+                if (s.upper) |x| {
+                    try e.some();
+                    try e.bytes(x);
+                } else try e.none();
+            }
+            try e.end();
+        } else try e.none();
+        try e.none();
+        if (v3) {
+            if (c.first_row_id) |x| {
+                try e.some();
+                try e.long(x);
+            } else try e.none();
+        }
+    }
+    return iavro.container(arena, iavro.manifestListSchema(v3), &.{
+        .{ "snapshot-id", try msgfmt.allocPrint(arena, "{d}", .{snapshot_id}) },
+        .{ "sequence-number", try msgfmt.allocPrint(arena, "{d}", .{seq}) },
+        .{ "format-version", try msgfmt.allocPrint(arena, "{d}", .{p.format_version}) },
+    }, n, body.items);
+}
+
+/// The new snapshot: its summary's totals carried from the current snapshot's
+/// (an append) or counted afresh (a REPLACE).
+fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, id: i64, seq: i64, list_path: []const u8, n_files: usize, rows: i64, size: i64, carried: []const Carried, first_row_id: i64) !std.json.Value {
+    var o = std.json.ObjectMap.init(arena);
+    try o.put("sequence-number", .{ .integer = seq });
+    try o.put("snapshot-id", .{ .integer = id });
+    if (st.current) |cur| if (int64(cur.get("snapshot-id"))) |pid| try o.put("parent-snapshot-id", .{ .integer = pid });
+    try o.put("timestamp-ms", .{ .integer = std.time.milliTimestamp() });
+    var prev = [_]i64{ 0, 0, 0, 0, 0, 0 };
+    if (p.mode == .append) if (st.current) |cur| if (cur.get("summary")) |s| if (s == .object) {
+        for ([_][]const u8{ "total-records", "total-data-files", "total-files-size", "total-delete-files", "total-position-deletes", "total-equality-deletes" }, &prev) |k, *x| {
+            x.* = if (str(s.object.get(k))) |t| std.fmt.parseInt(i64, t, 10) catch 0 else 0;
+        }
+    };
+    _ = carried;
+    var sum = std.json.ObjectMap.init(arena);
+    try sum.put("operation", .{ .string = if (p.mode == .append) "append" else "overwrite" });
+    try sum.put("added-data-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{n_files}) });
+    try sum.put("added-records", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{rows}) });
+    try sum.put("added-files-size", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{size}) });
+    try sum.put("total-records", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[0] + rows}) });
+    try sum.put("total-data-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[1] + @as(i64, @intCast(n_files))}) });
+    try sum.put("total-files-size", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[2] + size}) });
+    try sum.put("total-delete-files", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[3]}) });
+    try sum.put("total-position-deletes", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[4]}) });
+    try sum.put("total-equality-deletes", .{ .string = try msgfmt.allocPrint(arena, "{d}", .{prev[5]}) });
+    try sum.put("engine-name", .{ .string = "basalt" });
+    try o.put("summary", .{ .object = sum });
+    try o.put("manifest-list", .{ .string = list_path });
+    try o.put("schema-id", .{ .integer = p.schema_id });
+    if (p.format_version == 3) {
+        try o.put("first-row-id", .{ .integer = first_row_id });
+        try o.put("added-rows", .{ .integer = rows });
+    }
+    return .{ .object = o };
+}
+
+/// The table's next metadata file: `base` (or a new table's) with the snapshot
+/// added and current, its sequence number and row ids advanced, and the file it
+/// replaces logged.
+fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, rows: i64, base_version: u64, base_location: []const u8) ![]const u8 {
+    const now = std.time.milliTimestamp();
+    var m = if (base) |b| try b.clone() else try newMetadata(arena, p, now);
+    try m.put("last-sequence-number", .{ .integer = seq });
+    try m.put("last-updated-ms", .{ .integer = now });
+    try m.put("current-snapshot-id", .{ .integer = id });
+    if (p.format_version == 3) try m.put("next-row-id", .{ .integer = (int64(m.get("next-row-id")) orelse 0) + rows });
+    try appendTo(arena, &m, "snapshots", snap);
+    var log = std.json.ObjectMap.init(arena);
+    try log.put("timestamp-ms", .{ .integer = now });
+    try log.put("snapshot-id", .{ .integer = id });
+    try appendTo(arena, &m, "snapshot-log", .{ .object = log });
+    var main = std.json.ObjectMap.init(arena);
+    try main.put("snapshot-id", .{ .integer = id });
+    try main.put("type", .{ .string = "branch" });
+    var refs = if (m.get("refs")) |r| (if (r == .object) try r.object.clone() else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
+    try refs.put("main", .{ .object = main });
+    try m.put("refs", .{ .object = refs });
+    if (base) |b| {
+        var entry = std.json.ObjectMap.init(arena);
+        const prev = if (base_location.len > 0) base_location else try msgfmt.allocPrint(arena, "{s}/metadata/v{d}.metadata.json", .{ p.location, base_version });
+        try entry.put("metadata-file", .{ .string = prev });
+        try entry.put("timestamp-ms", .{ .integer = int64(b.get("last-updated-ms")) orelse now });
+        try appendTo(arena, &m, "metadata-log", .{ .object = entry });
+    }
+    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{});
+}
+
+fn appendTo(arena: std.mem.Allocator, m: *std.json.ObjectMap, key: []const u8, v: std.json.Value) !void {
+    var list = std.json.Array.init(arena);
+    if (m.get(key)) |old| if (old == .array) try list.appendSlice(old.array.items);
+    try list.append(v);
+    try m.put(key, .{ .array = list });
+}
+
+fn newMetadata(arena: std.mem.Allocator, p: *const Plan, now: i64) !std.json.ObjectMap {
+    var m = std.json.ObjectMap.init(arena);
+    var last_id: i64 = 0;
+    var ids = std.array_list.Managed(?i32).init(arena);
+    for (p.cols) |c| try elementIds(&ids, c.id, c.json);
+    for (ids.items) |x| if (x) |v| {
+        last_id = @max(last_id, v);
+    };
+    try m.put("format-version", .{ .integer = p.format_version });
+    try m.put("table-uuid", .{ .string = try arena.dupe(u8, &dlog.uuid()) });
+    try m.put("location", .{ .string = p.location });
+    try m.put("last-sequence-number", .{ .integer = 0 });
+    try m.put("last-updated-ms", .{ .integer = now });
+    try m.put("last-column-id", .{ .integer = last_id });
+    try m.put("current-schema-id", .{ .integer = 0 });
+    var schemas = std.json.Array.init(arena);
+    try schemas.append(p.schema_json);
+    try m.put("schemas", .{ .array = schemas });
+    try m.put("default-spec-id", .{ .integer = 0 });
+    var specs = std.json.Array.init(arena);
+    try specs.append(try specJson(arena, p, 0));
+    try m.put("partition-specs", .{ .array = specs });
+    try m.put("last-partition-id", .{ .integer = 999 + @as(i64, @intCast(p.parts.len)) });
+    try m.put("default-sort-order-id", .{ .integer = 0 });
+    var order = std.json.ObjectMap.init(arena);
+    try order.put("order-id", .{ .integer = 0 });
+    try order.put("fields", .{ .array = std.json.Array.init(arena) });
+    var orders = std.json.Array.init(arena);
+    try orders.append(.{ .object = order });
+    try m.put("sort-orders", .{ .array = orders });
+    var props = std.json.ObjectMap.init(arena);
+    try props.put("write.parquet.compression-codec", .{ .string = @tagName(p.codec) });
+    try m.put("properties", .{ .object = props });
+    try m.put("snapshots", .{ .array = std.json.Array.init(arena) });
+    try m.put("snapshot-log", .{ .array = std.json.Array.init(arena) });
+    try m.put("metadata-log", .{ .array = std.json.Array.init(arena) });
+    return m;
+}
+
+/// A catalog commit: the snapshot added and made the branch's head, on the
+/// condition that the branch still points where it did (nowhere, for a table with
+/// no snapshot yet) and the table is the one read.
+fn commitBody(arena: std.mem.Allocator, st: State, snap: std.json.Value, id: i64, base: ?std.json.ObjectMap) ![]const u8 {
+    var aw = std.Io.Writer.Allocating.init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"requirements\":[");
+    if (base) |b| if (str(b.get("table-uuid"))) |u| {
+        try w.writeAll("{\"type\":\"assert-table-uuid\",\"uuid\":");
+        try std.json.Stringify.value(u, .{}, w);
+        try w.writeAll("},");
+    };
+    try w.writeAll("{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\",\"snapshot-id\":");
+    if (st.current) |cur| try w.print("{d}", .{int64(cur.get("snapshot-id")) orelse 0}) else try w.writeAll("null");
+    try w.writeAll("}],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":");
+    try std.json.Stringify.value(snap, .{}, w);
+    try w.print("}},{{\"action\":\"set-snapshot-ref\",\"ref-name\":\"main\",\"type\":\"branch\",\"snapshot-id\":{d}}}]}}", .{id});
+    return aw.written();
+}
+
+test "iceberg_write: transforms as the spec's own examples give them" {
+    const T = types.Type;
+    try testing.expectEqual(@mod(@as(i64, 2017239379 & 0x7fffffff), 16), (try transformed(.{ .bucket = 16 }, T.init(.int), .{ .int = 34 })).int);
+    try testing.expectEqual(@as(u32, 2017239379), murmur3(&std.mem.toBytes(std.mem.nativeToLittle(i64, 34))));
+    try testing.expectEqual(@as(u32, 1210000089), murmur3("iceberg"));
+    try testing.expectEqual(@as(i64, 1210000089), (try transformed(.{ .bucket = 2147483647 }, T.init(.string), .{ .string = "iceberg" })).int);
+    try testing.expectEqual(@as(i64, 10), (try transformed(.{ .truncate = 10 }, T.init(.int), .{ .int = 15 })).int);
+    try testing.expectEqual(@as(i64, -10), (try transformed(.{ .truncate = 10 }, T.init(.int), .{ .int = -1 })).int);
+    try testing.expectEqualStrings("ice", (try transformed(.{ .truncate = 3 }, T.init(.string), .{ .string = "iceberg" })).string);
+    const d = civil.daysFromCivil(2026, 2, 28);
+    try testing.expectEqual(@as(i64, 56), (try transformed(.year, T.init(.date), .{ .date = @intCast(d) })).int);
+    try testing.expectEqual(@as(i64, 56 * 12 + 1), (try transformed(.month, T.init(.date), .{ .date = @intCast(d) })).int);
+    try testing.expectEqual(@as(i32, @intCast(d)), (try transformed(.day, T.init(.timestamp), .{ .timestamp = d * civil.us_per_day + 5 })).date);
+    try testing.expectEqual(@as(i64, -1), (try transformed(.hour, T.init(.timestamp), .{ .timestamp = -1 })).int);
+    try testing.expect((try transformed(.year, T.init(.date), .null)) == .null);
+}
+
+test "iceberg_write: a column's field ids in its Parquet schema's element order" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const t = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"type":"struct","fields":[{"id":2,"name":"x","type":"int"},{"id":3,"name":"l","type":{"type":"list","element-id":4,"element":"string"}},
+        \\{"id":5,"name":"m","type":{"type":"map","key-id":6,"key":"string","value-id":7,"value":"long"}}]}
+    , .{});
+    var out = std.array_list.Managed(?i32).init(a);
+    try elementIds(&out, 1, t);
+    const want = [_]?i32{ 1, 2, 3, null, 4, 5, null, 6, 7 };
+    try testing.expectEqualSlices(?i32, &want, out.items);
+}
