@@ -88,7 +88,7 @@ pub const Found = struct { kind: Kind, listed: ?[]const []const u8 = null };
 /// folder costs a listing of each absent prefix, one request apiece. A folder
 /// holding both a Delta log and Iceberg metadata (Delta UniForm) is read as Delta.
 pub fn detect(arena: std.mem.Allocator, root: []const u8) !?Found {
-    if (@import("iceberg_catalog.zig").isUrl(root)) return .{ .kind = .iceberg };
+    if (@import("iceberg_catalog.zig").isUrl(root) or iceberg.isMetadataPath(root)) return .{ .kind = .iceberg };
     if (try holdsDelta(arena, root)) |listed| return .{ .kind = .delta, .listed = listed.items };
     if (try holdsIceberg(arena, root)) |listed| return .{ .kind = .iceberg, .listed = listed.items };
     return null;
@@ -158,9 +158,10 @@ pub fn absent(e: anyerror) bool {
         e == error.HttpNotFound or e == s3.Error.S3KeyNotFound or e == azure.Error.AzureBlobNotFound;
 }
 
-/// Whether `path` may be a lake table: a folder.
+/// Whether `path` may be a lake table: a folder, or an Iceberg table's metadata
+/// file (`…/metadata/*.metadata.json`), which pins the table to that version.
 pub fn isTablePath(path: []const u8) bool {
-    return folder.isFolder(path);
+    return folder.isFolder(path) or iceberg.isMetadataPath(path);
 }
 
 /// `root` read as a `kind` table; `listed` what `detect` listed, if it did.

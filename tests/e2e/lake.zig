@@ -502,6 +502,8 @@ test "Iceberg: a snapshot read by its id or by the time it was current, with the
     try testing.expectEqualStrings("n\n6\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/' WITH (snapshot_id = 5763264554309729270)", 1));
     try testing.expectEqualStrings("n\n6\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/' WITH (timestamp = '2026-12-10 15:24:38.100')", 1));
     try testing.expectEqualStrings("a,b,c\n1,one,100\n2,two,200\n", try rows(a, &tmp, "SELECT * FROM '$B/v2_evolve/' WITH (snapshot_id = 3730981535440913808) ORDER BY a", 1));
+    try testing.expectEqualStrings("n\n4\n", try rows(a, &tmp, "SELECT COUNT(*) AS n FROM '$B/v2_parts/metadata/v2.metadata.json'", 1));
+    try testing.expectEqualStrings("id\n2\n4\n5\n6\n", try rows(a, &tmp, "SELECT id FROM '$B/v2_parts/metadata/v4.metadata.json' ORDER BY id", 1));
     try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (snapshot_id = 42)", "has no snapshot 42", false);
     try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (timestamp = '2020-01-01')", "had no snapshot at that time", false);
     try refused(a, &tmp, "SELECT * FROM '$B/v2_parts/' WITH (version = 1)", "an Iceberg table is pinned by `snapshot_id` or `timestamp`", false);

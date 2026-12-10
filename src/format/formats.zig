@@ -205,7 +205,9 @@ pub fn byName(name: []const u8) ?*const Format {
 
 /// The format a path's data name picks by extension, through a codec suffix or an
 /// archive member (`orders.csv.gz`, `a.zip :: x.json`), case aside; null for none.
+/// An Iceberg table's metadata file (`…/metadata/*.metadata.json`) is that table.
 pub fn ofPath(path: []const u8) ?FileFormat {
+    if (@import("lake/iceberg.zig").isMetadataPath(path)) return .iceberg;
     const bare = stream.dataName(path);
     for (&table) |*f| for (f.exts) |e| if (std.ascii.endsWithIgnoreCase(bare, e)) return f.tag;
     return null;

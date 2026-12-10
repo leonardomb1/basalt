@@ -77,6 +77,9 @@ pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed:
         const loaded = try catalog.load(arena, root);
         files_root = try catalogRoot(arena, root, name, loaded);
         break :blk loaded.metadata;
+    } else if (isMetadataPath(root)) blk: {
+        files_root = root[0 .. root.len - baseName(root).len - metadata_dir.len];
+        break :blk try parseMetadata(arena, root, name);
     } else try parseMetadata(arena, try latestMetadata(arena, root, listed, name), name);
     const t = try Table.init(arena, files_root, name, meta);
     const snap = try t.snapshotAt(at);
@@ -146,6 +149,15 @@ fn listNames(arena: std.mem.Allocator, dir: []const u8) ![]const []const u8 {
 
 fn baseName(p: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[i + 1 ..] else p;
+}
+
+/// Whether `path` names a metadata file in a table's `metadata/` folder, which a
+/// read takes as the table at that version.
+pub fn isMetadataPath(path: []const u8) bool {
+    const base = baseName(path);
+    if (metadataNumber(base) == null) return false;
+    const dir = path[0 .. path.len - base.len];
+    return std.mem.endsWith(u8, dir, "/" ++ metadata_dir) and dir.len > metadata_dir.len + 1;
 }
 
 /// The version a metadata file's name gives, `vN.metadata.json` or
@@ -906,4 +918,9 @@ test "iceberg: metadata file names give their version, others none" {
     try testing.expect(metadataNumber("version-hint.text") == null);
     try testing.expect(metadataNumber("snap-1-1-x.avro") == null);
     try testing.expect(metadataNumber("vx.metadata.json") == null);
+    try testing.expect(isMetadataPath("s3://b/t/metadata/00003-x.metadata.json"));
+    try testing.expect(isMetadataPath("t/metadata/v2.metadata.json"));
+    try testing.expect(!isMetadataPath("metadata/v2.metadata.json"));
+    try testing.expect(!isMetadataPath("t/v2.metadata.json"));
+    try testing.expect(!isMetadataPath("t/metadata/orders.json"));
 }
