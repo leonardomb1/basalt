@@ -65,6 +65,18 @@ pub fn serveThenHang(listener: *std.net.Server, replies: []const []const u8) voi
     conn.stream.close();
 }
 
+/// Answers one request with `reply`, then holds the connection open, as a
+/// keep-alive server does, until `hang_released` (or ten seconds).
+pub fn answerThenHold(listener: *std.net.Server, reply: []const u8) void {
+    const conn = listener.accept() catch return;
+    defer conn.stream.close();
+    var rb: [2048]u8 = undefined;
+    _ = conn.stream.read(&rb) catch return;
+    conn.stream.writeAll(reply) catch return;
+    var waited: usize = 0;
+    while (!hang_released.load(.seq_cst) and waited < 500) : (waited += 1) std.Thread.sleep(20 * std.time.ns_per_ms);
+}
+
 /// A scripted HTTP/1.1 server for request-path tests: each connection gets the next
 /// reply, `null` resetting it unanswered; past the script every request gets a 418.
 /// Request lines are recorded so a test can check what was replayed.

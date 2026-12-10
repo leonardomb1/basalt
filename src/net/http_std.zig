@@ -729,12 +729,16 @@ pub const Response = struct {
 
     /// The body as its framing (chunked, a length, or to the close) delivers it,
     /// still in its `Content-Encoding`, whatever the method, as `readerDecompressing`
-    /// takes it: `reader` returns none for a PUT, whose answer can carry one.
+    /// takes it: `reader` returns none for a PUT, whose answer can carry one. An
+    /// answer to a HEAD, and a 1xx, 204 or 304, has none whatever its headers say
+    /// (RFC 9110), so one with no length is not read to a close that never comes.
     ///
     /// Asserts that this function is only called once.
     pub fn framedReader(response: *Response, transfer_buffer: []u8) *Reader {
         response.head.invalidateStrings();
         const head = &response.head;
+        if (response.request.method == .HEAD or head.status.class() == .informational or
+            head.status == .no_content or head.status == .not_modified) return .ending;
         return response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
     }
 
@@ -1156,6 +1160,7 @@ pub const Request = struct {
             {
                 r.response_transfer_encoding = head.transfer_encoding;
                 r.response_content_length = head.content_length;
+                if (head.status.class() != .informational) r.reader.state = .ready;
                 return response;
             }
 

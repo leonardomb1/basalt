@@ -1076,6 +1076,27 @@ test "an HTTP date reads as milliseconds since the epoch; anything else as null"
     try std.testing.expect(httpDateMs("Wed, 21 Foo 2015 07:28:00 GMT") == null);
 }
 
+test "a 204 with no length, its connection kept open, is answered at once: it has no body to wait for" {
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var listener = try http_fake.listen(16);
+    defer listener.deinit();
+    http_fake.hang_released.store(false, .seq_cst);
+    const th = try std.Thread.spawn(.{}, http_fake.answerThenHold, .{ &listener, @as([]const u8, "HTTP/1.1 204 No Content\r\nServer: x\r\n\r\n") });
+    defer th.join();
+    defer http_fake.hang_released.store(true, .seq_cst);
+
+    var client = HttpClient{ .allocator = std.heap.page_allocator, .io_timeout_s = 4 };
+    defer client.deinit();
+    var location: ?[]const u8 = null;
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/bucket/key", .{listener.listen_address.getPort()});
+    const started = std.time.milliTimestamp();
+    const r = try exchangeOnce(a, &client, .{ .method = .DELETE, .url = url }, &location);
+    try std.testing.expectEqual(@as(u16, 204), r.code);
+    try std.testing.expect(std.time.milliTimestamp() - started < 2_000);
+}
+
 test "a store that accepts a request and never answers fails it after the client's io timeout instead of hanging" {
     var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer ar.deinit();
