@@ -1,0 +1,22 @@
+name: Feature request
+description: Something basalt should read, write or do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you are trying to do
+      description: The job, not the solution. What do you run today, and where does basalt fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: shape
+    attributes:
+      label: How it could look
+      description: The SQL or CLI you would like to write, if you have one in mind.
+      render: sql
+  - type: textarea
+    id: elsewhere
+    attributes:
+      label: Elsewhere
+      description: How another tool (DuckDB, PostgreSQL, Spark...) does it, if one does.

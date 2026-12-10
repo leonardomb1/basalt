@@ -1,0 +1,48 @@
+name: Bug report
+description: basalt gave a wrong answer, failed, or crashed.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A security problem goes to the private channel in [SECURITY.md](https://github.com/leonardomb1/basalt/blob/main/SECURITY.md), not here.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `basalt --version`, and which binary (x86_64, baseline, avx512, aarch64, wasm).
+      placeholder: basalt 0.14.36, basalt-x86_64-linux
+    validations:
+      required: true
+  - type: textarea
+    id: query
+    attributes:
+      label: The script or query
+      description: The smallest one that shows it.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: The input
+      description: A few rows of the file or table it reads, or how to make one. Remove anything private.
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The output or the full error message.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where it runs
+      description: The OS, and the connector or storage involved (PostgreSQL 17, S3, SFTP...), if any.
