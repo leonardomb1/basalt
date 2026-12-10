@@ -50,7 +50,8 @@ AS
   `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta table's
   schema changed by the write, [Writing Delta](formats.md#writing-delta)), `format_version` (2 or 3:
   an Iceberg table a write creates, or a version 2 one it upgrades,
-  [Writing Iceberg](formats.md#writing-iceberg)), `array` (a JSON file: one top-level array instead of a row
+  [Writing Iceberg](formats.md#writing-iceberg)), `table_properties` (an Iceberg
+  table's properties the write sets, `'key=value, …'`), `array` (a JSON file: one top-level array instead of a row
   a line), `root` and `row` (an XML file's element names), `newline` and
   `encoding` (a `format = 'records'` file, [Records](formats.md#records)) and
   `label_prefix` (StarRocks, Doris), `cutover` (a REPLACE into PostgreSQL, MySQL

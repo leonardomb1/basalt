@@ -368,6 +368,7 @@ pub fn icebergOptions(in: WriteOptionsIn) Error!IcebergOptions {
         .sort_by = try listHint(in.arena, in.hints, "sort_by", in.diag),
         .evolve = try evolveOf(in.hints, in.diag),
         .format_version = try formatVersion(in.hints, in.diag),
+        .properties = try listHint(in.arena, in.hints, "table_properties", in.diag),
     };
 }
 
@@ -397,6 +398,7 @@ pub const DeltaOptions = struct {
     /// Delta table refuses them.
     sort_by: ?[]const []const u8 = null,
     format_version: ?i64 = null,
+    properties: ?[]const []const u8 = null,
 };
 
 /// `merge_schema = true` (the rows may add columns and leave some out) or

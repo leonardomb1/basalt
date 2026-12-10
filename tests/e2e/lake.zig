@@ -794,6 +794,33 @@ test "Iceberg format_version: a table created at version 3, a version 2 one upgr
     try refusedWrite(a, &tmp, "LOAD INTO '$B/v4/' WITH (format = 'iceberg', format_version = 4) AS SELECT 1 AS id;", "`format_version` is 2 or 3");
 }
 
+test "Iceberg table_properties: the metadata log kept to its maximum, the files it drops deleted when the table says so" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/m/' WITH (format = 'iceberg', table_properties = 'write.metadata.previous-versions-max=2') AS SELECT 1 AS id;",
+        "LOAD INTO '$B/m/' AS SELECT 2 AS id;",
+        "LOAD INTO '$B/m/' AS SELECT 3 AS id;",
+        "LOAD INTO '$B/m/' WITH (table_properties = 'write.metadata.delete-after-commit.enabled = true, owner=ops') AS SELECT 4 AS id;",
+        "LOAD INTO '$B/m/' AS SELECT 5 AS id;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expect(!exists(&tmp, "m/metadata/v1.metadata.json"));
+    try testing.expect(!exists(&tmp, "m/metadata/v2.metadata.json"));
+    for ([_][]const u8{ "m/metadata/v3.metadata.json", "m/metadata/v4.metadata.json", "m/metadata/v5.metadata.json" }) |f| try testing.expect(exists(&tmp, f));
+    const last = try tmp.dir.readFileAlloc(a, "m/metadata/v5.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, last, "\"owner\":\"ops\"") != null);
+    try testing.expect(std.mem.indexOf(u8, last, "v2.metadata.json") == null);
+    try testing.expectEqualStrings("id\n1\n2\n3\n4\n5\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/m/' ORDER BY id"));
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/m/' WITH (table_properties = 'oops') AS SELECT 6 AS id;", "is no `key=value`");
+}
+
 /// A write `script` refuses, at check or at run, naming `want`.
 fn refusedWrite(a: std.mem.Allocator, tmp: *std.testing.TmpDir, script: []const u8, want: []const u8) !void {
     const r = try runIn(a, tmp, script, 1);

@@ -10,8 +10,6 @@
 
 const std = @import("std");
 const HttpClient = @import("../../net/http_std.zig");
-const http_client = @import("../../net/http_client.zig");
-const objstore = @import("../../store/objstore.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const dlog = @import("delta_log.zig");
 const iceberg = @import("iceberg.zig");
@@ -61,7 +59,7 @@ pub fn expireSnapshots(arena: std.mem.Allocator, target: []const u8, older_than_
         if (!try commit(arena, p, meta, gone.items, keep, now_ms)) continue;
         var client: ?HttpClient = null;
         defer if (client) |*c| c.deinit();
-        for (files.items) |f| try remove(arena, try iceberg.localPath(arena, p.name, p.files_root, meta, f), &client);
+        for (files.items) |f| try iw.removeFile(arena, try iceberg.localPath(arena, p.name, p.files_root, meta, f), &client);
         return .{ .snapshots = gone.items.len, .files = files.items.len };
     }
     return refuse("{s}: another writer committed first {d} times in a row; no snapshot was expired", .{ target, dlog.max_attempts });
@@ -73,9 +71,7 @@ fn snapshots(meta: std.json.ObjectMap) []const std.json.Value {
 }
 
 fn property(meta: std.json.ObjectMap, key: []const u8) ?i64 {
-    const props = meta.get("properties") orelse return null;
-    if (props != .object) return null;
-    const t = str(props.object.get(key)) orelse return null;
+    const t = iw.property(meta, key) orelse return null;
     return std.fmt.parseInt(i64, t, 10) catch null;
 }
 
@@ -130,12 +126,13 @@ fn commit(arena: std.mem.Allocator, p: *const iw.Plan, meta: std.json.ObjectMap,
     try m.put("snapshot-log", .{ .array = try keptOnly(arena, meta.get("snapshot-log"), "snapshot-id", keep) });
     for ([_][]const u8{ "statistics", "partition-statistics" }) |k| if (m.get(k) != null) try m.put(k, .{ .array = try keptOnly(arena, meta.get(k), "snapshot-id", keep) });
     try m.put("last-updated-ms", .{ .integer = now_ms });
-    try iw.logPrevious(arena, p, &m, meta, p.meta_version, p.meta_location, now_ms);
+    const dropped = try iw.logPrevious(arena, p, &m, meta, p.meta_version, p.meta_location, now_ms);
     const next = p.meta_version + 1;
     const bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{});
     const at = try msgfmt.allocPrint(arena, "{s}metadata/v{d}.metadata.json", .{ p.files_root, next });
     if (!try dlog.createIfAbsent(arena, at, bytes)) return false;
     iw.writeFile(arena, try std.mem.concat(arena, u8, &.{ p.files_root, "metadata/version-hint.text" }), try msgfmt.allocPrint(arena, "{d}", .{next})) catch {};
+    iw.deleteOldMetadata(arena, p, m, dropped);
     return true;
 }
 
@@ -149,14 +146,6 @@ fn keptOnly(arena: std.mem.Allocator, v: ?std.json.Value, key: []const u8, keep:
         if (keep.contains(int64(x.object.get(key)) orelse continue)) try out.append(x);
     }
     return out;
-}
-
-fn remove(arena: std.mem.Allocator, path: []const u8, client: *?HttpClient) !void {
-    if (objstore.isUrl(path)) {
-        if (client.* == null) client.* = http_client.initClient(arena);
-        return (try objstore.parse(arena, path)).delete(arena, &client.*.?);
-    }
-    std.fs.cwd().deleteFile(path) catch |e| if (e != error.FileNotFound) return e;
 }
 
 test "iceberg_maint: kept holds the refs', the main branch's newest and the young snapshots" {

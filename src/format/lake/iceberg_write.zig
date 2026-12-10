@@ -63,6 +63,8 @@ pub const Options = struct {
     codec: codecs.Codec = .snappy,
     evolve: Evolve = .keep,
     format_version: ?i64 = null,
+    /// Table properties the write sets, `key=value` each.
+    properties: ?[]const []const u8 = null,
 };
 
 pub const Evolve = @import("delta_write.zig").Evolve;
@@ -78,14 +80,38 @@ pub const Evolution = struct {
     last_partition_id: i64 = 0,
     order: ?std.json.Value = null,
     upgrade: bool = false,
+    properties: []const Property = &.{},
     base_schema: i64 = 0,
     base_spec: i64 = 0,
     base_order: i64 = 0,
 
+    /// Whether the write changes the table's shape, which another writer's commit
+    /// may have changed too; properties are set over whatever it left.
     pub fn any(self: Evolution) bool {
         return self.schema != null or self.spec != null or self.order != null or self.upgrade;
     }
 };
+
+pub const Property = struct { key: []const u8, value: []const u8 };
+
+/// `table_properties` entries as properties: `key=value`, the key trimmed.
+fn propertiesOf(arena: std.mem.Allocator, entries: []const []const u8) ![]const Property {
+    const out = try arena.alloc(Property, entries.len);
+    for (entries, out) |e, *o| {
+        const eq = std.mem.indexOfScalar(u8, e, '=') orelse return refuse("`table_properties` entry `{s}` is no `key=value`", .{e});
+        const key = std.mem.trim(u8, e[0..eq], " \t");
+        if (key.len == 0) return refuse("`table_properties` entry `{s}` has no key", .{e});
+        o.* = .{ .key = key, .value = std.mem.trim(u8, e[eq + 1 ..], " \t") };
+    }
+    return out;
+}
+
+/// The table property `key` of metadata `m`, as text.
+pub fn property(m: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const props = m.get("properties") orelse return null;
+    if (props != .object) return null;
+    return str(props.object.get(key));
+}
 
 /// A data file rolls over to a new one past this many bytes.
 const roll_bytes: u64 = 128 << 20;
@@ -206,6 +232,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
     const create = o.create;
     const partition_by = o.partition_by;
     const codec = o.codec;
+    const props = try propertiesOf(arena, o.properties orelse &.{});
     var meta: ?std.json.ObjectMap = null;
     var meta_version: u64 = 0;
     var meta_location: []const u8 = "";
@@ -219,7 +246,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             meta = l.metadata;
             meta_location = l.metadata_location;
         } else if (create) {
-            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.format_version orelse 2));
+            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.format_version orelse 2, props));
             meta = made.metadata;
             meta_location = made.metadata_location;
             made_now = true;
@@ -236,6 +263,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             .base_schema = int64(m.get("current-schema-id")) orelse 0,
             .base_spec = int64(m.get("default-spec-id")) orelse 0,
             .base_order = int64(m.get("default-sort-order-id")) orelse 0,
+            .properties = if (made_now) &.{} else props,
         };
         if (o.format_version) |v| {
             if (v < fv) return refuse("{s} is Iceberg format version {d}, which `format_version = {d}` cannot take it back to", .{ name, fv, v });
@@ -290,6 +318,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         .meta = null,
         .meta_version = 0,
         .format_version = o.format_version orelse 2,
+        .evolution = .{ .properties = props },
         .schema_json = schema_json,
         .schema_id = 0,
         .spec_id = 0,
@@ -304,7 +333,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
 
 /// A catalog's CreateTableRequest for a table of the rows' columns, every one
 /// optional, partitioned by identity on `partition_by`'s.
-fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8, format_version: i64) ![]const u8 {
+fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schema, partition_by: ?[]const []const u8, format_version: i64, props: []const Property) ![]const u8 {
     var next_id: i32 = 0;
     const schema_json = try newSchema(arena, schema_in, &next_id);
     const shown = try msgfmt.allocPrint(arena, "Iceberg table `{s}`", .{name});
@@ -329,7 +358,14 @@ fn createBody(arena: std.mem.Allocator, name: []const u8, schema_in: types.Schem
     try std.json.Stringify.value(schema_json, .{}, &aw.writer);
     try aw.writer.writeAll(",\"partition-spec\":");
     try std.json.Stringify.value(std.json.Value{ .object = spec }, .{}, &aw.writer);
-    try aw.writer.print(",\"stage-create\":false,\"properties\":{{\"format-version\":\"{d}\"}}}}", .{format_version});
+    try aw.writer.print(",\"stage-create\":false,\"properties\":{{\"format-version\":\"{d}\"", .{format_version});
+    for (props) |pr| {
+        try aw.writer.writeByte(',');
+        try std.json.Stringify.value(pr.key, .{}, &aw.writer);
+        try aw.writer.writeByte(':');
+        try std.json.Stringify.value(pr.value, .{}, &aw.writer);
+    }
+    try aw.writer.writeAll("}}");
     return aw.written();
 }
 
@@ -1431,10 +1467,11 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
             continue;
         }
         const next_version = base_version + 1;
-        const meta_bytes = try metadataJson(arena, p, base, snap, snapshot_id, seq, list.row_ids, base_version, base_location);
+        const nm = try metadataJson(arena, p, base, snap, snapshot_id, seq, list.row_ids, base_version, base_location);
         const meta_path = try msgfmt.allocPrint(arena, "{s}metadata/v{d}.metadata.json", .{ files_root, next_version });
-        if (try dlog.createIfAbsent(arena, meta_path, meta_bytes)) {
+        if (try dlog.createIfAbsent(arena, meta_path, nm.bytes)) {
             writeWhole(arena, try std.mem.concat(arena, u8, &.{ files_root, "metadata/version-hint.text" }), try msgfmt.allocPrint(arena, "{d}", .{next_version})) catch {};
+            deleteOldMetadata(arena, p, nm.meta, nm.dropped);
             return snapshot_id;
         }
         const again = (try latest(arena, p.target, p.name)) orelse return refuse("{s} lost its metadata while basalt wrote it", .{p.name});
@@ -1478,6 +1515,14 @@ fn evolve(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !voi
         try appendTo(arena, m, "sort-orders", s);
         try m.put("default-sort-order-id", .{ .integer = p.order_id });
     }
+    try setProperties(arena, m, ev.properties);
+}
+
+fn setProperties(arena: std.mem.Allocator, m: *std.json.ObjectMap, props: []const Property) !void {
+    if (props.len == 0) return;
+    var out = if (m.get("properties")) |x| (if (x == .object) try x.object.clone() else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
+    for (props) |pr| try out.put(pr.key, .{ .string = pr.value });
+    try m.put("properties", .{ .object = out });
 }
 
 /// The catalog's updates that make the plan's `Evolution`, each followed by a
@@ -1485,6 +1530,16 @@ fn evolve(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !voi
 fn evolutionUpdates(p: *const Plan, w: *std.Io.Writer) !void {
     const ev = p.evolution;
     if (ev.upgrade) try w.writeAll("{\"action\":\"upgrade-format-version\",\"format-version\":3},");
+    if (ev.properties.len > 0) {
+        try w.writeAll("{\"action\":\"set-properties\",\"updates\":{");
+        for (ev.properties, 0..) |pr, i| {
+            if (i > 0) try w.writeByte(',');
+            try std.json.Stringify.value(pr.key, .{}, w);
+            try w.writeByte(':');
+            try std.json.Stringify.value(pr.value, .{}, w);
+        }
+        try w.writeAll("}},");
+    }
     if (ev.schema) |s| {
         try w.writeAll("{\"action\":\"add-schema\",\"schema\":");
         try std.json.Stringify.value(s, .{}, w);
@@ -1989,7 +2044,9 @@ fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Cha
 /// The table's next metadata file: `base` (or a new table's) with the snapshot
 /// added and current, its sequence number and row ids advanced, and the file it
 /// replaces logged.
-fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, row_ids: i64, base_version: u64, base_location: []const u8) ![]const u8 {
+const NewMeta = struct { bytes: []const u8, meta: std.json.ObjectMap, dropped: []const []const u8 };
+
+fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.ObjectMap, snap: std.json.Value, id: i64, seq: i64, row_ids: i64, base_version: u64, base_location: []const u8) !NewMeta {
     const now = std.time.milliTimestamp();
     var m = if (base) |b| try b.clone() else try newMetadata(arena, p, now);
     if (base != null) try evolve(arena, p, &m);
@@ -2008,18 +2065,55 @@ fn metadataJson(arena: std.mem.Allocator, p: *const Plan, base: ?std.json.Object
     var refs = if (m.get("refs")) |r| (if (r == .object) try r.object.clone() else std.json.ObjectMap.init(arena)) else std.json.ObjectMap.init(arena);
     try refs.put("main", .{ .object = main });
     try m.put("refs", .{ .object = refs });
-    if (base) |b| try logPrevious(arena, p, &m, b, base_version, base_location, now);
-    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{});
+    const dropped = if (base) |b| try logPrevious(arena, p, &m, b, base_version, base_location, now) else &.{};
+    return .{ .bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = m }, .{}), .meta = m, .dropped = dropped };
 }
 
 /// Records metadata `base` (version `base_version`, at `base_location` when a
-/// catalog named it) in the `metadata-log` of the metadata `m` that follows it.
-pub fn logPrevious(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap, base: std.json.ObjectMap, base_version: u64, base_location: []const u8, now: i64) !void {
+/// catalog named it) in the `metadata-log` of the metadata `m` that follows it,
+/// which keeps the newest `write.metadata.previous-versions-max` (100); the files
+/// of the entries it drops, as recorded.
+pub fn logPrevious(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap, base: std.json.ObjectMap, base_version: u64, base_location: []const u8, now: i64) ![]const []const u8 {
     var entry = std.json.ObjectMap.init(arena);
     const prev = if (base_location.len > 0) base_location else try msgfmt.allocPrint(arena, "{s}/metadata/v{d}.metadata.json", .{ p.location, base_version });
     try entry.put("metadata-file", .{ .string = prev });
     try entry.put("timestamp-ms", .{ .integer = int64(base.get("last-updated-ms")) orelse now });
     try appendTo(arena, m, "metadata-log", .{ .object = entry });
+    const max_text = property(m.*, "write.metadata.previous-versions-max") orelse "100";
+    const max = @max(1, std.fmt.parseInt(usize, max_text, 10) catch 100);
+    const log = m.get("metadata-log").?.array;
+    if (log.items.len <= max) return &.{};
+    const cut = log.items.len - max;
+    var dropped = std.array_list.Managed([]const u8).init(arena);
+    for (log.items[0..cut]) |x| if (x == .object) if (str(x.object.get("metadata-file"))) |f| try dropped.append(f);
+    var kept = std.json.Array.init(arena);
+    try kept.appendSlice(log.items[cut..]);
+    try m.put("metadata-log", .{ .array = kept });
+    return dropped.items;
+}
+
+/// Deletes the metadata files `dropped` (from the log of `meta`, just committed by
+/// folder) when the table's `write.metadata.delete-after-commit.enabled` is true.
+/// Best effort: the commit is made, and a file left behind is an orphan.
+pub fn deleteOldMetadata(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, dropped: []const []const u8) void {
+    if (dropped.len == 0 or p.by_catalog) return;
+    const on = property(meta, "write.metadata.delete-after-commit.enabled") orelse return;
+    if (!std.ascii.eqlIgnoreCase(on, "true")) return;
+    var client: ?@import("../../net/http_std.zig") = null;
+    defer if (client) |*c| c.deinit();
+    for (dropped) |f| {
+        const path = localPath(arena, p, meta, f) catch continue;
+        removeFile(arena, path, &client) catch {};
+    }
+}
+
+/// Deletes file `path`, local or in an object store; one already gone is no error.
+pub fn removeFile(arena: std.mem.Allocator, path: []const u8, client: *?@import("../../net/http_std.zig")) !void {
+    if (objstore.isUrl(path)) {
+        if (client.* == null) client.* = @import("../../net/http_client.zig").initClient(arena);
+        return (try objstore.parse(arena, path)).delete(arena, &client.*.?);
+    }
+    std.fs.cwd().deleteFile(path) catch |e| if (e != error.FileNotFound) return e;
 }
 
 fn appendTo(arena: std.mem.Allocator, m: *std.json.ObjectMap, key: []const u8, v: std.json.Value) !void {
@@ -2062,6 +2156,7 @@ fn newMetadata(arena: std.mem.Allocator, p: *const Plan, now: i64) !std.json.Obj
     var props = std.json.ObjectMap.init(arena);
     try props.put("write.parquet.compression-codec", .{ .string = @tagName(p.codec) });
     try m.put("properties", .{ .object = props });
+    try setProperties(arena, &m, p.evolution.properties);
     try m.put("snapshots", .{ .array = std.json.Array.init(arena) });
     try m.put("snapshot-log", .{ .array = std.json.Array.init(arena) });
     try m.put("metadata-log", .{ .array = std.json.Array.init(arena) });

@@ -350,9 +350,9 @@ const impls = struct {
             _ = mode;
             const o = env.write_opts.delta;
             if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
-                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version });
-            if (o.sort_by != null or o.format_version != null)
-                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else "format_version", w.target }));
+                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties });
+            if (o.sort_by != null or o.format_version != null or o.properties != null)
+                return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else "table_properties", w.target }));
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`UPSERT` into Delta table `{s}` has no key; name it with `UPSERT ON (col)`", .{w.target}));
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
@@ -365,7 +365,7 @@ const impls = struct {
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
             const ice = try targets.icebergOptions(in);
-            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version } };
+            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version, .properties = ice.properties } };
         }
     };
 

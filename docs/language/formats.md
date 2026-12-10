@@ -672,6 +672,13 @@ deletes, and an `UPSERT` only while no data file was added; otherwise it fails a
 a conflict, to be run again. A version 3 table's new and updated rows get row ids
 from the table's `next-row-id`; an updated row's earlier id is not carried.
 
+`table_properties = 'key=value, …'` sets table properties in the write's commit, a
+created table starting with them, as Spark's `TBLPROPERTIES` does. Each commit
+keeps the newest `write.metadata.previous-versions-max` (100) earlier metadata
+files in the table's `metadata-log`, and when `write.metadata.delete-after-commit.enabled`
+is `true` a commit by folder deletes the ones it drops from the log, as Iceberg
+does; a catalog's table has its metadata files kept by the catalog.
+
 `CALL iceberg_expire_snapshots(table[, hours[, keep]])` removes the snapshots older
 than `hours` (else the table's `history.expire.max-snapshot-age-ms`, five days),
 keeping the current one, every branch's and tag's, and the main branch's newest
