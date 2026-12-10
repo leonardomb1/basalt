@@ -416,6 +416,8 @@ fn outPlan(arena: std.mem.Allocator, p: *const iw.Plan, target: []const u8, code
     const q = try iw.plan(arena, target, .append, .{ .codec = codec }, .{ .fields = &.{} });
     q.evolution = p.evolution;
     q.format_version = p.format_version;
+    q.spec_id = p.spec_id;
+    q.parts = p.parts;
     return q;
 }
 

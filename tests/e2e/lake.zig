@@ -783,6 +783,35 @@ test "Iceberg create partitioned by transforms: day, bucket, truncate and identi
     }
 }
 
+test "Iceberg partition evolution: partition_by on a table adds a spec or makes an earlier one the default again, each file read by its own" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/pe/' WITH (format = 'iceberg') AS SELECT range AS id, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (range * 20) HOUR AS ts FROM range(4);",
+        "LOAD INTO '$B/pe/' WITH (partition_by = 'day(ts)') AS SELECT range + 10 AS id, TIMESTAMP '2026-01-02 00:00:00' + INTERVAL (range * 20) HOUR AS ts FROM range(4);",
+        "LOAD INTO '$B/pe/' WITH (partition_by = 'bucket(4, id), day(ts)') AS SELECT range + 20 AS id, TIMESTAMP '2026-01-03 00:00:00' + INTERVAL (range * 20) HOUR AS ts FROM range(4);",
+        "LOAD INTO '$B/pe/' WITH (partition_by = 'day(ts)') AS SELECT 30 AS id, TIMESTAMP '2026-01-09 00:00:00' AS ts;",
+        "DELETE FROM '$B/pe/' WHERE id IN (1, 11, 21);",
+        "LOAD INTO '$B/pe/' UPSERT ON (id) WITH (partition_by = 'ts') AS SELECT 13 AS id, TIMESTAMP '2026-02-01 00:00:00' AS ts;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    const m = try tmp.dir.readFileAlloc(a, "pe/metadata/v6.metadata.json", 1 << 20);
+    for ([_][]const u8{ "\"default-spec-id\":3", "\"last-partition-id\":1002", "{\"name\":\"id_bucket\",\"transform\":\"bucket[4]\",\"source-id\":1,\"field-id\":1001},{\"name\":\"ts_day\",\"transform\":\"day\",\"source-id\":2,\"field-id\":1000}" }) |want| {
+        if (std.mem.indexOf(u8, m, want) == null) std.debug.print("missing {s}\n", .{want});
+        try testing.expect(std.mem.indexOf(u8, m, want) != null);
+    }
+    try testing.expect(exists(&tmp, "pe/data/id_bucket=1/ts_day=2026-01-03"));
+    try testing.expect(exists(&tmp, "pe/data/ts_day=2026-01-09"));
+    try testing.expectEqualStrings("id\n0\n2\n3\n10\n12\n13\n20\n22\n23\n30\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/pe/' ORDER BY id"));
+    try testing.expectEqualStrings("id\n13\n22\n23\n30\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/pe/' WHERE ts >= TIMESTAMP '2026-01-04 00:00:00' ORDER BY id"));
+}
+
 test "Iceberg write: what is refused, naming why" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
@@ -793,7 +822,7 @@ test "Iceberg write: what is refused, naming why" {
     try refusedWrite(a, &tmp, "LOAD INTO '$B/v3_dv/' AS SELECT 1 AS id, 'x' AS v, 2 AS extra;", "has no column `extra`");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/v1_simple/' AS SELECT 9 AS id, 'x' AS name;", "is Iceberg format version 1; basalt writes versions 2 and 3");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/none/' WITH (format = 'iceberg', partition_by = 'nope') AS SELECT 1 AS id;", "`partition_by` names `nope`");
-    try refusedWrite(a, &tmp, "LOAD INTO '$B/v3_dv/' WITH (partition_by = 'id') AS SELECT 1 AS id, 'x' AS v;", "`partition_by` partitions a table the write creates");
+    try refusedWrite(a, &tmp, "LOAD INTO '$B/v3_dv/' WITH (partition_by = 'hour(v)') AS SELECT 1 AS id, 'x' AS v;", "`v` is string, which `hour` does not partition");
     try tmp.dir.rename("v2_types/metadata/v2.metadata.json", "v2_types/metadata/00002-a1b2.metadata.json");
     try refusedWrite(a, &tmp, "LOAD INTO '$B/v2_types/' AS SELECT 3 AS id;", "write it through that catalog's connection");
 }

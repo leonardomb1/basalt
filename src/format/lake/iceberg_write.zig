@@ -77,6 +77,8 @@ pub const Evolution = struct {
     schema: ?std.json.Value = null,
     last_column_id: i64 = 0,
     spec: ?std.json.Value = null,
+    /// The spec made the default: the one `spec` adds, or an earlier one again.
+    set_spec: ?i64 = null,
     last_partition_id: i64 = 0,
     order: ?std.json.Value = null,
     upgrade: bool = false,
@@ -88,7 +90,7 @@ pub const Evolution = struct {
     /// Whether the write changes the table's shape, which another writer's commit
     /// may have changed too; properties are set over whatever it left.
     pub fn any(self: Evolution) bool {
-        return self.schema != null or self.spec != null or self.order != null or self.upgrade;
+        return self.schema != null or self.set_spec != null or self.order != null or self.upgrade;
     }
 };
 
@@ -272,12 +274,16 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
         location = std.mem.trimRight(u8, loc, "/");
         files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
-        if (partition_by != null and !made_now) return refuse("`partition_by` partitions a table the write creates; {s} exists, partitioned as its metadata says", .{name});
         const sid = int64(m.get("current-schema-id")) orelse 0;
         const schema_json = try schemaOf(m, sid, name);
         const own = if (schema_in.fields.len > 0) schema_in else try tableSchema(arena, name, schema_json);
         const cols = try existingCols(arena, name, schema_json, own);
-        const spec_id = int64(m.get("default-spec-id")) orelse 0;
+        var spec_id = int64(m.get("default-spec-id")) orelse 0;
+        var parts = try specOf(arena, name, m, spec_id, cols);
+        if (partition_by) |by| if (!made_now) if (try evolveSpec(arena, name, m, by, cols, &ev)) |ns| {
+            spec_id = ns.id;
+            parts = ns.parts;
+        };
         p.* = .{
             .name = name,
             .target = target,
@@ -293,7 +299,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             .schema_id = sid,
             .spec_id = spec_id,
             .cols = cols,
-            .parts = try specOf(arena, name, m, spec_id, cols),
+            .parts = parts,
             .mode = mode,
             .codec = codec,
             .by_catalog = by_catalog,
@@ -655,7 +661,7 @@ fn specOf(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, id:
 /// identity, or a transform of one as Spark writes it (`year(c)`, `month(c)`,
 /// `day(c)`, `hour(c)`, `bucket(N, c)`, `truncate(N, c)`, `void(c)`), named as
 /// Spark names it (`c_day`, `c_bucket`, `c_trunc`).
-fn newSpec(arena: std.mem.Allocator, name: []const u8, by: []const []const u8, cols: []const Col) ![]const PartField {
+fn newSpec(arena: std.mem.Allocator, name: []const u8, by: []const []const u8, cols: []const Col) ![]PartField {
     const out = try arena.alloc(PartField, by.len);
     for (by, out, 0..) |b, *o, i| {
         const e = partEntry(b) orelse return refuse("`partition_by` entry `{s}` is no column or transform of one: write `c`, `year(c)`, `month(c)`, `day(c)`, `hour(c)`, `bucket(N, c)` or `truncate(N, c)`", .{b});
@@ -753,12 +759,16 @@ fn applies(t: Transform, prim: []const u8) bool {
 }
 
 fn specJson(arena: std.mem.Allocator, p: *const Plan, id: i64) !std.json.Value {
+    return specValue(arena, p.parts, p.cols, id);
+}
+
+fn specValue(arena: std.mem.Allocator, parts: []const PartField, cols: []const Col, id: i64) !std.json.Value {
     var fs = std.json.Array.init(arena);
-    for (p.parts) |pf| {
+    for (parts) |pf| {
         var o = std.json.ObjectMap.init(arena);
         try o.put("name", .{ .string = pf.name });
         try o.put("transform", .{ .string = try transformName(arena, pf.transform) });
-        try o.put("source-id", .{ .integer = p.cols[pf.col].id });
+        try o.put("source-id", .{ .integer = cols[pf.col].id });
         try o.put("field-id", .{ .integer = pf.field_id });
         try fs.append(.{ .object = o });
     }
@@ -766,6 +776,58 @@ fn specJson(arena: std.mem.Allocator, p: *const Plan, id: i64) !std.json.Value {
     try o.put("spec-id", .{ .integer = id });
     try o.put("fields", .{ .array = fs });
     return .{ .object = o };
+}
+
+const NewSpec = struct { id: i64, parts: []const PartField };
+
+/// The spec `by` partitions an existing table by, when it is not its default
+/// spec: one of its earlier specs of the same fields made the default again, or a
+/// new one added (`ev`), a field an earlier spec had keeping its field id, a new
+/// one numbered past `last-partition-id`, as Iceberg evolves a spec.
+fn evolveSpec(arena: std.mem.Allocator, name: []const u8, m: std.json.ObjectMap, by: []const []const u8, cols: []const Col, ev: *Evolution) !?NewSpec {
+    const want = try newSpec(arena, name, by, cols);
+    const specs: []const std.json.Value = if (m.get("partition-specs")) |x| (if (x == .array) x.array.items else &.{}) else &.{};
+    var max_id: i64 = -1;
+    for (specs) |sp| {
+        if (sp != .object) continue;
+        const id = int64(sp.object.get("spec-id")) orelse continue;
+        max_id = @max(max_id, id);
+        if (!try sameSpec(arena, sp.object, want, cols)) continue;
+        if (id == ev.base_spec) return null;
+        ev.set_spec = id;
+        ev.last_partition_id = int64(m.get("last-partition-id")) orelse 999;
+        return .{ .id = id, .parts = try specOf(arena, name, m, id, cols) };
+    }
+    var last = int64(m.get("last-partition-id")) orelse 999;
+    for (want) |*pf| pf.field_id = reused: {
+        for (specs) |sp| if (sp == .object) if (sp.object.get("fields")) |fs| if (fs == .array) for (fs.array.items) |f| {
+            if (f != .object) continue;
+            if (int64(f.object.get("source-id")) != cols[pf.col].id) continue;
+            const t = str(f.object.get("transform")) orelse continue;
+            if (!std.mem.eql(u8, t, try transformName(arena, pf.transform))) continue;
+            break :reused std.math.cast(i32, int64(f.object.get("field-id")) orelse continue) orelse continue;
+        };
+        last += 1;
+        break :reused std.math.cast(i32, last) orelse return refuse("{s} has run out of partition field ids", .{name});
+    };
+    ev.spec = try specValue(arena, want, cols, max_id + 1);
+    ev.set_spec = max_id + 1;
+    ev.last_partition_id = last;
+    return .{ .id = max_id + 1, .parts = want };
+}
+
+/// Whether spec `sp` partitions by `want`'s fields: the same source columns by
+/// the same transforms, in order.
+fn sameSpec(arena: std.mem.Allocator, sp: std.json.ObjectMap, want: []const PartField, cols: []const Col) !bool {
+    const fs = sp.get("fields") orelse return want.len == 0;
+    if (fs != .array or fs.array.items.len != want.len) return false;
+    for (fs.array.items, want) |f, w| {
+        if (f != .object) return false;
+        if (int64(f.object.get("source-id")) != cols[w.col].id) return false;
+        const t = str(f.object.get("transform")) orelse return false;
+        if (!std.mem.eql(u8, t, try transformName(arena, w.transform))) return false;
+    }
+    return true;
 }
 
 fn transformName(arena: std.mem.Allocator, t: Transform) ![]const u8 {
@@ -1506,9 +1568,9 @@ fn evolve(arena: std.mem.Allocator, p: *const Plan, m: *std.json.ObjectMap) !voi
         try m.put("current-schema-id", .{ .integer = p.schema_id });
         try m.put("last-column-id", .{ .integer = ev.last_column_id });
     }
-    if (ev.spec) |s| {
-        try appendTo(arena, m, "partition-specs", s);
-        try m.put("default-spec-id", .{ .integer = p.spec_id });
+    if (ev.spec) |s| try appendTo(arena, m, "partition-specs", s);
+    if (ev.set_spec) |id| {
+        try m.put("default-spec-id", .{ .integer = id });
         try m.put("last-partition-id", .{ .integer = ev.last_partition_id });
     }
     if (ev.order) |s| {
@@ -1549,7 +1611,7 @@ fn evolutionUpdates(p: *const Plan, w: *std.Io.Writer) !void {
         try w.writeAll("{\"action\":\"add-spec\",\"spec\":");
         try std.json.Stringify.value(s, .{}, w);
         try w.writeAll("},{\"action\":\"set-default-spec\",\"spec-id\":-1},");
-    }
+    } else if (ev.set_spec) |id| try w.print("{{\"action\":\"set-default-spec\",\"spec-id\":{d}}},", .{id});
     if (ev.order) |s| {
         try w.writeAll("{\"action\":\"add-sort-order\",\"sort-order\":");
         try std.json.Stringify.value(s, .{}, w);
@@ -1560,7 +1622,7 @@ fn evolutionUpdates(p: *const Plan, w: *std.Io.Writer) !void {
 fn evolutionRequirements(p: *const Plan, w: *std.Io.Writer) !void {
     const ev = p.evolution;
     if (ev.schema != null) try w.print("{{\"type\":\"assert-current-schema-id\",\"current-schema-id\":{d}}},", .{ev.base_schema});
-    if (ev.spec != null) try w.print("{{\"type\":\"assert-default-spec-id\",\"default-spec-id\":{d}}},", .{ev.base_spec});
+    if (ev.set_spec != null) try w.print("{{\"type\":\"assert-default-spec-id\",\"default-spec-id\":{d}}},", .{ev.base_spec});
     if (ev.order != null) try w.print("{{\"type\":\"assert-default-sort-order-id\",\"default-sort-order-id\":{d}}},", .{ev.base_order});
 }
 

@@ -46,7 +46,7 @@ AS
   (a file), `sheet` (an Excel file), `compression` (a Parquet file or a Delta
   table's data files: `snappy`, `gzip` or `none`; an Avro file's blocks:
   `deflate`, `snappy` or `none`), `partition_by` (a Delta or Iceberg table
-  a write creates; for Iceberg a column or `year(c)`, `month(c)`, `day(c)`,
+  a write creates, or an Iceberg table's partitioning changed; for Iceberg a column or `year(c)`, `month(c)`, `day(c)`,
   `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta table's
   schema changed by the write, [Writing Delta](formats.md#writing-delta)), `format_version` (2 or 3:
   an Iceberg table a write creates, or a version 2 one it upgrades,

@@ -636,7 +636,12 @@ the rows' schema, field ids from 1, every column optional: `INT` as `long`, `FLO
 transform of one as Spark writes it, `year(c)`, `month(c)`, `day(c)`, `hour(c)`,
 `bucket(N, c)` or `truncate(N, c)`, named as Spark names them (`ts_day`,
 `user_id_bucket`, `s_trunc`); a transform the column's type does not take is
-refused, as is `partition_by` on a table that exists. A catalog's table is
+refused. On a table that exists, `partition_by` evolves its partitioning as
+Iceberg's `ALTER TABLE ... ADD PARTITION FIELD` does: when it names other fields
+than the default spec's, the write's commit makes a spec of them the default
+(an earlier spec of the same fields again, else a new one, a field an earlier spec
+had keeping its field id), and its rows are written by it. Files written before
+keep their spec, are read and pruned by it, and their rows deleted in it. A catalog's table is
 created when the write plans, and dropped again when that write fails before its
 first commit, so running it again plans it afresh. `format_version = 3` on a write
 to a version 2 table upgrades it in that write's commit: the rows written before
@@ -700,7 +705,7 @@ listing (its metadata names its files some other way), nothing is deleted. Under
 
 Not written: equality delete files (a DML writes position deletes or vectors,
 and reads a table's existing equality deletes), data files in Avro or ORC, a
-table's schema or partition spec changed, and a table's sort order applied.
+table's schema changed, and a table's sort order applied.
 
 ## JSON
 
