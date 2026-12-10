@@ -17,6 +17,8 @@ bucket, a share or a table.
 [Functions](https://leonardomb1.github.io/basalt/reference/functions.html) ·
 [Connectors](https://leonardomb1.github.io/basalt/connectors/databases.html)
 
+![One script joins orders in PostgreSQL with a product catalog as Parquet in S3 and today's exchange rate from a web API, loads the result into a Parquet file, reads it back, and shows the plan it ran, with the filter and the catalog's keys sent into the PostgreSQL query](.github/assets/demo.gif)
+
 The first five examples run as written, against public data; paste one into
 `basalt run -c "..."` or a `.sql` file.
 
@@ -350,6 +352,9 @@ zig fmt --check src tests tools build.zig
 The documentation is an [mdBook](https://rust-lang.github.io/mdBook/) in
 [`docs/`](docs/); `zig build test-docs` checks every SQL example in it and in
 this README.
+
+`tools/demo/record.sh` records the demo at the top of this README again, from a
+release binary.
 
 Commit subjects and version numbers follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
