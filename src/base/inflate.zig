@@ -720,6 +720,9 @@ pub const Gunzip = struct {
     dec: Inflate,
     window: []u8,
     interface: std.Io.Reader,
+    /// Set once the input has ended after a member: it is not read again, as an
+    /// HTTP body's reader must not be once it has ended.
+    ended: bool = false,
 
     pub fn init(self: *Gunzip, src: *std.Io.Reader, window: []u8, buf: []u8) void {
         self.* = .{
@@ -732,11 +735,15 @@ pub const Gunzip = struct {
 
     fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *Gunzip = @alignCast(@fieldParentPtr("interface", r));
+        if (self.ended) return error.EndOfStream;
         while (true) {
             return self.dec.reader.stream(w, limit) catch |e| switch (e) {
                 error.EndOfStream => {
                     _ = self.src.peekByte() catch |e2| return switch (e2) {
-                        error.EndOfStream => error.EndOfStream,
+                        error.EndOfStream => blk: {
+                            self.ended = true;
+                            break :blk error.EndOfStream;
+                        },
                         error.ReadFailed => error.ReadFailed,
                     };
                     self.dec = .init(self.src, .gzip, self.window);
@@ -762,4 +769,40 @@ pub fn decompress(comp: []const u8, out: []u8, container: Container, scratch: []
     var one: [1]u8 = undefined;
     const extra = d.reader.readSliceShort(&one) catch return d.err orelse error.ReadFailed;
     if (extra != 0) return error.WrongSize;
+}
+
+test "gunzip does not read its input again once it ended after a member, as an HTTP body must not be" {
+    const Once = struct {
+        inner: Reader,
+        ended: bool = false,
+        interface: Reader,
+
+        fn streamFn(r: *Reader, w: *std.Io.Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+            if (self.ended) return error.ReadFailed;
+            return self.inner.stream(w, limit) catch |e| {
+                if (e == error.EndOfStream) self.ended = true;
+                return e;
+            };
+        }
+    };
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var sink: std.Io.Writer.Allocating = .init(a);
+    const z = try @import("../format/compress/deflate.zig").Deflate.init(a, &sink.writer, .{ .container = .gzip });
+    try z.interface.writeAll("hello, catalog");
+    try z.finish();
+    const comp = sink.written();
+    var once = Once{ .inner = .fixed(comp), .interface = .{ .vtable = &.{ .stream = Once.streamFn }, .buffer = try a.alloc(u8, 64), .seek = 0, .end = 0 } };
+    var g: Gunzip = undefined;
+    g.init(&once.interface, try a.alloc(u8, buffer_len), try a.alloc(u8, 64 << 10));
+    var out: std.Io.Writer.Allocating = .init(a);
+    while (true) _ = g.interface.stream(&out.writer, .unlimited) catch |e| {
+        try testing.expectEqual(error.EndOfStream, e);
+        break;
+    };
+    try testing.expectEqualStrings("hello, catalog", out.written());
+    try testing.expectError(error.EndOfStream, g.interface.stream(&out.writer, .unlimited));
 }

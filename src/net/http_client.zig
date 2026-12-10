@@ -417,7 +417,12 @@ pub const decompress_direct: []u8 = &.{};
 pub fn decodedBody(arena: std.mem.Allocator, resp: *HttpClient.Response, transfer_buf: []u8) !*std.Io.Reader {
     const ce = resp.head.content_encoding;
     if (ce == .compress) return error.UnsupportedCompressionMethod;
-    const raw = resp.framedReader(transfer_buf);
+    const framed = resp.framedReader(transfer_buf);
+    const raw = if (ce == .identity) framed else blk: {
+        const end = try arena.create(BodyEnd);
+        end.* = .{ .raw = framed, .http = &resp.request.reader, .interface = .{ .vtable = &.{ .stream = BodyEnd.streamFn }, .buffer = try arena.alloc(u8, 4096), .seek = 0, .end = 0 } };
+        break :blk &end.interface;
+    };
     switch (ce) {
         .identity, .compress => return raw,
         .gzip => {
@@ -437,6 +442,21 @@ pub fn decodedBody(arena: std.mem.Allocator, resp: *HttpClient.Response, transfe
         },
     }
 }
+
+/// A response body as a decoder reads it: at its end once the response has ended
+/// (std's body reader is not to be read again then, and a gzip decoder looks for
+/// another member past the first one's end).
+const BodyEnd = struct {
+    raw: *std.Io.Reader,
+    http: *const std.http.Reader,
+    interface: std.Io.Reader,
+
+    fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BodyEnd = @alignCast(@fieldParentPtr("interface", r));
+        if (self.raw.buffered().len == 0 and (self.http.state == .ready or self.http.state == .closing)) return error.EndOfStream;
+        return self.raw.stream(w, limit);
+    }
+};
 
 pub fn initClient(gpa: std.mem.Allocator) HttpClient {
     var client = HttpClient{ .allocator = gpa };
@@ -2814,4 +2834,27 @@ test "http source: a page that fails while the sample is read fails the open and
     defer srv.finish(th);
     const url = try msgfmt.allocPrint(a, "http://127.0.0.1:{d}/items", .{srv.port()});
     try std.testing.expectError(error.HttpBadRequest, HttpSource.open(a, std.testing.allocator, url, .{ .items = "data", .paginate = .page, .retries = 0 }));
+}
+
+test "a one-off request's gzipped body is read to its end and not past it, as std's body reader must not be" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var sink: std.Io.Writer.Allocating = .init(a);
+    const z = try @import("../format/compress/deflate.zig").Deflate.init(a, &sink.writer, .{ .container = .gzip });
+    var text = std.array_list.Managed(u8).init(a);
+    try text.appendSlice("{\"snapshots\":[");
+    for (0..4000) |i| try text.writer().print("{s}{{\"snapshot-id\":{d},\"seq\":{d}}}", .{ if (i > 0) "," else "", i * 7919, i });
+    try text.appendSlice("]}");
+    try z.interface.writeAll(text.items);
+    try z.finish();
+    const gz = sink.written();
+    const reply = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {d}\r\n\r\n{s}", .{ gz.len, gz });
+    var srv: http_fake.FakeServer = undefined;
+    try srv.start(&.{reply});
+    defer srv.stop();
+    const res = try request(std.testing.allocator, .{ .url = try srv.url(a, "/v1/t") }, .{ .retries = 0 });
+    defer std.testing.allocator.free(res.body);
+    try std.testing.expectEqual(@as(u16, 200), res.code);
+    try std.testing.expectEqualStrings(text.items, res.body);
 }
