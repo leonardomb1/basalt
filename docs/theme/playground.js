@@ -106,6 +106,7 @@
       const fire = () => execute(code.innerText, out, go);
       go.addEventListener("click", fire);
       code.addEventListener("keydown", (e) => {
+        e.stopPropagation();
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); fire(); }
       });
       again.addEventListener("click", async () => {
@@ -135,6 +136,7 @@
     const fire = async () => { await execute(input.value, out, go); list(); };
     go.addEventListener("click", fire);
     input.addEventListener("keydown", (e) => {
+      e.stopPropagation();
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); fire(); }
     });
     share.addEventListener("click", () => {
