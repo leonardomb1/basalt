@@ -38,6 +38,10 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser("~/.local/share/basalt-bench")
 TABLES = ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"]
 ENGINES = ["basalt", "duckdb", "clickhouse", "polars", "datafusion"]
+# The lake suite: these analytical queries again, over the tables as Iceberg and as
+# Delta tables `gen` writes beside the Parquet files.
+LAKE_QUERIES = ["q01_agg", "q03_join_topn", "q05_join_chain", "q06_filter", "q18_in_having"]
+LAKE_FORMATS = ["iceberg", "delta"]
 
 # The database suite's servers, by default the integration tests' containers
 # (`tests/integration/docker-compose.yml`); each setting from BENCH_<DB>_<KEY>,
@@ -83,13 +87,25 @@ def tasks():
         out.append({"suite": "analytics", "name": name, "per": per})
     for name, per in json.load(open(os.path.join(ROOT, "movement.json"))).items():
         out.append({"suite": "movement", "name": name, "per": per})
+    for fmt in LAKE_FORMATS:
+        for t in [x for x in out if x["suite"] == "analytics" and x["name"] in LAKE_QUERIES]:
+            per = dict(t["per"])
+            if fmt == "iceberg":
+                per["datafusion"] = ""
+            out.append({"suite": "lake", "name": f"{fmt}_{t['name']}", "per": per, "fmt": fmt})
     for name, t in json.load(open(os.path.join(ROOT, "database.json"))).items():
         out.append({"suite": "database", "name": name, "per": t["engines"], "setup": t.get("setup", ""), "count": t.get("count", ""), "expect": t["expect"]})
     return out
 
 
-def table_ref(engine, table, data):
-    """How engine `engine` names table `table` of the data in `data`."""
+def table_ref(engine, table, data, fmt=None):
+    """How engine `engine` names table `table` of the data in `data`: its Parquet
+    file, or with `fmt` its Iceberg or Delta table."""
+    if fmt:
+        path = os.path.join(data, fmt, table)
+        if fmt == "iceberg":
+            return {"basalt": f"'{path}/'", "duckdb": f"iceberg_scan('{path}')", "clickhouse": f"icebergLocal('{path}')"}.get(engine, table)
+        return {"basalt": f"'{path}/'", "duckdb": f"delta_scan('{path}')", "clickhouse": f"deltaLakeLocal('{path}')"}.get(engine, table)
     path = os.path.join(data, "parquet", f"{table}.parquet")
     return {
         "basalt": f"'{path}'",
@@ -98,7 +114,7 @@ def table_ref(engine, table, data):
     }.get(engine, table)
 
 
-def render(engine, text, data, out):
+def render(engine, text, data, out, fmt=None):
     """`text` with its `{table}`, `{data}`, `{out}` and database placeholders filled in."""
     dbs = db_settings()
     def sub(m):
@@ -108,7 +124,7 @@ def render(engine, text, data, out):
         if key == "out":
             return out
         if key in TABLES:
-            return table_ref(engine, key, data)
+            return table_ref(engine, key, data, fmt)
         return dbs.get(key, m.group(0))
     return re.sub(r"\{([a-z_]+)\}", sub, text)
 
@@ -134,7 +150,9 @@ def moved_rows(t, tools, data, out):
     if t.get("count"):
         return int(basalt_sql(tools, t["count"], data, out).strip().splitlines()[-1])
     import duckdb
-    files = [os.path.join(out, f) for f in os.listdir(out)]
+    files = [os.path.join(out, f) for f in os.listdir(out) if not f.endswith(".sqlite")]
+    if files and os.path.isdir(files[0]):
+        return int(basalt_sql(tools, f"SELECT count(*) AS n FROM '{files[0]}/';", data, out).strip().splitlines()[-1])
     return duckdb.connect().execute(f"SELECT count(*) FROM '{files[0]}'").fetchall()[0][0] if files else -1
 
 
@@ -166,6 +184,12 @@ def command(engine, text, data, out, threads, tools, check):
     return [sys.executable, os.path.abspath(__file__), "child", engine, data, str(threads), "1" if check else "0", text], env
 
 
+def iceberg_metadata(path):
+    """The newest metadata file of the Iceberg table at `path`."""
+    hint = open(os.path.join(path, "metadata", "version-hint.text")).read().strip()
+    return os.path.join(path, "metadata", f"v{hint}.metadata.json")
+
+
 def child(engine, data, threads, check, text):
     """Runs `text` on Polars or DataFusion in this process: a query is collected
     whole; a statement starting with `py:` is Python, run with `data`, `out` and
@@ -175,7 +199,13 @@ def child(engine, data, threads, check, text):
         if text.startswith("py:"):
             exec(text[3:], {"pl": pl, "data": data, "out": os.environ.get("BENCH_OUT", "")})
             return
-        ctx = pl.SQLContext({t: pl.scan_parquet(os.path.join(data, "parquet", f"{t}.parquet")) for t in TABLES if os.path.exists(os.path.join(data, "parquet", f"{t}.parquet"))})
+        fmt = os.environ.get("BENCH_FMT", "")
+        if fmt == "iceberg":
+            ctx = pl.SQLContext({t: pl.scan_iceberg(iceberg_metadata(os.path.join(data, "iceberg", t))) for t in TABLES})
+        elif fmt == "delta":
+            ctx = pl.SQLContext({t: pl.scan_delta(os.path.join(data, "delta", t)) for t in TABLES})
+        else:
+            ctx = pl.SQLContext({t: pl.scan_parquet(os.path.join(data, "parquet", f"{t}.parquet")) for t in TABLES if os.path.exists(os.path.join(data, "parquet", f"{t}.parquet"))})
         df = ctx.execute(text.rstrip().rstrip(";")).collect()
         if check:
             df.write_csv(sys.stdout)
@@ -185,10 +215,15 @@ def child(engine, data, threads, check, text):
     if text.startswith("py:"):
         exec(text[3:], {"ctx": ctx, "data": data, "out": os.environ.get("BENCH_OUT", "")})
         return
-    for t in TABLES:
-        p = os.path.join(data, "parquet", f"{t}.parquet")
-        if os.path.exists(p):
-            ctx.register_parquet(t, p)
+    if os.environ.get("BENCH_FMT") == "delta":
+        from deltalake import DeltaTable
+        for t in TABLES:
+            ctx.register_dataset(t, DeltaTable(os.path.join(data, "delta", t)).to_pyarrow_dataset())
+    else:
+        for t in TABLES:
+            p = os.path.join(data, "parquet", f"{t}.parquet")
+            if os.path.exists(p):
+                ctx.register_parquet(t, p)
     batches = ctx.sql(text.rstrip().rstrip(";")).collect()
     if check:
         import pyarrow as pa
@@ -211,11 +246,13 @@ class Run:
 
 def measure(cmd, env, capture, sample=True):
     """Runs `cmd`, sampling its resident memory every millisecond until it exits;
-    without `sample` it only waits, so the measuring wakes nothing beside it."""
+    without `sample` it only waits, so the measuring wakes nothing beside it.
+    ClickHouse runs in `/`: it reads a lake table only below its user_files_path,
+    which is its working directory."""
     so = tempfile.TemporaryFile() if capture else subprocess.DEVNULL
     se = tempfile.TemporaryFile()
     t0 = time.perf_counter()
-    p = subprocess.Popen(cmd, stdout=so, stderr=se, env=env)
+    p = subprocess.Popen(cmd, stdout=so, stderr=se, env=env, cwd="/" if "clickhouse" in os.path.basename(cmd[0]) else None)
     statm = f"/proc/{p.pid}/statm"
     total = 0
     n = 0
@@ -302,6 +339,12 @@ def gen(args):
         path = os.path.join(d, rel)
         if not os.path.exists(path):
             con.execute(f"COPY (SELECT * FROM {src}) TO '{path}' {opts}")
+    if not args.no_lake:
+        tools = find_tools(args)
+        for fmt in LAKE_FORMATS:
+            for t in TABLES:
+                if not os.path.exists(os.path.join(d, fmt, t)):
+                    basalt_sql(tools, f"LOAD INTO '{d}/{fmt}/{t}/' WITH (format = '{fmt}') AS SELECT * FROM '{pq}/{t}.parquet';", d, d)
     if args.db:
         orders = f"'{pq}/orders.parquet'"
         basalt_sql(find_tools(args), "{basalt_conns} " + " ".join(f"LOAD INTO {db}.bench_orders REPLACE AS SELECT * FROM {orders};" for db in DB_DEFAULTS), d, d)
@@ -364,27 +407,30 @@ def check(args):
         if not wanted(args, t):
             continue
         want = None
+        if t["suite"] == "movement" and not t["per"].get("duckdb"):
+            want = duckdb.connect().execute(f"SELECT count(*) FROM '{d}/parquet/lineitem.parquet'").fetchall()[0][0]
         if t["suite"] == "database":
             want = duckdb.connect().execute(f"SELECT count(*) FROM '{d}/parquet/{t['expect']}.parquet'").fetchall()[0][0]
         for e in ["duckdb"] + [x for x in engines if x != "duckdb"]:
             shutil.rmtree(out, ignore_errors=True)
             os.makedirs(out)
-            text = render(e, t["per"].get(e, ""), d, out)
+            text = render(e, t["per"].get(e, ""), d, out, t.get("fmt"))
             if not text:
                 continue
             prepare(t, tools, d, out)
-            cmd, env = command(e, text, d, out, 4, tools, t["suite"] == "analytics")
+            cmd, env = command(e, text, d, out, 4, tools, t["suite"] in ("analytics", "lake"))
             env["BENCH_OUT"] = out
+            env["BENCH_FMT"] = t.get("fmt") or ""
             r = measure(cmd, env, True)
             if r.code != 0:
                 print(f"{t['name']} {e}: failed: {r.err.strip().splitlines()[-1] if r.err.strip() else r.code}")
                 bad += 1
                 continue
-            if t["suite"] != "analytics":
+            if t["suite"] not in ("analytics", "lake"):
                 got = moved_rows(t, tools, d, out)
             else:
                 got = canon(r.out.decode(errors="replace"))
-            if e == "duckdb" and t["suite"] != "database":
+            if e == "duckdb" and t["suite"] != "database" and want is None:
                 want = got
                 continue
             ok = same(got, want)
@@ -431,8 +477,9 @@ def run(args):
                 shutil.rmtree(out, ignore_errors=True)
                 os.makedirs(out)
                 prepare(t, tools, d, out)
-                cmd, env = command(e, render(e, text, d, out), d, out, threads, tools, False)
+                cmd, env = command(e, render(e, text, d, out, t.get("fmt")), d, out, threads, tools, False)
                 env["BENCH_OUT"] = out
+                env["BENCH_FMT"] = t.get("fmt") or ""
                 r = measure(cmd, env, False)
                 if r.code != 0:
                     best[e] = r
@@ -623,6 +670,7 @@ def main():
     ap.add_argument("--a", default="", help="ab: the baseline basalt")
     ap.add_argument("--b", default="", help="ab: the candidate (default: --a, the noise floor)")
     ap.add_argument("--suite", default="analytics", choices=["analytics", "movement", "database", "all"], help="ab and scale: which tasks (all: analytics and movement)")
+    ap.add_argument("--no-lake", action="store_true", help="gen: skip the Iceberg and Delta copies of the tables")
     ap.add_argument("--db", action="store_true", help="gen: load the database suite's source into its servers; check and run: take the database suite too")
     ap.add_argument("--threads-list", default="1,2,4,8,16", help="scale: the thread counts")
     args = ap.parse_args()

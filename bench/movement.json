@@ -40,5 +40,13 @@
     "clickhouse": "INSERT INTO FUNCTION file('{out}/out.parquet', Parquet) SELECT o_orderkey, upper(o_orderpriority) AS priority, o_totalprice * 1.1 AS adjusted, o_orderdate FROM file('{data}/parquet/orders.parquet', Parquet) WHERE o_orderdate >= CAST('1995-01-01' AS DATE)",
     "polars": "py:import datetime\npl.scan_parquet(f'{data}/parquet/orders.parquet').filter(pl.col('o_orderdate') >= datetime.date(1995, 1, 1)).select(pl.col('o_orderkey'), pl.col('o_orderpriority').str.to_uppercase().alias('priority'), (pl.col('o_totalprice') * 1.1).alias('adjusted'), pl.col('o_orderdate')).sink_parquet(f'{out}/out.parquet')",
     "datafusion": "py:ctx.register_parquet('orders', f'{data}/parquet/orders.parquet')\nctx.sql(\"SELECT o_orderkey, upper(o_orderpriority) AS priority, o_totalprice * 1.1 AS adjusted, o_orderdate FROM orders WHERE o_orderdate >= CAST('1995-01-01' AS DATE)\").write_parquet(f'{out}/out.parquet')"
+  },
+  "parquet_to_iceberg": {
+    "basalt": "LOAD INTO '{out}/lineitem/' WITH (format = 'iceberg') AS SELECT * FROM '{data}/parquet/lineitem.parquet';",
+    "polars": "py:from pyiceberg.catalog.sql import SqlCatalog\ncat = SqlCatalog('b', uri=f'sqlite:///{out}/catalog.sqlite', warehouse=f'file://{out}')\ncat.create_namespace('bench')\ndf = pl.read_parquet(f'{data}/parquet/lineitem.parquet').to_arrow()\nt = cat.create_table('bench.lineitem', schema=df.schema, location=f'file://{out}/lineitem')\nt.append(df)"
+  },
+  "parquet_to_delta": {
+    "basalt": "LOAD INTO '{out}/lineitem/' WITH (format = 'delta') AS SELECT * FROM '{data}/parquet/lineitem.parquet';",
+    "polars": "py:pl.read_parquet(f'{data}/parquet/lineitem.parquet').write_delta(f'{out}/lineitem')"
   }
 }
