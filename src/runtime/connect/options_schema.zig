@@ -69,14 +69,14 @@ pub const sqlserver = sql ++ [_]Opt{
 pub const sqlserver_conn = sqlserver ++ join_pushdown;
 
 pub const stream = sql ++ [_]Opt{
-    .{ .key = "fe_host" },                    .{ .key = "fe_port", .kind = .port },  .{ .key = "be_url" },
-    .{ .key = "load_url" },                   .{ .key = "buckets", .kind = .count }, .{ .key = "replication_num", .kind = .count },
-    .{ .key = "auto_create", .kind = .flag }, .{ .key = "label_prefix" },            .{ .key = "load_size" },
-    .{ .key = "compression" },
+    .{ .key = "fe_host" },                    .{ .key = "fe_port", .kind = .port },           .{ .key = "be_url" },
+    .{ .key = "load_url" },                   .{ .key = "buckets", .kind = .count },          .{ .key = "replication_num", .kind = .count },
+    .{ .key = "auto_create", .kind = .flag }, .{ .key = "label_prefix" },                     .{ .key = "load_size" },
+    .{ .key = "compression" },                .{ .key = "arrow_flight_port", .kind = .port },
 };
 
 /// What `parseDbConfig` reads for any SQL connection, StarRocks' `fe_` spellings included.
-pub const db_read = sqlserver ++ [_]Opt{ .{ .key = "fe_host" }, .{ .key = "fe_port", .kind = .port } };
+pub const db_read = sqlserver ++ [_]Opt{ .{ .key = "fe_host" }, .{ .key = "fe_port", .kind = .port }, .{ .key = "arrow_flight_port", .kind = .port } };
 
 pub const Alias = struct { key: []const u8, field: []const u8 };
 
@@ -429,8 +429,8 @@ test "every table lists its keys in the order unknownOptionMsg names them today"
         .{ "postgres", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "mysql", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
         .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token, join_pushdown" },
-        .{ "starrocks", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },
-        .{ "doris", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression" },
+        .{ "starrocks", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression, arrow_flight_port" },
+        .{ "doris", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression, arrow_flight_port" },
     };
     for (want) |w| {
         const c = try Fx.opts(a, w[0], "host = 'h'");

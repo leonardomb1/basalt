@@ -46,6 +46,7 @@ const driver = @import("../exec/driver.zig");
 const registry = @import("connect/registry.zig");
 const tds = @import("../db/sqlserver/tds.zig");
 const mysql = @import("../db/mysql.zig");
+const flight = @import("../db/flight/client.zig");
 const postgres = @import("../db/postgres.zig");
 const sql = @import("../db/sql.zig");
 const http_client = @import("../net/http_client.zig");
@@ -152,7 +153,25 @@ pub fn SqlDriver(comptime kind: SqlKind) type {
     };
 }
 
+/// A StarRocks or Doris connection (`arrow_flight_port` set) whose reads go over
+/// Arrow Flight SQL to that port, its statements over MySQL to `cfg.port`.
+fn connectFlight(gpa: std.mem.Allocator, cfg: DbConfig) !sql.Conn {
+    if (comptime !platform.net) return error.NetworkNotBuiltIn;
+    const c = flight.Conn.connect(gpa, .{
+        .host = cfg.host,
+        .port = cfg.arrow_flight_port,
+        .user = cfg.user,
+        .password = cfg.password,
+        .database = cfg.database,
+        .timeouts = cfg.timeouts(),
+        .mysql_port = cfg.port,
+        .tls = cfg.tls,
+    }) catch |e| return sql.onWire(e);
+    return c.sqlConn();
+}
+
 pub fn connectSql(gpa: std.mem.Allocator, kind: SqlKind, cfg: DbConfig) !sql.Conn {
+    if (cfg.arrow_flight_port != 0) return connectFlight(gpa, cfg);
     switch (kind) {
         inline else => |k| return (try SqlDriver(k).connect(gpa, cfg)).sqlConn(),
     }

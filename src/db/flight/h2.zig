@@ -1,0 +1,378 @@
+//! gRPC over HTTP/2 (RFC 9113), as a client calling one method at a time on a
+//! connection: Arrow Flight's `Handshake`, `GetFlightInfo` and `DoGet`. The
+//! connection is cleartext HTTP/2 begun with prior knowledge (`h2c`, what a
+//! `grpc://` location names): the preface and SETTINGS are sent at once, without
+//! an HTTP/1.1 upgrade.
+//!
+//! A call is one stream: HEADERS with the request headers (`:path` the method,
+//! `content-type: application/grpc`, `te: trailers`), then the request message as
+//! DATA, gRPC-framed (a flag byte, a big-endian length, the message), ending the
+//! stream. The reply is HEADERS, DATA holding framed messages (one may span frames,
+//! a frame may hold several), then trailing HEADERS with `grpc-status`; a reply with
+//! no messages may carry its status in its only HEADERS. A status other than 0 is
+//! the call's error, its `grpc-message` kept as the connection's `last_error`.
+//!
+//! Flow control: the client offers 16 MiB windows (the connection's raised from
+//! the protocol's 64 KiB at once) and hands back what it has read in WINDOW_UPDATE
+//! frames each time half a window is consumed, so a long DoGet never stalls. The
+//! server's SETTINGS are acknowledged and its largest frame size kept for what the
+//! client sends; a PING is answered; GOAWAY or RST_STREAM end the call with an error.
+//! Everything received is checked before use: a frame larger than the client allows,
+//! a header block HPACK cannot decode, a message length past the end is
+//! `FlightProtocol`.
+
+const std = @import("std");
+const wire = @import("../wire.zig");
+const netconn = @import("../../net/conn.zig");
+const hpack = @import("hpack.zig");
+const percent = @import("../../base/percent.zig");
+
+pub const Error = error{FlightProtocol};
+
+const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// The largest frame this client accepts (SETTINGS_MAX_FRAME_SIZE): large frames
+/// keep a bulk DoGet's per-frame cost low.
+const max_frame: u32 = 1 << 20;
+/// The window offered for a stream and the connection.
+const window: u32 = 16 << 20;
+
+const FrameType = enum(u8) { data = 0, headers = 1, priority = 2, rst_stream = 3, settings = 4, push_promise = 5, ping = 6, goaway = 7, window_update = 8, continuation = 9, _ };
+
+const flag_end_stream: u8 = 0x1;
+const flag_ack: u8 = 0x1;
+const flag_end_headers: u8 = 0x4;
+const flag_padded: u8 = 0x8;
+const flag_priority: u8 = 0x20;
+
+pub const Conn = struct {
+    wire: wire.Conn,
+    hp: hpack.Decoder = undefined,
+    authority: []const u8 = "",
+    next_id: u32 = 1,
+    peer_frame: u32 = 16384,
+    frame: []u8 = &.{},
+    /// Bytes read on the connection not yet handed back in a WINDOW_UPDATE.
+    unacked: u32 = 0,
+
+    /// An HTTP/2 connection to `host:port`, its preface and settings sent.
+    pub fn open(gpa: std.mem.Allocator, host: []const u8, port: u16, to: netconn.Timeouts) !*Conn {
+        const self = try wire.Conn.dial(Conn, gpa, host, port, to);
+        errdefer self.wire.close(self);
+        self.hp = hpack.Decoder.init(gpa);
+        errdefer self.hp.deinit();
+        self.frame = try gpa.alloc(u8, max_frame);
+        errdefer gpa.free(self.frame);
+        self.authority = try std.fmt.allocPrint(gpa, "{s}:{d}", .{ host, port });
+        errdefer gpa.free(self.authority);
+        const w = self.wire.wr();
+        self.wire.phase = "HTTP/2 preface";
+        try w.writeAll(preface);
+        var settings: [18]u8 = undefined;
+        putSetting(settings[0..6], 0x2, 0);
+        putSetting(settings[6..12], 0x4, window);
+        putSetting(settings[12..18], 0x5, max_frame);
+        try self.writeFrame(.settings, 0, 0, &settings);
+        try self.windowUpdate(0, window - 65535);
+        try self.wire.flush();
+        self.wire.phase = "login";
+        return self;
+    }
+
+    pub fn close(self: *Conn) void {
+        const gpa = self.wire.gpa;
+        self.hp.deinit();
+        gpa.free(self.frame);
+        gpa.free(self.authority);
+        self.wire.close(self);
+    }
+
+    fn putSetting(out: *[6]u8, id: u16, v: u32) void {
+        std.mem.writeInt(u16, out[0..2], id, .big);
+        std.mem.writeInt(u32, out[2..6], v, .big);
+    }
+
+    fn writeFrame(self: *Conn, t: FrameType, flags: u8, stream: u32, payload: []const u8) !void {
+        var h: [9]u8 = undefined;
+        std.mem.writeInt(u24, h[0..3], @intCast(payload.len), .big);
+        h[3] = @intFromEnum(t);
+        h[4] = flags;
+        std.mem.writeInt(u32, h[5..9], stream & 0x7fffffff, .big);
+        const w = self.wire.wr();
+        try w.writeAll(&h);
+        try w.writeAll(payload);
+    }
+
+    fn windowUpdate(self: *Conn, stream: u32, n: u32) !void {
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, n & 0x7fffffff, .big);
+        try self.writeFrame(.window_update, 0, stream, &b);
+    }
+
+    const Frame = struct { t: FrameType, flags: u8, stream: u32, payload: []const u8 };
+
+    /// The next frame, its payload in `self.frame` until the next read.
+    fn readFrame(self: *Conn) !Frame {
+        const r = self.wire.rd();
+        var h: [9]u8 = undefined;
+        try r.readSliceAll(&h);
+        const len = std.mem.readInt(u24, h[0..3], .big);
+        if (len > max_frame) return Error.FlightProtocol;
+        const payload = self.frame[0..len];
+        try r.readSliceAll(payload);
+        return .{ .t = @enumFromInt(h[3]), .flags = h[4], .stream = std.mem.readInt(u32, h[5..9], .big) & 0x7fffffff, .payload = payload };
+    }
+
+    /// Deals with a frame addressed to the connection, not a stream: settings are
+    /// kept and acknowledged, a ping answered, GOAWAY an error.
+    fn control(self: *Conn, f: Frame) !void {
+        switch (f.t) {
+            .settings => {
+                if (f.flags & flag_ack != 0) return;
+                if (f.payload.len % 6 != 0) return Error.FlightProtocol;
+                var i: usize = 0;
+                while (i < f.payload.len) : (i += 6) {
+                    const id = std.mem.readInt(u16, f.payload[i..][0..2], .big);
+                    const v = std.mem.readInt(u32, f.payload[i + 2 ..][0..4], .big);
+                    if (id == 0x5) self.peer_frame = @max(16384, @min(v, max_frame));
+                }
+                try self.writeFrame(.settings, flag_ack, 0, &.{});
+                try self.wire.flush();
+            },
+            .ping => {
+                if (f.flags & flag_ack != 0 or f.payload.len != 8) return;
+                var p: [8]u8 = undefined;
+                @memcpy(&p, f.payload);
+                try self.writeFrame(.ping, flag_ack, 0, &p);
+                try self.wire.flush();
+            },
+            .goaway => {
+                const code = if (f.payload.len >= 8) std.mem.readInt(u32, f.payload[4..8], .big) else 0;
+                const debug = if (f.payload.len > 8) f.payload[8..] else "";
+                try self.wire.printError("{s}: the server ended the HTTP/2 connection (GOAWAY, code {d}){s}{s}", .{ self.authority, code, if (debug.len > 0) ": " else "", debug });
+                return error.ServerClosedConnection;
+            },
+            else => {},
+        }
+    }
+};
+
+/// A header the call sends besides the ones every gRPC request carries.
+pub const Header = hpack.Header;
+
+/// One gRPC call: a stream on `conn`, its reply read message by message.
+pub const Call = struct {
+    conn: *Conn,
+    id: u32,
+    gpa: std.mem.Allocator,
+    /// The reply's headers and trailers, in the order received.
+    headers: std.array_list.Managed(Header),
+    hdr_arena: std.heap.ArenaAllocator,
+    /// Received message bytes not yet handed out, from `at`.
+    pending: std.array_list.Managed(u8),
+    at: usize = 0,
+    /// The stream's bytes read and not yet handed back.
+    unacked: u32 = 0,
+    ended: bool = false,
+    status: ?u32 = null,
+
+    /// Calls `method` (`/package.Service/Method`) with request message `msg`.
+    pub fn start(conn: *Conn, method: []const u8, extra: []const Header, msg: []const u8) !*Call {
+        const gpa = conn.wire.gpa;
+        const self = try gpa.create(Call);
+        errdefer gpa.destroy(self);
+        self.* = .{ .conn = conn, .id = conn.next_id, .gpa = gpa, .headers = .init(gpa), .hdr_arena = .init(gpa), .pending = .init(gpa) };
+        errdefer self.free();
+        conn.next_id += 2;
+        var block = std.array_list.Managed(u8).init(gpa);
+        defer block.deinit();
+        try hpack.encode(&block, &.{
+            .{ .name = ":method", .value = "POST" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = method },
+            .{ .name = ":authority", .value = conn.authority },
+            .{ .name = "content-type", .value = "application/grpc" },
+            .{ .name = "te", .value = "trailers" },
+            .{ .name = "user-agent", .value = "basalt" },
+        });
+        try hpack.encode(&block, extra);
+        var rest = block.items;
+        var first = true;
+        while (true) {
+            const n = @min(rest.len, conn.peer_frame);
+            const last = n == rest.len;
+            try conn.writeFrame(if (first) .headers else .continuation, if (last) flag_end_headers else 0, self.id, rest[0..n]);
+            rest = rest[n..];
+            first = false;
+            if (last) break;
+        }
+        var framed = try gpa.alloc(u8, 5 + msg.len);
+        defer gpa.free(framed);
+        framed[0] = 0;
+        std.mem.writeInt(u32, framed[1..5], @intCast(msg.len), .big);
+        @memcpy(framed[5..], msg);
+        var body: []const u8 = framed;
+        while (true) {
+            const n = @min(body.len, conn.peer_frame);
+            const last = n == body.len;
+            try conn.writeFrame(.data, if (last) flag_end_stream else 0, self.id, body[0..n]);
+            body = body[n..];
+            if (last) break;
+        }
+        try conn.wire.flush();
+        return self;
+    }
+
+    fn free(self: *Call) void {
+        self.headers.deinit();
+        self.hdr_arena.deinit();
+        self.pending.deinit();
+    }
+
+    /// Ends the call; one not read to its end leaves the connection to be closed.
+    pub fn finish(self: *Call) void {
+        const gpa = self.gpa;
+        self.free();
+        gpa.destroy(self);
+    }
+
+    /// The value of reply header or trailer `name`, the last one received.
+    pub fn header(self: *const Call, name: []const u8) ?[]const u8 {
+        var i = self.headers.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(self.headers.items[i].name, name)) return self.headers.items[i].value;
+        }
+        return null;
+    }
+
+    /// Every value of reply header `name`.
+    pub fn headerValues(self: *const Call, arena: std.mem.Allocator, name: []const u8) ![]const []const u8 {
+        var out = std.array_list.Managed([]const u8).init(arena);
+        for (self.headers.items) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) try out.append(h.value);
+        return out.items;
+    }
+
+    /// The next reply message, valid until the next call; null when the reply ended,
+    /// after its status said it succeeded.
+    pub fn next(self: *Call) !?[]const u8 {
+        while (true) {
+            const have = self.pending.items.len - self.at;
+            if (have >= 5) {
+                const p = self.pending.items[self.at..];
+                if (p[0] != 0) return self.fail("the server sent a compressed gRPC message, which basalt did not ask for", .{});
+                const n = std.mem.readInt(u32, p[1..5], .big);
+                if (n <= have - 5) {
+                    const msg = p[5..][0..n];
+                    self.at += 5 + n;
+                    return msg;
+                }
+            }
+            if (self.ended) {
+                if (have != 0) return Error.FlightProtocol;
+                try self.checkStatus();
+                return null;
+            }
+            if (self.at > 0 and self.at == self.pending.items.len) {
+                self.pending.clearRetainingCapacity();
+                self.at = 0;
+            } else if (self.at > (1 << 20)) {
+                const rest = self.pending.items.len - self.at;
+                std.mem.copyForwards(u8, self.pending.items[0..rest], self.pending.items[self.at..]);
+                self.pending.shrinkRetainingCapacity(rest);
+                self.at = 0;
+            }
+            try self.pump();
+        }
+    }
+
+    /// Reads one frame and does what it says for this call.
+    fn pump(self: *Call) !void {
+        const c = self.conn;
+        const f = try c.readFrame();
+        if (f.stream == 0) return c.control(f);
+        if (f.stream != self.id) {
+            if (f.t == .data) try self.credit(@intCast(f.payload.len), false);
+            return;
+        }
+        switch (f.t) {
+            .data => {
+                const body = try unpad(f);
+                try self.pending.appendSlice(body);
+                if (f.flags & flag_end_stream != 0) self.ended = true;
+                try self.credit(@intCast(f.payload.len), !self.ended);
+            },
+            .headers => {
+                var block = std.array_list.Managed(u8).init(self.gpa);
+                defer block.deinit();
+                var p = try unpad(f);
+                if (f.flags & flag_priority != 0) {
+                    if (p.len < 5) return Error.FlightProtocol;
+                    p = p[5..];
+                }
+                try block.appendSlice(p);
+                const end_stream = f.flags & flag_end_stream != 0;
+                var end_headers = f.flags & flag_end_headers != 0;
+                while (!end_headers) {
+                    const k = try c.readFrame();
+                    if (k.t != .continuation or k.stream != self.id) return Error.FlightProtocol;
+                    try block.appendSlice(k.payload);
+                    end_headers = k.flags & flag_end_headers != 0;
+                }
+                const hs = c.hp.decode(self.hdr_arena.allocator(), block.items) catch return Error.FlightProtocol;
+                try self.headers.appendSlice(hs);
+                if (end_stream) self.ended = true;
+            },
+            .rst_stream => {
+                const code = if (f.payload.len >= 4) std.mem.readInt(u32, f.payload[0..4], .big) else 0;
+                return self.fail("the server reset the call (RST_STREAM, code {d})", .{code});
+            },
+            else => {},
+        }
+    }
+
+    fn unpad(f: Conn.Frame) ![]const u8 {
+        if (f.flags & flag_padded == 0) return f.payload;
+        if (f.payload.len < 1 or f.payload[0] >= f.payload.len) return Error.FlightProtocol;
+        return f.payload[1 .. f.payload.len - f.payload[0]];
+    }
+
+    /// Counts `n` bytes read, handing them back to the connection's and (while it
+    /// is open) the stream's window once half a window is due.
+    fn credit(self: *Call, n: u32, stream_open: bool) !void {
+        const c = self.conn;
+        c.unacked += n;
+        self.unacked += n;
+        var sent = false;
+        if (c.unacked >= window / 2) {
+            try c.windowUpdate(0, c.unacked);
+            c.unacked = 0;
+            sent = true;
+        }
+        if (stream_open and self.unacked >= window / 2) {
+            try c.windowUpdate(self.id, self.unacked);
+            self.unacked = 0;
+            sent = true;
+        }
+        if (sent) try c.wire.flush();
+    }
+
+    fn checkStatus(self: *Call) !void {
+        const s = self.header("grpc-status") orelse return self.fail("the reply ended without a gRPC status (HTTP status {s})", .{self.header(":status") orelse "none"});
+        const code = std.fmt.parseInt(u32, s, 10) catch return Error.FlightProtocol;
+        self.status = code;
+        if (code == 0) return;
+        const raw = self.header("grpc-message") orelse "";
+        const msg = percent.decode(self.hdr_arena.allocator(), raw) catch raw;
+        return self.fail("gRPC status {d} ({s}){s}{s}", .{ code, statusName(code), if (msg.len > 0) ": " else "", msg });
+    }
+
+    fn fail(self: *Call, comptime fmt: []const u8, args: anytype) anyerror {
+        try self.conn.wire.printError("{s}: " ++ fmt, .{self.conn.authority} ++ args);
+        return error.FlightQueryFailed;
+    }
+};
+
+fn statusName(code: u32) []const u8 {
+    const names = [_][]const u8{ "OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED" };
+    return if (code < names.len) names[code] else "unknown";
+}

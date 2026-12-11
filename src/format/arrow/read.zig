@@ -445,6 +445,15 @@ fn bytesOf(arena: std.mem.Allocator, b: Buf, c: ?Codec) Error![]const u8 {
     return out;
 }
 
+/// One IPC message as a stream delivers it: its flatbuffer `Message` and its body.
+pub const Fed = struct { meta: []const u8, body: []const u8 };
+
+/// A source of messages: `next` gives the next one, null at the end.
+pub const Feed = struct {
+    ctx: *anyopaque,
+    next: *const fn (*anyopaque) anyerror!?Fed,
+};
+
 pub const Reader = struct {
     arena: std.mem.Allocator,
     map: filemap.Map,
@@ -464,6 +473,9 @@ pub const Reader = struct {
     cursors: []*Cursor = &.{},
     rb_rows: usize = 0,
     rb_off: usize = 0,
+    /// Where the messages come from when they are not in `data`: a stream received
+    /// message by message (Arrow Flight's `DoGet`).
+    feed: ?Feed = null,
 
     const window_rows = 64 * 1024;
 
@@ -513,6 +525,41 @@ pub const Reader = struct {
         return self;
     }
 
+    /// Open over messages handed one at a time by `feed`, the first a schema. Each
+    /// message's bytes must stay valid until `feed` is asked for the next one.
+    pub fn openFeed(arena: std.mem.Allocator, feed: Feed, want: ?[]const []const u8) !*Reader {
+        const self = try arena.create(Reader);
+        self.* = .{
+            .arena = arena,
+            .map = &.{},
+            .end = 0,
+            .pos = 0,
+            .fields = &.{},
+            .keep = &.{},
+            .schema = .{ .fields = &.{} },
+            .dicts = std.AutoHashMap(i64, column.Column).init(arena),
+            .feed = feed,
+        };
+        errdefer self.dicts.deinit();
+        const first = (try self.fedMessage()) orelse return Error.CorruptArrow;
+        if (first.header != 1) return Error.CorruptArrow;
+        try self.fromSchema(first.table, want, &.{});
+        return self;
+    }
+
+    fn fedMessage(self: *Reader) !?Message {
+        const m = (try self.feed.?.next(self.feed.?.ctx)) orelse return null;
+        const msg = try Fb.root(m.meta);
+        const body_len = try msg.int(i64, 3, 0);
+        if (body_len < 0 or @as(usize, @intCast(body_len)) > m.body.len) return Error.CorruptArrow;
+        return .{
+            .header = try msg.int(u8, 1, 0),
+            .table = (try msg.table(2)) orelse return Error.CorruptArrow,
+            .body = m.body[0..@intCast(body_len)],
+            .meta = m.meta,
+        };
+    }
+
     fn init(self: *Reader, want: ?[]const []const u8) !void {
         return self.initOver(self.map, want);
     }
@@ -538,7 +585,12 @@ pub const Reader = struct {
             if (first.header != 1) return Error.CorruptArrow;
             sch = first.table;
         } else return Error.NotArrow;
+        try self.fromSchema(sch, want, dict_blocks);
+    }
 
+    /// The reader's fields and the columns it keeps, from schema table `sch`; then
+    /// the dictionaries a file's footer lists, loaded up front.
+    fn fromSchema(self: *Reader, sch: Fb, want: ?[]const []const u8, dict_blocks: []const Block) !void {
         if ((try sch.int(i16, 0, 0)) != 0) return self.refuse("big-endian Arrow data is not supported");
         const fv = (try sch.vector(1, 4)) orelse return Error.CorruptArrow;
         self.fields = try self.arena.alloc(Field, fv.len);
@@ -665,7 +717,7 @@ pub const Reader = struct {
             return true;
         }
         while (!self.done) {
-            const m = (try self.nextMessage()) orelse {
+            const m = (if (self.feed != null) try self.fedMessage() else try self.nextMessage()) orelse {
                 self.done = true;
                 break;
             };
@@ -1697,4 +1749,47 @@ test "D8: binary list elements, map values and map keys are base64, so distinct 
     var l_k = [_]*Cursor{&k};
     const l = Cursor{ .f = .{ .name = "l", .kind = .list, .children = &l_f }, .a = .{ .len = 1, .null_count = 0, .bufs = &.{} }, .reader = undefined, .offs32 = std.mem.sliceAsBytes(&row_offs), .kids = &l_k };
     try std.testing.expectEqualStrings("[\"/w==\",\"/g==\"]", (try l.value(a, 0)).string);
+}
+
+/// A stream's messages handed one at a time, each copied into a buffer the next
+/// call overwrites, so a reader that kept a message's bytes past it reads garbage.
+const TestFeed = struct {
+    r: @import("../../base/cursor.zig").Reader(.little, Error.CorruptArrow),
+    buf: []u8,
+
+    fn next(p: *anyopaque) anyerror!?Fed {
+        const self: *TestFeed = @ptrCast(@alignCast(p));
+        @memset(self.buf, 0xAA);
+        if (self.r.left() < 8) return null;
+        var len = try self.r.int(u32);
+        if (len == 0xFFFFFFFF) len = try self.r.int(u32);
+        if (len == 0) return null;
+        const meta = try self.r.bytes(len);
+        const body = try self.r.bytes(@intCast(try (try Fb.root(meta)).int(i64, 3, 0)));
+        @memcpy(self.buf[0..meta.len], meta);
+        @memcpy(self.buf[meta.len..][0..body.len], body);
+        return .{ .meta = self.buf[0..meta.len], .body = self.buf[meta.len..][0..body.len] };
+    }
+};
+
+test "a stream fed message by message (Arrow Flight) reads as the whole stream does" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bytes = @embedFile("../testdata/pyarrow_stream.arrows");
+    var tf = TestFeed{ .r = .{ .p = bytes }, .buf = try a.alloc(u8, bytes.len) };
+    const r = try Reader.openFeed(a, .{ .ctx = &tf, .next = TestFeed.next }, &pyarrow_cols);
+    defer r.close();
+    var out = std.Io.Writer.Allocating.init(a);
+    while (try r.next(a)) |b| {
+        for (0..b.len) |i| {
+            for (b.columns, r.schema.fields, 0..) |c, f, k| {
+                if (k > 0) try out.writer.writeByte(' ');
+                const v = c.getValue(i);
+                try out.writer.print("{s}={s}", .{ f.name, if (v == .null) "null" else try eval.valueToString(a, v) });
+            }
+            try out.writer.writeByte('\n');
+        }
+    }
+    try std.testing.expectEqualStrings(pyarrow_want, out.written());
 }

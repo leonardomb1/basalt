@@ -675,6 +675,9 @@ pub const DbConfig = struct {
     token: []const u8 = "",
     connect_timeout: u32 = netconn.default_connect_timeout_s,
     query_timeout: u32 = 0,
+    /// A StarRocks or Doris frontend's Arrow Flight SQL port: when set, reads go
+    /// over Flight (`db/flight/client.zig`) rather than the MySQL protocol.
+    arrow_flight_port: u16 = 0,
 
     pub fn timeouts(self: DbConfig) netconn.Timeouts {
         return .{ .connect_s = self.connect_timeout, .query_s = self.query_timeout };

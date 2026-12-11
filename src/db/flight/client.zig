@@ -1,0 +1,495 @@
+//! An Arrow Flight SQL client, for reading StarRocks and Doris: a query's rows come
+//! back as Arrow record batches, served by the backends that hold them, rather than
+//! as text rows relayed through the frontend over the MySQL protocol.
+//!
+//! A connection logs in to the frontend's Flight port with its first call, which
+//! carries the user and password as HTTP Basic credentials, as the servers'
+//! authentication middleware takes them on any call; the bearer token the reply's
+//! `authorization` header hands back, and any cookies it sets, go with every later
+//! call, to the frontend and to the backends alike. A query is `GetFlightInfo` on a
+//! `CommandStatementQuery`; the `FlightInfo` lists endpoints, each a ticket and the
+//! places that serve it (`grpc://host:port`, or none: the frontend itself). The rows
+//! are read endpoint after endpoint by `DoGet`, each stream's `FlightData` messages
+//! (an IPC message header and its body) handed to the Arrow IPC reader as they
+//! arrive; a later endpoint's leading schema is stepped past.
+//!
+//! It is a `sql.Conn` like the MySQL driver's: reads go over Flight; a statement
+//! that is no query (`exec`) goes to a MySQL connection to the same server, opened
+//! the first time one is needed, as Flight SQL's updates are not what these servers
+//! implement for DDL. The session's database is chosen with `USE` over Flight once
+//! logged in.
+
+const std = @import("std");
+const sql = @import("../sql.zig");
+const types = @import("../../lang/types.zig");
+const Batch = @import("../../exec/batch.zig").Batch;
+const netconn = @import("../../net/conn.zig");
+const arrow = @import("../../format/arrow/read.zig");
+const msgfmt = @import("../../base/msgfmt.zig");
+const h2 = @import("h2.zig");
+const proto = @import("proto.zig");
+const mysql = @import("../mysql.zig");
+
+const svc = "/arrow.flight.protocol.FlightService/";
+const query_type = "type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery";
+
+pub const Options = struct {
+    host: []const u8,
+    port: u16,
+    user: []const u8,
+    password: []const u8,
+    database: []const u8 = "",
+    timeouts: netconn.Timeouts = .{},
+    /// The frontend's MySQL port and TLS mode, for the connection `exec` runs on.
+    mysql_port: u16 = 0,
+    tls: sql.TlsMode = .off,
+};
+
+pub const Conn = struct {
+    gpa: std.mem.Allocator,
+    opts: Options,
+    fe: *h2.Conn,
+    /// The `authorization` value later calls send, and the cookies, as one
+    /// `cookie` header (`a=1; b=2`).
+    auth: []const u8 = "",
+    cookie: []const u8 = "",
+    exec_conn: ?sql.Conn = null,
+    last_error: []const u8 = "",
+    err_buf: std.array_list.Managed(u8),
+    busy: bool = false,
+
+    /// Logged in to the frontend's Flight port, the session in `opts.database`; a
+    /// failure leaves the server's words as the error's note (`netconn.explain`).
+    pub fn connect(gpa: std.mem.Allocator, opts: Options) !*Conn {
+        netconn.clearNote();
+        const fe = try h2.Conn.open(gpa, opts.host, opts.port, opts.timeouts);
+        const self = gpa.create(Conn) catch |e| {
+            fe.close();
+            return e;
+        };
+        self.* = .{ .gpa = gpa, .opts = opts, .fe = fe, .err_buf = .init(gpa) };
+        errdefer self.close();
+        self.login() catch |e| {
+            const said = if (self.last_error.len > 0) self.last_error else self.fe.wire.last_error;
+            if (said.len > 0) netconn.explain(e, said);
+            return self.fe.wire.loginFailed(e, opts.host, opts.port);
+        };
+        self.fe.wire.sessionUp();
+        return self;
+    }
+
+    /// Logs in with the first call: `USE` the database, else a `SELECT 1`.
+    fn login(self: *Conn) !void {
+        try self.basicAuth();
+        self.fe.wire.phase = "Flight login";
+        defer self.fe.wire.phase = "login";
+        const first = if (self.opts.database.len > 0) try std.fmt.allocPrint(self.gpa, "USE `{s}`", .{self.opts.database}) else try self.gpa.dupe(u8, "SELECT 1");
+        defer self.gpa.free(first);
+        try self.statement(first);
+    }
+
+    /// Keeps the error a call left on `on` as the connection's own, then returns `e`.
+    fn keep(self: *Conn, e: anyerror, on: *h2.Conn) anyerror {
+        if (on.wire.last_error.len > 0) self.setError(on.wire.last_error);
+        return e;
+    }
+
+    fn setError(self: *Conn, msg: []const u8) void {
+        self.err_buf.clearRetainingCapacity();
+        self.err_buf.appendSlice(msg) catch {};
+        self.last_error = self.err_buf.items;
+    }
+
+    pub fn close(self: *Conn) void {
+        const gpa = self.gpa;
+        if (self.exec_conn) |c| c.close();
+        self.fe.close();
+        if (self.auth.len > 0) gpa.free(self.auth);
+        if (self.cookie.len > 0) gpa.free(self.cookie);
+        self.err_buf.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Basic credentials as the first call's `authorization`: the server's
+    /// authentication middleware checks them on whatever call carries them and
+    /// answers with the bearer token later calls send (`adopt`).
+    fn basicAuth(self: *Conn) !void {
+        const raw = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ self.opts.user, self.opts.password });
+        defer self.gpa.free(raw);
+        const b64 = std.base64.standard.Encoder;
+        const basic = try self.gpa.alloc(u8, 6 + b64.calcSize(raw.len));
+        @memcpy(basic[0..6], "Basic ");
+        _ = b64.encode(basic[6..], raw);
+        self.auth = basic;
+    }
+
+    /// Takes the token and cookies a reply hands back for later calls.
+    fn adopt(self: *Conn, call: *const h2.Call) !void {
+        if (call.header("authorization")) |a| if (!std.mem.eql(u8, a, self.auth)) {
+            const owned = try self.gpa.dupe(u8, a);
+            if (self.auth.len > 0) self.gpa.free(self.auth);
+            self.auth = owned;
+        };
+        try self.takeCookies(call);
+    }
+
+    fn takeCookies(self: *Conn, call: *const h2.Call) !void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const sets = try call.headerValues(ar.allocator(), "set-cookie");
+        if (sets.len == 0) return;
+        var out = std.array_list.Managed(u8).init(self.gpa);
+        errdefer out.deinit();
+        for (sets) |s| {
+            const pair = std.mem.trim(u8, s[0 .. std.mem.indexOfScalar(u8, s, ';') orelse s.len], " ");
+            if (pair.len == 0) continue;
+            if (out.items.len > 0) try out.appendSlice("; ");
+            try out.appendSlice(pair);
+        }
+        if (self.cookie.len > 0) self.gpa.free(self.cookie);
+        self.cookie = try out.toOwnedSlice();
+    }
+
+    /// The headers every call after the handshake sends.
+    fn creds(self: *const Conn, buf: *[2]h2.Header) []const h2.Header {
+        var n: usize = 0;
+        if (self.auth.len > 0) {
+            buf[n] = .{ .name = "authorization", .value = self.auth };
+            n += 1;
+        }
+        if (self.cookie.len > 0) {
+            buf[n] = .{ .name = "cookie", .value = self.cookie };
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    /// `GetFlightInfo` for query `text`: the `FlightInfo` message, in `arena`.
+    fn flightInfo(self: *Conn, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+        const desc = try descriptor(arena, text);
+        var hb: [2]h2.Header = undefined;
+        const call = try h2.Call.start(self.fe, svc ++ "GetFlightInfo", self.creds(&hb), desc);
+        defer call.finish();
+        var info: []const u8 = "";
+        while (try call.next()) |m| info = try arena.dupe(u8, m);
+        try self.adopt(call);
+        return info;
+    }
+
+    /// Runs `text` and reads its rows to the end, for a statement such as `USE`.
+    fn statement(self: *Conn, text: []const u8) !void {
+        var ar = std.heap.ArenaAllocator.init(self.gpa);
+        defer ar.deinit();
+        const info = try self.flightInfo(ar.allocator(), text);
+        const eps = try endpoints(ar.allocator(), info);
+        for (eps) |ep| {
+            const on = try self.dataConn(ep, null);
+            defer if (on != self.fe) on.close();
+            var hb: [2]h2.Header = undefined;
+            const call = h2.Call.start(on, svc ++ "DoGet", self.creds(&hb), ep.ticket) catch |e| return self.keep(e, on);
+            defer call.finish();
+            while (call.next() catch |e| return self.keep(e, on)) |_| {}
+        }
+    }
+
+    /// The connection that serves endpoint `ep`: the frontend when it names no place
+    /// (or asks to reuse this connection), `reuse` when that is already open to the
+    /// place, else a new one.
+    fn dataConn(self: *Conn, ep: Endpoint, reuse: ?*h2.Conn) !*h2.Conn {
+        const loc = ep.location orelse return self.fe;
+        if (std.mem.startsWith(u8, loc, "arrow-flight-reuse-connection:")) return self.fe;
+        const hp = for ([_][]const u8{ "grpc://", "grpc+tcp://" }) |s| {
+            if (std.mem.startsWith(u8, loc, s)) break loc[s.len..];
+        } else {
+            self.setError(try msgfmt.allocPrint(self.gpa, "the server serves rows at `{s}`, which basalt cannot reach: it reads `grpc://` places (TLS is not supported for Flight yet)", .{loc}));
+            return error.FlightQueryFailed;
+        };
+        const end = std.mem.indexOfScalar(u8, hp, '/') orelse hp.len;
+        const colon = std.mem.lastIndexOfScalar(u8, hp[0..end], ':') orelse return error.FlightProtocol;
+        const host = std.mem.trim(u8, hp[0..colon], "[]");
+        const port = std.fmt.parseInt(u16, hp[colon + 1 .. end], 10) catch return error.FlightProtocol;
+        if (reuse) |r| if (std.mem.eql(u8, r.authority, hp[0..end])) return r;
+        if (std.mem.eql(u8, host, self.opts.host) and port == self.opts.port) return self.fe;
+        const c = try h2.Conn.open(self.gpa, host, port, self.opts.timeouts);
+        c.wire.sessionUp();
+        return c;
+    }
+
+    pub fn queryCursor(self: *Conn, text: []const u8) !sql.Cursor {
+        const cur = try self.gpa.create(Cursor);
+        cur.* = .{ .conn = self, .arena = .init(self.gpa) };
+        errdefer {
+            cur.arena.deinit();
+            self.gpa.destroy(cur);
+        }
+        const a = cur.arena.allocator();
+        const info = self.flightInfo(a, text) catch |e| return self.keep(e, self.fe);
+        cur.eps = try endpoints(a, info);
+        self.busy = true;
+        errdefer cur.drop();
+        cur.reader = try arrow.Reader.openFeed(a, .{ .ctx = cur, .next = Cursor.feedNext }, null);
+        return .{ .ptr = cur, .vtable = &cursor_vtable };
+    }
+
+    pub fn exec(self: *Conn, text: []const u8) !void {
+        if (self.exec_conn == null) {
+            const o = self.opts;
+            const m = try mysql.Conn.connect(self.gpa, o.host, o.mysql_port, o.user, o.password, o.database, o.tls, o.timeouts);
+            self.exec_conn = m.sqlConn();
+        }
+        self.exec_conn.?.exec(text) catch |e| {
+            self.setError(self.exec_conn.?.lastError());
+            return e;
+        };
+    }
+
+    pub fn lastError(self: *Conn) []const u8 {
+        return self.last_error;
+    }
+
+    pub fn sqlConn(self: *Conn) sql.Conn {
+        return .{ .ptr = self, .vtable = &conn_vtable };
+    }
+};
+
+const conn_vtable = sql.Conn.VTable{
+    .queryCursor = struct {
+        fn f(p: *anyopaque, q: []const u8) anyerror!sql.Cursor {
+            return @as(*Conn, @ptrCast(@alignCast(p))).queryCursor(q);
+        }
+    }.f,
+    .exec = struct {
+        fn f(p: *anyopaque, q: []const u8) anyerror!void {
+            return @as(*Conn, @ptrCast(@alignCast(p))).exec(q);
+        }
+    }.f,
+    .close = struct {
+        fn f(p: *anyopaque) void {
+            @as(*Conn, @ptrCast(@alignCast(p))).close();
+        }
+    }.f,
+    .last_error = struct {
+        fn f(p: *anyopaque) []const u8 {
+            return @as(*Conn, @ptrCast(@alignCast(p))).lastError();
+        }
+    }.f,
+};
+
+/// A query's rows: its endpoints read in turn, through one Arrow reader.
+const Cursor = struct {
+    conn: *Conn,
+    arena: std.heap.ArenaAllocator,
+    eps: []const Endpoint = &.{},
+    ep: usize = 0,
+    on: ?*h2.Conn = null,
+    call: ?*h2.Call = null,
+    reader: *arrow.Reader = undefined,
+    done: bool = false,
+
+    /// The next IPC message of the rows: the current DoGet's next `FlightData`, or
+    /// the first of the next endpoint's after its schema.
+    fn feedNext(p: *anyopaque) anyerror!?arrow.Fed {
+        const self: *Cursor = @ptrCast(@alignCast(p));
+        while (true) {
+            if (self.call == null) {
+                if (self.ep >= self.eps.len) return null;
+                const ep = self.eps[self.ep];
+                const on = try self.conn.dataConn(ep, self.on);
+                if (self.on) |old| if (old != on and old != self.conn.fe) old.close();
+                self.on = on;
+                var hb: [2]h2.Header = undefined;
+                self.call = h2.Call.start(on, svc ++ "DoGet", self.conn.creds(&hb), ep.ticket) catch |e| return self.conn.keep(e, on);
+                self.ep += 1;
+            }
+            const call = self.call.?;
+            const m = call.next() catch |e| return self.conn.keep(e, self.on.?);
+            const msg = m orelse {
+                call.finish();
+                self.call = null;
+                continue;
+            };
+            const fd = try flightData(msg);
+            if (fd.meta.len == 0) continue;
+            if (self.ep > 1 and isSchema(fd.meta)) continue;
+            return fd;
+        }
+    }
+
+    /// Ends the cursor; true when it read its rows to the end, so its connection
+    /// serves another query, else the connection is closed too.
+    fn detach(p: *anyopaque) bool {
+        const self: *Cursor = @ptrCast(@alignCast(p));
+        const c = self.conn;
+        const whole = self.done and self.call == null;
+        const gpa = c.gpa;
+        self.reader.close();
+        self.drop();
+        self.arena.deinit();
+        gpa.destroy(self);
+        if (!whole) c.close();
+        return whole;
+    }
+
+    fn isSchema(meta: []const u8) bool {
+        const fb = @import("../../format/arrow/flatbuf.zig").Table.root(meta) catch return false;
+        return (fb.int(u8, 1, 0) catch 0) == 1;
+    }
+
+    /// Ends the cursor: an unfinished stream leaves its connection mid-reply, so
+    /// that connection is closed; the frontend's, if it was the one, is reopened by
+    /// a later connect.
+    fn drop(self: *Cursor) void {
+        const c = self.conn;
+        if (self.call) |call| {
+            call.finish();
+            if (self.on) |on| if (on == c.fe) {
+                c.fe.close();
+                c.fe = h2.Conn.open(c.gpa, c.opts.host, c.opts.port, c.opts.timeouts) catch c.fe;
+            };
+        }
+        if (self.on) |on| if (on != c.fe) on.close();
+        c.busy = false;
+    }
+};
+
+const cursor_vtable = sql.Cursor.VTable{
+    .schema = struct {
+        fn f(p: *anyopaque) types.Schema {
+            return @as(*Cursor, @ptrCast(@alignCast(p))).reader.schema;
+        }
+    }.f,
+    .nextBatch = struct {
+        fn f(p: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
+            const self: *Cursor = @ptrCast(@alignCast(p));
+            if (self.done) return null;
+            const b = try self.reader.next(arena) orelse {
+                self.done = true;
+                return null;
+            };
+            return b;
+        }
+    }.f,
+    .close = struct {
+        fn f(p: *anyopaque) void {
+            const self: *Cursor = @ptrCast(@alignCast(p));
+            const gpa = self.conn.gpa;
+            self.reader.close();
+            self.drop();
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    }.f,
+    .last_error = struct {
+        fn f(p: *anyopaque) []const u8 {
+            return @as(*Cursor, @ptrCast(@alignCast(p))).conn.last_error;
+        }
+    }.f,
+    .detach = Cursor.detach,
+    .release = Cursor.detach,
+};
+
+/// `FlightDescriptor { type: CMD, cmd: Any(CommandStatementQuery { query }) }`.
+fn descriptor(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const q = try proto.encode(arena, text, struct {
+        fn f(t: []const u8, w: proto.Writer) !void {
+            try w.bytes(1, t);
+        }
+    }.f);
+    const any = try proto.encode(arena, q, struct {
+        fn f(v: []const u8, w: proto.Writer) !void {
+            try w.bytes(1, query_type);
+            try w.bytes(2, v);
+        }
+    }.f);
+    return proto.encode(arena, any, struct {
+        fn f(cmd: []const u8, w: proto.Writer) !void {
+            try w.uint(1, 2);
+            try w.bytes(2, cmd);
+        }
+    }.f);
+}
+
+pub const Endpoint = struct {
+    /// The `Ticket` message, sent back as it came in `DoGet`.
+    ticket: []const u8,
+    /// The first place that serves it; null for the frontend itself.
+    location: ?[]const u8,
+};
+
+/// A `FlightInfo`'s endpoints (field 3), each its ticket (1) and first location's
+/// URI (2 → 1).
+fn endpoints(arena: std.mem.Allocator, info: []const u8) ![]const Endpoint {
+    var out = std.array_list.Managed(Endpoint).init(arena);
+    var r = proto.Reader.init(info);
+    while (try r.next()) |f| {
+        if (f.number != 3 or f.wire != .len) continue;
+        var ep = Endpoint{ .ticket = "", .location = null };
+        var er = proto.Reader.init(f.bytes);
+        while (try er.next()) |g| {
+            if (g.wire != .len) continue;
+            if (g.number == 1) ep.ticket = g.bytes;
+            if (g.number == 2 and ep.location == null) {
+                var lr = proto.Reader.init(g.bytes);
+                while (try lr.next()) |l| if (l.number == 1 and l.wire == .len) {
+                    if (l.bytes.len > 0) ep.location = l.bytes;
+                };
+            }
+        }
+        try out.append(ep);
+    }
+    return out.items;
+}
+
+/// A `FlightData` message's IPC header (field 2) and body (field 1000).
+fn flightData(msg: []const u8) !arrow.Fed {
+    var out = arrow.Fed{ .meta = "", .body = "" };
+    var r = proto.Reader.init(msg);
+    while (try r.next()) |f| {
+        if (f.wire != .len) continue;
+        if (f.number == 2) out.meta = f.bytes;
+        if (f.number == 1000) out.body = f.bytes;
+    }
+    return out;
+}
+
+test "flight: a query's descriptor wraps CommandStatementQuery in an Any" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const d = try descriptor(ar.allocator(), "SELECT 1");
+    var r = proto.Reader.init(d);
+    try std.testing.expectEqual(@as(u64, 2), (try r.next()).?.int);
+    var any = proto.Reader.init((try r.next()).?.bytes);
+    try std.testing.expectEqualStrings(query_type, (try any.next()).?.bytes);
+    var q = proto.Reader.init((try any.next()).?.bytes);
+    try std.testing.expectEqualStrings("SELECT 1", (try q.next()).?.bytes);
+}
+
+test "flight: endpoints are read with their tickets and first location" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const loc = try proto.encode(a, {}, struct {
+        fn f(_: void, w: proto.Writer) !void {
+            try w.bytes(1, "grpc://be1:9419");
+        }
+    }.f);
+    const ep = try proto.encode(a, loc, struct {
+        fn f(l: []const u8, w: proto.Writer) !void {
+            try w.bytes(1, "\x0a\x03abc");
+            try w.bytes(2, l);
+        }
+    }.f);
+    const info = try proto.encode(a, ep, struct {
+        fn f(e: []const u8, w: proto.Writer) !void {
+            try w.bytes(1, "schema");
+            try w.bytes(3, e);
+            try w.bytes(3, "\x0a\x03xyz");
+            try w.uint(4, 10);
+        }
+    }.f);
+    const eps = try endpoints(a, info);
+    try std.testing.expectEqual(@as(usize, 2), eps.len);
+    try std.testing.expectEqualStrings("grpc://be1:9419", eps[0].location.?);
+    try std.testing.expectEqualStrings("\x0a\x03abc", eps[0].ticket);
+    try std.testing.expect(eps[1].location == null);
+}
