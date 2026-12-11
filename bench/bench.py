@@ -539,7 +539,7 @@ def write_results(args, d, threads, tools, engines, startup, results):
     ]
     for e in engines:
         lines.append(f"| {e} | {startup[e].wall * 1000:.0f} ms | {startup[e].peak:.0f} |")
-    for suite in ["analytics", "movement", "database"]:
+    for suite in ["analytics", "lake", "movement", "database"]:
         rows = [(t, b) for t, b in results if t["suite"] == suite]
         if not rows:
             continue

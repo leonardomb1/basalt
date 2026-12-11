@@ -42,10 +42,18 @@ its `median` is approximate and its LAG is `lagInFrame`; PIVOT is conditional su
 where there is no PIVOT, ROLLUP a union in Polars, Q21 decorrelated where a
 correlated EXISTS is not taken).
 
+The lake suite: TPC-H Q1, Q3, Q5, Q6 and Q18 again, over the tables as Iceberg and
+as Delta tables, which `gen` writes with basalt beside the Parquet files. DuckDB
+reads them with its `iceberg` and `delta` extensions, ClickHouse with `icebergLocal`
+and `deltaLakeLocal`, Polars with `scan_iceberg` and `scan_delta`, DataFusion a Delta
+table through `deltalake`'s dataset; DataFusion reads no Iceberg.
+
 [`movement.json`](movement.json): `lineitem` (6 million rows at SF1) from Parquet
-to CSV and to Parquet, from CSV, gzipped CSV and NDJSON to Parquet, and a filtered,
-computed projection of `orders` to Parquet; each engine's statement written out,
-as each writes files its own way.
+to CSV and to Parquet, from CSV, gzipped CSV and NDJSON to Parquet, from Parquet to
+an Iceberg and a Delta table, and a filtered, computed projection of `orders` to
+Parquet; each engine's statement written out, as each writes files its own way.
+Of the others only Polars writes lake tables: Delta with `write_delta`, Iceberg
+through `pyiceberg` with a SQLite catalog.
 
 [`database.json`](database.json): `orders` (1.5 million rows at SF1) out of and
 into PostgreSQL, MySQL and SQL Server, to and from Parquet, and PostgreSQL to MySQL.
@@ -63,15 +71,16 @@ binaries, on `PATH` or given with `--duckdb` and `--clickhouse`. basalt is
 
 ```sh
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3+aes+pclmul -Dstrip=true
-B="uv run --with duckdb --with polars --with datafusion --with pyarrow python bench/bench.py"
+B="uv run --with duckdb --with polars --with datafusion --with pyarrow --with deltalake --with 'pyiceberg[pyarrow,sql-sqlite]' python bench/bench.py"
 $B gen --sf 0.01 --data <data>/tpch-sf0.01
 $B gen --sf 1 --data <data>/tpch-sf1
 $B check --sf 0.01 --data <data>/tpch-sf0.01 --basalt zig-out/bin/basalt
 $B run --sf 1 --data <data>/tpch-sf1 --basalt zig-out/bin/basalt -n 3
 ```
 
-`gen` lays the data out as `parquet/`, `csv/` and `ndjson/`, about 3.7 GB at SF1,
-and keeps what is already there; it refuses SF10 and above without `--big`.
+`gen` lays the data out as `parquet/`, `csv/`, `ndjson/`, `iceberg/` and `delta/`,
+about 4 GB at SF1, and keeps what is already there (`--no-lake` skips the lake
+tables); it refuses SF10 and above without `--big`.
 `--engine` and `--filter` narrow a run, which then writes no results file; `-v`
 shows a differing answer.
 
