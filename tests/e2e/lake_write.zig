@@ -1708,3 +1708,18 @@ test "Delta UniForm: an Iceberg-compatible table keeps an Iceberg mirror of each
     try load(&tmp, "LOAD INTO '$B/plain/' WITH (format = 'delta') AS SELECT 1 AS id;", 1);
     try runRefuses(a, &tmp, "LOAD INTO '$B/plain/' WITH (table_properties = 'delta.enableIcebergCompatV2=true') AS SELECT 2 AS id;", "only as a write creates the table");
 }
+
+test "Delta and Iceberg plain writes on four lanes: row groups encoded on the lanes, the rows whole and in order, each file's statistics its own" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "delta", "iceberg" }) |fmt| {
+        try load(&tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/{s}/' WITH (format = '{s}') AS SELECT range AS id, 'v' || range AS v FROM range(1000000);", .{ fmt, fmt }), 4);
+        try testing.expectEqualStrings("n,s,lo,hi,last\n1000000,499999500000,0,999999,v999999\n", try rows(a, &tmp, try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(id) AS s, min(id) AS lo, max(id) AS hi, max_by(v, id) AS last FROM '$B/{s}/'", .{fmt})));
+        try testing.expectEqualStrings("n\n1000\n", try rows(a, &tmp, try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '$B/{s}/' WHERE id >= 999000", .{fmt})));
+    }
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "delta", 0), "numRecords\\\":1000000") != null);
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "delta", 0), "\\\"maxValues\\\":{\\\"id\\\":999999") != null);
+}

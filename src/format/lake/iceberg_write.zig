@@ -1436,6 +1436,10 @@ pub const Sink = struct {
     sorter: ?*Sorter = null,
     /// Whether every data file is sorted by the table's sort order.
     sorted: bool = false,
+    /// The writer a plain write's units are opened from (`Unit`), each encoded on
+    /// the lane that read its rows and placed in the open file as it commits; null
+    /// where the rows are partitioned, sorted or carry their row lineage.
+    model: ?*pqwrite.Writer = null,
 
     pub fn open(gpa: std.mem.Allocator, plan_arena: std.mem.Allocator, p: *const Plan) !*Sink {
         return openSorting(gpa, plan_arena, p, .{});
@@ -1471,14 +1475,66 @@ pub const Sink = struct {
             self.sorter = try Sorter.init(gpa, p, &self.file_schema, so);
             self.sorted = true;
         }
+        if (p.parts.len == 0 and self.sorter == null and p.row_id_src == null)
+            self.model = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
         return self;
     }
 
     pub fn sink(self: *Sink) driver.Sink {
-        return .{ .ptr = self, .vtable = &vtable };
+        return .{ .ptr = self, .vtable = if (self.model != null) &unit_vtable else &vtable };
     }
 
     const vtable = driver.sinkVTable(Sink);
+    const unit_vtable = blk: {
+        var v = driver.sinkVTable(Sink);
+        v.openUnit = Unit.open;
+        v.unit_rows = pqwrite.Writer.unit_rows;
+        break :blk v;
+    };
+
+    /// A unit of a plain write's rows: checked, shaped to the table's columns and
+    /// encoded on the lane that read them; placed in the open data file, which
+    /// rolls past `roll_bytes`, when the unit commits in order.
+    const Unit = struct {
+        sink: *Sink,
+        inner: driver.UnitEncoder,
+
+        fn open(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!driver.UnitEncoder {
+            const s: *Sink = @ptrCast(@alignCast(ptr));
+            const u = try arena.create(Unit);
+            u.* = .{ .sink = s, .inner = try s.model.?.openUnit(arena) };
+            return .{ .ptr = u, .vtable = &unit_enc };
+        }
+
+        fn write(ptr: *anyopaque, arena: std.mem.Allocator, b: Batch) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            if (b.len == 0) return;
+            try u.sink.check(b);
+            try u.inner.write(arena, try u.sink.shape(arena, b));
+        }
+
+        fn seal(ptr: *anyopaque) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            return u.inner.seal();
+        }
+
+        fn place(ptr: *anyopaque) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            const s = u.sink;
+            const o = try s.fileFor("", &.{});
+            o.writer.takeUnit(u.inner) catch |e| return s.explainWrite(e);
+            s.tick += 1;
+            o.used = s.tick;
+            if (o.writer.offset >= roll_bytes) try s.finishFile("");
+        }
+
+        fn drop(ptr: *anyopaque) void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            u.inner.discard();
+        }
+
+        const unit_enc = driver.UnitEncoder.VTable{ .write = write, .seal = seal, .commit = place, .discard = drop };
+    };
 
     pub fn writeBatch(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
         if (b.len == 0) return;
@@ -1749,6 +1805,8 @@ pub const Sink = struct {
     }
 
     fn destroy(self: *Sink) void {
+        if (self.model) |m| m.abort();
+        self.model = null;
         self.closed = true;
         self.mem.deinit();
     }

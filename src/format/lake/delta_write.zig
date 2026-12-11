@@ -1383,6 +1383,12 @@ pub const Sink = struct {
     /// identity columns' counters, and whether rows are reshaped to the table's
     /// column order first (a column the rows lack being built).
     rules: ?*const rules_mod.Rules = null,
+    /// The writer a plain write's units are opened from (`openUnit`), each encoded
+    /// on the lane that read its rows and placed in the open file as it commits;
+    /// null where the rows are routed, merged, ruled or numbered here.
+    model: ?*pqwrite.Writer = null,
+    /// Held while a lane words a refusal into the sink's memory.
+    msg_mu: std.Thread.Mutex = .{},
     views: []const rules_mod.ColView = &.{},
     fill: []const bool = &.{},
     next: []?i64 = &.{},
@@ -1448,6 +1454,8 @@ pub const Sink = struct {
             self.cdc_phys = cp;
             self.feed = true;
         };
+        if (p.parts.len == 0 and p.mode != .upsert and p.dml == null and p.row == null and self.merging == null and self.rules == null and !self.feed)
+            self.model = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
         try self.header();
         return self;
     }
@@ -1637,10 +1645,60 @@ pub const Sink = struct {
     }
 
     pub fn sink(self: *Sink) driver.Sink {
-        return .{ .ptr = self, .vtable = &vtable };
+        return .{ .ptr = self, .vtable = if (self.model != null and self.compacting == null) &unit_vtable else &vtable };
     }
 
     const vtable = driver.sinkVTable(Sink);
+    const unit_vtable = blk: {
+        var v = driver.sinkVTable(Sink);
+        v.openUnit = Unit.open;
+        v.unit_rows = pqwrite.Writer.unit_rows;
+        break :blk v;
+    };
+
+    /// A unit of a plain write's rows: checked and laid out as the file holds them,
+    /// and encoded, on the lane that read them; placed in the open file, which rolls
+    /// past `roll_bytes` as `writeRows` rolls it, when the unit commits in order.
+    const Unit = struct {
+        sink: *Sink,
+        inner: driver.UnitEncoder,
+
+        fn open(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!driver.UnitEncoder {
+            const s: *Sink = @ptrCast(@alignCast(ptr));
+            const u = try arena.create(Unit);
+            u.* = .{ .sink = s, .inner = try s.model.?.openUnit(arena) };
+            return .{ .ptr = u, .vtable = &unit_enc };
+        }
+
+        fn write(ptr: *anyopaque, arena: std.mem.Allocator, b: Batch) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            if (b.len == 0) return;
+            try u.sink.check(b);
+            try u.inner.write(arena, try u.sink.fileBatch(arena, b, null, false));
+        }
+
+        fn seal(ptr: *anyopaque) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            return u.inner.seal();
+        }
+
+        fn place(ptr: *anyopaque) anyerror!void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            const s = u.sink;
+            const o = try s.fileFor("", &.{}, false);
+            o.writer.takeUnit(u.inner) catch |e| return s.explainWrite(e);
+            s.tick += 1;
+            o.used = s.tick;
+            if (o.writer.offset >= roll_bytes) try s.finishFile("");
+        }
+
+        fn drop(ptr: *anyopaque) void {
+            const u: *Unit = @ptrCast(@alignCast(ptr));
+            u.inner.discard();
+        }
+
+        const unit_enc = driver.UnitEncoder.VTable{ .write = write, .seal = seal, .commit = place, .discard = drop };
+    };
 
     pub fn writeBatch(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
         if (self.merging) |m| return m.take(b);
@@ -1723,21 +1781,40 @@ pub const Sink = struct {
             if (c.nullable and !narrow) continue;
             for (0..b.len) |r| {
                 if (!col.validity.get(r)) {
-                    if (!c.nullable) return eval.explain(Error.DeltaNullInNotNull, try msgfmt.allocPrint(self.mem.allocator(), "column `{s}` is NOT NULL in {s}, but a row holds NULL in it", .{ c.name, self.plan.name }));
+                    if (!c.nullable) return eval.explain(Error.DeltaNullInNotNull, try self.worded("column `{s}` is NOT NULL in {s}, but a row holds NULL in it", .{ c.name, self.plan.name }));
                     continue;
                 }
                 if (!narrow) continue;
                 const x = col.data.i64[r];
                 const lim = @as(i64, 1) << @intCast(c.phys.int_bits - 1);
                 if (x < -lim or x >= lim)
-                    return eval.explain(Error.DeltaValueOutOfRange, try msgfmt.allocPrint(self.mem.allocator(), "column `{s}` is `{s}` in {s}, which cannot hold {d}", .{ c.name, c.delta_type, self.plan.name, x }));
+                    return eval.explain(Error.DeltaValueOutOfRange, try self.worded("column `{s}` is `{s}` in {s}, which cannot hold {d}", .{ c.name, c.delta_type, self.plan.name, x }));
             }
         }
+    }
+
+    /// A refusal's words, in the sink's memory, which lanes encoding units share.
+    fn worded(self: *Sink, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        self.msg_mu.lock();
+        defer self.msg_mu.unlock();
+        return msgfmt.allocPrint(self.mem.allocator(), fmt, args);
     }
 
     /// Writes the rows of `b` at `rows` (every row when null) to the file of the
     /// partition `key` names.
     fn writeRows(self: *Sink, arena: std.mem.Allocator, b: Batch, rows: ?[]const usize, values: []const ?[]const u8, part_key: []const u8, cdc: bool) !void {
+        const key = if (cdc) try std.mem.concat(arena, u8, &.{ "\x01", part_key }) else part_key;
+        const fb = try self.fileBatch(arena, b, rows, cdc);
+        const o = try self.fileFor(key, values, cdc);
+        o.writer.writeBatch(arena, fb) catch |e| return self.explainWrite(e);
+        self.tick += 1;
+        o.used = self.tick;
+        if (o.writer.offset >= roll_bytes) try self.finishFile(key);
+    }
+
+    /// The rows of `b` at `rows` (every row when null) as a data file holds them:
+    /// its columns in the file's order, each converted to its physical layout.
+    fn fileBatch(self: *const Sink, arena: std.mem.Allocator, b: Batch, rows: ?[]const usize, cdc: bool) !Batch {
         const p = self.plan;
         const row_src: ?[2]usize = if (cdc) null else if (p.row) |r| r.src else null;
         const cols = try arena.alloc(column.Column, p.data.len + @as(usize, if (row_src != null) 2 else if (cdc) 1 else 0));
@@ -1749,7 +1826,6 @@ pub const Sink = struct {
             const kind = b.columns[b.columns.len - 1];
             cols[p.data.len] = if (rows) |x| try column.permute(arena, kind, x) else kind;
         }
-        const key = if (cdc) try std.mem.concat(arena, u8, &.{ "\x01", part_key }) else part_key;
         for (p.data, cols[0..p.data.len]) |k, *c| {
             const pc = p.cols[k];
             if (pc.src == absent) {
@@ -1766,11 +1842,7 @@ pub const Sink = struct {
             } else if (pc.ty.isNested() and !src.ty.eql(pc.ty)) src = try fit.reshape(arena, src, pc.ty);
             c.* = if (rows) |x| try column.permute(arena, src, x) else src;
         }
-        const o = try self.fileFor(key, values, cdc);
-        o.writer.writeBatch(arena, .{ .schema = if (cdc) &self.cdc_schema else &self.file_schema, .columns = cols, .len = if (rows) |x| x.len else b.len }) catch |e| return self.explainWrite(e);
-        self.tick += 1;
-        o.used = self.tick;
-        if (o.writer.offset >= roll_bytes) try self.finishFile(key);
+        return .{ .schema = if (cdc) &self.cdc_schema else &self.file_schema, .columns = cols, .len = if (rows) |x| x.len else b.len };
     }
 
     /// Writes the deletion vectors of files an UPSERT keeps (`readds`) to one file
@@ -2114,6 +2186,8 @@ pub const Sink = struct {
     }
 
     fn destroy(self: *Sink) void {
+        if (self.model) |m| m.abort();
+        self.model = null;
         if (self.merging) |m| m.deinit();
         self.merging = null;
         self.adds.deinit();

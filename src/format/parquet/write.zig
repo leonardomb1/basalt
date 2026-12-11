@@ -642,6 +642,43 @@ pub const Writer = struct {
         return self;
     }
 
+    /// A writer of `schema`'s columns that writes no file: its units (`openUnit`),
+    /// encoded on the lanes that read their rows, go into the files of a writer of
+    /// the same columns by its `takeUnit`, so a sink that rolls from file to file
+    /// still has its row groups encoded in parallel. `abort` frees it.
+    pub fn openModel(plan_arena: std.mem.Allocator, schema: types.Schema, compression: codec.Codec, phys: []const Physical) !*Writer {
+        if (!codec.canCompress(compression)) return codec.Error.UnsupportedCodec;
+        const mem = try plan_arena.create(std.heap.ArenaAllocator);
+        mem.* = std.heap.ArenaAllocator.init(pagecache.process);
+        errdefer mem.deinit();
+        const arena = mem.allocator();
+        const plan = try planColumns(arena, schema, phys);
+        const self = try plan_arena.create(Writer);
+        self.* = .{
+            .arena = arena,
+            .scratch = std.heap.ArenaAllocator.init(pagecache.process),
+            .out = try Output.openMemory(arena),
+            .schema = schema,
+            .maps = plan.maps,
+            .lays = plan.lays,
+            .paths = plan.paths,
+            .compression = compression,
+            .cols = try newCols(arena, arena, plan),
+            .groups = List(RowGroupMeta).init(arena),
+            .own_mem = mem,
+        };
+        return self;
+    }
+
+    /// Unit `u`, sealed, written after everything this writer holds: a unit another
+    /// writer of the same columns opened (`openModel`'s), its row groups placed as
+    /// its own `commit` would place them in the writer that opened it.
+    pub fn takeUnit(self: *Writer, u: driver.UnitEncoder) !void {
+        const ue: *UnitEnc = @ptrCast(@alignCast(u.ptr));
+        if (ue.enc) |e| return self.appendEncoded(e);
+        for (ue.held.items) |b| try self.writeBatch(ue.arena, b);
+    }
+
     fn emit(self: *Writer, bytes: []const u8) !void {
         self.out.writer().writeAll(bytes) catch |e| return self.out.specific(e);
         self.offset += @intCast(bytes.len);
