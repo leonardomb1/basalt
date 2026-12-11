@@ -167,6 +167,25 @@ fn minMaxOf(schema: []const parquet.SchemaElement, leaves: []const Leaf, groups:
     return .{ .min = lo orelse return null, .max = hi orelse return null };
 }
 
+/// The rows of column `name` that are not NULL, from the footer: every row when no
+/// level of it is optional, else the rows less each row group's `null_count`; null
+/// when a row group lacks that statistic or the column is repeated or not found.
+pub fn fileNonNulls(rdr: *const Reader, name: []const u8) ?i64 {
+    return nonNullsOf(rdr.leaves, rdr.md.row_groups, rdr.md.num_rows, name);
+}
+
+fn nonNullsOf(leaves: []const Leaf, groups: []const parquet.RowGroup, rows: i64, name: []const u8) ?i64 {
+    const lf = findLeaf(leaves, name) orelse return null;
+    if (lf.max_def == 0) return rows;
+    var nulls: i64 = 0;
+    for (groups) |g| {
+        if (lf.chunk_idx >= g.columns.len) return null;
+        const meta = g.columns[lf.chunk_idx].meta orelse return null;
+        nulls += meta.stats.null_count orelse return null;
+    }
+    return rows - nulls;
+}
+
 pub fn wanted(want: ?[]const []const u8, name: []const u8) bool {
     const names = want orelse return true;
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
@@ -584,4 +603,21 @@ test "statBound: a NaN is no bound, a float max is NaN, anything else is itself"
     try testing.expect(std.math.isNan(statBound(.{ .float = 2 }, .max).?.float));
     try testing.expectEqual(@as(i64, 7), statBound(.{ .int = 7 }, .max).?.int);
     try testing.expectEqual(@as(i64, 7), statBound(.{ .timestamp = 7 }, .max).?.timestamp);
+}
+
+test "COUNT(col) from the footer: every row of a required column, the rows less each group's null_count, unknown when one group lacks it" {
+    const req = [_]Leaf{.{ .schema_idx = 1, .chunk_idx = 0, .name = "r", .max_def = 0, .max_rep = 0 }};
+    const opt = [_]Leaf{.{ .schema_idx = 1, .chunk_idx = 0, .name = "o", .max_def = 1, .max_rep = 0 }};
+    const rep = [_]Leaf{.{ .schema_idx = 1, .chunk_idx = 0, .name = "l", .max_def = 1, .max_rep = 1 }};
+    var a = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .int64, .stats = .{ .null_count = 2 } } }};
+    var b = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .int64, .stats = .{ .null_count = 5 } } }};
+    var c = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .int64, .stats = .{} } }};
+    const ga = parquet.RowGroup{ .columns = &a, .num_rows = 10 };
+    const gb = parquet.RowGroup{ .columns = &b, .num_rows = 10 };
+    const gc = parquet.RowGroup{ .columns = &c, .num_rows = 10 };
+    try testing.expectEqual(@as(?i64, 30), nonNullsOf(&req, &.{ ga, gb, gc }, 30, "r"));
+    try testing.expectEqual(@as(?i64, 13), nonNullsOf(&opt, &.{ ga, gb }, 20, "o"));
+    try testing.expectEqual(@as(?i64, null), nonNullsOf(&opt, &.{ ga, gc }, 20, "o"));
+    try testing.expectEqual(@as(?i64, null), nonNullsOf(&rep, &.{ga}, 10, "l"));
+    try testing.expectEqual(@as(?i64, null), nonNullsOf(&opt, &.{ga}, 10, "missing"));
 }

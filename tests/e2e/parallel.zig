@@ -277,6 +277,29 @@ test "a DATE bound skips row groups however its value is written: a literal, a C
     }
 }
 
+test "COUNT(col) of a Parquet file is answered from its footer: the rows less the column's NULLs, no row read" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    {
+        const make = try std.mem.replaceOwned(u8, a, "LOAD INTO '$B/n.parquet' AS SELECT range AS id, CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS v FROM range(10);", "$B", base);
+        var diag: Diag = .{};
+        _ = try exec(alloc, make, .{ .log = .{ .quiet = true } }, &diag);
+    }
+    const script = try std.mem.replaceOwned(u8, a, "LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n, COUNT(id) AS ci, COUNT(v) AS cv, MIN(v) AS lo FROM '$B/n.parquet';", "$B", base);
+    for ([_]usize{ 1, 4 }) |threads| {
+        var diag: Diag = .{};
+        var summary: basalt.obs.Summary = .{ .run_id = 0 };
+        _ = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+        try std.testing.expectEqualStrings("n,ci,cv,lo\n10,10,6,1\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16));
+        try std.testing.expectEqual(@as(u64, 0), summary.rows_read);
+    }
+}
+
 test "parallel parquet aggregate: a join then an ungrouped agg (threads>1)" {
     const alloc = std.testing.allocator;
     const q = "WITH d AS (SELECT id AS did FROM '$IN' WHERE id <= 50) " ++

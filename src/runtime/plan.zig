@@ -644,7 +644,8 @@ fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     return path;
 }
 
-/// `agg`'s values from `rdr`'s footer: `COUNT(*)` its row count, `MIN(col)` and
+/// `agg`'s values from `rdr`'s footer: `COUNT(*)` its row count, `COUNT(col)` the
+/// rows less the column's NULLs (`fileNonNulls`), `MIN(col)` and
 /// `MAX(col)` the column's over every row group's statistics (`fileMinMax`); null as
 /// soon as one aggregate is another, or a row group lacks the column's statistics.
 fn footerValues(env: *Env, rdr: *const pqdecode.Reader, agg: ast.Stage) !?FooterAnswer {
@@ -657,8 +658,12 @@ fn footerValues(env: *Env, rdr: *const pqdecode.Reader, agg: ast.Stage) !?Footer
         if (ra.distinct) return null;
         switch (ra.func) {
             .count => {
-                if (ra.arg != null) return null;
-                out.* = .{ .int = rdr.md.num_rows };
+                const arg = ra.arg orelse {
+                    out.* = .{ .int = rdr.md.num_rows };
+                    continue;
+                };
+                if (arg.* != .field) return null;
+                out.* = .{ .int = pqdecode.fileNonNulls(rdr, arg.field.last()) orelse return null };
             },
             .min, .max => {
                 const arg = ra.arg orelse return null;
