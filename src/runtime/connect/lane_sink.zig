@@ -155,7 +155,7 @@ pub const ReplacePlan = struct {
             return e;
         };
         const apply = if (self.upsert) |keys|
-            try replace.upsertApplySql(a, self.target, self.staging, self.schema, keys)
+            (if (self.dialect == .clickhouse) try replace.clickhouseUpsertSql(a, self.target, self.staging, self.schema, keys) else try replace.upsertApplySql(a, self.target, self.staging, self.schema, keys))
         else if (self.insert)
             try replace.insertApplySql(a, self.dialect, self.target, self.staging, self.schema)
         else
@@ -192,7 +192,8 @@ pub const ReplacePlan = struct {
     /// would update a row from two of them, or insert both.
     fn checkKeysOnce(self: *ReplacePlan, a: std.mem.Allocator, keys: []const []const u8) !void {
         const conn = try connectSql(self.gpa, self.kind, self.cfg);
-        const cur = conn.queryCursor(try replace.upsertDupSql(a, self.staging, keys)) catch |e| {
+        const dup = if (self.dialect == .clickhouse) try replace.clickhouseDupSql(a, self.staging, keys) else try replace.upsertDupSql(a, self.staging, keys);
+        const cur = conn.queryCursor(dup) catch |e| {
             conn.close();
             return e;
         };
@@ -323,6 +324,7 @@ pub fn redialFor(arena: std.mem.Allocator, kind: SqlKind, cfg: DbConfig) !sql.Re
 /// cannot drift. On error the caller still owns and closes `conn`. `lock` lets the
 /// bulk load take the table lock (`sql.BulkSink`).
 pub fn openBulkOrInsert(gpa: std.mem.Allocator, conn: anytype, comptime BulkSink: type, dialect: sql.Dialect, target: []const u8, schema: types.Schema, mode: ast.WriteMode, redial: ?sql.Redial, errctx: ?*op.ErrCtx, lock: bool) !driver.Sink {
+    if (comptime BulkSink == void) return error.ClickHouseWriteUnsupported;
     if (mode != .upsert) {
         const b = try BulkSink.open(gpa, conn, target, schema, mode, redial, lock);
         b.errctx = errctx;
@@ -367,7 +369,7 @@ pub fn buildParallelSink(env: *Env, w: ast.Write, schema_in: types.Schema) !?par
 /// batches scanned the target once each, without an index on the keys for every
 /// row, and on lanes deadlocked against each other.
 pub fn stagedUpsert(dialect: sql.Dialect, w: ast.Write) bool {
-    return dialect == .sqlserver and w.mode == .upsert and w.mode.upsert.keys.len > 0 and w.insert == null;
+    return (dialect == .sqlserver or dialect == .clickhouse) and w.mode == .upsert and w.mode.upsert.keys.len > 0 and w.insert == null;
 }
 
 /// The question whether `w`'s table is there, which `replacesFresh` asks of a REPLACE

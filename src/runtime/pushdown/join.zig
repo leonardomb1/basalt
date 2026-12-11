@@ -72,7 +72,7 @@ pub fn keyPair(arena: std.mem.Allocator, dialect: Dialect, kind: ast.JoinKind, l
         .timestamp => if (rk != .timestamp) mixed(arena, l, r) else if (dialect == .sqlserver) msTemporal(arena, l, r) else .plain,
         .time => if (rk == .time) timePair(arena, dialect, l, r) else mixed(arena, l, r),
         .bool => if (rk != .bool) mixed(arena, l, r) else switch (dialect) {
-            .postgres, .sqlserver => .plain,
+            .postgres, .sqlserver, .clickhouse => .plain,
             .mysql, .starrocks, .doris => refuse(arena, "bool keys `{s}` and `{s}` are numbers to {s}, which the engine reads as true or false", .{ l.label, r.label, @tagName(dialect) }),
         },
         .bytes, .array, .@"struct", .map => refuse(arena, "a {s} key (`{s}`) stays in the engine", .{ @tagName(lk), l.label }),
@@ -88,7 +88,7 @@ pub fn nameTooLong(arena: std.mem.Allocator, dialect: Dialect, name: []const u8)
             const units = std.unicode.calcUtf16LeLen(name) catch name.len;
             if (units > 128) return try msgfmt.allocPrint(arena, "column `{s}` is longer than the 128 characters SQL Server takes in a name", .{name});
         },
-        .mysql, .starrocks, .doris => {},
+        .mysql, .starrocks, .doris, .clickhouse => {},
     }
     return null;
 }
@@ -162,7 +162,7 @@ fn floatPair(arena: std.mem.Allocator, dialect: Dialect, f: KeyCol, o: KeyCol) !
             switch (dialect) {
                 .sqlserver => return .plain,
                 .postgres => if (f.facts) |ff| if (o.facts) |of| if (ff.declared.len > 0 and sameFamily(ff.declared, of.declared)) return .plain,
-                .mysql, .starrocks, .doris => {},
+                .mysql, .starrocks, .doris, .clickhouse => {},
             }
             return refuse(arena, "float keys `{s}` and `{s}` meet as the source stores them, which the engine reads back rounded", .{ f.label, o.label });
         },

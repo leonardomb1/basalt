@@ -53,6 +53,9 @@ io_timeout_s: u32 = @intCast(@divTrunc(netconn.request_timeout_ms, 1000)),
 /// When this is `true`, the next time this client performs an HTTPS request,
 /// it will first rescan the system for root certificates.
 next_https_rescan_certs: bool = true,
+/// False takes any certificate an HTTPS server presents, its chain and name
+/// unchecked, as a database connection's `tls = 'insecure'` does.
+tls_verify: bool = true,
 
 /// The pool of connections that can be reused (and currently in use).
 connection_pool: ConnectionPool = .{},
@@ -346,8 +349,8 @@ pub const Connection = struct {
                     tls.connection.stream_reader.interface(),
                     &tls.connection.stream_writer.interface,
                     .{
-                        .host = .{ .explicit = remote_host },
-                        .ca = .{ .bundle = client.ca_bundle },
+                        .host = if (client.tls_verify) .{ .explicit = remote_host } else .no_verification,
+                        .ca = if (client.tls_verify) .{ .bundle = client.ca_bundle } else .no_verification,
                         .read_buffer = tls_read_buffer,
                         .write_buffer = socket_write_buffer,
                         .allow_truncation_attacks = true,

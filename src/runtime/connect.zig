@@ -47,6 +47,7 @@ const registry = @import("connect/registry.zig");
 const tds = @import("../db/sqlserver/tds.zig");
 const mysql = @import("../db/mysql.zig");
 const flight = @import("../db/flight/client.zig");
+const clickhouse = @import("../db/clickhouse.zig");
 const postgres = @import("../db/postgres.zig");
 const sql = @import("../db/sql.zig");
 const http_client = @import("../net/http_client.zig");
@@ -148,6 +149,21 @@ pub fn SqlDriver(comptime kind: SqlKind) type {
             pub fn connect(gpa: std.mem.Allocator, cfg: DbConfig) !*tds.Conn {
                 if (comptime !platform.net) return error.NetworkNotBuiltIn;
                 return tdsConnect(gpa, cfg) catch |e| return sql.onWire(e);
+            }
+        },
+        .clickhouse => struct {
+            pub const Bulk = clickhouse.InsertSink;
+            pub fn connect(gpa: std.mem.Allocator, cfg: DbConfig) !*clickhouse.Conn {
+                if (comptime !platform.net) return error.NetworkNotBuiltIn;
+                return clickhouse.Conn.connect(gpa, .{
+                    .host = cfg.host,
+                    .port = cfg.port,
+                    .user = if (cfg.user.len > 0) cfg.user else "default",
+                    .password = cfg.password,
+                    .database = cfg.database,
+                    .tls = cfg.tls,
+                    .timeouts = cfg.timeouts(),
+                }) catch |e| return sql.onWire(e);
             }
         },
     };

@@ -54,6 +54,7 @@ pub const mysql = @import("db/mysql.zig");
 pub const postgres = @import("db/postgres.zig");
 pub const wire = @import("db/wire.zig");
 pub const flight = @import("db/flight/client.zig");
+pub const clickhouse = @import("db/clickhouse.zig");
 pub const flight_h2 = @import("db/flight/h2.zig");
 pub const flight_hpack = @import("db/flight/hpack.zig");
 pub const flight_proto = @import("db/flight/proto.zig");

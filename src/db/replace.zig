@@ -54,6 +54,11 @@ pub fn intrinsics(d: sql.Dialect) Intrinsics {
                 return msgfmt.allocPrint(a, "SELECT * INTO {s} FROM {s} WHERE 1 = 0 UNION ALL SELECT * FROM {s} WHERE 1 = 0", .{ stg, target, target });
             }
         }.f },
+        .clickhouse => .{ .begin = "", .commit = "", .truncate_in_txn = false, .createLike = struct {
+            fn f(a: std.mem.Allocator, stg: []const u8, target: []const u8) error{OutOfMemory}![]const u8 {
+                return msgfmt.allocPrint(a, "CREATE TABLE {s} AS {s}", .{ stg, target });
+            }
+        }.f },
         .mysql, .starrocks, .doris => .{ .begin = "START TRANSACTION", .commit = "COMMIT", .truncate_in_txn = false, .createLike = struct {
             fn f(a: std.mem.Allocator, stg: []const u8, target: []const u8) error{OutOfMemory}![]const u8 {
                 return msgfmt.allocPrint(a, "CREATE TABLE {s} LIKE {s}", .{ stg, target });
@@ -95,6 +100,7 @@ pub fn cutoverSql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8, stag
     const in = intrinsics(d);
     const qt = try sql.quoteIdent(a, d, target);
     const qs = try sql.quoteIdent(a, d, staging);
+    if (d == .clickhouse) return a.dupe([]const u8, &.{try msgfmt.allocPrint(a, "EXCHANGE TABLES {s} AND {s}", .{ qt, qs })});
     const cols = try sql.colList(a, d, schema);
     var out = std.array_list.Managed([]const u8).init(a);
     try out.append(in.begin);
@@ -130,6 +136,7 @@ pub fn insertSetupSql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8, 
     out[1] = switch (d) {
         .postgres => try msgfmt.allocPrint(a, "CREATE UNLOGGED TABLE {s} AS SELECT {s} FROM {s} WITH NO DATA", .{ qs, cols, qt }),
         .sqlserver => try msgfmt.allocPrint(a, "SELECT {s} INTO {s} FROM {s} WHERE 1 = 0 UNION ALL SELECT {s} FROM {s} WHERE 1 = 0", .{ cols, qs, qt, cols, qt }),
+        .clickhouse => try msgfmt.allocPrint(a, "CREATE TABLE {s} ENGINE = MergeTree ORDER BY tuple() AS SELECT {s} FROM {s} WHERE 0", .{ qs, cols, qt }),
         .mysql, .starrocks, .doris => blk: {
             var nulls = std.array_list.Managed(u8).init(a);
             for (schema.fields, 0..) |_, i| try nulls.appendSlice(if (i == 0) "NULL" else ", NULL");
@@ -149,7 +156,7 @@ pub fn insertApplySql(a: std.mem.Allocator, d: sql.Dialect, target: []const u8, 
     const qs = try sql.quoteIdent(a, d, staging);
     const cols = try sql.colList(a, d, schema);
     const insert = try msgfmt.allocPrint(a, "INSERT INTO {s} ({s}) SELECT {s} FROM {s}", .{ qt, cols, cols, qs });
-    if (d == .starrocks or d == .doris) return a.dupe([]const u8, &.{insert});
+    if (d == .starrocks or d == .doris or d == .clickhouse) return a.dupe([]const u8, &.{insert});
     var out = std.array_list.Managed([]const u8).init(a);
     try out.append(in.begin);
     if (d == .sqlserver) {
@@ -204,6 +211,31 @@ pub fn upsertApplySql(a: std.mem.Allocator, target: []const u8, staging: []const
 /// The first key the staged rows of a SQL Server UPSERT hold more than once, with
 /// its count: `MERGE` would update one target row from two of them, or insert both.
 /// A row with a NULL key matches no row and is inserted, so it is not counted.
+/// A ClickHouse UPSERT: the target's rows of every key staged deleted, then the
+/// staged rows inserted. Two statements, as ClickHouse has no transaction or MERGE: a
+/// reader between them misses those keys, and a failure between them leaves them
+/// deleted (the staging table holds the rows until it is dropped).
+pub fn clickhouseUpsertSql(a: std.mem.Allocator, target: []const u8, staging: []const u8, schema: types.Schema, keys: []const []const u8) ![]const []const u8 {
+    const d: sql.Dialect = .clickhouse;
+    const qt = try sql.quoteIdent(a, d, target);
+    const qs = try sql.quoteIdent(a, d, staging);
+    const ks = try sql.quoteNames(a, d, keys);
+    const cols = try sql.colList(a, d, schema);
+    return a.dupe([]const u8, &.{
+        try msgfmt.allocPrint(a, "DELETE FROM {s} WHERE ({s}) IN (SELECT {s} FROM {s})", .{ qt, ks, ks, qs }),
+        try msgfmt.allocPrint(a, "INSERT INTO {s} ({s}) SELECT {s} FROM {s}", .{ qt, cols, cols, qs }),
+    });
+}
+
+/// `upsertDupSql` in ClickHouse's words.
+pub fn clickhouseDupSql(a: std.mem.Allocator, staging: []const u8, keys: []const []const u8) ![]const u8 {
+    const d: sql.Dialect = .clickhouse;
+    var nn = std.array_list.Managed(u8).init(a);
+    for (keys, 0..) |k, i| try nn.writer().print("{s}{s} IS NOT NULL", .{ if (i > 0) " AND " else "", try sql.quoteName(a, d, k) });
+    const ks = try sql.quoteNames(a, d, keys);
+    return msgfmt.allocPrint(a, "SELECT {s}, toInt64(count()) AS n FROM {s} WHERE {s} GROUP BY {s} HAVING count() > 1 LIMIT 1", .{ ks, try sql.quoteIdent(a, d, staging), nn.items, ks });
+}
+
 pub fn upsertDupSql(a: std.mem.Allocator, staging: []const u8, keys: []const []const u8) ![]const u8 {
     const d: sql.Dialect = .sqlserver;
     var ks = std.array_list.Managed(u8).init(a);
@@ -225,7 +257,7 @@ pub fn upsertDupSql(a: std.mem.Allocator, staging: []const u8, keys: []const []c
 /// rather than creating the target, staging beside it and copying the rows over.
 /// MySQL and PostgreSQL; SQL Server keeps the copy.
 pub fn renamesFresh(d: sql.Dialect) bool {
-    return d == .mysql or d == .postgres;
+    return d == .mysql or d == .postgres or d == .clickhouse;
 }
 
 /// A query that returns a row when `target` exists, as a table or a view, in its

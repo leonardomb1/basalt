@@ -141,7 +141,7 @@ test "a server that accepts and never answers fails each database login within c
     defer ar.deinit();
     const a = ar.allocator();
     const want = try msgfmt.allocPrint(a, "ConnectionTimedOut: 127.0.0.1:{d}: login did not answer within 1 s", .{port});
-    for ([_]SqlKind{ .postgres, .mysql, .sqlserver }) |kind| {
+    for ([_]SqlKind{ .postgres, .mysql, .sqlserver, .clickhouse }) |kind| {
         const cfg = DbConfig{ .host = "127.0.0.1", .port = port, .connect_timeout = 1 };
         const e = if (@import("../connect.zig").connectSql(std.testing.allocator, kind, cfg)) |c| {
             c.close();

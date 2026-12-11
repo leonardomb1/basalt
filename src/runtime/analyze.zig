@@ -2434,7 +2434,7 @@ const Ctx = struct {
 /// value only the run knows to the run.
 pub fn deleteProblem(arena: std.mem.Allocator, w: ast.Write, stages: []const ast.Stage, connections: *const std.StringHashMap(ast.Connection), params: *const ParamMap, schema: types.Schema, offline: bool) !?[]const u8 {
     if (connections.get(w.connector)) |conn| {
-        const info = connect.sqlConnInfo(conn) orelse return "`DELETE FROM` deletes from a database table (postgres, mysql, sqlserver, starrocks, doris) or a Delta or Iceberg table's folder";
+        const info = connect.sqlConnInfo(conn) orelse return "`DELETE FROM` deletes from a database table (postgres, mysql, sqlserver, starrocks, doris, clickhouse) or a Delta or Iceberg table's folder";
         if (deleteShapeProblem(stages)) |why| return why;
         return switch (try deleteConds(arena, w, stages, info.dialect, schema, params, offline)) {
             .sql, .unbound => null,
@@ -2564,7 +2564,7 @@ pub fn updateProblem(arena: std.mem.Allocator, w: ast.Write, stages: []const ast
     if (table_schema) |ts| if (ts.fields.len > 0) for (u.sets) |st| if (update_rules.column(ts, st.column) == null)
         return try msgfmt.allocPrint(arena, "`UPDATE` sets column `{s}`, which {s} lacks", .{ st.column, w.target });
     if (connections.get(w.connector)) |conn| {
-        const info = connect.sqlConnInfo(conn) orelse return "`UPDATE` changes a database table (postgres, mysql, sqlserver, starrocks, doris) or a Delta or Iceberg table's folder";
+        const info = connect.sqlConnInfo(conn) orelse return "`UPDATE` changes a database table (postgres, mysql, sqlserver, starrocks, doris, clickhouse) or a Delta or Iceberg table's folder";
         return switch (try update_rules.build(arena, u, dmlTable(w.target), sh, info.dialect, table_schema orelse .{ .fields = &.{} }, params, offline)) {
             .sql, .unbound => null,
             .unsendable => |x| try updateUnsent(arena, w.target, x, info.dialect),

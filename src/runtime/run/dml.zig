@@ -135,6 +135,8 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const sh = (try update_rules.shapeOf(a, u, between, &why)).?;
     const table = analyze.dmlTable(w.target);
     const what = try msgfmt.allocPrint(a, "UPDATE {s}", .{w.target});
+    if (d == .clickhouse and sh.from != null)
+        return planErr(env.diag, try msgfmt.allocPrint(a, "{s}: ClickHouse updates a table by `ALTER TABLE … UPDATE`, which takes no rows from another source; update from the table's own columns, or load the new rows with UPSERT", .{what}));
     var built = try updateSql(env, w, sh, d, schema);
     var drops = std.array_list.Managed([]const u8).init(a);
     defer for (drops.items) |t| dropStaging(env, info, conn, t);
@@ -180,7 +182,10 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
             .sqlserver => try msgfmt.allocPrint(a, "UPDATE basalt_target SET {s} FROM {s} AS basalt_target JOIN {s} s ON {s}{s}", .{ sets, qt, qs, on, where }),
             else => try msgfmt.allocPrint(a, "UPDATE {s} SET {s} FROM {s} s WHERE {s}{s}", .{ qt, sets, qs, on, if (where.len > 0) try msgfmt.allocPrint(a, " AND {s}", .{where[" WHERE ".len..]}) else "" }),
         };
-    } else try msgfmt.allocPrint(a, "UPDATE {s} SET {s}{s}", .{ qt, sets, where });
+    } else if (d == .clickhouse)
+        try msgfmt.allocPrint(a, "ALTER TABLE {s} UPDATE {s}{s} SETTINGS mutations_sync = 2", .{ qt, sets, if (where.len > 0) where else " WHERE 1" })
+    else
+        try msgfmt.allocPrint(a, "UPDATE {s} SET {s}{s}", .{ qt, sets, where });
     if (dry) {
         env.log.script(try msgfmt.allocPrint(a, "{s}: would run `{s}`{s}", .{ what, stmt, untyped(arith) }));
         return;

@@ -644,13 +644,15 @@ const Tx = struct {
     }
 
     /// DATE - DATE as the INT number of days between, in the forms checked against
-    /// each database: PostgreSQL's own difference of dates and MySQL's `DATEDIFF`.
-    /// Null for the others (SQL Server has no DATE - DATE, StarRocks and Doris are
-    /// not checked here), so the statement carrying it is refused.
+    /// each database: PostgreSQL's own difference of dates, MySQL's `DATEDIFF` and
+    /// ClickHouse's `dateDiff('day', …)`. Null for the others (SQL Server has no DATE -
+    /// DATE, StarRocks and Doris are not checked here), so the statement carrying it
+    /// is refused.
     fn daysBetween(self: Tx, l: []const u8, r: []const u8) Err!?[]const u8 {
         return switch (self.dialect) {
             .postgres => try self.fmt("({s} - {s})", .{ l, r }),
             .mysql => try self.fmt("DATEDIFF({s}, {s})", .{ l, r }),
+            .clickhouse => try self.fmt("dateDiff('day', {s}, {s})", .{ r, l }),
             .sqlserver, .starrocks, .doris => null,
         };
     }
@@ -1147,12 +1149,13 @@ const Tx = struct {
     }
 
     /// The dialect's case-insensitive LIKE: PostgreSQL's `ILIKE`, which lowers both
-    /// sides by the column's locale; `LIKE` under a MySQL `_ci` or SQL Server `_CI`
+    /// sides by the column's locale, and ClickHouse's, which folds the Latin, Greek and
+    /// Cyrillic pairs; `LIKE` under a MySQL `_ci` or SQL Server `_CI`
     /// collation, which folds; elsewhere `LOWER` of both sides, those dialects'
     /// `LOWER` folding by the column's character set.
     fn ilikeExpr(self: Tx, target: []const u8, pat: []const u8, collation: []const u8) Err![]const u8 {
         const folding = switch (self.dialect) {
-            .postgres => return try self.fmt("({s} ILIKE {s})", .{ target, pat }),
+            .postgres, .clickhouse => return try self.fmt("({s} ILIKE {s})", .{ target, pat }),
             .mysql => std.mem.endsWith(u8, collation, "_ci"),
             .sqlserver => std.mem.indexOf(u8, collation, "_CI") != null,
             .starrocks, .doris => false,
@@ -1277,7 +1280,7 @@ const render = struct {
     fn byServer(dialect: Dialect) bool {
         return switch (dialect) {
             .sqlserver, .mysql => true,
-            .postgres, .starrocks, .doris => false,
+            .postgres, .starrocks, .doris, .clickhouse => false,
         };
     }
 
@@ -1293,7 +1296,7 @@ const render = struct {
         if (!f.trims) return null;
         return switch (dialect) {
             .sqlserver => try dialect.trimExpr(arena, try mssql.trimOperand(arena, args[0], f.byte_order, f.wide)),
-            .mysql, .postgres, .starrocks, .doris => try dialect.trimExpr(arena, args[0]),
+            .mysql, .postgres, .starrocks, .doris, .clickhouse => try dialect.trimExpr(arena, args[0]),
         };
     }
 

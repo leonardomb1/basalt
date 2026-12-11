@@ -121,7 +121,7 @@ fn tableFor(connector: []const u8) ?Table {
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return table(&stream);
     if (conn == .sqlserver) return table(&sqlserver_conn);
-    if (conn == .postgres or conn == .mysql) return table(&joinable);
+    if (conn == .postgres or conn == .mysql or conn == .clickhouse) return table(&joinable);
     return table(&sql);
 }
 
@@ -431,6 +431,7 @@ test "every table lists its keys in the order unknownOptionMsg names them today"
         .{ "sqlserver", "host, port, database, user, password, tls, connect_timeout, query_timeout, auth, domain, realm, kdc, spn, client_id, resource, token, join_pushdown" },
         .{ "starrocks", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression, arrow_flight_port" },
         .{ "doris", "host, port, database, user, password, tls, connect_timeout, query_timeout, fe_host, fe_port, be_url, load_url, buckets, replication_num, auto_create, label_prefix, load_size, compression, arrow_flight_port" },
+        .{ "clickhouse", "host, port, database, user, password, tls, connect_timeout, query_timeout, join_pushdown" },
     };
     for (want) |w| {
         const c = try Fx.opts(a, w[0], "host = 'h'");

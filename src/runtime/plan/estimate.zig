@@ -262,6 +262,7 @@ pub fn statsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const
         .postgres => return msgfmt.allocPrint(arena, "SELECT CAST(c.reltuples AS BIGINT) FROM pg_class c WHERE c.oid = to_regclass({s})", .{try split.catalogObjectLit(arena, dialect, parts)}),
         .sqlserver => return msgfmt.allocPrint(arena, "SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = OBJECT_ID({s}) AND p.index_id IN (0, 1)", .{try split.catalogObjectLit(arena, dialect, parts)}),
         .mysql, .starrocks, .doris => return msgfmt.allocPrint(arena, "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {s}", .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, table) }),
+        .clickhouse => return msgfmt.allocPrint(arena, "SELECT total_rows FROM system.tables WHERE database = {s} AND name = {s}", .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, table) }),
     }
 }
 

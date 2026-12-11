@@ -17,10 +17,71 @@ const TypeKind = types.TypeKind;
 
 pub const Dialect = enum { postgres, mysql, sqlserver, starrocks, doris };
 
-/// The dialect with the same tag as `d`, any enum spelling these five names.
-pub fn dialectOf(d: anytype) Dialect {
+/// The dialect with the same tag as `d`, any enum spelling these five names; null
+/// for one that reads no wire codes (ClickHouse, read as Arrow: `clickhouseDdl`).
+pub fn dialectOf(d: anytype) ?Dialect {
     return switch (d) {
-        inline else => |t| @field(Dialect, @tagName(t)),
+        inline else => |t| if (@hasField(Dialect, @tagName(t))) @field(Dialect, @tagName(t)) else null,
+    };
+}
+
+/// The column type a ClickHouse CREATE TABLE gets for an engine type, before any
+/// `Nullable(...)` of its own: `Date32` and `DateTime64(6, 'UTC')`, as `Date` clamps a
+/// day before 1970 to 1970-01-01 and a zoneless `DateTime64` follows the server's
+/// time zone; text and a time of day as `String`; a list, struct or map as ClickHouse's
+/// own `Array`, `Tuple` and `Map`, as Arrow carries them, each scalar inside
+/// `Nullable` (a map's key excepted, which ClickHouse keeps non-null).
+pub fn clickhouseDdl(arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory}![]const u8 {
+    return switch (ty.kind) {
+        .bool => "Bool",
+        .int => "Int64",
+        .float => "Float64",
+        .decimal => try msgfmt.allocPrint(arena, "Decimal({d},{d})", .{ ty.precision, ty.scale }),
+        .date => "Date32",
+        .timestamp => "DateTime64(6, 'UTC')",
+        .string, .bytes, .time => "String",
+        .array => try msgfmt.allocPrint(arena, "Array({s})", .{try clickhouseInner(arena, (ty.elem orelse return "String").*)}),
+        .@"struct" => blk: {
+            const fs = ty.fields orelse break :blk "String";
+            var out = std.array_list.Managed(u8).init(arena);
+            try out.appendSlice("Tuple(");
+            for (fs, 0..) |f, i| {
+                if (i > 0) try out.appendSlice(", ");
+                try out.append('`');
+                for (f.name) |c| {
+                    if (c == '`' or c == '\\') try out.append('\\');
+                    try out.append(c);
+                }
+                try out.writer().print("` {s}", .{try clickhouseInner(arena, f.ty)});
+            }
+            try out.append(')');
+            break :blk out.items;
+        },
+        .map => blk: {
+            const fs = ty.fields orelse break :blk "String";
+            if (fs.len != 2) break :blk "String";
+            break :blk try msgfmt.allocPrint(arena, "Map({s}, {s})", .{ try clickhouseDdl(arena, fs[0].ty), try clickhouseInner(arena, fs[1].ty) });
+        },
+    };
+}
+
+/// `clickhouseDdl` of a type held inside another, or as a nullable column: a scalar
+/// as `Nullable(...)`; an `Array`, `Tuple` or `Map` as itself, ClickHouse having no
+/// nullable one.
+pub fn clickhouseInner(arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory}![]const u8 {
+    const t = try clickhouseDdl(arena, ty);
+    return switch (ty.kind) {
+        .array, .@"struct", .map => t,
+        else => try msgfmt.allocPrint(arena, "Nullable({s})", .{t}),
+    };
+}
+
+/// The type a ClickHouse `CAST` names for an engine type, or null when the
+/// predicate stays in the engine.
+pub fn clickhouseCast(arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory}!?[]const u8 {
+    return switch (ty.kind) {
+        .int, .float, .decimal, .date, .timestamp, .string => try clickhouseDdl(arena, ty),
+        .bool, .bytes, .time, .array, .@"struct", .map => null,
     };
 }
 
@@ -551,12 +612,34 @@ test "Wire.mysql folds UNSIGNED and binary only where the reader uses them" {
     try testing.expectEqual(@as(?TypeKind, .string), readKind(.mysql, .mysql(0x0f, 0, 63)));
 }
 
-test "dialectOf maps sql.Dialect tag for tag" {
+test "dialectOf maps sql.Dialect tag for tag, ClickHouse to none" {
     const sql = @import("sql.zig");
-    try testing.expectEqual(std.enums.values(sql.Dialect).len, std.enums.values(Dialect).len);
+    try testing.expectEqual(std.enums.values(sql.Dialect).len, std.enums.values(Dialect).len + 1);
     for (std.enums.values(sql.Dialect)) |d| {
-        try testing.expectEqualStrings(@tagName(d), @tagName(dialectOf(d)));
+        if (d == .clickhouse) {
+            try testing.expect(dialectOf(d) == null);
+            continue;
+        }
+        try testing.expectEqualStrings(@tagName(d), @tagName(dialectOf(d).?));
     }
+}
+
+test "ClickHouse columns: Date32 and DateTime64 in UTC, a decimal of its own precision, text as String" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("Date32", try clickhouseDdl(a, types.Type.init(.date)));
+    try testing.expectEqualStrings("DateTime64(6, 'UTC')", try clickhouseDdl(a, types.Type.init(.timestamp)));
+    try testing.expectEqualStrings("Decimal(12,3)", try clickhouseDdl(a, types.Type.decimal(12, 3)));
+    try testing.expectEqualStrings("String", try clickhouseDdl(a, types.Type.init(.bytes)));
+    try testing.expectEqualStrings("Int64", (try clickhouseCast(a, types.Type.init(.int))).?);
+    const dbl = types.Type.init(.float);
+    try testing.expectEqualStrings("Array(Nullable(Float64))", try clickhouseDdl(a, .{ .kind = .array, .elem = &dbl }));
+    const kv = [_]types.Type.Field{ .{ .name = "key", .ty = types.Type.init(.string) }, .{ .name = "value", .ty = types.Type.init(.int) } };
+    try testing.expectEqualStrings("Map(String, Nullable(Int64))", try clickhouseDdl(a, .{ .kind = .map, .fields = &kv }));
+    const st = [_]types.Type.Field{ .{ .name = "a", .ty = types.Type.init(.int) }, .{ .name = "b`c", .ty = types.Type.init(.string) } };
+    try testing.expectEqualStrings("Tuple(`a` Nullable(Int64), `b\\`c` Nullable(String))", try clickhouseDdl(a, .{ .kind = .@"struct", .fields = &st }));
+    try testing.expect((try clickhouseCast(a, types.Type.init(.bool))) == null);
 }
 
 test "the INSERT BULK column type is tds.zig's" {

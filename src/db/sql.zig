@@ -333,12 +333,13 @@ pub const Dialect = enum {
     sqlserver,
     starrocks,
     doris,
+    clickhouse,
 
-    /// Read over the MySQL protocol and written as MySQL writes SQL: backticks, and
-    /// `\` an escape inside a string literal.
+    /// Written as MySQL writes SQL: backticks, and `\` an escape inside a string
+    /// literal (the MySQL family, and ClickHouse, which reads them the same way).
     pub fn mysqlWire(self: Dialect) bool {
         return switch (self) {
-            .mysql, .starrocks, .doris => true,
+            .mysql, .starrocks, .doris, .clickhouse => true,
             .postgres, .sqlserver => false,
         };
     }
@@ -379,7 +380,7 @@ pub const Dialect = enum {
             .sqlserver => for (s) |c| {
                 if (!std.ascii.isPrint(c)) break false;
             } else true,
-            .mysql, .starrocks, .doris => std.mem.indexOfScalar(u8, s, '\\') == null,
+            .mysql, .starrocks, .doris, .clickhouse => std.mem.indexOfScalar(u8, s, '\\') == null,
             .postgres => true,
         };
     }
@@ -395,7 +396,7 @@ pub const Dialect = enum {
     pub fn boolLit(self: Dialect, b: bool) []const u8 {
         return switch (self) {
             .sqlserver => if (b) "1" else "0",
-            .postgres, .mysql, .starrocks, .doris => if (b) "TRUE" else "FALSE",
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => if (b) "TRUE" else "FALSE",
         };
     }
 
@@ -403,7 +404,7 @@ pub const Dialect = enum {
     /// `<=>`; null on SQL Server, which before 2022 has neither.
     pub fn distinctPred(self: Dialect, arena: std.mem.Allocator, l: []const u8, r: []const u8, distinct: bool) !?[]const u8 {
         return switch (self) {
-            .postgres => try msgfmt.allocPrint(arena, "({s} IS {s}DISTINCT FROM {s})", .{ l, if (distinct) "" else "NOT ", r }),
+            .postgres, .clickhouse => try msgfmt.allocPrint(arena, "({s} IS {s}DISTINCT FROM {s})", .{ l, if (distinct) "" else "NOT ", r }),
             .mysql, .starrocks, .doris => if (distinct)
                 try msgfmt.allocPrint(arena, "(NOT ({s} <=> {s}))", .{ l, r })
             else
@@ -417,7 +418,7 @@ pub const Dialect = enum {
     pub fn byteLengthFn(self: Dialect) ?[]const u8 {
         return switch (self) {
             .sqlserver => "DATALENGTH",
-            .mysql, .starrocks, .doris => "LENGTH",
+            .mysql, .starrocks, .doris, .clickhouse => "LENGTH",
             .postgres => null,
         };
     }
@@ -431,7 +432,7 @@ pub const Dialect = enum {
                 '%', '_', '[' => try out.writer().print("[{c}]", .{c}),
                 else => try out.append(c),
             },
-            .postgres, .mysql, .starrocks, .doris => switch (c) {
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => switch (c) {
                 '%', '_', '\\' => return false,
                 else => try out.append(c),
             },
@@ -443,7 +444,7 @@ pub const Dialect = enum {
     /// family's is, PostgreSQL's and SQL Server's skip NULLs.
     pub fn concatNullable(self: Dialect) bool {
         return switch (self) {
-            .mysql, .starrocks, .doris => true,
+            .mysql, .starrocks, .doris, .clickhouse => true,
             .postgres, .sqlserver => false,
         };
     }
@@ -464,6 +465,7 @@ pub const Dialect = enum {
             .mysql => msgfmt.allocPrint(arena, "REGEXP_REPLACE({s}, '\\\\A[ \\t\\r\\n]+|(?<![ \\t\\r\\n])[ \\t\\r\\n]++\\\\z', '')", .{arg}),
             .starrocks, .doris => msgfmt.allocPrint(arena, "REGEXP_REPLACE({s}, '\\\\A[ \\t\\r\\n]+|[ \\t\\r\\n]+\\\\z', '')", .{arg}),
             .sqlserver => msgfmt.allocPrint(arena, "TRIM(CHAR(32) + CHAR(9) + CHAR(13) + CHAR(10) FROM {s})", .{arg}),
+            .clickhouse => msgfmt.allocPrint(arena, "trim(BOTH ' \\t\\r\\n' FROM {s})", .{arg}),
         };
     }
 
@@ -472,14 +474,14 @@ pub const Dialect = enum {
     pub fn ownTrimExpr(self: Dialect, arena: std.mem.Allocator, arg: []const u8) ![]const u8 {
         return switch (self) {
             .sqlserver => msgfmt.allocPrint(arena, "LTRIM(RTRIM({s}))", .{arg}),
-            .postgres, .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "TRIM({s})", .{arg}),
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => msgfmt.allocPrint(arena, "TRIM({s})", .{arg}),
         };
     }
 
     pub fn ceilFn(self: Dialect) []const u8 {
         return switch (self) {
             .sqlserver => "CEILING",
-            .postgres, .mysql, .starrocks, .doris => "CEIL",
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => "CEIL",
         };
     }
 
@@ -487,14 +489,14 @@ pub const Dialect = enum {
     pub fn modExpr(self: Dialect, arena: std.mem.Allocator, a: []const u8, b: []const u8) ![]const u8 {
         return switch (self) {
             .sqlserver => msgfmt.allocPrint(arena, "({s} % {s})", .{ a, b }),
-            .postgres, .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "MOD({s}, {s})", .{ a, b }),
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => msgfmt.allocPrint(arena, "MOD({s}, {s})", .{ a, b }),
         };
     }
 
     pub fn repeatFn(self: Dialect) []const u8 {
         return switch (self) {
             .sqlserver => "REPLICATE",
-            .postgres, .mysql, .starrocks, .doris => "REPEAT",
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => "REPEAT",
         };
     }
 
@@ -502,15 +504,18 @@ pub const Dialect = enum {
     pub fn countFn(self: Dialect) []const u8 {
         return switch (self) {
             .sqlserver => "COUNT_BIG",
-            .postgres, .mysql, .starrocks, .doris => "COUNT",
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => "COUNT",
         };
     }
 
     /// SUM of an integer column that cannot overflow the column's own type, as
-    /// SQL Server's int SUM does.
+    /// SQL Server's int SUM does; on ClickHouse, whose SUM wraps silently past the
+    /// type's range, summed as Int128 and cast back to Int64 by `accurateCast`, which
+    /// fails where the total does not fit, as the engine's own SUM does.
     pub fn intSum(self: Dialect, arena: std.mem.Allocator, col: []const u8) ![]const u8 {
         return switch (self) {
             .sqlserver => msgfmt.allocPrint(arena, "SUM(CAST({s} AS BIGINT))", .{col}),
+            .clickhouse => msgfmt.allocPrint(arena, "accurateCast(SUM(toInt128({s})), 'Int64')", .{col}),
             .postgres, .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "SUM({s})", .{col}),
         };
     }
@@ -520,7 +525,7 @@ pub const Dialect = enum {
     pub fn orderKey(self: Dialect, w: anytype, q: []const u8, desc: bool, nulls_first: bool) !void {
         const dir = if (desc) " DESC" else "";
         switch (self) {
-            .postgres => try w.print("{s}{s} {s}", .{ q, dir, if (nulls_first) "NULLS FIRST" else "NULLS LAST" }),
+            .postgres, .clickhouse => try w.print("{s}{s} {s}", .{ q, dir, if (nulls_first) "NULLS FIRST" else "NULLS LAST" }),
             .mysql, .starrocks, .doris => try w.print("({s} IS NULL){s}, {s}{s}", .{ q, if (nulls_first) " DESC" else "", q, dir }),
             .sqlserver => try w.print("CASE WHEN {s} IS NULL THEN {d} ELSE {d} END, {s}{s}", .{ q, @intFromBool(!nulls_first), @intFromBool(nulls_first), q, dir }),
         }
@@ -530,34 +535,36 @@ pub const Dialect = enum {
     pub fn firstRows(self: Dialect, arena: std.mem.Allocator, base: []const u8, order: []const u8, rows: u64) ![]const u8 {
         return switch (self) {
             .sqlserver => msgfmt.allocPrint(arena, "SELECT TOP ({d}) * FROM ({s}) _t{s}", .{ rows, base, order }),
-            .postgres, .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "SELECT * FROM ({s}) _t{s} LIMIT {d}", .{ base, order, rows }),
+            .postgres, .mysql, .starrocks, .doris, .clickhouse => msgfmt.allocPrint(arena, "SELECT * FROM ({s}) _t{s} LIMIT {d}", .{ base, order, rows }),
         };
     }
 
     fn qOpen(self: Dialect) u8 {
         return switch (self) {
             .postgres => '"',
-            .mysql, .starrocks, .doris => '`',
+            .mysql, .starrocks, .doris, .clickhouse => '`',
             .sqlserver => '[',
         };
     }
     fn qClose(self: Dialect) u8 {
         return switch (self) {
             .postgres => '"',
-            .mysql, .starrocks, .doris => '`',
+            .mysql, .starrocks, .doris, .clickhouse => '`',
             .sqlserver => ']',
         };
     }
 
     /// The column type a CREATE TABLE gets for an engine type, from `typemap`.
     pub fn ddlType(self: Dialect, arena: std.mem.Allocator, ty: types.Type, is_key: bool) ![]const u8 {
-        return typemap.ddlType(typemap.dialectOf(self), arena, ty, is_key);
+        const d = typemap.dialectOf(self) orelse return typemap.clickhouseDdl(arena, ty);
+        return typemap.ddlType(d, arena, ty, is_key);
     }
 
     /// The type a pushed-down `CAST` uses, or null when the predicate stays in the
     /// engine, from `typemap`.
     pub fn castType(self: Dialect, arena: std.mem.Allocator, ty: types.Type) !?[]const u8 {
-        return typemap.castType(typemap.dialectOf(self), arena, ty);
+        const d = typemap.dialectOf(self) orelse return typemap.clickhouseCast(arena, ty);
+        return typemap.castType(d, arena, ty);
     }
 };
 
@@ -605,7 +612,7 @@ const source_vtable = driver.sourceVTable(Source);
 fn flushRowsFor(dialect: Dialect) usize {
     return switch (dialect) {
         .sqlserver => 1000,
-        .postgres, .mysql, .starrocks, .doris => 5000,
+        .postgres, .mysql, .starrocks, .doris, .clickhouse => 5000,
     };
 }
 
@@ -915,6 +922,7 @@ pub fn createTableSql(arena: std.mem.Allocator, dialect: Dialect, qtable: []cons
 pub fn createTableSqlWith(arena: std.mem.Allocator, dialect: Dialect, qtable: []const u8, schema: types.Schema, mode: ast.WriteMode, opts: TableOpts) ![]const u8 {
     if (dialect == .starrocks) return starrocksTableSql(arena, qtable, schema, mode, opts);
     if (dialect == .doris) return dorisTableSql(arena, qtable, schema, mode, opts);
+    if (dialect == .clickhouse) return clickhouseTableSql(arena, qtable, schema, mode, opts);
     const keys: []const []const u8 = switch (mode) {
         .upsert => |u| u.keys,
         else => opts.primary_key,
@@ -947,6 +955,27 @@ pub fn createTableSqlWith(arena: std.mem.Allocator, dialect: Dialect, qtable: []
         try w.print("PRIMARY KEY ({s})", .{try quoteNames(arena, dialect, keys)});
     }
     try w.writeByte(')');
+    return buf.toOwnedSlice();
+}
+
+/// ClickHouse: a `MergeTree` sorted by the UPSERT's keys or the REPLACE's
+/// `primary_key`, those columns as their types (a sorting key may not be nullable),
+/// every other scalar column `Nullable`; with no key, sorted by nothing (`tuple()`).
+fn clickhouseTableSql(arena: std.mem.Allocator, qtable: []const u8, schema: types.Schema, mode: ast.WriteMode, opts: TableOpts) ![]const u8 {
+    const keys: []const []const u8 = switch (mode) {
+        .upsert => |u| u.keys,
+        else => opts.primary_key,
+    };
+    var buf = std.array_list.Managed(u8).init(arena);
+    const w = buf.writer();
+    try w.print("CREATE TABLE IF NOT EXISTS {s} (", .{qtable});
+    for (schema.fields, 0..) |f, i| {
+        if (i > 0) try w.writeAll(", ");
+        const ty = if (nameIn(keys, f.name)) try typemap.clickhouseDdl(arena, f.ty) else try typemap.clickhouseInner(arena, f.ty);
+        try w.print("{s} {s}", .{ try quoteName(arena, .clickhouse, f.name), ty });
+    }
+    try w.writeAll(") ENGINE = MergeTree ORDER BY ");
+    if (keys.len == 0) try w.writeAll("tuple()") else try w.print("({s})", .{try quoteNames(arena, .clickhouse, keys)});
     return buf.toOwnedSlice();
 }
 
@@ -1058,7 +1087,7 @@ fn statementParts(arena: std.mem.Allocator, dialect: Dialect, qtable: []const u8
                 try w.writeAll(" ON DUPLICATE KEY UPDATE ");
                 try writeMysqlUpdate(w, arena, dialect, schema, u.keys);
             },
-            .starrocks, .doris => {},
+            .starrocks, .doris, .clickhouse => {},
             .sqlserver => unreachable,
         },
         else => {},
@@ -1135,7 +1164,7 @@ pub fn colList(arena: std.mem.Allocator, dialect: Dialect, schema: types.Schema)
     return buf.toOwnedSlice();
 }
 
-fn quoteNames(arena: std.mem.Allocator, dialect: Dialect, names: []const []const u8) ![]const u8 {
+pub fn quoteNames(arena: std.mem.Allocator, dialect: Dialect, names: []const []const u8) ![]const u8 {
     var buf = std.array_list.Managed(u8).init(arena);
     for (names, 0..) |n, i| {
         if (i > 0) try buf.append(',');
@@ -1187,10 +1216,12 @@ fn Literal(comptime dialect: Dialect) type {
 
 /// The first and last day a date literal may name on `dialect`: years 1..9999, or
 /// on PostgreSQL 4714-11-24 BC through 294276-12-31, its timestamp's range, so the
-/// literal reads alike against a DATE or a TIMESTAMP column.
+/// literal reads alike against a DATE or a TIMESTAMP column; on ClickHouse
+/// 1900-01-01 through 2299-12-31, what `Date32` and `DateTime64` hold.
 fn literalDays(dialect: Dialect) [2]i64 {
     return switch (dialect) {
         .postgres => comptime .{ civil.daysFromCivil(-4713, 11, 24), civil.daysFromCivil(294276, 12, 31) },
+        .clickhouse => comptime .{ civil.daysFromCivil(1900, 1, 1), civil.daysFromCivil(2299, 12, 31) },
         .mysql, .sqlserver, .starrocks, .doris => comptime .{ civil.epoch.ce1, civil.daysFromCivil(9999, 12, 31) },
     };
 }
@@ -1648,7 +1679,7 @@ fn goldenLiterals(a: std.mem.Allocator, d: Dialect) ![]const []const u8 {
     return out;
 }
 
-test "INSERT literals of every kind, in every dialect" {
+test "INSERT literals of every kind, in every dialect basalt writes (ClickHouse is read only)" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1697,7 +1728,7 @@ test "INSERT literals of every kind, in every dialect" {
         .{ .starrocks, .{ words, ints, floats, decimals, wire_strings, hex, dates, times, stamps, nested, rows } },
         .{ .doris, .{ words, ints, floats, decimals, wire_strings, hex, dates, times, stamps, nested, rows } },
     };
-    try std.testing.expectEqual(std.enums.values(Dialect).len, want.len);
+    try std.testing.expectEqual(std.enums.values(Dialect).len, want.len + 1);
     for (want) |x| try celltext.expectGolden(&x[1], try goldenLiterals(a, x[0]));
 }
 

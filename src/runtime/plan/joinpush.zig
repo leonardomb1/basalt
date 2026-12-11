@@ -72,8 +72,8 @@ pub fn connectionOff(conn: ast.Connection) bool {
 /// Why the dialect keeps a same-connection join in the engine, or null where it descends.
 pub fn dialectWhy(d: Dialect) ?[]const u8 {
     return switch (d) {
-        .postgres, .mysql, .sqlserver => null,
-        .starrocks, .doris => "join pushdown is enabled for postgres, mysql and sqlserver",
+        .postgres, .mysql, .sqlserver, .clickhouse => null,
+        .starrocks, .doris => "join pushdown is enabled for postgres, mysql, sqlserver and clickhouse",
     };
 }
 

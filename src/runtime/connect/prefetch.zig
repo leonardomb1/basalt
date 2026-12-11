@@ -88,7 +88,7 @@ pub fn start(env: *Env, stages: []const ast.Stage) !Prefetch {
     var servers = std.StringArrayHashMap(std.array_list.Managed(Found)).init(env.arena);
     for (found.items) |f| {
         switch (f.tk.server.info.dialect) {
-            .sqlserver, .postgres, .mysql => {},
+            .sqlserver, .postgres, .mysql, .clickhouse => {},
             .starrocks, .doris => continue,
         }
         const gop = try servers.getOrPut(f.tk.server.key);

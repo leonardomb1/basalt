@@ -58,7 +58,7 @@ fn connectionKeys(connector: []const u8) ?[]const []const u8 {
     if (conn.sqlRead() == null) return null;
     if (conn.streamLoad()) return &stream_keys;
     if (std.mem.eql(u8, connector, "sqlserver")) return &sqlserver_keys;
-    if (conn == .postgres or conn == .mysql) return &joinable_keys;
+    if (conn == .postgres or conn == .mysql or conn == .clickhouse) return &joinable_keys;
     return &sql_keys;
 }
 

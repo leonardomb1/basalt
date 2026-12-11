@@ -16,6 +16,7 @@ pub const SqlKind = enum {
     postgres,
     mysql,
     sqlserver,
+    clickhouse,
 
     pub fn parse(name: []const u8) ?SqlKind {
         return std.meta.stringToEnum(SqlKind, name);
@@ -26,6 +27,7 @@ pub const SqlKind = enum {
             .postgres => .postgres,
             .mysql => .mysql,
             .sqlserver => .sqlserver,
+            .clickhouse => .clickhouse,
         };
     }
 
@@ -34,6 +36,7 @@ pub const SqlKind = enum {
             .postgres => 5432,
             .mysql => 3306,
             .sqlserver => 1433,
+            .clickhouse => 8123,
         };
     }
 };
@@ -57,6 +60,7 @@ pub const Connector = enum {
     postgres,
     mysql,
     sqlserver,
+    clickhouse,
 
     pub fn parse(name: []const u8) ?Connector {
         return std.meta.stringToEnum(Connector, name);
@@ -71,6 +75,7 @@ pub const Connector = enum {
             .postgres => .postgres,
             .mysql => .mysql,
             .sqlserver => .sqlserver,
+            .clickhouse => .clickhouse,
             else => null,
         };
     }

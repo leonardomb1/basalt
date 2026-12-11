@@ -280,8 +280,20 @@ fn factsQuery(arena: std.mem.Allocator, dialect: sql.Dialect, parts: []const []c
                 \\FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {s}
             , .{ schema, try split.catalogNameLit(arena, dialect, table) });
         },
+        .clickhouse => {
+            const schema = try sql.schemaLit(arena, dialect, parts);
+            return msgfmt.allocPrint(arena, "SELECT " ++ ch_cols ++ "\nFROM information_schema.COLUMNS c WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {s}", .{ schema, try split.catalogNameLit(arena, dialect, table) });
+        },
     }
 }
+
+/// The ClickHouse column types that are text compared byte for byte: `String`, as is
+/// or `Nullable`/`LowCardinality`; a `FixedString`, padded with zero bytes, is not.
+const ch_text = "('String', 'Nullable(String)', 'LowCardinality(String)', 'LowCardinality(Nullable(String))')";
+
+/// `factsQuery`'s columns for a ClickHouse column `c`: text compared by byte, no
+/// padding ignored, its `ILIKE` folding the Latin, Greek and Cyrillic pairs.
+const ch_cols = "c.COLUMN_NAME, CASE WHEN c.DATA_TYPE IN " ++ ch_text ++ " THEN 1 ELSE 0 END, 1, 0, 0, CASE WHEN c.DATA_TYPE IN " ++ ch_text ++ " THEN 1 ELSE 0 END, c.DATA_TYPE, '', 1, CASE WHEN c.DATA_TYPE IN " ++ ch_text ++ " THEN 2 ELSE 0 END";
 
 /// The number of `factsQuery`'s columns, a column's name and its facts.
 const fact_cols = 10;
@@ -316,6 +328,14 @@ pub fn batchQuery(arena: std.mem.Allocator, dialect: sql.Dialect, tables: []cons
             const lits = try arena.alloc([2][]const u8, tables.len);
             for (tables, lits) |parts, *l| l.* = .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, parts[parts.len - 1]) };
             return try msgfmt.allocPrint(arena, "SELECT {s}, " ++ mysql_cols ++ ", NULL\n" ++ mysql_from ++ "\nWHERE {s}\nUNION ALL\nSELECT {s}, " ++ no_facts ++ ", t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE {s}", .{
+                try tableIndex(arena, lits, "c"), try anyTable(arena, lits, "c"),
+                try tableIndex(arena, lits, "t"), try anyTable(arena, lits, "t"),
+            });
+        },
+        .clickhouse => {
+            const lits = try arena.alloc([2][]const u8, tables.len);
+            for (tables, lits) |parts, *l| l.* = .{ try sql.schemaLit(arena, dialect, parts), try split.catalogNameLit(arena, dialect, parts[parts.len - 1]) };
+            return try msgfmt.allocPrint(arena, "SELECT {s}, " ++ ch_cols ++ ", NULL\nFROM information_schema.COLUMNS c\nWHERE {s}\nUNION ALL\nSELECT {s}, " ++ no_facts ++ ", t.TABLE_ROWS\nFROM information_schema.TABLES t\nWHERE {s}", .{
                 try tableIndex(arena, lits, "c"), try anyTable(arena, lits, "c"),
                 try tableIndex(arena, lits, "t"), try anyTable(arena, lits, "t"),
             });

@@ -192,6 +192,7 @@ pub fn introspectPkCols(arena: std.mem.Allocator, prober: Prober, dialect: Diale
             \\WHERE k.CONSTRAINT_NAME = 'PRIMARY' AND {s}
             \\ORDER BY k.ORDINAL_POSITION
         , .{lit}),
+        .clickhouse => return &.{},
     };
     const conn = prober.open() catch return &.{};
     var cur = conn.queryCursor(query) catch {
@@ -239,6 +240,14 @@ pub fn introspectKey(arena: std.mem.Allocator, prober: Prober, dialect: Dialect,
             \\WHERE k.CONSTRAINT_NAME = 'PRIMARY' AND {s}
             \\ORDER BY k.ORDINAL_POSITION
         , .{lit}),
+        .clickhouse => try msgfmt.allocPrint(arena,
+            \\SELECT c.name,
+            \\ multiIf(match(c.type, '^(Nullable\\()?U?Int(8|16|32|64)\\)?$'), 'bigint', match(c.type, '^(Nullable\\()?(Date|Date32|DateTime.*)\\)?$'), 'datetime', 'other'),
+            \\ toInt64(t.total_rows)
+            \\FROM system.columns c JOIN system.tables t ON t.database = c.database AND t.name = c.table
+            \\WHERE c.is_in_primary_key = 1 AND c.database = {s} AND c.table = {s}
+            \\ORDER BY c.position LIMIT 1
+        , .{ try sql.schemaLit(arena, dialect, parts), try catalogNameLit(arena, dialect, parts[parts.len - 1]) }),
     };
     const conn = prober.open() catch return null;
     var cur = conn.queryCursor(query) catch {
@@ -547,7 +556,7 @@ pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, pa
             \\UNION ALL
             \\SELECT 'key', k.COLUMN_NAME, 1 FROM information_schema.COLUMNS k WHERE k.COLUMN_KEY IN ('PRI', 'UNI') AND {s}
         , .{ also, lit, lit }),
-        .sqlserver => return .{ .keys = null },
+        .sqlserver, .clickhouse => return .{ .keys = null },
     };
     const conn = try prober.open();
     var cur = conn.queryCursor(query) catch |e| {
@@ -586,7 +595,7 @@ pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, pa
 fn catalogLit(arena: std.mem.Allocator, dialect: Dialect, parts: []const []const u8) ![]const u8 {
     return switch (dialect) {
         .postgres, .sqlserver => catalogObjectLit(arena, dialect, parts),
-        .mysql, .starrocks, .doris => msgfmt.allocPrint(arena, "k.TABLE_SCHEMA = {s} AND k.TABLE_NAME = {s}", .{ try sql.schemaLit(arena, dialect, parts), try catalogNameLit(arena, dialect, parts[parts.len - 1]) }),
+        .mysql, .starrocks, .doris, .clickhouse => msgfmt.allocPrint(arena, "k.TABLE_SCHEMA = {s} AND k.TABLE_NAME = {s}", .{ try sql.schemaLit(arena, dialect, parts), try catalogNameLit(arena, dialect, parts[parts.len - 1]) }),
     };
 }
 

@@ -113,10 +113,73 @@ fn fromName(env: *Env, connector: []const u8, t: ast.QualName) ![]const u8 {
 }
 
 fn selectList(env: *Env, rd: ast.Read) ![]const u8 {
-    if (rd.cols.len == 0) return "*";
     const conn = env.connections.get(rd.connector) orelse return "*";
     const info = sqlConnInfo(conn) orelse return "*";
+    if (info.dialect == .clickhouse) return clickhouseSelectList(env, rd);
+    if (rd.cols.len == 0) return "*";
     return selectListFor(env.arena, info.dialect, rd.cols);
+}
+
+/// A ClickHouse table read's columns, each one Arrow carries only in its stored form
+/// (an `Enum` as its number, an `IPv4` as an integer, a `UUID`, an `IPv6` and the
+/// 128- and 256-bit integers as raw bytes) read as `toString(col)`, its text, by the
+/// type the catalog declares; `*` keeps its order as `* REPLACE (...)`.
+fn clickhouseSelectList(env: *Env, rd: ast.Read) ![]const u8 {
+    const d = sql.Dialect.clickhouse;
+    const facts = try columnFacts(env, rd);
+    var out = std.array_list.Managed(u8).init(env.arena);
+    if (rd.cols.len == 0) {
+        const f = facts orelse return "*";
+        var names = std.array_list.Managed([]const u8).init(env.arena);
+        var it = f.iterator();
+        while (it.next()) |kv| if (storedForm(kv.value_ptr.declared)) try names.append(kv.key_ptr.*);
+        if (names.items.len == 0) return "*";
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        try out.appendSlice("* REPLACE (");
+        for (names.items, 0..) |n, i| {
+            const q = try sql.quoteName(env.arena, d, n);
+            try out.writer().print("{s}toString({s}) AS {s}", .{ if (i > 0) ", " else "", q, q });
+        }
+        try out.append(')');
+        return out.toOwnedSlice();
+    }
+    for (rd.cols, 0..) |c, i| {
+        if (i > 0) try out.appendSlice(", ");
+        const q = try sql.quoteName(env.arena, d, c);
+        const wrap = if (facts) |f| (if (f.get(c)) |cf| storedForm(cf.declared) else false) else false;
+        if (wrap) try out.writer().print("toString({s}) AS {s}", .{ q, q }) else try out.appendSlice(q);
+    }
+    return out.toOwnedSlice();
+}
+
+/// Whether ClickHouse type `declared` (within `Nullable`/`LowCardinality`) reaches
+/// Arrow only in its stored form.
+fn storedForm(declared: []const u8) bool {
+    var t = declared;
+    while (true) {
+        inline for (.{ "Nullable(", "LowCardinality(" }) |w| if (std.mem.startsWith(u8, t, w) and std.mem.endsWith(u8, t, ")")) {
+            t = t[w.len .. t.len - 1];
+            break;
+        } else {} else break;
+    }
+    if (std.mem.startsWith(u8, t, "Enum8(") or std.mem.startsWith(u8, t, "Enum16(")) return true;
+    for ([_][]const u8{ "UUID", "IPv4", "IPv6", "Int128", "UInt128", "Int256", "UInt256" }) |n| if (std.mem.eql(u8, t, n)) return true;
+    return false;
+}
+
+test "ClickHouse types read in their stored form, Nullable or not" {
+    try std.testing.expect(storedForm("UUID"));
+    try std.testing.expect(storedForm("Nullable(UUID)"));
+    try std.testing.expect(storedForm("LowCardinality(Nullable(IPv4))"));
+    try std.testing.expect(storedForm("Enum8('x' = 1, 'y' = 2)"));
+    try std.testing.expect(storedForm("UInt256"));
+    try std.testing.expect(!storedForm("UInt64"));
+    try std.testing.expect(!storedForm("Nullable(String)"));
+    try std.testing.expect(!storedForm("Array(UUID)"));
 }
 
 pub fn selectListFor(arena: std.mem.Allocator, dialect: sql.Dialect, cols: []const []const u8) ![]const u8 {
