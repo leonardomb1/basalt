@@ -103,9 +103,7 @@ pub const SumInt = struct {
         s.n -= 1;
     }
     pub fn addAll(s: *State, xs: []const i64, _: Ctx) !void {
-        var t: i128 = 0;
-        for (xs) |x| t += x;
-        s.s += t;
+        s.s += wideSum(xs);
         s.n += @intCast(xs.len);
     }
     pub fn merge(d: *State, s: *const State, _: Ctx) !void {
@@ -117,6 +115,41 @@ pub const SumInt = struct {
         return .{ .int = std.math.cast(i64, s.s) orelse return error.IntOverflow };
     }
 };
+
+/// The exact sum of `xs` as an i128, each value split in its high 32 bits (signed)
+/// and low 32 bits (unsigned), each half summed in 64-bit lanes, which no run of
+/// fewer than 2^31 values can overflow: a loop the compiler vectorizes, where
+/// adding each value into an i128 is a serial add-with-carry chain.
+fn wideSum(xs: []const i64) i128 {
+    const block = 1 << 30;
+    var total: i128 = 0;
+    var at: usize = 0;
+    while (at < xs.len) : (at += block) {
+        const part = xs[at..@min(xs.len, at + block)];
+        var hi: i64 = 0;
+        var lo: u64 = 0;
+        for (part) |x| {
+            hi += x >> 32;
+            lo += @as(u32, @truncate(@as(u64, @bitCast(x))));
+        }
+        total += (@as(i128, hi) << 32) + lo;
+    }
+    return total;
+}
+
+test "wideSum is the exact i128 sum, at the extremes and across signs" {
+    const xs = [_]i64{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.minInt(i64), -1, 0, 1, std.math.minInt(i64), 123456789012345 };
+    var want: i128 = 0;
+    for (xs) |x| want += x;
+    try std.testing.expectEqual(want, wideSum(&xs));
+    var rng = std.Random.DefaultPrng.init(7);
+    var many: [1000]i64 = undefined;
+    for (&many) |*x| x.* = rng.random().int(i64);
+    want = 0;
+    for (many) |x| want += x;
+    try std.testing.expectEqual(want, wideSum(&many));
+    try std.testing.expectEqual(@as(i128, 0), wideSum(&.{}));
+}
 
 pub const SumDecimal = struct {
     pub const In = Decimal;
