@@ -133,9 +133,22 @@ services:
       timeout: 2s
       retries: 30
 
+  # Arrow Flight SQL on (FE 9408, BE 9419), published at the same numbers since the
+  # FE hands out the BE's own address; the FE's JVM needs java.nio opened for Arrow,
+  # or its Flight calls fail once Arrow's memory initializer does.
   starrocks:
-    image: starrocks/allin1-ubuntu:3.3-latest
-    ports: ["39030:9030", "38040:8040"]
+    image: starrocks/allin1-ubuntu:4.0.13
+    ports: ["39030:9030", "38040:8040", "9408:9408", "9419:9419"]
+    entrypoint: ["/usr/bin/tini-static", "--", "sh", "-c"]
+    command:
+      - |
+        c=/data/deploy/starrocks
+        if ! grep -q '^arrow_flight_port' $$c/fe/conf/fe.conf; then
+          echo 'arrow_flight_port = 9408' >> $$c/fe/conf/fe.conf
+          echo 'arrow_flight_port = 9419' >> $$c/be/conf/be.conf
+          sed -i 's|^JAVA_OPTS="|JAVA_OPTS="--add-opens=java.base/java.nio=ALL-UNNAMED |' $$c/fe/conf/fe.conf
+        fi
+        cd /data/deploy && exec ./entrypoint.sh
     healthcheck:
 # FE answers SQL long before a BE registers; stream load needs an alive BE.
       test: ["CMD-SHELL", "mysql -h127.0.0.1 -P9030 -uroot -e 'show backends\\G' | grep -q 'Alive: true'"]
@@ -234,7 +247,9 @@ services:
 
   doris:
     image: apache/doris:all-in-one-4.1.3
-    ports: ["49030:9030", "48040:8040"]
+    # Arrow Flight SQL is on in this image (FE 8070, BE 8050), published at the same
+    # numbers since the FE hands out the BE's own address.
+    ports: ["49030:9030", "48040:8040", "8070:8070", "8050:8050"]
     healthcheck:
 # As StarRocks: the FE takes queries before its BE is alive to load.
       test: ["CMD-SHELL", "mysql -h127.0.0.1 -P9030 -uroot -e 'show backends\\G' | grep -q 'Alive: true'"]

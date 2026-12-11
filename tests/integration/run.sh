@@ -1679,6 +1679,30 @@ LOAD INTO db.basalt_tz APPEND AS SELECT 2 AS id, CAST('2024-01-01 12:00:00' AS T
 fi
 
 # StarRocks: write via stream load, read back through its MySQL-protocol FE.
+# Reads over Arrow Flight SQL (`arrow_flight_port`): the seed table as the MySQL
+# read gives it, and 300,000 rows (many DATA frames and window updates) landed in
+# Parquet whole; $4, when given, is SQL run first (a StarRocks session setting).
+flightread() { # $1 label, $2 the Flight connection, $3 its MySQL twin (writes the big table), $4 setup SQL
+  local l="$1"
+  if [ -n "${4:-}" ]; then brun run -c "$3 CALL execute_on('$(conn_name "$3")', \$\$$4\$\$);" >/dev/null 2>&1 || true; fi
+  if brun run -c "$2 LOAD INTO '$out/${l}_flight.csv' AS SELECT * FROM $(conn_name "$2").basalt_it ORDER BY id;"; then
+    check "$l-flight-read" "$out/${l}_flight.csv" tests/integration/expected.csv
+  else
+    report "$l-flight-read (run error)" bad
+  fi
+  printf 'n,s,d\n300000,44999850000,300000\n' >"$out/${l}_flight_big_want.csv"
+  if brun run -c "$3 LOAD INTO $(conn_name "$3").flight_big REPLACE AS SELECT range AS id, 'r' || range AS s FROM range(300000);" &&
+     brun run -j 4 -c "$2 LOAD INTO '$out/${l}_flight_big.parquet' AS SELECT * FROM $(conn_name "$2").flight_big;" &&
+     brun run -c "LOAD INTO '$out/${l}_flight_big.csv' AS SELECT count(*) AS n, sum(id) AS s, count(DISTINCT s) AS d FROM '$out/${l}_flight_big.parquet';"; then
+    check "$l-flight-big" "$out/${l}_flight_big.csv" "$out/${l}_flight_big_want.csv"
+  else
+    report "$l-flight-big (run error)" bad
+  fi
+}
+
+# The name a `CREATE CONNECTION <name> TYPE ...` declares.
+conn_name() { sed -E 's/^CREATE CONNECTION ([a-z_0-9]+) .*/\1/' <<<"$1"; }
+
 if runs starrocks; then
   if brun run -c "CREATE CONNECTION sr TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');
 LOAD INTO sr.basalt_it REPLACE AS SELECT * FROM 'tests/integration/seed.csv';" &&
@@ -1688,6 +1712,12 @@ LOAD INTO '$out/starrocks.csv' AS SELECT * FROM fe.basalt_it ORDER BY id;"; then
   else
     report "starrocks (run error)" bad
   fi
+
+  SRM="CREATE CONNECTION sr TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');"
+  SRF="CREATE CONNECTION sf TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, arrow_flight_port = 9408, database = 'it', user = 'root', password = '');"
+  flightread starrocks "$SRF" "$SRM"
+  flightread starrocks-be "$SRF" "$SRM" "SET GLOBAL arrow_flight_proxy_enabled = false"
+  brun run -c "$SRM CALL execute_on('sr', \$\$SET GLOBAL arrow_flight_proxy_enabled = true\$\$);" >/dev/null 2>&1 || true
 
   if brun run -c "CREATE CONNECTION sr TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, database = 'it', user = 'root', password = '', connect_timeout = 30, query_timeout = 600);
 LOAD INTO '$out/timeout_starrocks.csv' AS SELECT id FROM sr.basalt_it ORDER BY id LIMIT 1;"; then
@@ -2000,6 +2030,7 @@ LOAD INTO '$out/doris.csv' AS SELECT * FROM dr.basalt_it ORDER BY id;"; then
   else
     report "doris (run error)" bad
   fi
+  flightread doris "CREATE CONNECTION df TYPE doris OPTIONS (host = '127.0.0.1', port = 49030, arrow_flight_port = 8070, database = 'it', user = 'root', password = '');" "$DR"
 
   # Doris reads the row delimiter from `line_delimiter` and ignores StarRocks'
   # `row_delimiter`, splitting rows on newlines instead: a value with one in it
