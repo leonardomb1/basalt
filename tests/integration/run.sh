@@ -18,7 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-ALL_SUITES="mysql postgres sqlserver starrocks doris sftp smb azure parquet s3 iceberg unity arrow stdout kernel"
+ALL_SUITES="mysql postgres sqlserver starrocks doris clickhouse sftp smb azure parquet s3 iceberg unity arrow stdout kernel"
 DEFAULT_SUITES="$ALL_SUITES"
 SUITES="${*:-$DEFAULT_SUITES}"
 
@@ -39,6 +39,7 @@ for s in $SUITES; do
     sqlserver) services="$services mssql" ;;
     starrocks) services="$services starrocks" ;;
     doris)     services="$services doris" ;;
+    clickhouse) services="$services clickhouse" ;;
     sftp)      services="$services sftp" ;;
     smb)       services="$services smb" ;;
     azure)     services="$services azurite" ;;
@@ -2525,6 +2526,85 @@ fi
 # upserted into (PARTIAL COLS, and spilled), changed by DELETE, UPDATE and INSERT,
 # replaced and its snapshots expired; a catalog table keyed by identifier fields
 # takes a bare UPSERT. PyIceberg then reads the catalog's tables back.
+# ClickHouse over HTTP as Arrow: the seed table (made by execute_on) read back, its
+# types, an aggregate the server runs against the same aggregate asked of it
+# directly, 3M rows read on four lanes by key ranges, a failure the server meets
+# mid-stream, a refused login; then writes: REPLACE, APPEND, INSERT of some columns,
+# UPSERT, DELETE and UPDATE in turn, 300K rows on four lanes, the refusals of a
+# repeated UPSERT key and of an UPDATE from another source, no staging table left.
+if runs clickhouse; then
+  CHC="CREATE CONNECTION ch TYPE clickhouse OPTIONS (host = '127.0.0.1', port = 48123, database = 'it', user = 'it', password = 'it');"
+  chx() { brun run -c "$CHC CALL execute_on('ch', \$\$$1\$\$);" >/dev/null; }
+  chq() { curl -sf -u it:it "http://127.0.0.1:48123/?database=it" --data-binary "$1"; }
+  if chx "CREATE OR REPLACE TABLE basalt_it (id Int64, name Nullable(String), val Nullable(Int64)) ENGINE = MergeTree ORDER BY id" &&
+     chx "INSERT INTO basalt_it VALUES (1, 'alpha', 10), (2, 'beta, gamma', NULL), (3, 'delta', 7)" &&
+     brun run -c "$CHC LOAD INTO '$out/clickhouse.csv' AS SELECT * FROM ch.basalt_it ORDER BY id;"; then
+    check clickhouse "$out/clickhouse.csv" tests/integration/expected.csv
+  else
+    report "clickhouse (run error)" bad
+  fi
+  printf 'id,b,i8,u64,f32,d,s,lc,dt,d32,ts,arr,m,tup,n\n1,true,-128,18446744073709551615,1.5,-12345678901234.5678,"h\xc3\xa9llo, ""q""",lc,2149-06-06,1900-01-01,2026-12-11 10:00:00.123456,"[1,2]","{""k"":1}","{""a"":7,""b"":""z""}",\n2,false,127,0,-0.5,0.0000,"","",1970-01-01,2299-12-31,1970-01-01 00:00:00,[],{},"{""a"":0,""b"":""""}",5\n' >"$out/ch_types_want.csv"
+  if chx "CREATE OR REPLACE TABLE ch_types (id UInt8, b Bool, i8 Int8, u64 UInt64, f32 Float32, d Decimal(18,4), s String, lc LowCardinality(String), dt Date, d32 Date32, ts DateTime64(6, 'UTC'), arr Array(Int32), m Map(String, Int32), tup Tuple(a Int32, b String), n Nullable(Int32)) ENGINE = MergeTree ORDER BY id" &&
+     chx "INSERT INTO ch_types VALUES (1, true, -128, 18446744073709551615, 1.5, -12345678901234.5678, 'h\xc3\xa9llo, \"q\"', 'lc', '2149-06-06', '1900-01-01', '2026-12-11 10:00:00.123456', [1, 2], {'k': 1}, (7, 'z'), NULL), (2, false, 127, 0, -0.5, 0, '', '', '1970-01-01', '2299-12-31', '1970-01-01 00:00:00', [], {}, (0, ''), 5)" &&
+     brun run -c "$CHC LOAD INTO '$out/ch_types.csv' AS SELECT * FROM ch.ch_types ORDER BY id;"; then
+    check clickhouse-types "$out/ch_types.csv" "$out/ch_types_want.csv"
+  else
+    report "clickhouse-types (run error)" bad
+  fi
+  if chx "CREATE OR REPLACE TABLE ch_big (id UInt64, k Int32, s String) ENGINE = MergeTree ORDER BY id" &&
+     chx "INSERT INTO ch_big SELECT number, toInt32(number % 1000), concat('r', toString(number)) FROM numbers(3000000)" &&
+     brun run -c "$CHC LOAD INTO '$out/ch_agg.csv' AS SELECT k, count(*) AS n, sum(k) AS s FROM ch.ch_big WHERE k < 5 GROUP BY k ORDER BY k;" &&
+     brun run -j 4 -c "$CHC LOAD INTO '$out/ch_big.parquet' AS SELECT * FROM ch.ch_big;" &&
+     brun run -c "LOAD INTO '$out/ch_big.csv' AS SELECT count(*) AS n, sum(id) AS s, count(DISTINCT s) AS d FROM '$out/ch_big.parquet';"; then
+    { echo "k,n,s"; chq "SELECT k, count(), sum(k) FROM ch_big WHERE k < 5 GROUP BY k ORDER BY k FORMAT CSV"; } >"$out/ch_agg_want.csv"
+    check clickhouse-aggregate "$out/ch_agg.csv" "$out/ch_agg_want.csv"
+    printf 'n,s,d\n3000000,4499998500000,3000000\n' >"$out/ch_big_want.csv"
+    check clickhouse-split-read "$out/ch_big.csv" "$out/ch_big_want.csv"
+  else
+    report "clickhouse-split-read (run error)" bad
+  fi
+  if ! $B run -q -c "$CHC LOAD INTO '$out/ch_mid.csv' AS SELECT * FROM ch.QUERY(\$\$SELECT number, throwIf(number = 300000) AS t FROM numbers(1000000) SETTINGS max_block_size = 1000\$\$);" 2>"$out/ch_mid.err" &&
+     grep -q "Code: 395" "$out/ch_mid.err"; then
+    report clickhouse-midstream-error ok
+  else
+    report clickhouse-midstream-error bad
+  fi
+  if ! $B run -q -c "CREATE CONNECTION ch TYPE clickhouse OPTIONS (host = '127.0.0.1', port = 48123, database = 'it', user = 'it', password = 'nope'); SELECT count(*) AS n FROM ch.basalt_it;" 2>"$out/ch_auth.err" &&
+     grep -q "Authentication failed" "$out/ch_auth.err"; then
+    report clickhouse-auth-refused ok
+  else
+    report clickhouse-auth-refused bad
+  fi
+  printf 'id,name,val\n1,ALPHA,20\n2,"beta, gamma",\n4,omega,40\n7,,\n11,alpha,10\n' >"$out/ch_dml_want.csv"
+  if brun run -c "$CHC LOAD INTO ch.ch_w REPLACE AS SELECT * FROM 'tests/integration/seed.csv';" &&
+     brun run -c "$CHC LOAD INTO ch.ch_w AS SELECT id + 10 AS id, name, val FROM 'tests/integration/seed.csv' WHERE id = 1;" &&
+     brun run -c "$CHC INSERT INTO ch.ch_w (id) VALUES (7);" &&
+     brun run -c "$CHC LOAD INTO ch.ch_w UPSERT ON (id) AS SELECT * FROM (VALUES (1, 'alpha', 10), (4, 'omega', 40)) t(id, name, val);" &&
+     brun run -c "$CHC DELETE FROM ch.ch_w WHERE id = 3;" &&
+     brun run -c "$CHC UPDATE ch.ch_w SET name = upper(name), val = val * 2 WHERE id = 1;" &&
+     brun run -c "$CHC LOAD INTO '$out/ch_dml.csv' AS SELECT * FROM ch.ch_w ORDER BY id;"; then
+    check clickhouse-write-dml "$out/ch_dml.csv" "$out/ch_dml_want.csv"
+  else
+    report "clickhouse-write-dml (run error)" bad
+  fi
+  printf 'n,s\n300000,44999850000\n' >"$out/ch_par_want.csv"
+  if brun run -j 4 -c "$CHC LOAD INTO ch.ch_par REPLACE AS SELECT range AS id, 'r' || range AS s FROM range(300000);" &&
+     brun run -c "$CHC LOAD INTO '$out/ch_par.csv' AS SELECT count(*) AS n, sum(id) AS s FROM ch.ch_par;"; then
+    check clickhouse-write-parallel "$out/ch_par.csv" "$out/ch_par_want.csv"
+  else
+    report "clickhouse-write-parallel (run error)" bad
+  fi
+  if ! $B run -q -c "$CHC LOAD INTO ch.ch_w UPSERT ON (id) AS SELECT * FROM (VALUES (2, 'a', 1), (2, 'b', 2)) t(id, name, val);" 2>"$out/ch_dup.err" &&
+     grep -q "the rows hold the key (id = 2) 2 times" "$out/ch_dup.err" &&
+     ! $B run -q -c "$CHC UPDATE ch.ch_w SET name = s.n FROM (SELECT 1 AS k, 'x' AS n) s WHERE id = s.k;" 2>"$out/ch_upd.err" &&
+     grep -q "takes no rows from another source" "$out/ch_upd.err" &&
+     [ "$(chq "SELECT count() FROM system.tables WHERE database = 'it' AND name LIKE '_basalt_stage%'")" = "0" ]; then
+    report clickhouse-write-refusals ok
+  else
+    report clickhouse-write-refusals bad
+  fi
+fi
+
 if runs iceberg; then
   export AWS_ENDPOINT_URL="http://127.0.0.1:39000"
   export AWS_ACCESS_KEY_ID="minioadmin"

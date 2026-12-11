@@ -245,6 +245,20 @@ services:
       timeout: 2s
       retries: 60
 
+  # ClickHouse over its HTTP interface, a user with a password and its own database.
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11
+    ports: ["48123:8123"]
+    environment:
+      CLICKHOUSE_DB: it
+      CLICKHOUSE_USER: it
+      CLICKHOUSE_PASSWORD: it
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+
   doris:
     image: apache/doris:all-in-one-4.1.3
     # Arrow Flight SQL is on in this image (FE 8070, BE 8050), published at the same
