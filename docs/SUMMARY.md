@@ -57,7 +57,3 @@
 - [REPL](tools/repl.md)
 - [Kernel protocol](tools/kernel.md)
 - [WebAssembly](tools/wasm.md)
-
-# Appendix
-
-- [Not yet implemented](appendix/not-implemented.md)

@@ -12,10 +12,18 @@ bucket, a share or a table.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [Documentation](https://leonardomb1.github.io/basalt/) ·
-[Getting started](https://leonardomb1.github.io/basalt/getting-started.html) ·
+[Tutorial](https://leonardomb1.github.io/basalt/tutorial/index.html) ·
+[Playground](https://leonardomb1.github.io/basalt/playground.html) ·
 [Language](https://leonardomb1.github.io/basalt/language/scripts.html) ·
 [Functions](https://leonardomb1.github.io/basalt/reference/functions.html) ·
 [Connectors](https://leonardomb1.github.io/basalt/connectors/databases.html)
+
+**Try it without installing anything:** the [tutorial](https://leonardomb1.github.io/basalt/tutorial/index.html)
+teaches the language with examples that run in your browser, and the
+[playground](https://leonardomb1.github.io/basalt/playground.html) runs your own
+scripts there, on the same engine built for WebAssembly.
+
+![The playground page: a join of three files typed and run in the browser, then a Delta table written from a CSV and its history and contents read back, all in the page](.github/assets/playground.gif)
 
 ![One script joins orders in PostgreSQL with a product catalog as Parquet in S3 and today's exchange rate from a web API, loads the result into a Parquet file, reads it back, and shows the plan it ran, with the filter and the catalog's keys sent into the PostgreSQL query](.github/assets/demo.gif)
 
@@ -179,9 +187,10 @@ zig build -Doptimize=ReleaseFast
 ```
 
 In a browser, Node, Deno or Bun: `basalt.wasm` and its module `basalt.mjs`, attached
-to each release, run scripts over files handed to them in memory: every format and
-Delta, without the network, on one thread
-([WebAssembly](docs/tools/wasm.md)).
+to each release, run scripts over files handed to them in memory: every format,
+Delta and Iceberg, without the network, on one thread
+([WebAssembly](docs/tools/wasm.md)); the book's
+[playground](https://leonardomb1.github.io/basalt/playground.html) is one.
 
 ```js
 import { Basalt } from "./basalt.mjs";
@@ -199,7 +208,9 @@ const parquet = db.readFile("sales.parquet");
 | **Files** — CSV (any delimiter, Latin-1 and CP1252), Parquet, Arrow IPC, Excel, JSON and NDJSON, XML, Avro | ✓ | ✓ |
 | **Record files** — fixed-width and bank or EDI lines a query composes | | ✓ |
 | **Compressed and archived** — `.gz`, `.zst`, a member of a `.zip` | ✓ | `.gz` (CSV, JSON, XML) |
-| **Delta Lake** — time travel and the change data feed; append, replace and upsert (copy-on-write, deletion vectors) | ✓ | ✓ |
+| **Delta Lake** — time travel, history and restore, the change data feed; append, replace, upsert, update and delete (copy-on-write, deletion vectors); table features, constraints, generated and identity columns; UniForm | ✓ | ✓ |
+| **Apache Iceberg** — format versions 1 to 3 read, 2 and 3 written; time travel, history and rollback; append, replace, upsert (copy-on-write or equality deletes), update and delete; partition, schema and sort order evolution; row lineage | ✓ | ✓ |
+| **Lake catalogs** — Iceberg REST catalogs, Unity Catalog and its catalog-managed tables | ✓ | ✓ |
 | **Object storage** — S3 and S3-compatible, Azure Blob / ADLS Gen2 | ✓ | ✓ |
 | **File servers** — SFTP, Windows and Samba shares (SMB 2.1–3.1.1, NTLMv2 or Kerberos); FTP | ✓ | ✓ (not FTP) |
 | **Databases** — PostgreSQL, MySQL, SQL Server, StarRocks, Apache Doris | ✓ | ✓ |
@@ -213,6 +224,20 @@ only what it needs. A connection named `erp` takes its login from `ERP_USER` and
 `ERP_PASS`, so scripts carry no secrets.
 Each connector's page in the [documentation](https://leonardomb1.github.io/basalt/)
 has the details.
+
+## Lake tables
+
+A folder with a `format` is a Delta or Iceberg table: the first load creates it, later
+ones append, merge (`UPSERT ON`), update or delete, and every write is a version a
+read can go back to. Spark reads and writes the same tables, and DuckDB, ClickHouse,
+Polars and DataFusion read what basalt writes.
+
+![A Delta table created from a CSV, merged into and deleted from, its history listed and two earlier versions counted, then copied into an Iceberg table partitioned by month and queried](.github/assets/lake.gif)
+
+`CALL delta_optimize`, `delta_vacuum`, `delta_restore`, `iceberg_expire_snapshots`,
+`iceberg_rollback` and `iceberg_remove_orphan_files` keep the tables tidy. See the
+[tutorial's lesson](https://leonardomb1.github.io/basalt/tutorial/lake-tables.html) and
+[File formats](https://leonardomb1.github.io/basalt/language/formats.html#delta-lake).
 
 ## Reuse
 
@@ -341,9 +366,11 @@ getting data out of the systems that hold it and into the ones that need it:
   StarRocks and Doris through Stream Load; a `REPLACE` into PostgreSQL, MySQL or
   SQL Server loads a staging table and swaps the rows in one transaction, so readers
   never see an empty table and grants, views and indexes stay.
-- **A lake it can maintain.** Delta tables read at any version and written by
-  append, replace or upsert (copy-on-write, deletion vectors, row tracking, the
-  change data feed), compacted and vacuumed.
+- **A lake it can maintain.** Delta and Iceberg tables, in a folder or behind an
+  Iceberg REST catalog or Unity Catalog, read at any version and written by append,
+  replace, upsert, update and delete (copy-on-write, deletion vectors, equality
+  deletes, row tracking, the change data feed); compacted, vacuumed, restored and
+  rolled back.
 - **Change data capture without a server.** `UPSERT ... USING changes` applies a
   change feed, a SQL Server table's CDC, a PostgreSQL table's logical decoding or
   a Delta table's, to any table it writes, each run taking what is new since the
@@ -377,8 +404,9 @@ The documentation is an [mdBook](https://rust-lang.github.io/mdBook/) in
 [`docs/`](docs/); `zig build test-docs` checks every SQL example in it and in
 this README.
 
-`tools/demo/record.sh` records this README's two demos again, from a release
-binary.
+`tools/demo/record.sh` records this README's terminal demos again, from a release
+binary, and `tools/demo/playground.sh` the book's playground GIF, from the latest
+release's `basalt.wasm`.
 
 Commit subjects and version numbers follow [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -3,8 +3,8 @@
 A Parquet file is written once. A **lake table** is a folder of Parquet files plus a
 log that says which files make up the table at each version, so the table can grow,
 take updates and deletes, and still be read as it was yesterday. basalt reads and
-writes the two common formats, **Delta Lake** and **Apache Iceberg**, the same way.
-Spark, Databricks, Trino, DuckDB, Snowflake and the rest read what it writes.
+writes the two common formats, **Delta Lake** and **Apache Iceberg**, the same way,
+as Spark writes them, so other engines read what it writes.
 
 ## Create a table
 
@@ -93,7 +93,7 @@ ORDER BY month;
 SELECT version, snapshot_id, operation FROM table_history('lake/orders_ice/');
 ```
 
-On a real system the table lives in object storage (`s3://`, `az://`, `gs://`) or
+On a real system the table lives in object storage (`s3://`, `az://`) or
 behind a catalog (an Iceberg REST catalog, Unity Catalog), and the statements stay
 the same: see [Connections](../language/connections.md) and
 [File formats](../language/formats.md#delta-lake).

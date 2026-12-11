@@ -52,15 +52,15 @@ That script reads three days of a SQL Server table and merges them into a Delta
 table on S3: the filter runs in the database, only the rows it keeps cross the
 network, and a rerun merges the same rows again rather than doubling them. The
 databases are PostgreSQL, MySQL, SQL Server, StarRocks and Doris; the storage is
-S3 (and anything that speaks it), Azure, Google Cloud Storage, SFTP, FTP, SMB shares
+S3 (and anything that speaks it), Azure Blob Storage, SFTP, FTP, SMB shares
 and HTTP APIs. See [Connections](../language/connections.md) and
 [Sources](../language/sources.md).
 
 ## Catalogs
 
 Lake tables are often registered in a catalog rather than reached by their folder.
-An Iceberg REST catalog (Polaris, Nessie, Lakekeeper, AWS Glue's endpoint) and
-Unity Catalog are connections too, their tables named `conn.schema.table`:
+An Iceberg REST catalog and Unity Catalog are connections too, their tables named
+`conn.schema.table`:
 
 ```sql
 CREATE CONNECTION lake TYPE iceberg OPTIONS (uri = 'https://catalog.example.com', warehouse = 's3://lake/');
