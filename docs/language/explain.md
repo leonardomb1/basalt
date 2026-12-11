@@ -293,8 +293,9 @@ all, each with a line for what the script chose: `CALL f(a=x)`, `CASE: arm 2 of 
 its target's largest `position` shows as a tree of its own beside its plan.
 
 `CALL delta_vacuum`, `CALL delta_optimize`, `CALL delta_restore`,
-`CALL iceberg_expire_snapshots`, `CALL iceberg_remove_orphan_files` and `CALL
-iceberg_rollback` under either form move no data either: they say what they
+`CALL iceberg_expire_snapshots`, `CALL iceberg_optimize`, `CALL
+iceberg_remove_orphan_files` and `CALL iceberg_rollback` under either form move
+no data either: they say what they
 would delete, compact, restore, expire or roll back, reading the log or metadata (and file times) to work it out, and
 neither delete nor commit.
 

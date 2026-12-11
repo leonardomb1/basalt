@@ -234,7 +234,8 @@ Polars and DataFusion read what basalt writes.
 
 ![A Delta table created from a CSV, merged into and deleted from, its history listed and two earlier versions counted, then copied into an Iceberg table partitioned by month and queried](.github/assets/lake.gif)
 
-`CALL delta_optimize`, `delta_vacuum`, `delta_restore`, `iceberg_expire_snapshots`,
+`CALL delta_optimize` and `iceberg_optimize` compact small files and the deletes
+that updates leave behind; `delta_vacuum`, `delta_restore`, `iceberg_expire_snapshots`,
 `iceberg_rollback` and `iceberg_remove_orphan_files` keep the tables tidy. See the
 [tutorial's lesson](https://leonardomb1.github.io/basalt/tutorial/lake-tables.html) and
 [File formats](https://leonardomb1.github.io/basalt/language/formats.html#delta-lake).

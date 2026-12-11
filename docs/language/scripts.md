@@ -18,7 +18,8 @@ LOAD INTO ... AS <query>;         -- output pipeline(s)
 <query>;                          -- terminal SELECT = print to stdout
 CALL p('x');                      -- run a statement function
 CALL delta_optimize('lake/t/');   -- a built-in procedure (Delta maintenance)
-CALL iceberg_expire_snapshots('lake.ns.t');  -- Iceberg maintenance
+CALL iceberg_optimize('lake.ns.t');  -- Iceberg maintenance
+CALL iceberg_expire_snapshots('lake.ns.t');
 CALL iceberg_remove_orphan_files('lake.ns.t');
 CALL delta_restore('lake/t/', 12);  -- or iceberg_rollback(table, snapshot_id)
 SELECT * FROM table_history('lake/t/');  -- a Delta or Iceberg table's versions

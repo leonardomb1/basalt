@@ -686,6 +686,7 @@ SELECT order_id, amount FROM 'amounts_corrected.csv';
 
 DELETE FROM lake.sales.orders WHERE country = 'XX';
 UPDATE 's3://lake/events/' SET kind = 'refund' WHERE amount < 0;
+CALL iceberg_optimize('lake.sales.orders');
 CALL iceberg_expire_snapshots('lake.sales.orders', 72);
 ```
 
@@ -762,7 +763,8 @@ spec, whatever its transforms, their values computed as the spec gives them
 (`bucket` by its Murmur3 hash), and each data file's column bounds, counts and
 partition values go into its manifest, which later reads and `DELETE`s prune by.
 
-`DELETE`, `UPDATE` and `UPSERT` merge on read: no data file is rewritten. The rows
+`DELETE`, `UPDATE` and `UPSERT` merge on read: no data file is rewritten (`CALL
+iceberg_optimize`, below, folds the deletes in later). The rows
 they change are found as a read finds rows, in the live files whose bounds may hold
 them, and deleted where the table's format version says: in a version 2 table by
 position delete files (one per partition, each listing a data file's path and a
@@ -811,6 +813,32 @@ keeping the current one, every branch's and tag's, and the main branch's newest
 deletes the manifest lists, manifests, and data and delete files only the removed
 snapshots read. The table is a folder or `'conn.namespace.table'`. Under `EXPLAIN
 ANALYZE` it counts what it would remove and removes nothing.
+
+`CALL iceberg_optimize(table[, predicate])` compacts the table, as
+`delta_optimize` does a Delta one and Spark's `rewrite_data_files` an Iceberg one.
+As `DELETE`, `UPDATE` and `UPSERT` merge on read, each adds delete files (or
+deletion vectors) that every read applies and that nothing else takes away;
+expiring snapshots does not, as the current one still needs them. Of the live
+data files a predicate on the partition fields keeps (every file without one; an
+identity field is named as its column), those under the writer's 128 MiB roll in a
+partition holding two or more of them, and every file some delete file deletes
+rows of, are read with their deletes applied and written again into as few files
+as the roll allows, by the table's current partition spec and sort order. A
+version 3 table's rows keep their `_row_id` and `_last_updated_sequence_number`,
+as the spec asks of a rewrite. One `replace` snapshot removes the files read and
+every delete file that deleted rows of only them, an equality delete file
+included once every older file of its partition is rewritten, and adds the new
+ones; no row changes. It is made again over another writer's commit as long as
+that one removed none of the files it read and deleted no more of their rows, so
+appends go on beside it. The replaced files stay for the snapshots before it until
+`iceberg_expire_snapshots` removes those. Under `EXPLAIN ANALYZE` it says what it
+would compact and writes nothing.
+
+```sql
+CALL iceberg_optimize('s3://lake/events/');                    -- every partition
+CALL iceberg_optimize('lake.sales.orders', 'country = ''BR''');  -- one partition
+CALL iceberg_optimize('s3://lake/clicks/', 'region IN (''eu'', ''us'')');
+```
 
 `CALL iceberg_remove_orphan_files(table[, hours])` deletes the files below the
 table's folder that nothing of it names, as Iceberg's `remove_orphan_files` does:
