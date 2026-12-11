@@ -1618,6 +1618,8 @@ test "Delta restore and table_history: a table taken back to a version's files a
     try load(&tmp, "CALL delta_restore('$B/rs/', 2);", 1);
     try testing.expectEqualStrings("id,v\n0,v0\n1,one\n2,v2\n3,v3\n10,ten\n", try rows(a, &tmp, "SELECT * FROM '$B/rs/' ORDER BY id"));
     try testing.expectEqualStrings("version,operation,parameters,current\n4,RESTORE,\"{\"\"version\"\":2,\"\"timestamp\"\":null}\",true\n3,WRITE,\"{\"\"mode\"\":\"\"Overwrite\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n2,MERGE,\"{\"\"predicate\"\":\"\"target.`id` = source.`id`\"\"}\",false\n1,WRITE,\"{\"\"mode\"\":\"\"Append\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n0,WRITE,\"{\"\"mode\"\":\"\"Append\"\",\"\"partitionBy\"\":\"\"[]\"\"}\",false\n", try rows(a, &tmp, "SELECT version, operation, parameters, current FROM table_history('$B/rs/')"));
+    try load(&tmp, "CALL delta_restore('$B/rs/', 0);\nLOAD INTO '$B/out.csv' AS SELECT count(*) AS n FROM '$B/rs/';", 1);
+    try testing.expectEqualStrings("n\n4\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20));
     try runRefuses(a, &tmp, "CALL delta_restore('$B/rs/', 'not a time');", "is not a time");
 }
 
@@ -1635,6 +1637,10 @@ test "Iceberg rollback and table_history: the table taken back to a snapshot it 
     try load(&tmp, try std.fmt.allocPrint(a, "CALL iceberg_rollback('$B/rb/', {s});", .{id}), 1);
     try testing.expectEqualStrings("id\n0\n1\n2\n10\n", try rows(a, &tmp, "SELECT id FROM '$B/rb/' ORDER BY id"));
     try testing.expectEqualStrings("version,operation,current\n3,delete,false\n2,append,true\n1,append,false\n", try rows(a, &tmp, "SELECT version, operation, current FROM table_history('$B/rb/')"));
+    const h1 = try rows(a, &tmp, "SELECT snapshot_id FROM table_history('$B/rb/') WHERE version = 1");
+    const first = std.mem.trim(u8, h1["snapshot_id\n".len..], "\n");
+    try load(&tmp, try std.fmt.allocPrint(a, "CALL iceberg_rollback('$B/rb/', {s});\nLOAD INTO '$B/out.csv' AS SELECT count(*) AS n FROM '$B/rb/';", .{first}), 1);
+    try testing.expectEqualStrings("n\n3\n", try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20));
     try runRefuses(a, &tmp, "CALL iceberg_rollback('$B/rb/', 123);", "is not one the current snapshot descends from");
 }
 

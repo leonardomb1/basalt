@@ -30,7 +30,6 @@ pub const procs = [_]Proc{
     .{ .name = "delta_vacuum", .min = 1, .max = 2, .usage = "CALL delta_vacuum('<table folder>/'[, <retention in hours>])" },
     .{ .name = "delta_optimize", .min = 1, .max = 2, .usage = "CALL delta_optimize('<table folder>/'[, '<predicate on partition columns>'])" },
     .{ .name = "delta_restore", .min = 2, .max = 2, .usage = "CALL delta_restore('<table folder>/', <version> or '<timestamp>')" },
-    .{ .name = "delta_restore", .min = 2, .max = 2, .usage = "CALL delta_restore('<table folder>/', <version> or '<timestamp>')" },
     .{ .name = "iceberg_expire_snapshots", .min = 1, .max = 3, .usage = "CALL iceberg_expire_snapshots('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>[, <snapshots to keep>]])" },
     .{ .name = "iceberg_rollback", .min = 2, .max = 2, .usage = "CALL iceberg_rollback('<table folder>/' or '<connection>.<namespace>.<table>', <snapshot id> or '<timestamp>')" },
     .{ .name = "iceberg_remove_orphan_files", .min = 1, .max = 2, .usage = "CALL iceberg_remove_orphan_files('<table folder>/' or '<connection>.<namespace>.<table>'[, <older than, in hours>])" },
@@ -69,9 +68,11 @@ pub fn arityProblem(arena: std.mem.Allocator, p: *const Proc, c: ast.CallStmt) !
 
 /// Runs procedure `p` for `c`, its arguments evaluated in scope `sc`; `dry` under
 /// `EXPLAIN ANALYZE`, which moves no data: it works out and says what it would do,
-/// deleting and committing nothing.
+/// deleting and committing nothing. A procedure that ran commits to a table, so the
+/// lake tables the run has replayed are replayed anew by the statements after it.
 pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: bool) !void {
     errdefer env.diag.stamp(c.pos);
+    defer if (!dry) if (env.tables) |m| m.endStatement(true);
     if (try arityProblem(env.arena, p, c)) |why| return planErr(env.diag, why);
     const args = try env.arena.alloc(Value, c.args.len);
     for (c.args, args, 0..) |e, *v, i| v.* = switch (try analyze.fold(env.arena, e, sc)) {
