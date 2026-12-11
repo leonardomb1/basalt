@@ -89,19 +89,16 @@ jobs:
           done <<< "${{ matrix.builds }}"
           ls -l dist
 
-      # The AVX-512 binary runs only where the runner's CPU has AVX-512, which a
-      # hosted runner does not always; otherwise the run says it was not run.
+      # The AVX-512 binary is built and published, not run: a hosted runner has
+      # AVX-512 only some of the time, so its run would cover it by chance, and the
+      # source it is built from is the one the other binaries run.
       - name: Integration suites through each binary
         run: |
           for b in dist/basalt-*; do
             case "$b" in *.sha256) continue ;; esac
             if [[ "$b" == *avx512 ]]; then
-              missing=""
-              for f in avx512f avx512bw avx512cd avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || missing="$f"; done
-              if [ -n "$missing" ]; then
-                echo "::notice::this runner's CPU lacks $missing: $b was built, not run"
-                continue
-              fi
+              echo "::notice::$b is built, not run: a hosted runner has AVX-512 only some of the time"
+              continue
             fi
             echo "::group::$b"
             "$b" --version

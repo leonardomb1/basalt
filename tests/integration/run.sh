@@ -3124,7 +3124,7 @@ if runs stdout; then
   else report "stdout: a SELECT's run_complete under --log-format json" bad; tail -3 "$out/sel_summary.log"; fi
 
   # A long LOAD under --log-format json says how it is going, once a second.
-  timeout 3 $B run --log-format json -c "LOAD INTO '$out/endless.csv' AS SELECT range FROM RANGE(100000000000);" >/dev/null 2>"$out/progress.log" || true
+  timeout -k 10 3 $B run --log-format json -c "LOAD INTO '$out/endless.csv' AS SELECT range FROM RANGE(100000000000);" >/dev/null 2>"$out/progress.log" || true
   if grep -q '"event":"progress".*"rows":' "$out/progress.log"; then report "stdout: progress events under --log-format json" ok
   else report "stdout: progress events under --log-format json" bad; head -3 "$out/progress.log"; fi
 
@@ -3160,7 +3160,7 @@ assert [(e["line"], e["msg"].split("`")[1] if "`" in e["msg"] else "syntax") for
   else report "stdout: check reports every problem, known tables included" bad; cat "$out/chk_many.json"; fi
 
   # --max-rows: the first N rows of an endless source, at once, then a clean end.
-  got=$(timeout 10 $B run -q --max-rows 3 --format csv -c "SELECT range FROM RANGE(100000000000);" 2>/dev/null | tr '\n' ' ')
+  got=$(timeout -k 10 10 $B run -q --max-rows 3 --format csv -c "SELECT range FROM RANGE(100000000000);" 2>/dev/null | tr '\n' ' ')
   if [ "$got" = "range 0 1 2 " ]; then report "stdout: --max-rows previews an endless source" ok; else report "stdout: --max-rows previews an endless source (got '$got')" bad; fi
 
   # Under --log-format json an error is one NDJSON object an editor can place:
