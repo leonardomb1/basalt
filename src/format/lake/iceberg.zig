@@ -306,7 +306,7 @@ const Table = struct {
                     .row_base = d.first_row_id,
                     .row_version = d.seq,
                 },
-                .live = .{ .data = d, .dv = vectorOf(d, found.deletes) },
+                .live = .{ .data = d, .dv = vectorOf(d, found.deletes), .deletes = try self.appliedTo(d, found.deletes) },
             });
         }
         std.mem.sortUnstable(Both, both.items, {}, struct {
@@ -515,6 +515,7 @@ const Table = struct {
                     .offset = if (cell(c_off, i) == .int) cell(c_off, i).int else null,
                     .length = if (cell(c_len, i) == .int) cell(c_len, i).int else null,
                     .rows = intOr(cell(c_count, i), -1),
+                    .size = if (cell(c_size, i) == .int) @intCast(@max(0, cell(c_size, i).int)) else null,
                     .lower_path = pathBound(try pairs(a, c_lower, i)),
                     .upper_path = pathBound(try pairs(a, c_upper, i)),
                 });
@@ -536,36 +537,51 @@ const Table = struct {
     fn deletesFor(self: *const Table, d: *const DataFile, all: []const DeleteFile, mapping: *const fit.Mapping, leaves: *const std.AutoHashMapUnmanaged(i32, itypes.Leaf)) !?fit.Deletes {
         var mine = std.array_list.Managed(Applied).init(self.arena);
         for (all) |*x| {
-            switch (x.kind) {
-                .equality => {
-                    if (x.seq <= d.seq) continue;
-                    if (!self.unpartitioned(x.spec) and (x.spec != d.spec or !std.mem.eql(u8, x.part, d.part))) continue;
-                    const names = try self.arena.alloc([]const u8, x.eq_ids.len);
-                    for (x.eq_ids, names) |id, *n| {
-                        const leaf = leaves.get(id) orelse return refuse("{s} has equality delete file `{s}` on field id {d}, which is no column of the table's schema", .{ self.name, baseName(x.path), id });
-                        if (leaf.path.len != 1) return refuse("{s} has equality delete file `{s}` on a struct's field, which basalt does not apply yet; read without it the table would return rows it deleted", .{ self.name, baseName(x.path) });
-                        n.* = leaf.path[0];
-                    }
-                    if (names.len == 0) return refuse("{s} has equality delete file `{s}` that names no columns", .{ self.name, baseName(x.path) });
-                    try mine.append(.{ .file = x, .names = names });
-                },
-                .vector, .position => {
-                    if (x.seq < d.seq) continue;
-                    if (x.referenced) |r| {
-                        if (!std.mem.eql(u8, r, d.recorded)) continue;
-                    } else {
-                        if (x.kind == .vector) continue;
-                        if (x.lower_path) |lo| if (std.mem.order(u8, d.recorded, lo) == .lt) continue;
-                        if (x.upper_path) |hi| if (std.mem.order(u8, d.recorded, hi) == .gt) continue;
-                    }
-                    try mine.append(.{ .file = x });
-                },
+            if (!self.applies(x, d)) continue;
+            if (x.kind != .equality) {
+                try mine.append(.{ .file = x });
+                continue;
             }
+            const names = try self.arena.alloc([]const u8, x.eq_ids.len);
+            for (x.eq_ids, names) |id, *n| {
+                const leaf = leaves.get(id) orelse return refuse("{s} has equality delete file `{s}` on field id {d}, which is no column of the table's schema", .{ self.name, baseName(x.path), id });
+                if (leaf.path.len != 1) return refuse("{s} has equality delete file `{s}` on a struct's field, which basalt does not apply yet; read without it the table would return rows it deleted", .{ self.name, baseName(x.path) });
+                n.* = leaf.path[0];
+            }
+            if (names.len == 0) return refuse("{s} has equality delete file `{s}` that names no columns", .{ self.name, baseName(x.path) });
+            try mine.append(.{ .file = x, .names = names });
         }
         if (mine.items.len == 0) return null;
         const ctx = try self.arena.create(FileDeletes);
         ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items };
         return .{ .ctx = ctx, .load = FileDeletes.load };
+    }
+
+    /// Whether delete file `x` may delete rows of data file `d`: a deletion vector or
+    /// position delete file naming it (or whose path bounds hold it) no older than
+    /// it, an equality delete file newer than it in its partition or in none.
+    fn applies(self: *const Table, x: *const DeleteFile, d: *const DataFile) bool {
+        switch (x.kind) {
+            .equality => {
+                if (x.seq <= d.seq) return false;
+                return self.unpartitioned(x.spec) or (x.spec == d.spec and std.mem.eql(u8, x.part, d.part));
+            },
+            .vector, .position => {
+                if (x.seq < d.seq) return false;
+                if (x.referenced) |r| return std.mem.eql(u8, r, d.recorded);
+                if (x.kind == .vector) return false;
+                if (x.lower_path) |lo| if (std.mem.order(u8, d.recorded, lo) == .lt) return false;
+                if (x.upper_path) |hi| if (std.mem.order(u8, d.recorded, hi) == .gt) return false;
+                return true;
+            },
+        }
+    }
+
+    /// The delete files among `all` that may delete rows of data file `d`.
+    fn appliedTo(self: *const Table, d: *const DataFile, all: []const DeleteFile) ![]const *const DeleteFile {
+        var out = std.array_list.Managed(*const DeleteFile).init(self.arena);
+        for (all) |*x| if (self.applies(x, d)) try out.append(x);
+        return out.items;
     }
 
     /// Whether partition spec `id` partitions nothing, so a delete file written
@@ -603,7 +619,8 @@ fn variantTypes(arena: std.mem.Allocator, schema_json: std.json.Value) ![]const 
 /// vector that now deletes rows of it, if one does.
 pub const Opened = struct { layout: *const Layout, live: []const Live };
 
-pub const Live = struct { data: *const DataFile, dv: ?*const DeleteFile };
+/// `deletes` holds every delete file that may delete rows of the data file.
+pub const Live = struct { data: *const DataFile, dv: ?*const DeleteFile, deletes: []const *const DeleteFile = &.{} };
 
 /// Table `meta` (named `name`, its files below `root`) at its current snapshot,
 /// read with its current schema, as a DELETE or an UPDATE reads it.
@@ -686,6 +703,7 @@ pub const DeleteFile = struct {
     offset: ?i64,
     length: ?i64,
     rows: i64,
+    size: ?u64 = null,
     lower_path: ?[]const u8,
     upper_path: ?[]const u8,
 

@@ -243,7 +243,8 @@ fn usage(w: anytype) !void {
         \\             on a table partition_by and sort_by evolve it, merge_schema
         \\             adds columns, equality_deletes = true UPSERTs unread;
         \\             CALL iceberg_expire_snapshots('<table>'),
-        \\             CALL iceberg_remove_orphan_files('<table>')
+        \\             CALL iceberg_remove_orphan_files('<table>'),
+        \\             CALL iceberg_optimize('<table>') compacts small files
         \\  stdin      FROM STDIN reads CSV, or JSON/NDJSON/XML/Avro WITH (format =
         \\             'avro'), piped in; not when the script itself comes from stdin
         \\  archives   file.csv.gz / .csv.zst stream through the codec;

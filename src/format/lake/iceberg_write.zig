@@ -130,7 +130,7 @@ const row_id_field: i32 = 2147483540;
 const row_seq_field: i32 = 2147483539;
 
 /// A data file rolls over to a new one past this many bytes.
-const roll_bytes: u64 = 128 << 20;
+pub const roll_bytes: u64 = 128 << 20;
 /// At most this many data files are open at once, the least recently written
 /// closed to make room.
 const max_open = 16;
@@ -336,6 +336,9 @@ pub const Plan = struct {
     /// the files' `_row_id`, their `_last_updated_sequence_number` left to inherit
     /// the commit's.
     row_id_src: ?usize = null,
+    /// With `row_id_src`, the input column holding each row's last updated sequence
+    /// number, which a compaction's rows keep (null: inherit the commit's).
+    row_seq_src: ?usize = null,
 
     pub fn label(self: *const Plan, arena: std.mem.Allocator) ![]const u8 {
         return msgfmt.allocPrint(arena, "{s} ({s})", .{ self.name, if (self.meta == null) "created" else @tagName(self.mode) });
@@ -1564,7 +1567,8 @@ pub const Sink = struct {
             const int_ty = types.Type.init(.int).asNullable();
             cols[p.cols.len] = b.columns[k];
             cols[p.cols.len].ty = int_ty;
-            cols[p.cols.len + 1] = try join.nullColumn(arena, int_ty, b.len);
+            cols[p.cols.len + 1] = if (p.row_seq_src) |q| b.columns[q] else try join.nullColumn(arena, int_ty, b.len);
+            cols[p.cols.len + 1].ty = int_ty;
         }
         return .{ .schema = &self.file_schema, .columns = cols, .len = b.len };
     }
@@ -2084,6 +2088,19 @@ pub const Change = struct {
     /// The rows of the equality delete files it adds.
     equality_rows: i64 = 0,
     keep: bool = true,
+    /// What of `dropped` are data files (a compaction's), and their rows and bytes;
+    /// the rest are delete files, of `removed_deletes` deleted rows and
+    /// `removed_delete_size` bytes.
+    removed_data: usize = 0,
+    removed_records: i64 = 0,
+    removed_size: i64 = 0,
+    removed_positions: i64 = 0,
+    removed_equalities: i64 = 0,
+    removed_delete_size: i64 = 0,
+    /// Every delete file that deleted rows of a `touched` file when planned (by
+    /// path and offset): made again over another writer's, the change fails when
+    /// another now does too.
+    deletes_seen: ?[]const Dropped = null,
 };
 
 fn entryOf(p: *const Plan, w: Written, sorted: bool) Entry {
@@ -2128,6 +2145,11 @@ pub fn commit(arena: std.mem.Allocator, p: *const Plan, change: Change) !i64 {
         var carried: []const Carried = &.{};
         if (change.keep) if (st.current) |cur| {
             const all = try carriedManifests(arena, p, base.?, cur);
+            if (attempt > 0) for (change.dropped) |d| {
+                for (all) |c| {
+                    if (std.mem.eql(u8, c.path, d.manifest)) break;
+                } else return refuse("{s}: another writer rewrote the manifests listing files basalt changed while it changed them; run the statement again", .{p.name});
+            };
             const out = try arena.alloc(Carried, all.len);
             for (all, out) |c, *o| o.* = if (dropsIn(change.dropped, c.path))
                 try rewriteManifest(arena, p, base.?, c, change.dropped, snapshot_id, seq, files_root, record_root)
@@ -2266,6 +2288,11 @@ fn stillApplies(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectM
         } else return refuse("{s}: another writer removed data file `{s}` while basalt changed its rows; run the statement again", .{ p.name, baseName(t.recorded) });
         const same = if (t.dv) |d| (l.dv != null and std.mem.eql(u8, l.dv.?.recorded, d.path) and l.dv.?.offset == d.offset) else l.dv == null;
         if (!same) return refuse("{s}: another writer deleted rows of data file `{s}` while basalt changed them; run the statement again", .{ p.name, baseName(t.recorded) });
+        if (change.deletes_seen) |seen| for (l.deletes) |x| {
+            for (seen) |k| {
+                if (std.mem.eql(u8, k.path, x.recorded) and k.offset == x.offset) break;
+            } else return refuse("{s}: another writer deleted rows of data file `{s}` while basalt changed them; run the statement again", .{ p.name, baseName(t.recorded) });
+        };
     }
 }
 
@@ -2482,6 +2509,8 @@ fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obj
 /// this snapshot and the rest EXISTING, their sequence numbers made explicit
 /// (an inherited one would read as the new manifest's) and their files' records
 /// copied byte for byte; entries the manifest already marked deleted are left out.
+/// A data file's inherited first row id is made explicit too, as a dropped entry
+/// before it would otherwise shift it.
 fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, c: Carried, dropped: []const Dropped, snapshot_id: i64, seq: i64, files_root: []const u8, record_root: []const u8) !Carried {
     _ = seq;
     const bytes = try table.readWhole(arena, try localPath(arena, p, meta, c.path));
@@ -2499,6 +2528,7 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
     var existing_rows: i64 = 0;
     var deleted_rows: i64 = 0;
     var min_seq: i64 = std.math.maxInt(i64);
+    var next_row: ?i64 = if (c.content == 0) c.first_row_id else null;
     while (try r.nextRawBlock()) |blk| {
         var cur = Cursor{ .buf = blk.bytes };
         var k: u64 = 0;
@@ -2512,8 +2542,14 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
             var path: []const u8 = "";
             var offset: ?i64 = null;
             var rows: i64 = 0;
+            var first: ?[2]usize = null;
+            var own_first: ?i64 = null;
             for (df.fields) |f| {
-                if (std.mem.eql(u8, f.name, "file_path")) {
+                if (std.mem.eql(u8, f.name, "first_row_id") and f.node.kind == .@"union") {
+                    const at = sub.pos;
+                    own_first = try optional(&sub);
+                    first = .{ at, sub.pos };
+                } else if (std.mem.eql(u8, f.name, "file_path")) {
                     path = try sub.bytes();
                 } else if (std.mem.eql(u8, f.name, "record_count")) {
                     rows = try sub.long();
@@ -2535,7 +2571,14 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
             try e.long(data_seq);
             try e.some();
             try e.long(file_seq);
-            try body.appendSlice(blk.bytes[start..cur.pos]);
+            if (first != null and next_row != null) {
+                const id = own_first orelse next_row.?;
+                if (own_first == null) next_row.? += @max(0, rows);
+                try body.appendSlice(blk.bytes[start..first.?[0]]);
+                try e.some();
+                try e.long(id);
+                try body.appendSlice(blk.bytes[first.?[1]..cur.pos]);
+            } else try body.appendSlice(blk.bytes[start..cur.pos]);
             n += 1;
             if (drop) {
                 deleted += 1;
@@ -2706,16 +2749,22 @@ fn snapshotJson(arena: std.mem.Allocator, p: *const Plan, st: State, change: Cha
     var sum = std.json.ObjectMap.init(arena);
     const n_data: i64 = @intCast(change.data.len);
     const n_del: i64 = @intCast(change.deletes.len);
-    const n_drop: i64 = @intCast(change.dropped.len);
+    const n_gone: i64 = @intCast(change.removed_data);
+    const n_drop: i64 = @as(i64, @intCast(change.dropped.len)) - n_gone;
     try sum.put("operation", .{ .string = change.operation });
+    if (n_gone > 0) for ([_]struct { []const u8, i64 }{
+        .{ "deleted-data-files", n_gone },                                           .{ "deleted-records", change.removed_records },
+        .{ "removed-files-size", change.removed_size + change.removed_delete_size }, .{ "removed-position-deletes", change.removed_positions },
+        .{ "removed-equality-deletes", change.removed_equalities },
+    }) |kv| try sum.put(kv[0], .{ .string = try msgfmt.allocPrint(arena, "{d}", .{kv[1]}) });
     for ([_]struct { []const u8, i64 }{
-        .{ "added-data-files", n_data },                               .{ "added-records", rows },
-        .{ "added-files-size", size + del_size },                      .{ "added-delete-files", n_del },
-        .{ "added-position-deletes", change.deleted_rows },            .{ "removed-delete-files", n_drop },
-        .{ "added-equality-deletes", change.equality_rows },           .{ "total-records", prev[0] + rows },
-        .{ "total-data-files", prev[1] + n_data },                     .{ "total-files-size", prev[2] + size + del_size },
-        .{ "total-delete-files", prev[3] + n_del - n_drop },           .{ "total-position-deletes", prev[4] + change.deleted_rows },
-        .{ "total-equality-deletes", prev[5] + change.equality_rows },
+        .{ "added-data-files", n_data },                                                           .{ "added-records", rows },
+        .{ "added-files-size", size + del_size },                                                  .{ "added-delete-files", n_del },
+        .{ "added-position-deletes", change.deleted_rows },                                        .{ "removed-delete-files", n_drop },
+        .{ "added-equality-deletes", change.equality_rows },                                       .{ "total-records", prev[0] + rows - change.removed_records },
+        .{ "total-data-files", prev[1] + n_data - n_gone },                                        .{ "total-files-size", prev[2] + size + del_size - change.removed_size - change.removed_delete_size },
+        .{ "total-delete-files", prev[3] + n_del - n_drop },                                       .{ "total-position-deletes", prev[4] + change.deleted_rows - change.removed_positions },
+        .{ "total-equality-deletes", prev[5] + change.equality_rows - change.removed_equalities },
     }) |kv| try sum.put(kv[0], .{ .string = try msgfmt.allocPrint(arena, "{d}", .{kv[1]}) });
     try sum.put("engine-name", .{ .string = "basalt" });
     try o.put("summary", .{ .object = sum });

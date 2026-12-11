@@ -26,6 +26,14 @@ const catalog = @import("iceberg_catalog.zig");
 const iw = @import("iceberg_write.zig");
 const itypes = @import("iceberg_types.zig");
 const table = @import("table.zig");
+const dml = @import("iceberg_dml.zig");
+const fit = @import("../parquet/fit.zig");
+const Folder = @import("../parquet/folder.zig").Folder;
+const ast = @import("../../lang/ast.zig");
+const sql_parser = @import("../../lang/sql_parser.zig");
+const vec = @import("../../exec/eval/vec.zig");
+const pagecache = @import("../../exec/pagecache.zig");
+const Value = @import("../../exec/value.zig").Value;
 
 const refuse = table.refuse;
 const int64 = itypes.int64;
@@ -238,6 +246,130 @@ test "iceberg_maint: kept holds the refs', the main branch's newest and the youn
     const k = try kept(a, meta, 900, 2);
     for ([_]i64{ 1, 3, 4, 5 }) |id| try std.testing.expect(k.contains(id));
     try std.testing.expect(!k.contains(2));
+}
+
+pub const Optimized = struct { removed: usize, added: usize, deletes: usize, partitions: usize };
+
+/// Compacts table `target` (a folder or a catalog's table), as Delta's OPTIMIZE
+/// does: of the live data files a `where` predicate on the partition fields keeps
+/// (every file when null), a partition's files under the writer's roll, when it
+/// holds two or more, and every file some delete file deletes rows of, are read
+/// with their deletes applied and written again, as few as the roll allows, by the
+/// table's current spec and sort order; a version 3 table's rows keep their row ids
+/// and last updated sequence numbers. One `replace` snapshot removes the files read
+/// and every delete file that deleted rows of only them, and adds the new files;
+/// no row changes. Made again over another writer's, it fails only when that one
+/// removed a file it read or deleted more of its rows, so appends go on beside it.
+/// The replaced files stay for older snapshots until `expire_snapshots`. `dry`
+/// picks the files and writes and commits nothing.
+pub fn optimize(gpa: std.mem.Allocator, arena: std.mem.Allocator, target: []const u8, where: ?[]const u8, dry: bool) !Optimized {
+    const p0 = try iw.plan(arena, target, .append, .{}, .{ .fields = &.{} });
+    const meta = p0.meta orelse return refuse("{s} holds no Iceberg table", .{p0.name});
+    const opened = try iceberg.openLive(arena, p0.name, p0.files_root, meta);
+    const live = opened.live;
+    if (live.len == 0) return .{ .removed = 0, .added = 0, .deletes = 0, .partitions = 0 };
+    const pred: ?*ast.Expr = if (where) |t| blk: {
+        var d: sql_parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        break :blk sql_parser.parseExprStr(arena, t, &d) catch
+            return refuse("`iceberg_optimize`'s predicate `{s}` is not an expression: {s}", .{ t, d.msg });
+    } else null;
+
+    var groups = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(usize)).empty;
+    for (live, 0..) |l, i| {
+        if (pred) |e| {
+            const pv = l.data.part_vals;
+            const names = try arena.alloc([]const u8, pv.len);
+            const values = try arena.alloc(Value, pv.len);
+            for (pv, names, values) |x, *n, *v| {
+                n.* = x.name;
+                v.* = x.value;
+            }
+            const v = vec.constEval(arena, e, names, values) catch
+                return refuse("`iceberg_optimize`'s predicate `{s}` may name only {s}'s partition fields ({s}), an identity field by its column's name", .{ where.?, p0.name, if (names.len == 0) "its files have none" else try std.mem.join(arena, ", ", names) });
+            if (!(v == .bool and v.bool)) continue;
+        }
+        if ((l.data.size orelse 0) >= iw.roll_bytes and l.deletes.len == 0) continue;
+        const key = try msgfmt.allocPrint(arena, "{d}:{s}", .{ l.data.spec, l.data.part });
+        const g = try groups.getOrPut(arena, key);
+        if (!g.found_existing) g.value_ptr.* = .empty;
+        try g.value_ptr.append(arena, i);
+    }
+    const picked = try arena.alloc(bool, live.len);
+    @memset(picked, false);
+    var parts: usize = 0;
+    var n_picked: usize = 0;
+    for (groups.values()) |g| {
+        if (g.items.len < 2 and live[g.items[0]].deletes.len == 0) continue;
+        parts += 1;
+        for (g.items) |i| picked[i] = true;
+        n_picked += g.items.len;
+    }
+    if (n_picked == 0) return .{ .removed = 0, .added = 0, .deletes = 0, .partitions = 0 };
+
+    var only: std.AutoArrayHashMapUnmanaged(*const iceberg.DeleteFile, bool) = .empty;
+    for (live, picked) |l, k| for (l.deletes) |x| {
+        const g = try only.getOrPut(arena, x);
+        if (!g.found_existing) g.value_ptr.* = true;
+        if (!k) g.value_ptr.* = false;
+    };
+    var n_deletes: usize = 0;
+    for (only.values()) |v| n_deletes += @intFromBool(v);
+    if (dry) return .{ .removed = n_picked, .added = 0, .deletes = n_deletes, .partitions = parts };
+
+    var files = std.array_list.Managed(fit.Layout.File).init(arena);
+    var dropped = std.array_list.Managed(iw.Dropped).init(arena);
+    var touched = std.array_list.Managed(iw.Touched).init(arena);
+    var seen = std.array_list.Managed(iw.Dropped).init(arena);
+    var change: iw.Change = .{ .operation = "replace" };
+    for (live, picked, opened.layout.files) |l, k, f| {
+        if (!k) continue;
+        try files.append(f);
+        try dropped.append(.{ .manifest = l.data.manifest, .path = l.data.recorded, .offset = null });
+        try touched.append(.{ .recorded = l.data.recorded, .dv = if (l.dv) |x| .{ .manifest = x.manifest, .path = x.recorded, .offset = x.offset } else null });
+        for (l.deletes) |x| try seen.append(.{ .manifest = x.manifest, .path = x.recorded, .offset = x.offset });
+        change.removed_records += @max(0, l.data.rows);
+        change.removed_size += @intCast(l.data.size orelse 0);
+    }
+    change.removed_data = dropped.items.len;
+    for (only.keys(), only.values()) |x, gone| {
+        if (!gone) continue;
+        try dropped.append(.{ .manifest = x.manifest, .path = x.recorded, .offset = x.offset });
+        if (x.kind == .equality) change.removed_equalities += @max(0, x.rows) else change.removed_positions += @max(0, x.rows);
+        if (x.kind != .vector) change.removed_delete_size += @intCast(x.size orelse 0);
+    }
+
+    const v3 = p0.format_version == 3;
+    var lay = opened.layout.*;
+    lay.files = files.items;
+    const cols = lay.schema.fields.len;
+    if (v3) lay = try dml.withLineage(arena, lay);
+    const p = try iw.plan(arena, target, .append, .{ .codec = p0.codec }, .{ .fields = lay.schema.fields[0..cols] });
+    if (v3) {
+        p.row_id_src = cols;
+        p.row_seq_src = cols + 1;
+    }
+    const lay_ptr = try arena.create(fit.Layout);
+    lay_ptr.* = lay;
+    const sink = try iw.Sink.open(gpa, arena, p);
+    const data = blk: {
+        errdefer sink.abort();
+        const src = try Folder.openLayout(arena, lay_ptr, null);
+        const s = src.source();
+        defer s.close();
+        var batch_mem = std.heap.ArenaAllocator.init(pagecache.process);
+        defer batch_mem.deinit();
+        while (try s.next(batch_mem.allocator())) |b| {
+            try sink.writeBatch(batch_mem.allocator(), b);
+            _ = batch_mem.reset(.retain_capacity);
+        }
+        break :blk try sink.entries();
+    };
+    change.data = data;
+    change.dropped = dropped.items;
+    change.touched = touched.items;
+    change.deletes_seen = seen.items;
+    _ = try iw.commit(arena, p, change);
+    return .{ .removed = n_picked, .added = data.len, .deletes = n_deletes, .partitions = parts };
 }
 
 pub const RolledBack = struct { from: i64, to: i64 };

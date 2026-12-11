@@ -69,7 +69,7 @@ pub const row_seq_column = "_last_updated_sequence_number";
 /// updated sequence number, as a version 3 table's row lineage defines them (the
 /// file's column, else its first row id plus the row's position, and its sequence
 /// number), for a write that copies rows to keep their ids.
-fn withLineage(arena: std.mem.Allocator, l: fit.Layout) !fit.Layout {
+pub fn withLineage(arena: std.mem.Allocator, l: fit.Layout) !fit.Layout {
     var out = l;
     const n = l.schema.fields.len;
     const fields = try arena.alloc(types.Schema.Field, n + 2);

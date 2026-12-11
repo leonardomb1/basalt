@@ -919,6 +919,72 @@ test "Iceberg row lineage: an UPDATE's and an UPSERT's rows keep their row ids i
     try testing.expect(std.mem.indexOf(u8, m, "\"next-row-id\":7") != null);
 }
 
+test "iceberg_optimize: a partition's small files and those with deletes rewritten, the delete files gone, the rows and row ids as they were" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "LOAD INTO '$B/op/' WITH (format = 'iceberg', partition_by = 'k') AS SELECT range AS id, range % 2 AS k, 'v' || range AS v FROM range(6);",
+        "LOAD INTO '$B/op/' AS SELECT range + 10 AS id, range % 2 AS k, 'w' || range AS v FROM range(4);",
+        "DELETE FROM '$B/op/' WHERE id IN (2, 11);",
+        "LOAD INTO '$B/op/' UPSERT ON (id, k) WITH (equality_deletes = true) AS SELECT * FROM (VALUES (4, 0, 'four'), (13, 1, 'thirteen')) t(id, k, v);",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    const want = try lanesAgree(a, &tmp, "SELECT * FROM '$B/op/' ORDER BY id");
+    try testing.expect((try runIn(a, &tmp, "LET n = 1;\nEXPLAIN ANALYZE CALL iceberg_optimize('$B/op/');", 1)).err == null);
+    try testing.expect(!exists(&tmp, "op/metadata/v5.metadata.json"));
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_optimize('$B/op/', 'k = 0');", 1)).err == null);
+    try testing.expectEqualStrings(want, try lanesAgree(a, &tmp, "SELECT * FROM '$B/op/' ORDER BY id"));
+    const m1 = try tmp.dir.readFileAlloc(a, "op/metadata/v5.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, m1, "\"operation\":\"replace\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m1, "\"total-data-files\":\"4\"") != null);
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_optimize('$B/op/');", 1)).err == null);
+    try testing.expectEqualStrings(want, try lanesAgree(a, &tmp, "SELECT * FROM '$B/op/' ORDER BY id"));
+    const m2 = try tmp.dir.readFileAlloc(a, "op/metadata/v6.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, m2, "\"total-data-files\":\"2\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m2, "\"total-delete-files\":\"0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m2, "\"total-records\":\"8\"") != null);
+    try testing.expect((try runIn(a, &tmp, "CALL iceberg_optimize('$B/op/');", 1)).err == null);
+    try testing.expect(!exists(&tmp, "op/metadata/v7.metadata.json"));
+    const h = (try runIn(a, &tmp, "LOAD INTO '$B/out.csv' AS SELECT snapshot_id FROM table_history('$B/op/') WHERE version = 2;", 1)).out;
+    const sid = std.mem.trim(u8, h["snapshot_id\n".len..], "\n");
+    try testing.expectEqualStrings("n\n10\n", try lanesAgree(a, &tmp, try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '$B/op/' WITH (snapshot_id = {s})", .{sid})));
+
+    for ([_][]const u8{
+        "LOAD INTO '$B/l3/' WITH (format = 'iceberg', format_version = 3) AS SELECT range AS id FROM range(4);",
+        "LOAD INTO '$B/l3/' AS SELECT range + 4 AS id FROM range(2);",
+        "UPDATE '$B/l3/' SET id = id * 10 WHERE id = 2;",
+        "DELETE FROM '$B/l3/' WHERE id = 0;",
+        "CALL iceberg_optimize('$B/l3/');",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id\n1\n3\n4\n5\n20\n", try lanesAgree(a, &tmp, "SELECT * FROM '$B/l3/' ORDER BY id"));
+    const m3 = try tmp.dir.readFileAlloc(a, "l3/metadata/v5.metadata.json", 1 << 20);
+    try testing.expect(std.mem.indexOf(u8, m3, "\"total-data-files\":\"1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, m3, "\"total-delete-files\":\"0\"") != null);
+    var dir = try tmp.dir.openDir("l3/data", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var compacted: []const u8 = "";
+    while (try it.next()) |e| {
+        const r = try runIn(a, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/out.csv' AS SELECT id, _row_id, _last_updated_sequence_number AS s FROM '$B/l3/data/{s}' ORDER BY id;", .{e.name}), 1);
+        if (r.err == null and std.mem.count(u8, r.out, "\n") == 6) compacted = r.out;
+    }
+    try testing.expectEqualStrings("id,_row_id,s\n1,1,1\n3,3,1\n4,4,2\n5,5,2\n20,2,3\n", compacted);
+
+    try refusedWrite(a, &tmp, "CALL iceberg_optimize('$B/op/', 'v = ''x''');", "may name only");
+    try refusedWrite(a, &tmp, "CALL iceberg_optimize('$B/op/', 'k = ');", "is not an expression");
+    try refusedWrite(a, &tmp, "CALL iceberg_optimize('$B/nothing/');", "holds no Iceberg table");
+}
+
 test "Iceberg UPSERT by equality deletes: the table not read, its keys' older rows deleted in their partition, the new rows kept" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
