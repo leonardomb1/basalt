@@ -18,14 +18,35 @@
 }
 .pg-out.pg-error { border-left-color: #d9534f; color: #d9534f; white-space: pre-wrap; }
 .pg-note { opacity: 0.6; font-style: italic; }
-#pg-editor textarea {
-  width: 100%; min-height: 14em; box-sizing: border-box; resize: vertical;
-  font-family: var(--mono-font, monospace); font-size: 0.9em; line-height: 1.45;
-  padding: 10px 12px; border-radius: 4px; tab-size: 2;
+#pg-editor .pg-code {
+  position: relative; min-width: 0; border-radius: 4px;
   border: 1px solid var(--searchbar-border-color);
-  background: var(--code-bg, var(--quote-bg)); color: var(--fg);
+  background: var(--code-bg, var(--quote-bg));
 }
+#pg-editor .pg-code:focus-within { border-color: var(--links); }
+#pg-editor textarea, #pg-editor .pg-hl {
+  margin: 0; border: 0; box-sizing: border-box;
+  font-family: var(--mono-font, monospace); font-size: 0.9em; line-height: 1.45;
+  padding: 10px 12px; tab-size: 2; white-space: pre; overflow-wrap: normal; letter-spacing: normal;
+}
+#pg-editor textarea {
+  position: relative; z-index: 1; display: block;
+  width: 100%; min-height: 14em; resize: vertical; overflow: auto; outline: none;
+  background: transparent; color: transparent; caret-color: var(--fg);
+}
+#pg-editor textarea::selection { color: transparent; background: rgba(80, 140, 255, 0.3); }
+#pg-editor .pg-hl {
+  position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+  background: transparent; border-radius: 4px;
+}
+#pg-editor .pg-hl code { display: block; padding: 0; background: none; font: inherit; white-space: inherit; }
+.content main:has(#pg-editor) { max-width: min(1600px, 100%); }
+body:has(#pg-editor) .nav-wide-wrapper { display: none; }
+body:has(#pg-editor) .nav-wrapper { display: block; }
+#pg-editor textarea { height: 48vh; }
 #pg-editor .pg-bar { margin: 8px 0; }
-#pg-editor .pg-side { display: grid; grid-template-columns: 1fr 12em; gap: 12px; }
-#pg-editor .pg-files { margin: 0; font-family: var(--mono-font, monospace); font-size: 0.8em; white-space: pre; padding: 8px; background: var(--quote-bg); border-radius: 4px; }
-@media (max-width: 700px) { #pg-editor .pg-side { grid-template-columns: 1fr; } }
+#pg-editor .pg-side { display: grid; grid-template-columns: 13em minmax(0, 1fr); gap: 12px; }
+#pg-editor .pg-files { order: -1; margin: 0; font-family: var(--mono-font, monospace); font-size: 0.8em; white-space: pre; padding: 8px; background: var(--quote-bg); border-radius: 4px; overflow: auto; }
+#pg-editor .pg-files::before { content: "Files"; display: block; margin-bottom: 6px; font-weight: bold; opacity: 0.7; font-family: var(--sans-font, sans-serif); }
+#pg-editor .pg-out { max-height: 45vh; overflow: auto; }
+@media (max-width: 700px) { #pg-editor .pg-side { grid-template-columns: 1fr; } #pg-editor .pg-files { order: 0; } #pg-editor textarea { height: 18em; } }

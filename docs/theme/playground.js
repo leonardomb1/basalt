@@ -129,6 +129,7 @@
     if (location.hash.startsWith("#q=")) {
       try { input.value = decodeURIComponent(escape(atob(location.hash.slice(3)))); } catch (_) { }
     }
+    const paint = highlighter(input);
     const list = async () => {
       const db = await engine;
       if (db) files.textContent = db.files().sort().join("\n");
@@ -151,6 +152,33 @@
       list();
     });
     files.textContent = samples.join("\n");
+    paint();
+  }
+
+  // The editor's SQL coloured as the book's blocks are: the textarea's text is
+  // transparent over a highlighted copy of it, repainted on each edit and scrolled
+  // with it.
+  function highlighter(input) {
+    const box = document.createElement("div");
+    box.className = "pg-code";
+    const pre = document.createElement("pre");
+    pre.className = "pg-hl";
+    pre.setAttribute("aria-hidden", "true");
+    const code = document.createElement("code");
+    code.className = "hljs language-sql";
+    pre.appendChild(code);
+    input.before(box);
+    box.append(pre, input);
+    const paint = () => {
+      const text = input.value + "\n";
+      if (window.hljs) code.innerHTML = hljs.highlight("sql", text, true).value;
+      else code.textContent = text;
+      pre.scrollTop = input.scrollTop;
+      pre.scrollLeft = input.scrollLeft;
+    };
+    input.addEventListener("input", paint);
+    input.addEventListener("scroll", () => { pre.scrollTop = input.scrollTop; pre.scrollLeft = input.scrollLeft; });
+    return paint;
   }
 
   function start() { blocks(); editor(); }
