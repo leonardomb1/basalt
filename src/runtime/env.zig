@@ -511,6 +511,7 @@ pub const MemSink = struct {
         .abort = struct {
             fn f(_: *anyopaque) void {}
         }.f,
+        .same_thread = true,
     };
 };
 

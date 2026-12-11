@@ -248,6 +248,10 @@ pub const Sink = struct {
         openUnit: ?*const fn (*anyopaque, std.mem.Allocator) anyerror!UnitEncoder = null,
         /// The rows a unit should hold for `openUnit` to encode it on its lane.
         unit_rows: usize = 0,
+        /// The sink allocates from the run's arena, which the thread producing the
+        /// rows allocates from too, so it is written on that thread, never handed to
+        /// a writer thread (`parallel.PipelinedSink`).
+        same_thread: bool = false,
     };
 
     /// The rows a unit should hold when the sink encodes an ordered unit on the lane

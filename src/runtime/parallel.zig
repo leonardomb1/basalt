@@ -101,14 +101,16 @@ pub const PipelinedSink = struct {
     note: ThreadNote = .{},
     thread: ?std.Thread = null,
 
-    /// The writer thread; a build without threads writes each batch as it comes.
+    /// The writer thread; a build without threads, or a sink that must be written
+    /// on the caller's thread (`same_thread`), writes each batch as it comes.
     pub fn start(self: *PipelinedSink) !void {
         if (comptime !platform.threads) return;
+        if (self.snk.vtable.same_thread) return;
         self.thread = try platform.spawn(.{}, workerFn, .{self});
     }
 
     pub fn submit(self: *PipelinedSink, b: Batch) !void {
-        if (comptime !platform.threads) {
+        if (!platform.threads or self.thread == null) {
             var scratch = std.heap.ArenaAllocator.init(self.gpa);
             defer scratch.deinit();
             return self.snk.writeBatch(scratch.allocator(), b);
