@@ -2,6 +2,18 @@
 
 [Introduction](introduction.md)
 [Getting started](getting-started.md)
+[Playground](playground.md)
+
+# Learn basalt
+
+- [How the tutorial works](tutorial/index.md)
+  - [First queries](tutorial/first-queries.md)
+  - [Joins and aggregates](tutorial/joins-aggregates.md)
+  - [Shaping data](tutorial/shaping-data.md)
+  - [Loading results](tutorial/loading.md)
+  - [Lake tables](tutorial/lake-tables.md)
+  - [Scripts](tutorial/scripts.md)
+  - [Beyond the browser](tutorial/beyond-the-browser.md)
 
 # The language
 

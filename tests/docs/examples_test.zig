@@ -3,8 +3,9 @@
 //! the engine refuses; and laid out by `basalt fmt`, which must read the same and
 //! lay out to itself again. A fence tagged `sql ignore` is a fragment or synopsis and is
 //! skipped; one tagged `sql error` must fail, and one tagged `sql cont` is checked
-//! after the block before it on the page, whose declarations it uses. The run step
-//! has side effects so an edit to the docs alone re-runs it; it reads docs/ and
+//! after the block before it on the page, whose declarations it uses. A tutorial
+//! block (`sql,basalt`) is run rather than checked, by `tutorial_test.zig`. The run
+//! step has side effects so an edit to the docs alone re-runs it; it reads docs/ and
 //! README.md from the build root.
 
 const std = @import("std");
@@ -13,6 +14,11 @@ const analyze = basalt.analyze;
 const parser = basalt.sql_parser;
 
 const prelude = @embedFile("prelude.sql");
+const tutorial = @import("tutorial_test.zig");
+
+test {
+    _ = tutorial;
+}
 
 /// Tables the examples read that no example declares.
 const known_names = [_][]const u8{ "hits", "vendas", "pagamentos" };
@@ -117,13 +123,13 @@ fn collect(a: std.mem.Allocator, file: []const u8, text: []const u8, out: *std.a
             try body.appendSlice(if (l.len >= indent) l[indent..] else std.mem.trimLeft(u8, l, " "));
             try body.append('\n');
         }
-        if (std.mem.eql(u8, info, "ignore")) continue;
+        if (tutorial.hasTag(info, "ignore") or tutorial.hasTag(info, "basalt")) continue;
         var src = body.items;
-        if (std.mem.eql(u8, info, "cont")) {
+        if (tutorial.hasTag(info, "cont")) {
             const prev = if (out.items.len > 0 and std.mem.eql(u8, out.items[out.items.len - 1].file, file)) out.items[out.items.len - 1].text else "";
             src = try std.mem.concat(a, u8, &.{ prev, src });
         }
-        try out.append(.{ .file = file, .line = start, .text = src, .expect_error = std.mem.eql(u8, info, "error") });
+        try out.append(.{ .file = file, .line = start, .text = src, .expect_error = tutorial.hasTag(info, "error") });
     }
 }
 

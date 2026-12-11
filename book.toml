@@ -12,6 +12,8 @@ create-missing = false
 git-repository-url = "https://github.com/leonardomb1/basalt"
 edit-url-template = "https://github.com/leonardomb1/basalt/edit/main/docs/{path}"
 no-section-label = true
+additional-js = ["docs/theme/playground.js"]
+additional-css = ["docs/theme/playground.css"]
 
 [output.html.search]
 enable = true

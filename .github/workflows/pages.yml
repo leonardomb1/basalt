@@ -2,6 +2,9 @@ name: Book
 
 # Builds the book in docs/ with mdBook and publishes it to GitHub Pages. Pages must
 # be enabled once in the repository settings, with GitHub Actions as its source.
+# The playground runs the latest release's basalt.wasm, copied next to the book
+# (a release asset cannot be fetched by a page on another origin), so the book is
+# built again once a release is out.
 on:
   push:
     branches: [main]
@@ -9,6 +12,9 @@ on:
       - 'docs/**'
       - 'book.toml'
       - '.github/workflows/pages.yml'
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -25,6 +31,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -39,6 +46,11 @@ jobs:
 
       - name: Build
         run: mdbook build
+
+      - name: Playground engine from the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo "${{ github.repository }}" --pattern basalt.wasm --pattern basalt.mjs --dir book/playground
 
       - uses: actions/configure-pages@v6
 

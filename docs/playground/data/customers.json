@@ -1,0 +1,116 @@
+[
+ {
+  "id": 1,
+  "name": "Ana Souza",
+  "region": "west",
+  "since": "2025-02-11",
+  "tags": [
+   "retail",
+   "wholesale"
+  ]
+ },
+ {
+  "id": 2,
+  "name": "Bruno Lima",
+  "region": "east",
+  "since": "2024-03-12",
+  "tags": [
+   "vip"
+  ]
+ },
+ {
+  "id": 3,
+  "name": "Carla Dias",
+  "region": "south",
+  "since": "2025-04-13",
+  "tags": [
+   "wholesale",
+   "vip"
+  ]
+ },
+ {
+  "id": 4,
+  "name": "Diego Rocha",
+  "region": "north",
+  "since": "2024-05-14",
+  "tags": [
+   "wholesale"
+  ]
+ },
+ {
+  "id": 5,
+  "name": "Elisa Prado",
+  "region": "west",
+  "since": "2025-06-15",
+  "tags": [
+   "retail",
+   "vip"
+  ]
+ },
+ {
+  "id": 6,
+  "name": "Felipe Nunes",
+  "region": "east",
+  "since": "2024-07-16",
+  "tags": [
+   "wholesale"
+  ]
+ },
+ {
+  "id": 7,
+  "name": "Gabriela Reis",
+  "region": "south",
+  "since": "2025-08-17",
+  "tags": [
+   "cafe",
+   "wholesale"
+  ]
+ },
+ {
+  "id": 8,
+  "name": "Hugo Matos",
+  "region": "north",
+  "since": "2024-09-18",
+  "tags": [
+   "wholesale"
+  ]
+ },
+ {
+  "id": 9,
+  "name": "Iris Campos",
+  "region": "west",
+  "since": "2025-01-10",
+  "tags": [
+   "vip",
+   "cafe"
+  ]
+ },
+ {
+  "id": 10,
+  "name": "João Teixeira",
+  "region": "east",
+  "since": "2024-02-11",
+  "tags": [
+   "wholesale"
+  ]
+ },
+ {
+  "id": 11,
+  "name": "Karen Alves",
+  "region": "south",
+  "since": "2025-03-12",
+  "tags": [
+   "cafe",
+   "wholesale"
+  ]
+ },
+ {
+  "id": 12,
+  "name": "Lucas Moura",
+  "region": "north",
+  "since": "2024-04-13",
+  "tags": [
+   "vip"
+  ]
+ }
+]
