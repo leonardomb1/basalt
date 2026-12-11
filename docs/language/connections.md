@@ -23,7 +23,8 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
   Windows authentication, `domain realm kdc spn` (below).
 - `starrocks` and `doris`: `fe_host`/`host`, `fe_port`/`port`, `user`
   `password`, a required `database`, and for loading `be_url` (also `load_url`)
-  `buckets replication_num auto_create label_prefix load_size compression`.
+  `buckets replication_num auto_create label_prefix load_size compression`;
+  `arrow_flight_port` reads over Arrow Flight SQL ([StarRocks](../connectors/databases.md#reading-over-arrow-flight-sql)).
 - `postgres`, `mysql` and `sqlserver` also take `join_pushdown` (`true`, the
   default, or `false`): `false` keeps every join between the connection's
   tables in the engine rather than sending it to the database ([Join

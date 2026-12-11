@@ -172,6 +172,41 @@ lane. `load_size` still counts the body before compression, so a transaction
 holds the same rows either way; the spool keeps the compressed bytes, and a
 resend replays them unchanged.
 
+### Reading over Arrow Flight SQL
+
+```sql
+CREATE CONNECTION sr TYPE starrocks OPTIONS (
+  host = 'fe.internal', port = 9030, arrow_flight_port = 9408,
+  database = 'sales', user = 'etl', password = env('SR_PASSWORD'));
+
+LOAD INTO 'orders.parquet' AS SELECT * FROM sr.orders WHERE o_date >= DATE '2026-01-01';
+```
+
+Over the MySQL protocol the backends' columns are turned into text rows and
+relayed through the FE, which holds the read to the FE's pace. With
+`arrow_flight_port`, the FE's Arrow Flight SQL port (`arrow_flight_port` in
+`fe.conf`, StarRocks 3.5.1 on; Doris has it as `arrow_flight_sql_port`), reads go
+over Flight instead: the FE plans the query and names where its rows are, and
+basalt fetches them as Arrow record batches from there — each backend's own
+Flight port when the FE hands out its address, or the FE when it proxies them
+(StarRocks' `arrow_flight_proxy_enabled`, on by default). Reading TPC-H SF1's
+`lineitem` (6M rows) whole on one backend took 0.6 s over Flight against 1.7 s over
+MySQL from StarRocks 4.0, and 0.9 s against 3.2 s from Doris 4.1.
+
+The query is the one a MySQL read sends: the same pushdowns, splits and `QUERY`
+text. What comes back is typed as the server holds it: a `BOOLEAN` is `bool`
+rather than 0/1, a `LARGEINT` an exact `DECIMAL(38,0)` rather than text, a
+`DECIMAL(p,s)` keeps its precision, and `ARRAY`, `MAP` and `STRUCT` columns are
+basalt's nested types rather than JSON text. Writes, DML, `execute_on` and the
+catalog's DDL still go over the MySQL port (`port`), opened only when one is
+needed. Flight here is cleartext gRPC (`grpc://`): a server that serves its rows
+only at a `grpc+tls://` place is refused, naming it.
+
+A StarRocks FE whose JVM lacks `--add-opens=java.base/java.nio=ALL-UNNAMED` in
+`JAVA_OPTS` fails Flight calls with `UNKNOWN: Application error processing RPC`
+once Arrow's memory allocator first loads (the `starrocks/allin1-ubuntu:4.0.13`
+image starts its FE without it); add it and restart the FE.
+
 ## Doris
 
 A `doris` connection is the same in every respect — Doris is the project
