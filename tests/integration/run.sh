@@ -2153,8 +2153,9 @@ icewrite() { # $1 label, $2 the table as a query names it, $3 as CALL names it, 
 # An Iceberg table evolved by its writes: created at format version 2 partitioned
 # by `name`, then a write upgrades it to version 3, adds a column, partitions it
 # by a bucket and sorts it, setting a property; an UPDATE keeps its rows' ids, an
-# UPSERT deletes by equality across both specs, and orphan files are removed with
-# the table read the same after. Through a catalog each change is the catalog's
+# UPSERT deletes by equality across both specs, it is compacted (its delete files
+# gone, so PyIceberg, which applies no equality deletes, reads it too), and orphan
+# files are removed with the table read the same after. Through a catalog each change is the catalog's
 # commit update (upgrade-format-version, add-schema, add-spec, add-sort-order,
 # set-properties).
 iceevolve() { # $1 label, $2 the table as a query names it, $3 as CALL names it, $4 declarations, $5 the create's WITH
@@ -2168,6 +2169,12 @@ iceevolve() { # $1 label, $2 the table as a query names it, $3 as CALL names it,
     check "$l-evolve" "$out/ie_${l}_got.csv" "$out/ie_want.csv"
   else
     report "$l-evolve (run error)" bad
+  fi
+  if brun run -c "$d CALL iceberg_optimize('$3');" &&
+     brun run -c "$d LOAD INTO '$out/ie_${l}_opt.csv' AS SELECT * FROM $t ORDER BY id;"; then
+    check "$l-optimize" "$out/ie_${l}_opt.csv" "$out/ie_want.csv"
+  else
+    report "$l-optimize (run error)" bad
   fi
   if brun run -c "$d CALL iceberg_remove_orphan_files('$3', 0);" &&
      brun run -c "$d LOAD INTO '$out/ie_${l}_orph.csv' AS SELECT * FROM $t ORDER BY id;"; then
@@ -2514,18 +2521,18 @@ if runs iceberg; then
   fi
   net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$($COMPOSE ps -q s3)")
   if docker run --rm -i --network "$net" -e NS="$ns" python:3.12-slim sh -c "pip install -q --root-user-action=ignore 'pyiceberg[pyarrow]==0.10.0' >/dev/null 2>&1 && python -" >"$out/ice_pyiceberg.csv" 2>"$out/ice_pyiceberg.log" <<'PY'
-import os
+import csv, os, sys
 from pyiceberg.catalog import load_catalog
 c = load_catalog("it", type="rest", uri="http://iceberg-rest:8181", warehouse="s3://warehouse/",
                  **{"s3.endpoint": "http://s3:9000", "s3.access-key-id": "minioadmin",
                     "s3.secret-access-key": "minioadmin", "s3.region": "us-east-1"})
-for name in ("t", "keyed"):
+for name in ("t", "keyed", "ev"):
     rows = c.load_table((os.environ["NS"], name)).scan().to_arrow().sort_by("id").to_pylist()
     for r in rows:
-        print(name, *("" if v is None else v for v in r.values()), sep=",")
+        csv.writer(sys.stdout, lineterminator="\n").writerow([name, *("" if v is None else v for v in r.values())])
 PY
   then
-    { awk -v p=t 'NR > 1 { print p "," $0 }' "$out/iw_iceberg-catalog_rep.csv"; awk -v p=keyed 'NR > 1 { print p "," $0 }' "$out/ice_keyed.csv"; } >"$out/ice_pyiceberg_want.csv"
+    { awk -v p=t 'NR > 1 { print p "," $0 }' "$out/iw_iceberg-catalog_rep.csv"; awk -v p=keyed 'NR > 1 { print p "," $0 }' "$out/ice_keyed.csv"; awk -v p=ev 'NR > 1 { print p "," $0 }' "$out/ie_want.csv"; } >"$out/ice_pyiceberg_want.csv"
     check iceberg-catalog-pyiceberg-read "$out/ice_pyiceberg.csv" "$out/ice_pyiceberg_want.csv"
   else
     tail -5 "$out/ice_pyiceberg.log"
