@@ -25,6 +25,8 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
   `password`, a required `database`, and for loading `be_url` (also `load_url`)
   `buckets replication_num auto_create label_prefix load_size compression`;
   `arrow_flight_port` reads over Arrow Flight SQL ([StarRocks](../connectors/databases.md#reading-over-arrow-flight-sql)).
+- `clickhouse`: `host port database user password tls join_pushdown`, over HTTP
+  (port 8123 by default) ([ClickHouse](../connectors/databases.md#clickhouse)).
 - `postgres`, `mysql` and `sqlserver` also take `join_pushdown` (`true`, the
   default, or `false`): `false` keeps every join between the connection's
   tables in the engine rather than sending it to the database ([Join

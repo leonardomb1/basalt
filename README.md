@@ -213,7 +213,7 @@ const parquet = db.readFile("sales.parquet");
 | **Lake catalogs** — Iceberg REST catalogs, Unity Catalog and its catalog-managed tables | ✓ | ✓ |
 | **Object storage** — S3 and S3-compatible, Azure Blob / ADLS Gen2 | ✓ | ✓ |
 | **File servers** — SFTP, Windows and Samba shares (SMB 2.1–3.1.1, NTLMv2 or Kerberos); FTP | ✓ | ✓ (not FTP) |
-| **Databases** — PostgreSQL, MySQL, SQL Server, StarRocks, Apache Doris | ✓ | ✓ |
+| **Databases** — PostgreSQL, MySQL, SQL Server, StarRocks, Apache Doris, ClickHouse | ✓ | ✓ |
 | **Change feeds** — SQL Server CDC, PostgreSQL logical decoding and a Delta table's feed, applied to any table by `UPSERT ... USING changes` | ✓ | ✓ |
 | **HTTP APIs** — paginated REST, with bearer, basic, OAuth2 and login flows; an endpoint called per row, in ordered batches (embeddings, geocoding, enrichment) | ✓ | |
 | **Standard input and output** — `FROM STDIN` reads CSV, JSON, NDJSON or XML; a final `SELECT` prints a table, CSV, TSV, JSON or Arrow | ✓ | ✓ |

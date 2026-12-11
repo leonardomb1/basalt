@@ -1,7 +1,7 @@
 # SQL databases
 
-Postgres, MySQL, SQL Server, StarRocks and Doris are read with a SQL query and
-written by bulk load or insert; their options are listed under
+Postgres, MySQL, SQL Server, StarRocks, Doris and ClickHouse are read with a SQL
+query and written by bulk load or insert; their options are listed under
 [Connections](../language/connections.md). What is particular to each follows.
 
 ## Timeouts and dead peers
@@ -217,6 +217,73 @@ key, so an `APPEND` or `REPLACE` target is a duplicate table with no sort key
 ON (k)` target is a `UNIQUE KEY` table with merge-on-write, its text keys
 `VARCHAR(65533)`, and `PARTIAL COLS` loads as Doris' `partial_columns`.
 Timestamps are `DATETIME(6)`, to keep microseconds.
+
+## ClickHouse
+
+```sql
+CREATE CONNECTION ch TYPE clickhouse OPTIONS (
+  host = 'ch.internal', port = 8123, database = 'events',
+  user = 'etl', password = env('CH_PASSWORD'));
+
+LOAD INTO 'daily.parquet' AS
+SELECT day, count(*) AS n, sum(amount) AS total
+FROM ch.orders WHERE day >= DATE '2026-01-01' GROUP BY day;
+
+LOAD INTO ch.orders_copy REPLACE AS SELECT * FROM 'orders.parquet';
+```
+
+A `clickhouse` connection speaks ClickHouse's HTTP interface (port 8123; with `tls =
+'require'` HTTPS, usually 8443, its certificate verified, or taken unchecked with
+`'insecure'`). The user, password and database go in request headers, not the URL.
+
+**Reads.** A query is sent as written and its rows come back as an Arrow stream, so
+the columns arrive typed as the server holds them. Reads get what a SQL source gets:
+`WHERE`, aggregates, top-N and joins between the connection's tables run in
+ClickHouse in its dialect (`join_pushdown = false` keeps the joins in the engine), and
+under `-j` a table of 2M rows or more is read in ranges of the first column of its
+sorting key. Every read is sent with `join_use_nulls = 1`, so a `LEFT JOIN`'s
+unmatched side is NULL, as SQL has it, where ClickHouse would fill it with each type's
+default. `SUM` over an integer column is sent as `accurateCast(SUM(toInt128(x)),
+'Int64')`: ClickHouse's own `SUM` of an `Int64` wraps past its range without an
+error, where the engine's fails. A date compared in a pushed filter must fall within
+1900-01-01 and 2299-12-31, what `Date32` and `DateTime64` hold; one outside stays in
+the engine, as ClickHouse would clamp it.
+
+A failure the server meets after rows have started to arrive (a `throwIf`, a memory
+limit) fails the read with the server's message, and a reply cut before its end
+fails it too, so a lost connection never reads as a shorter result.
+`connect_timeout` bounds the login and `query_timeout` each request after it.
+
+Types map as Arrow carries them: `Nullable`, `LowCardinality`, every integer up to
+64 bits (a `UInt64` as an exact `DECIMAL(20,0)`), floats, `Decimal`, `Bool`,
+`String`, `Date`, `Date32`, `DateTime64`, `Array`, `Map` and `Tuple`. A `FixedString`
+keeps the zero bytes that pad it. A table's `Enum`, `UUID`, `IPv4`, `IPv6` and 128-
+and 256-bit integer columns, which Arrow carries only in their stored form, are read
+as their text (`toString`, by the type the catalog declares); in a `QUERY` they come
+as stored unless the query names `toString(col)` itself.
+
+**Writes.** A load is an `INSERT … FORMAT ArrowStream` per segment of about 32 MB,
+one per lane under `-j`, the rows written checked against the rows sent. A segment
+that fails is not sent again: ClickHouse drops a repeated insert only in a replicated
+table, so one whose reply was lost could land twice. A table basalt creates is a
+`MergeTree` sorted by the UPSERT's keys or the REPLACE's `primary_key` (by nothing,
+`tuple()`, without), every other scalar column `Nullable`; dates are `Date32` and
+timestamps `DateTime64(6, 'UTC')`, as `Date` clamps a day before 1970 and a zoneless
+`DateTime64` follows the server's time zone; a list, struct or map is ClickHouse's
+own `Array`, `Tuple` or `Map`.
+
+- `REPLACE` loads into a staging table made `AS` the target and swaps the two with
+  `EXCHANGE TABLES`, at once for every reader, then drops the old rows; a new target
+  is the staging table renamed.
+- `INSERT INTO ch.t (a, b)` stages its columns and copies them in with one
+  `INSERT … SELECT`, the target filling the rest with its defaults.
+- `UPSERT ON (k)` stages the rows, refuses a key given twice, then deletes the
+  target's rows of the staged keys and inserts the staged rows. ClickHouse has no
+  transaction, so these are two statements: a reader between them misses those keys.
+- `DELETE` is ClickHouse's lightweight `DELETE FROM`; `UPDATE` is `ALTER TABLE …
+  UPDATE … SETTINGS mutations_sync = 2`, which waits for the rewrite. An `UPDATE …
+  FROM` another source is refused, as `ALTER TABLE … UPDATE` takes no other rows.
+- `CALL execute_on('ch', $$...$$)` sends a statement as written, one per call.
 
 ## SQL Server
 
