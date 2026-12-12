@@ -2237,6 +2237,21 @@ test "a chain of CTEs, each reading the one before, gives the same rows inlined 
     }
 }
 
+test "a long chain of CTEs, each reading the one before, plans and runs in time linear in its length" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    try script.appendSlice("LOAD INTO '$B/chain.csv' AS\nWITH c0 AS (SELECT id, amt FROM '$B/a.csv')");
+    for (1..60) |i| try script.writer().print(",\n     c{d} AS (SELECT id, amt FROM c{d} WHERE amt > 0)", .{ i, i - 1 });
+    try script.appendSlice("\nSELECT count(*) AS n, sum(amt) AS s FROM c59;\n");
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        try expectFile(&tmp, "chain.csv", "n,s\n3,35\n");
+    }
+}
+
 fn readOut(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
     return tmp.dir.readFileAlloc(alloc, name, 1 << 22);
 }

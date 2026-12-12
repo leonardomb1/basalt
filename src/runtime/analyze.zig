@@ -2107,7 +2107,7 @@ const Ctx = struct {
                 if (readsHeld(b))
                     return self.resolveSource(b.stages[0]);
                 var src = try self.resolveSource(b.stages[0]);
-                src.schema = try self.bindingSchema(b);
+                src.schema = try self.schemaAfter(src.schema, b);
                 src.detail = try msgfmt.allocPrint(self.arena, "{s} (via binding {s})", .{ src.detail, name });
                 return src;
             },
@@ -2159,8 +2159,13 @@ const Ctx = struct {
     /// The schema a binding's pipeline produces; null past anything only the source can
     /// describe.
     fn bindingSchema(self: *Ctx, b: ast.Pipeline) Error!?types.Schema {
-        const src = try self.resolveSource(b.stages[0]);
-        var cur: ?types.Schema = src.schema orelse return null;
+        return self.schemaAfter((try self.resolveSource(b.stages[0])).schema, b);
+    }
+
+    /// `bindingSchema` from the schema of `b`'s source, already resolved: resolving it
+    /// again per binding made a chain of n CTEs resolve its first source 2^n times.
+    fn schemaAfter(self: *Ctx, source: ?types.Schema, b: ast.Pipeline) Error!?types.Schema {
+        var cur: ?types.Schema = source orelse return null;
         for (b.stages[1..]) |st| {
             errdefer self.diag.stamp(st.pos);
             if (cur) |c| {
