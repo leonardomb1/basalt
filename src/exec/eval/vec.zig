@@ -1581,16 +1581,27 @@ fn broadcastScalar(arena: std.mem.Allocator, s: Value, out_ty: Type, n: usize) E
 }
 
 /// Evaluates an expression at plan time against named scalar bindings (params,
-/// loop variables) by materializing them as a one-row batch for `evalRow`.
+/// loop variables) by materializing them as a one-row batch for `evalRow`: only the
+/// bindings the expression names, so a script of n LETs, each evaluated against all
+/// before it, does not build n columns n times.
 pub fn constEval(arena: std.mem.Allocator, expr: *const ast.Expr, names: []const []const u8, values: []const Value) EvalError!Value {
-    const fields = try arena.alloc(types.Schema.Field, names.len);
-    const cols = try arena.alloc(column.Column, names.len);
-    for (names, values, 0..) |nm, v, i| {
+    var named = std.array_list.Managed([]const u8).init(arena);
+    const wide = ast.searchesRows(expr) or fieldParts(expr, &named);
+    var n: usize = 0;
+    for (names) |nm| {
+        if (wide or nameAmong(named.items, nm)) n += 1;
+    }
+    const fields = try arena.alloc(types.Schema.Field, n);
+    const cols = try arena.alloc(column.Column, n);
+    var i: usize = 0;
+    for (names, values) |nm, v| {
+        if (!wide and !nameAmong(named.items, nm)) continue;
         const ty = scalarType(v);
         fields[i] = .{ .name = nm, .ty = ty };
         var b = column.Builder.init(arena, ty);
         try b.append(v);
         cols[i] = try b.finish();
+        i += 1;
     }
     const schema = types.Schema{ .fields = fields };
     const batch = Batch{ .schema = &schema, .columns = cols, .len = 1 };
@@ -1603,6 +1614,24 @@ pub fn constEval(arena: std.mem.Allocator, expr: *const ast.Expr, names: []const
         };
         return e;
     };
+}
+
+fn nameAmong(names: []const []const u8, n: []const u8) bool {
+    for (names) |x| if (std.ascii.eqlIgnoreCase(x, n)) return true;
+    return false;
+}
+
+/// Adds every part of every field `e` references to `out`; true when that could not
+/// be done (out of memory), and every binding should be taken.
+fn fieldParts(e: *const ast.Expr, out: *std.array_list.Managed([]const u8)) bool {
+    const S = struct {
+        fn hit(o: *std.array_list.Managed([]const u8), n: *const ast.Expr) ?bool {
+            if (n.* != .field) return null;
+            o.appendSlice(n.field.parts) catch return true;
+            return null;
+        }
+    };
+    return ast.anyExpr(e, out, S.hit);
 }
 
 fn scalarType(v: Value) Type {
@@ -1626,6 +1655,27 @@ pub fn isEmptyVal(v: Value) bool {
         .string, .bytes => |s| s.len == 0,
         else => false,
     };
+}
+
+test "constEval builds only the bindings its expression names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 10_000;
+    const names = try a.alloc([]const u8, n);
+    const values = try a.alloc(Value, n);
+    for (names, values, 0..) |*nm, *v, i| {
+        nm.* = try std.fmt.allocPrint(a, "v{d}", .{i});
+        v.* = .{ .int = @intCast(i) };
+    }
+    var v7 = ast.Expr{ .field = .{ .parts = &[_][]const u8{"v7"}, .dollar = true } };
+    var one = ast.Expr{ .int_lit = 1 };
+    var sum = ast.Expr{ .binary = .{ .op = .add, .l = &v7, .r = &one } };
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    const r = try constEval(scratch.allocator(), &sum, names, values);
+    try std.testing.expectEqual(@as(i64, 8), r.int);
+    try std.testing.expect(scratch.queryCapacity() < 64 * 1024);
 }
 
 test "constEval folds an expression over plan-time bindings" {
