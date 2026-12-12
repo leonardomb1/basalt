@@ -2237,6 +2237,38 @@ test "a chain of CTEs, each reading the one before, gives the same rows inlined 
     }
 }
 
+test "a CTE column no later query reads is dropped without breaking the CTEs that still name it: through a window and a pass-through or a rename into a join, and in a self-join" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp,
+            \\LOAD INTO '$B/window_pass_join.csv' AS
+            \\WITH l AS (SELECT id, grp, amt, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amt DESC) AS rn FROM '$B/a.csv'),
+            \\     v AS (SELECT id, grp, amt FROM l WHERE rn = 1),
+            \\     j AS (SELECT v.id, v.amt FROM v JOIN '$B/a.csv' c ON v.grp = c.grp)
+            \\SELECT i.grp FROM '$B/a.csv' i JOIN j ON i.id = j.id ORDER BY i.grp;
+            \\LOAD INTO '$B/qualify_pass_join.csv' AS
+            \\WITH q AS (SELECT id, grp FROM '$B/a.csv' QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amt) <= 1),
+            \\     p AS (SELECT id, grp FROM q),
+            \\     j AS (SELECT x.id, x.grp, y.amt FROM p x JOIN '$B/a.csv' y ON x.id = y.id)
+            \\SELECT amt FROM j ORDER BY amt;
+            \\LOAD INTO '$B/window_rename_join.csv' AS
+            \\WITH w AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn FROM '$B/a.csv'),
+            \\     c AS (SELECT id, rn AS r2 FROM w),
+            \\     j AS (SELECT x.id, x.r2 FROM c x JOIN '$B/a.csv' y ON x.id = y.id)
+            \\SELECT id FROM j ORDER BY id;
+            \\LOAD INTO '$B/self_join.csv' AS
+            \\WITH t AS (SELECT x.id, x.amt, y.amt AS other FROM '$B/a.csv' x JOIN '$B/a.csv' y ON x.id = y.id)
+            \\SELECT id, other FROM t ORDER BY id;
+        , threads, &.{});
+        try expectFile(&tmp, "window_pass_join.csv", "grp\na\na\nb\n");
+        try expectFile(&tmp, "qualify_pass_join.csv", "amt\n5\n10\n");
+        try expectFile(&tmp, "window_rename_join.csv", "id\n1\n2\n3\n");
+        try expectFile(&tmp, "self_join.csv", "id,other\n1,10\n2,20\n3,5\n");
+    }
+}
+
 test "a CSV query whose window or ORDER BY CTE is joined runs on any thread count, where the lanes took the join for the window's tail" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

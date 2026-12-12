@@ -138,7 +138,7 @@ pub fn chainOps(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, recs: []const analyz
 /// keys after the join) passes the rest through. A `search` of a star reads whole
 /// rows, so it proves nothing.
 pub fn projectedColumns(env: *Env, stages: []const ast.Stage) !?[][]const u8 {
-    var w = Needs.init(env, null);
+    var w = Needs.init(env.arena, null);
     return w.walk(stages);
 }
 
@@ -167,7 +167,7 @@ pub fn readProjection(env: *Env, rd: ast.Read, hints: []const ast.Hint, after: [
 /// (qualified by its alias) or could be (unqualified, a clash's `_r` suffix also read
 /// as the bare name). Null when the rest keeps every column or cannot be read.
 pub fn rightNeeds(env: *Env, j: ast.Join, after: []const ast.Stage) !?[][]const u8 {
-    var w = Needs.init(env, if (j.alias.len > 0) j.alias else j.binding);
+    var w = Needs.init(env.arena, if (j.alias.len > 0) j.alias else j.binding);
     for (j.right_keys) |q| try w.key(q);
     if (j.asof) |a| try w.key(a.right);
     for (j.deferred) |d| {
@@ -182,7 +182,7 @@ pub fn rightNeeds(env: *Env, j: ast.Join, after: []const ast.Stage) !?[][]const 
 /// whose qualified names are the read's own; names a join or a pass-through select
 /// made (`made`) are no source's.
 const Needs = struct {
-    env: *Env,
+    arena: std.mem.Allocator,
     own: ?[]const u8,
     set: std.StringHashMap(void),
     right: std.array_list.Managed([]const u8),
@@ -190,13 +190,13 @@ const Needs = struct {
     joined: bool = false,
     whole_row: bool = false,
 
-    fn init(env: *Env, own: ?[]const u8) Needs {
+    fn init(arena: std.mem.Allocator, own: ?[]const u8) Needs {
         return .{
-            .env = env,
+            .arena = arena,
             .own = own,
-            .set = std.StringHashMap(void).init(env.arena),
-            .right = std.array_list.Managed([]const u8).init(env.arena),
-            .made = std.StringHashMap(void).init(env.arena),
+            .set = std.StringHashMap(void).init(arena),
+            .right = std.array_list.Managed([]const u8).init(arena),
+            .made = std.StringHashMap(void).init(arena),
             .joined = own != null,
         };
     }
@@ -268,7 +268,7 @@ const Needs = struct {
             }
         }
         if (!defines_output or self.whole_row) return null;
-        var out = std.array_list.Managed([]const u8).init(self.env.arena);
+        var out = std.array_list.Managed([]const u8).init(self.arena);
         var it = self.set.keyIterator();
         while (it.next()) |k| try out.append(k.*);
         return try out.toOwnedSlice();
@@ -310,7 +310,7 @@ const Needs = struct {
     fn path(self: *Needs, parts: []const []const u8) !void {
         const n = if (std.mem.eql(u8, parts[parts.len - 1], "*")) parts[0 .. parts.len - 1] else parts;
         if (n.len == 1 or self.made.contains(n[0])) return self.name(n[0]);
-        try self.name(try std.mem.join(self.env.arena, ".", n));
+        try self.name(try std.mem.join(self.arena, ".", n));
     }
 
     fn key(self: *Needs, q: ast.QualName) !void {
@@ -320,8 +320,8 @@ const Needs = struct {
 
     fn expr(self: *Needs, e: *const ast.Expr) !void {
         if (ast.searchesRows(e)) self.whole_row = true;
-        var quals = std.array_list.Managed(ast.QualName).init(self.env.arena);
-        try refsOf(self.env.arena, e, &quals);
+        var quals = std.array_list.Managed(ast.QualName).init(self.arena);
+        try refsOf(self.arena, e, &quals);
         if (!self.joined) {
             for (quals.items) |q| if (!q.dollar) try self.path(q.parts);
             return;
@@ -336,10 +336,20 @@ const Needs = struct {
 /// sets apart, a `search` of a star, or no later select or aggregate fixing the
 /// output) or when two of its items share a name, which a drop would rename. A
 /// computed column that may fail on a row is kept, so a run that failed on it still
-/// fails.
+/// fails. The first join's own columns keep only what the read before it still takes
+/// (`Needs`, as `projectedColumns` narrows that read), so the join never asks the
+/// left side for a column the pruning dropped, a self-join's other side's included.
 pub fn pruneSelects(arena: std.mem.Allocator, stages_in: []const ast.Stage) ![]const ast.Stage {
+    return pruneBelow(arena, stages_in, stages_in.len);
+}
+
+/// `pruneSelects` dropping columns only from the selects before `limit`: the stages
+/// from `limit` on are read as they stand, which a caller that keeps them unpruned
+/// needs, or a binding pruned to what a pruned copy of its reader takes loses a
+/// column the reader still names.
+fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usize) ![]const ast.Stage {
     var out: ?[]ast.Stage = null;
-    var i = stages_in.len;
+    var i = limit;
     outer: while (i > 0) {
         i -= 1;
         const cur: []const ast.Stage = out orelse stages_in;
@@ -368,31 +378,18 @@ pub fn pruneSelects(arena: std.mem.Allocator, stages_in: []const ast.Stage) ![]c
         out = o;
     }
     const o = out orelse return stages_in;
-    for (o, 0..) |*st, k| {
+    if (o.len < 2) return o;
+    var w = Needs.init(arena, null);
+    const left = (try w.walk(o[1..])) orelse return o;
+    var reads = std.StringHashMap(void).init(arena);
+    for (left) |n| try reads.put(n, {});
+    for (o) |*st| {
         if (st.node != .join or st.node.join.own_cols.len == 0) continue;
-        const refs = (try allNames(arena, o[k + 1 ..])) orelse return stages_in;
         var own = std.array_list.Managed(ast.QualName).init(arena);
-        for (st.node.join.own_cols) |q| if (refs.contains(q.last())) try own.append(q);
+        for (st.node.join.own_cols) |q| if (reads.contains(q.last())) try own.append(q);
         st.node.join.own_cols = try own.toOwnedSlice();
     }
     return o;
-}
-
-/// Every name any of `stages` reads, null when one holds a `search` of a star.
-fn allNames(arena: std.mem.Allocator, stages: []const ast.Stage) !?std.StringHashMap(void) {
-    var set = std.StringHashMap(void).init(arena);
-    for (stages) |st| switch (st.node) {
-        .write => {},
-        .explode => |ex| try set.put(ex.field, {}),
-        .distinct => |d| if (d.on) |on| for (on) |q| try qualNames(q, &set),
-        .select => |items| for (items) |it| switch (it) {
-            .field => |q| try qualNames(q, &set),
-            .computed => |c| if (!try exprNames(arena, c.expr, &set)) return null,
-            else => {},
-        },
-        else => if (try stageReads(arena, st, &set) == .opaque_) return null,
-    };
-    return set;
 }
 
 /// Every name the stages up to the next select or aggregate may read, each part of a
@@ -503,7 +500,7 @@ fn qualNames(q: ast.QualName, set: *std.StringHashMap(void)) !void {
 fn pruneFor(arena: std.mem.Allocator, stages: []const ast.Stage, after: []const ast.Stage) ![]const ast.Stage {
     if (stages.len == 0 or after.len == 0) return stages;
     const whole = try std.mem.concat(arena, ast.Stage, &.{ stages, after });
-    return (try pruneSelects(arena, whole))[0..stages.len];
+    return (try pruneBelow(arena, whole, stages.len))[0..stages.len];
 }
 
 /// `pruneSelects` where every source `stages` reads has columns known offline
