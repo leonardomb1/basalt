@@ -517,6 +517,8 @@ pub fn runInto(env: *Env, opts: RunOptions, stages: []const ast.Stage, what: []c
 /// laid out as the pipeline over it would lay it out (one with a window is kept): kept
 /// as a reference it was never run first, and every CTE of a report built on CTEs
 /// ran on one thread. `held` gets each binding run into memory, nested ones too.
+/// Only the first binding under it is asked to run first: that call already walks
+/// the rest of the chain, and asking each one again made a chain of n CTEs cost 2^n.
 pub fn materializeNamed(env: *Env, opts: RunOptions, name: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8)) anyerror!bool {
     if (env.materialized.contains(name)) return false;
     const b = (try stampedBinding(env, name)) orelse return false;
@@ -525,7 +527,7 @@ pub fn materializeNamed(env: *Env, opts: RunOptions, name: []const u8, lanes_use
     while (stages.len > 0 and stages[0].node == .ref and n < 16) : (n += 1) {
         const under = stages[0].node.ref;
         if (env.materialized.contains(under)) break;
-        if (try materializeNamed(env, opts, under, lanes_used, batch_arena, held)) break;
+        if (n == 0 and try materializeNamed(env, opts, under, lanes_used, batch_arena, held)) break;
         const ub = (try stampedBinding(env, under)) orelse break;
         if (ub.stages.len == 0 or (ub.stages[0].node != .read and ub.stages[0].node != .ref)) break;
         const windowed = for (ub.stages) |st| {
