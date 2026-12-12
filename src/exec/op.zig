@@ -115,6 +115,7 @@ const column = @import("column.zig");
 pub const Batch = @import("batch.zig").Batch;
 const eval = @import("eval.zig");
 const msgfmt = @import("../base/msgfmt.zig");
+const stack = @import("../base/stack.zig");
 pub const Value = @import("value.zig").Value;
 const driver = @import("driver.zig");
 const TestSource = @import("op/testing_util.zig").TestSource;
@@ -160,6 +161,7 @@ pub fn errLabel(e: anyerror) []const u8 {
         error.JoinBuildTooLarge => "join build side exceeds its cap — raise it with WITH (max_build = '8GB') on the join, filter the CTE, or flip the join",
         error.SpillCapExceeded => "spilling to disk passed the run's cap — raise it with --spill-cap, give operators more memory with --op-memory, or filter earlier",
         error.HttpBodyTooLarge => "an HTTP response body decoded past 256 MiB — ask the endpoint for smaller pages",
+        error.StackExhausted => stack.message,
         error.CorruptSpill => "a spill file read back corrupt — the scratch directory was changed or the disk failed during the run",
         else => @errorName(e),
     };
@@ -357,9 +359,11 @@ pub const Op = union(enum) {
 
     /// Checks the abort flag on every call, as a source's pull does: an operator that
     /// makes many batches of one input batch (a CROSS JOIN pairs a probe batch with
-    /// every build row) pulls from its source too rarely for that check alone.
+    /// every build row) pulls from its source too rarely for that check alone. Checks
+    /// the stack too, as each operator pulls through the one below it.
     pub fn next(self: Op, arena: std.mem.Allocator) anyerror!?Batch {
         if (driver.aborting()) return error.Aborted;
+        if (stack.exhausted()) return error.StackExhausted;
         const st = self.stats();
         const t0 = std.time.Instant.now() catch {
             return self.nextInner(arena);
@@ -372,24 +376,12 @@ pub const Op = union(enum) {
         return r;
     }
 
+    /// Each operator's own `next` is kept out of line: inlined, every one of them would
+    /// share this frame, and a plan as deep as a long chain of CTEs pays the largest
+    /// operator's locals at each level of the pull.
     fn nextInner(self: Op, arena: std.mem.Allocator) anyerror!?Batch {
         return switch (self) {
-            .scan => |s| s.next(arena),
-            .filter => |f| f.next(arena),
-            .project => |p| p.next(arena),
-            .limit => |l| l.next(arena),
-            .distinct => |d| d.next(arena),
-            .sort => |s| s.next(arena),
-            .window => |w| w.next(arena),
-            .aggregate => |a| a.next(arena),
-            .top_n => |t| t.next(arena),
-            .join => |j| j.next(arena),
-            .nl_join => |j| j.next(arena),
-            .asof_join => |j| j.next(arena),
-            .explode => |e| e.next(arena),
-            .union_ => |u| u.next(arena),
-            .runtime_filter => |f| f.next(arena),
-            .lookup => |l| l.next(arena),
+            inline else => |o| @call(.never_inline, @TypeOf(o.*).next, .{ o, arena }),
         };
     }
 };

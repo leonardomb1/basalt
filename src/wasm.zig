@@ -12,6 +12,7 @@
 const std = @import("std");
 const kernel = @import("cli/kernel.zig");
 const platform = @import("base/platform.zig");
+const stack = @import("base/stack.zig");
 
 pub const os = struct {
     pub const heap = struct {
@@ -32,9 +33,15 @@ export fn free(p: [*]u8, n: usize) void {
     gpa.free(p[0..n]);
 }
 
+/// How much of the module's 16 MiB stack a request may recurse through: the host's
+/// own call-stack limit (V8's, about 1 MiB of native stack) ends a deeper query
+/// first, with an error that unwinds past every cleanup the request had pending.
+const recursion_stack = 4 << 20;
+
 /// Answers the request `src[0..len]`: 0, or -1 when even the status could not be
-/// written (out of memory).
+/// written (out of memory). The request recurses only as deep as `recursion_stack`.
 export fn request(src: [*]const u8, len: usize) i32 {
+    stack.enter(recursion_stack);
     if (!ready) {
         host.init(gpa);
         ready = true;

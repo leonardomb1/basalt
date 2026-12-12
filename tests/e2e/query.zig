@@ -2302,6 +2302,34 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "a chain of CTEs deeper than the thread's stack is refused with a message, not a crash" {
+    const Deep = struct {
+        fn go(tmp: *std.testing.TmpDir, failed: *?anyerror) void {
+            basalt.stack.enter(stack_size);
+            refuse(tmp) catch |e| {
+                failed.* = e;
+            };
+        }
+        fn refuse(tmp: *std.testing.TmpDir) !void {
+            const alloc = std.testing.allocator;
+            var script = std.array_list.Managed(u8).init(alloc);
+            defer script.deinit();
+            try script.appendSlice("WITH c0 AS (SELECT id, amt FROM '$B/a.csv')");
+            for (1..4000) |i| try script.writer().print(",\n     c{d} AS (SELECT id, amt FROM c{d} WHERE amt > 0)", .{ i, i - 1 });
+            try script.appendSlice("\nSELECT count(*) AS n FROM c3999;\n");
+            try expectRefusedAlike(alloc, tmp, script.items, "nests too deep to run");
+        }
+        const stack_size = 2 << 20;
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.csv", .data = "id,grp,amt\n1,a,10\n2,a,20\n3,b,5\n" });
+    var failed: ?anyerror = null;
+    const t = try std.Thread.spawn(.{ .stack_size = Deep.stack_size }, Deep.go, .{ &tmp, &failed });
+    t.join();
+    if (failed) |e| return e;
+}
+
 fn readOut(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![]u8 {
     return tmp.dir.readFileAlloc(alloc, name, 1 << 22);
 }

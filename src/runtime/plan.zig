@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const msgfmt = @import("../base/msgfmt.zig");
+const stack = @import("../base/stack.zig");
 const ast = @import("../lang/ast.zig");
 const types = @import("../lang/types.zig");
 const op = @import("../exec/op.zig");
@@ -804,6 +805,7 @@ fn openTaker(env: *Env, stages: []const ast.Stage, want: keypush.Want) !Taken {
 }
 
 fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq, late_lead: bool) anyerror!PipeRes {
+    if (stack.exhausted()) return planErr(env.diag, stack.message);
     var ld = analyze.Diag{};
     const bound = analyze.bindLimits(env.arena, stages_in, env.params_expr, &ld) catch |e| return aErr(env, &ld, e);
     const stages = try projectSqlRead(env, bound);

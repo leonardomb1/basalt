@@ -5,6 +5,7 @@
 //! reads and writes files through the host's WASI filesystem, without mapping them.
 const builtin = @import("builtin");
 const std = @import("std");
+const stack = @import("stack.zig");
 
 pub const wasm = builtin.target.cpu.arch.isWasm();
 
@@ -18,10 +19,17 @@ pub const net = !wasm;
 pub const mmap = !wasm;
 
 /// `std.Thread.spawn`, or `error.ThreadQuotaExceeded` without threads, which every
-/// caller already meets by doing the work on its own thread.
+/// caller already meets by doing the work on its own thread. The thread bounds its
+/// recursion to the stack it was given (`stack.enter`).
 pub fn spawn(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
     if (comptime !threads) return error.ThreadQuotaExceeded;
-    return std.Thread.spawn(config, f, args);
+    const Bounded = struct {
+        fn run(size: usize, a: @TypeOf(args)) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
+            stack.enter(size);
+            return @call(.auto, f, a);
+        }
+    };
+    return std.Thread.spawn(config, Bounded.run, .{ config.stack_size, args });
 }
 
 /// `std.atomic.Value(T)`; where one thread runs and the target has no atomics as

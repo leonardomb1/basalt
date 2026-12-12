@@ -45,6 +45,7 @@ pub const uuid = @import("format/uuid.zig");
 pub const utf16 = @import("base/utf16.zig");
 pub const wcwidth = @import("base/wcwidth.zig");
 pub const cursor = @import("base/cursor.zig");
+pub const stack = @import("base/stack.zig");
 pub const stream = @import("format/stream.zig");
 pub const recordsread = @import("format/records/read.zig");
 pub const table = @import("format/table.zig");

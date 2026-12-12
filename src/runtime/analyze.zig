@@ -42,6 +42,7 @@
 
 const std = @import("std");
 const platform = @import("../base/platform.zig");
+const stack = @import("../base/stack.zig");
 const builtins = @import("../exec/builtins.zig");
 const pagecache = @import("../exec/pagecache.zig");
 const ast = @import("../lang/ast.zig");
@@ -2032,6 +2033,7 @@ const Ctx = struct {
     }
 
     fn resolveSource(self: *Ctx, lead_seen: ast.Stage) !Source {
+        if (stack.exhausted()) return fail(self.diag, "{s}", .{stack.message});
         var lead = lead_seen;
         lead.hints = try laterHints(self.arena, lead_seen.hints);
         switch (lead.node) {

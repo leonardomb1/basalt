@@ -70,6 +70,10 @@ const arrow = db.query("SELECT id FROM 'data/sales.csv' LIMIT 10;", { format: "a
 check("arrow stream is bytes", arrow instanceof Uint8Array && arrow.length > 0, true);
 
 throws("parse error carries its position", () => db.query("SELEC 1;"), /1:\d+/);
+const chain = ["c0 AS (SELECT id FROM 'data/sales.csv')"];
+for (let i = 1; i < 8000; i++) chain.push(`c${i} AS (SELECT id FROM c${i - 1} WHERE id >= 0)`);
+throws("a query deeper than the stack is refused", () => db.query(`WITH ${chain.join(",\n")}\nSELECT count(*) AS n FROM c7999;`), /nests too deep/);
+check("the session runs on after it", db.query("SELECT 1 AS a;"), "a\n1\n");
 throws("network is left out", () => db.query("SELECT * FROM 'https://example.com/a.csv';"), /Network/);
 
 db.query("LET top = (SELECT max(amount) AS m FROM 'data/sales.csv');");
