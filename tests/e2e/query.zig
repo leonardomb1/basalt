@@ -2237,6 +2237,24 @@ test "a chain of CTEs, each reading the one before, gives the same rows inlined 
     }
 }
 
+test "a CSV query whose window or ORDER BY CTE is joined runs on any thread count, where the lanes took the join for the window's tail" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp,
+            \\LOAD INTO '$B/window_join.csv' AS
+            \\WITH w AS (SELECT id, ROW_NUMBER() OVER (ORDER BY amt DESC) AS rn FROM '$B/a.csv')
+            \\SELECT w.id, w.rn, y.grp FROM w JOIN '$B/a.csv' y ON w.id = y.id ORDER BY w.id;
+            \\LOAD INTO '$B/sorted_join.csv' AS
+            \\WITH s AS (SELECT id, amt FROM '$B/a.csv' ORDER BY amt)
+            \\SELECT s.id, y.grp FROM s JOIN '$B/a.csv' y ON s.id = y.id ORDER BY s.id;
+        , threads, &.{});
+        try expectFile(&tmp, "window_join.csv", "id,rn,grp\n1,2,a\n2,1,a\n3,3,b\n");
+        try expectFile(&tmp, "sorted_join.csv", "id,grp\n1,a\n2,a\n3,b\n");
+    }
+}
+
 test "a long chain of CTEs, each reading the one before, plans and runs in time linear in its length" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

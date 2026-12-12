@@ -118,10 +118,16 @@ fn topN(m: []const ast.Stage, i: usize) ?TopNShape {
 
 /// An ORDER BY not followed by a LIMIT the top-N takes, or a window that keeps
 /// every row (no top-k, no filter after it, `WHERE rn <= k` keeping `k` a
-/// partition as they stream); anything after it is the tail.
+/// partition as they stream); anything after it is the tail, which runs over the
+/// ordered rows as one chain of row stages, so a join after it (a window CTE a
+/// query joins) leaves the pipeline serial.
 fn sortAt(m: []const ast.Stage, i: usize) ?SortShape {
     const st = m[i];
     const tail = m[i + 1 ..];
+    for (tail) |t| switch (t.node) {
+        .join, .read, .ref, .write, .union_ => return null,
+        else => {},
+    };
     switch (st.node) {
         .sort => if (tail.len > 0 and tail[0].node == .limit and op.TopN.fits(tail[0].node.limit)) return null,
         .window => |wd| {
