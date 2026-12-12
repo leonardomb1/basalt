@@ -2302,6 +2302,29 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "a window function no later query reads is left out, and what is read of the CTE stays right" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { out: []const u8, sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .out = "unread", .sql = "WITH c AS (SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY amt) AS rn FROM '$B/a.csv') SELECT id FROM c ORDER BY id", .want = "id\n1\n2\n3\n" },
+        .{ .out = "one_read", .sql = "WITH c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY amt) AS rn, RANK() OVER (ORDER BY grp) AS rk FROM '$B/a.csv') SELECT id, rk FROM c ORDER BY id", .want = "id,rk\n1,1\n2,1\n3,3\n" },
+        .{ .out = "filtered", .sql = "WITH c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY amt DESC) AS rn, COUNT(*) OVER (PARTITION BY grp) AS n FROM '$B/a.csv') SELECT id FROM c WHERE rn = 1", .want = "id\n2\n" },
+        .{ .out = "joined", .sql = "WITH c AS (SELECT id, MAX(amt) OVER (PARTITION BY grp) AS top FROM '$B/a.csv') SELECT a.grp FROM c JOIN '$B/a.csv' a ON c.id = a.id ORDER BY a.id", .want = "grp\na\na\nb\n" },
+    };
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        for (cases) |c| {
+            var name: [32]u8 = undefined;
+            try expectFile(&tmp, try std.fmt.bufPrint(&name, "{s}.csv", .{c.out}), c.want);
+        }
+    }
+}
+
 test "a chain of CTEs deeper than the thread's stack is refused with a message, not a crash" {
     const Deep = struct {
         fn go(tmp: *std.testing.TmpDir, failed: *?anyerror) void {

@@ -337,25 +337,35 @@ const Needs = struct {
 /// sets apart, a `search` of a star, or no later select or aggregate fixing the
 /// output) or when two of its items share a name, which a drop would rename. A
 /// computed column that may fail on a row is kept, so a run that failed on it still
-/// fails. The first join's own columns keep only what the read before it still takes
+/// fails. A window's functions are dropped alike, and a window left with none goes
+/// (`windowKept`). The first join's own columns keep only what the read before it still takes
 /// (`Needs`, as `projectedColumns` narrows that read), so the join never asks the
 /// left side for a column the pruning dropped, a self-join's other side's included.
 pub fn pruneSelects(arena: std.mem.Allocator, stages_in: []const ast.Stage) ![]const ast.Stage {
     return pruneBelow(arena, stages_in, stages_in.len);
 }
 
-/// `pruneSelects` dropping columns only from the selects before `limit`: the stages
-/// from `limit` on are read as they stand, which a caller that keeps them unpruned
-/// needs, or a binding pruned to what a pruned copy of its reader takes loses a
-/// column the reader still names.
+/// `pruneSelects` dropping columns only from the selects and windows before `limit`:
+/// the stages from `limit` on are read as they stand, which a caller that keeps them
+/// unpruned needs, or a binding pruned to what a pruned copy of its reader takes
+/// loses a column the reader still names.
 fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usize) ![]const ast.Stage {
     var out: ?[]ast.Stage = null;
+    var gone = std.array_list.Managed(usize).init(arena);
     var i = limit;
     outer: while (i > 0) {
         i -= 1;
         const cur: []const ast.Stage = out orelse stages_in;
         const items = switch (cur[i].node) {
             .select => |s| s,
+            .window => |wd| {
+                const funcs = (try windowKept(arena, wd, cur[i + 1 ..])) orelse continue;
+                const o = out orelse try arena.dupe(ast.Stage, stages_in);
+                o[i].node.window.funcs = funcs;
+                if (funcs.len == 0) try gone.append(i);
+                out = o;
+                continue;
+            },
             else => continue,
         };
         const used = (try laterNames(arena, cur[i + 1 ..])) orelse continue;
@@ -378,7 +388,7 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
         o[i].node = .{ .select = try keep.toOwnedSlice() };
         out = o;
     }
-    const o = out orelse return stages_in;
+    const o = if (gone.items.len == 0) out orelse return stages_in else try without(arena, out.?, gone.items);
     if (o.len < 2) return o;
     var w = Needs.init(arena, null);
     const left = (try w.walk(o[1..])) orelse return o;
@@ -391,6 +401,42 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
         st.node.join.own_cols = try own.toOwnedSlice();
     }
     return o;
+}
+
+/// `stages` but those at `gone`, given from the last to the first.
+fn without(arena: std.mem.Allocator, stages: []ast.Stage, gone: []const usize) ![]ast.Stage {
+    var kept = try std.array_list.Managed(ast.Stage).initCapacity(arena, stages.len - gone.len);
+    var next = gone.len;
+    for (stages, 0..) |st, j| {
+        if (next > 0 and gone[next - 1] == j) {
+            next -= 1;
+            continue;
+        }
+        kept.appendAssumeCapacity(st);
+    }
+    return kept.toOwnedSlice();
+}
+
+/// The window's functions a later stage reads or that may fail on a row, none when
+/// no later stage reads any; null when that is all of them, when what follows is
+/// unprovable, or when the window also keeps only its top rows (`top_k`).
+fn windowKept(arena: std.mem.Allocator, wd: ast.Window, after: []const ast.Stage) !?[]const ast.WindowFunc {
+    if (wd.top_k != null) return null;
+    const used = (try laterNames(arena, after)) orelse return null;
+    var keep = std.array_list.Managed(ast.WindowFunc).init(arena);
+    for (wd.funcs) |f| if (used.contains(f.out) or !windowTotal(f)) try keep.append(f);
+    if (keep.items.len == wd.funcs.len) return null;
+    return try keep.toOwnedSlice();
+}
+
+/// Whether `f` has a value on every row: a ranking, or an offset or a count, min or
+/// max without expressions of its own. A sum or an average may overflow.
+fn windowTotal(f: ast.WindowFunc) bool {
+    if (f.offset_expr != null or f.default != null) return false;
+    return switch (f.func) {
+        .win => true,
+        .agg => |a| a == .count or a == .min or a == .max,
+    };
 }
 
 /// Every name the stages up to the next select or aggregate may read, each part of a
@@ -501,7 +547,8 @@ fn qualNames(q: ast.QualName, set: *std.StringHashMap(void)) !void {
 fn pruneFor(arena: std.mem.Allocator, stages: []const ast.Stage, after: []const ast.Stage) ![]const ast.Stage {
     if (stages.len == 0 or after.len == 0) return stages;
     const whole = try std.mem.concat(arena, ast.Stage, &.{ stages, after });
-    return (try pruneBelow(arena, whole, stages.len))[0..stages.len];
+    const pruned = try pruneBelow(arena, whole, stages.len);
+    return pruned[0 .. pruned.len - after.len];
 }
 
 /// `pruneSelects` where every source `stages` reads has columns known offline
@@ -1672,6 +1719,27 @@ test "pruneSelects: a CTE's columns its reader leaves unused are dropped, throug
     for (out) |st| if (st.node == .join) for (st.node.join.own_cols) |q| {
         try std.testing.expect(!std.mem.eql(u8, q.last(), "region"));
     };
+}
+
+test "pruneSelects: a window function no later stage reads is dropped, and the window with it when none is left" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Case = struct { src: []const u8, funcs: []const u8 };
+    for ([_]Case{
+        .{ .src = "WITH c AS (SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS r FROM 't.csv') SELECT k FROM c;", .funcs = "" },
+        .{ .src = "WITH c AS (SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS r, RANK() OVER (ORDER BY k) AS q FROM 't.csv') SELECT k, q FROM c;", .funcs = "rank" },
+        .{ .src = "WITH c AS (SELECT k, SUM(k) OVER (ORDER BY k) AS s, COUNT(*) OVER (ORDER BY k) AS n FROM 't.csv') SELECT k FROM c;", .funcs = "sum" },
+        .{ .src = "WITH c AS (SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS r FROM 't.csv') SELECT k FROM c WHERE r > 1;", .funcs = "row_number" },
+    }) |cs| {
+        const out = try pruneSelects(a, try cteAndReader(a, cs.src));
+        var names = std.array_list.Managed(u8).init(a);
+        for (out) |st| if (st.node == .window) for (st.node.window.funcs) |f| try names.appendSlice(f.func.name());
+        std.testing.expectEqualStrings(cs.funcs, names.items) catch |e| {
+            std.debug.print("{s}\n", .{cs.src});
+            return e;
+        };
+    }
 }
 
 test "pruneSelects: a select stays whole before a plain DISTINCT, a `*`, a search or the output, or keeps what may fail" {
