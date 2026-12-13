@@ -38,7 +38,7 @@ const drainChain = @import("join.zig").drainChain;
 const fanout = spill_parts.fanout;
 
 /// A run of consecutive batches in a lane's partition file from one morsel.
-const Tag = struct { morsel: u32, batches: u32 };
+pub const Tag = struct { morsel: u32, batches: u32 };
 
 /// One lane's partition files and, per file, its batches' morsels in order; `arena`
 /// holds the files' buffers and paths until the run is done with them.
@@ -136,7 +136,7 @@ const RouteSink = struct {
 
 /// Row `r`'s keys hashed so that keys the aggregate groups together hash alike:
 /// a NULL as `hashValue` hashes it, any other cell as `hashCell` does.
-fn rowHash(b: Batch, by: []const usize, r: usize) u64 {
+pub fn rowHash(b: Batch, by: []const usize, r: usize) u64 {
     var h = std.hash.Wyhash.init(0);
     for (by) |k| {
         const c = &b.columns[k];
@@ -148,12 +148,14 @@ fn rowHash(b: Batch, by: []const usize, r: usize) u64 {
 /// One partition's files from every lane, read as one source in morsel order: the
 /// lane holding the lowest next morsel gives that morsel's batches. Lanes claim
 /// morsels in increasing order, so each lane's file already is.
-const MergeSource = struct {
+pub const MergeSource = struct {
     schema: *const types.Schema,
     lanes: []Lane,
     closed: bool = false,
+    /// Leaves the files for another read, whose owner discards them.
+    keep: bool = false,
 
-    const Lane = struct {
+    pub const Lane = struct {
         run: spill.Run,
         tags: []const Tag,
         reader: ?spill.Reader = null,
@@ -163,7 +165,7 @@ const MergeSource = struct {
 
     const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
 
-    fn source(self: *MergeSource) driver.Source {
+    pub fn source(self: *MergeSource) driver.Source {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
@@ -201,7 +203,7 @@ const MergeSource = struct {
         for (self.lanes) |*ln| {
             if (ln.reader) |*r| r.close();
             ln.reader = null;
-            spill.discard(ln.run);
+            if (!self.keep) spill.discard(ln.run);
         }
     }
 };

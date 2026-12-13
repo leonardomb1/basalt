@@ -41,6 +41,7 @@ const projectedColumns = @import("../plan.zig").projectedColumns;
 const RunOptions = @import("../env.zig").RunOptions;
 const runtime_filters = @import("../plan/runtime_filters.zig");
 const connect_mod = @import("../connect.zig");
+const join_spill = @import("join_spill.zig");
 
 const LaneJoinChain = struct { joins: []const LaneJoin, out_schema: types.Schema };
 
@@ -52,7 +53,9 @@ const LaneJoinChain = struct { joins: []const LaneJoin, out_schema: types.Schema
 /// takes its index once built.
 /// `after` is what follows the span (the aggregate and its tail): each join's build
 /// side then reads only the columns it and what follows take.
-pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: types.Schema, after: []const ast.Stage, held: ?[]const Batch) anyerror!?LaneJoinChain {
+/// `spill_parts`, when not 0, is the probe's morsel count: a build side past the
+/// spill threshold may then be partitioned on the lanes (`join_spill.zig`).
+pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: types.Schema, after: []const ast.Stage, held: ?[]const Batch, spill_parts: usize) anyerror!?LaneJoinChain {
     const arena = env.arena;
     var plans = std.array_list.Managed(PlannedJoin).init(arena);
     var ats = std.array_list.Managed(u64).init(arena);
@@ -75,10 +78,11 @@ pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: ty
     if (held) |rows| try heldSlots(env, plans.items, stand, rows, left_schema);
     const lanes = try arena.alloc(LaneJoin, plans.items.len);
     var n = plans.items.len;
+    var spilled: usize = 0;
     while (n > 0) {
         n -= 1;
-        const lp = (try indexLaneJoin(env, &plans.items[n], stand.joins[n].build.?)) orelse return closeFrom(env, src_base);
-        stand.joins[n].index = lp.lane.index;
+        const lp = (try indexLaneJoin(env, &plans.items[n], stand.joins[n].build.?, if (spilled == 0) spill_parts else 0)) orelse return closeFrom(env, src_base);
+        if (lp.lane.spill != null) spilled += 1 else stand.joins[n].index = lp.lane.index;
         lanes[n] = lp.lane;
         lanes[n].at = ats.items[n];
     }
@@ -278,6 +282,9 @@ pub const LaneJoin = struct {
     /// `joinorder.choose`'s note on a flipped join, shown under it as the serial
     /// plan's is.
     note: []const u8 = "",
+    /// A build side past `--op-memory`, partitioned to disk: the pipeline runs over
+    /// its partitions (`join_spill.zig`) and `index` holds no rows.
+    spill: ?*join_spill.SpillJoin = null,
 };
 
 const LaneJoinPlan = struct { lane: LaneJoin, out_schema: types.Schema };
@@ -368,7 +375,9 @@ const BuildSink = struct {
 
 /// The build side read by the lanes, its items' rows concatenated in file order (the
 /// order a serial read gives) and indexed.
-fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analyze.Resolved, slots: []const op.RuntimeFilter.Slot, right_schema: *const types.Schema, right_keys: []const usize, left_kinds: []const types.TypeKind, cap: usize, root: *?profile.Id) !*op.JoinIndex {
+/// `seen`, on failure, takes the build side's bytes: all of them when every item was
+/// read, else what was read scaled by the items begun.
+fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analyze.Resolved, slots: []const op.RuntimeFilter.Slot, right_schema: *const types.Schema, right_keys: []const usize, left_kinds: []const types.TypeKind, cap: usize, root: *?profile.Id, seen: *u64) !*op.JoinIndex {
     const arena = env.arena;
     const nitems = split.count();
     const parts = try arena.alloc(BuildPart, nitems);
@@ -381,7 +390,13 @@ fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analy
     }
     var g = BuildSink{ .parts = parts, .cap = cap, .prof = env.profile };
     const pl: Pipeline = .{ .m = split, .recs = recs, .errctx = env.errctx, .rows_read = env.rows_read, .read_at = read_at, .slots = slots, .slots_note = note.items };
-    _ = try drive(arena, pl, g.parallelSink(), env.pipe.threads);
+    _ = drive(arena, pl, g.parallelSink(), env.pipe.threads) catch |e| {
+        var begun: u64 = 0;
+        for (parts) |*p| begun += @intFromBool(p.batches.items.len > 0);
+        seen.* = g.bytes.load(.monotonic) * nitems / @max(begun, 1);
+        return e;
+    };
+    seen.* = g.bytes.load(.monotonic);
     if (env.profile) |p| if (split.* == .sql) try p.sentOnLanes(read_at, try split.sql.split.sentNote(arena));
     root.* = g.root;
     var chunks = std.array_list.Managed(Batch).init(arena);
@@ -397,7 +412,7 @@ fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analy
 /// serial plan, which reads that side again.
 pub fn resolveLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, left_schema: types.Schema) anyerror!?LaneJoinPlan {
     var pj = (try planLaneJoin(env, j, join_hints, suffix, left_schema, suffix)) orelse return null;
-    return indexLaneJoin(env, &pj, pj.build);
+    return indexLaneJoin(env, &pj, pj.build, 0);
 }
 
 /// The join resolved over its planned build side, nothing read yet; null, its reads
@@ -456,14 +471,15 @@ fn planLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []
 /// The planned join's index, `build` drained (for a split build side, read on the
 /// lanes, each under the runtime filter wired into its stand-in), and its lane
 /// recipe; null as `resolveLaneJoin` says.
-fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op) anyerror!?LaneJoinPlan {
+fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, spill_parts: usize) anyerror!?LaneJoinPlan {
     const arena = env.arena;
     const j = pj.j;
     const jr = pj.jr;
     const cap = try laneJoinCap(env, j, pj.hints);
     var build_root: ?profile.Id = null;
+    var seen: u64 = 0;
     const built = if (pj.split) |*sp|
-        indexInParallel(env, sp, profile.keyOf(pj.rstages[0].pos), pj.split_recs, splitSlots(build), jr.right.out, jr.plan.rks, pj.left_kinds, cap, &build_root)
+        indexInParallel(env, sp, profile.keyOf(pj.rstages[0].pos), pj.split_recs, splitSlots(build), jr.right.out, jr.plan.rks, pj.left_kinds, cap, &build_root, &seen)
     else
         op.JoinIndex.createMeeting(arena, build, jr.right.out, jr.plan.rks, pj.left_kinds, cap, env.pipe.threads);
     const index = built catch |e| {
@@ -472,6 +488,7 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op) anyerror!?LaneJoinPl
             if (e == error.JoinBuildTooLarge) env.errctx.set("{s}", .{op.failLabel(e)});
             return e;
         }
+        if (spill_parts > 0 and pj.split != null) if (try spillLaneJoin(env, pj, build, spill_parts, seen)) |sp| return sp;
         for (env.sources.items[pj.src_base..]) |sc| sc.close();
         env.sources.shrinkRetainingCapacity(pj.src_base);
         env.log.log(.info, "join build side `{s}` is past {d} bytes; the join runs serially, where it can spill to disk", .{ j.binding, try joinSpillAt(env, pj.hints) });
@@ -486,28 +503,48 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op) anyerror!?LaneJoinPl
         break :blk words;
     } else null;
 
+    return .{ .lane = try laneOf(env, pj, index, shared_matched, build_root), .out_schema = pj.after.out.* };
+}
+
+/// The lane recipe of planned join `pj` over `index`.
+fn laneOf(env: *Env, pj: *const PlannedJoin, index: *op.JoinIndex, shared_matched: ?[]platform.Atomic(u64), build_root: ?profile.Id) !LaneJoin {
+    const jr = pj.jr;
     return .{
-        .lane = .{
-            .index = index,
-            .left_keys = jr.plan.lks,
-            .right_keys = jr.plan.rks,
-            .probe_prep = jr.left.recs,
-            .left_key_names = jr.keys.join.left_keys,
-            .residual = if (jr.residual) |r| r.pred else null,
-            .pair_schema = if (jr.residual) |r| try schemaPtr(arena, r.schema) else null,
-            .left_schema = jr.left.out,
-            .right_schema = jr.right.out,
-            .out_schema = pj.out,
-            .kind = j.kind,
-            .null_aware = j.null_aware,
-            .suffix = pj.after.recs,
-            .shared_matched = shared_matched,
-            .build_root = build_root,
-            .name = pj.name(),
-            .filter_off = runtime_filters.disabled(pj.hints),
-        },
-        .out_schema = pj.after.out.*,
+        .index = index,
+        .left_keys = jr.plan.lks,
+        .right_keys = jr.plan.rks,
+        .probe_prep = jr.left.recs,
+        .left_key_names = jr.keys.join.left_keys,
+        .residual = if (jr.residual) |r| r.pred else null,
+        .pair_schema = if (jr.residual) |r| try schemaPtr(env.arena, r.schema) else null,
+        .left_schema = jr.left.out,
+        .right_schema = jr.right.out,
+        .out_schema = pj.out,
+        .kind = pj.j.kind,
+        .null_aware = pj.j.null_aware,
+        .suffix = pj.after.recs,
+        .shared_matched = shared_matched,
+        .build_root = build_root,
+        .name = pj.name(),
+        .filter_off = runtime_filters.disabled(pj.hints),
     };
+}
+
+/// A join whose build side, read on the lanes, passed the spill threshold, run on
+/// the lanes partitioned to disk (`join_spill.zig`) where its kind and keys allow
+/// and its partitions, judged by the `seen` bytes of the first read, fit their
+/// share; null keeps the serial plan's spilling join.
+fn spillLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, parts: usize, seen: u64) !?LaneJoinPlan {
+    const jr = pj.jr;
+    if (!join_spill.fits(seen, parts, env.op_memory)) return null;
+    const empty = try op.JoinIndex.fromBatchesMeeting(env.arena, &.{}, jr.right.out, jr.plan.rks, pj.left_kinds, 0, std.math.maxInt(usize), 1);
+    var lane = try laneOf(env, pj, empty, null, null);
+    if (!join_spill.eligible(lane)) return null;
+    lane.filter_off = true;
+    const pl: Pipeline = .{ .m = &pj.split.?, .recs = pj.split_recs, .errctx = env.errctx, .rows_read = env.rows_read, .read_at = profile.keyOf(pj.rstages[0].pos), .slots = splitSlots(build) };
+    lane.spill = (try join_spill.routeBuild(env, pl, lane, env.pipe.threads, parts)) orelse return null;
+    env.log.log(.info, "join build side `{s}` is past {d} bytes; both sides are partitioned to disk by key and the partitions joined on the lanes", .{ pj.j.binding, try joinSpillAt(env, pj.hints) });
+    return .{ .lane = lane, .out_schema = pj.after.out.* };
 }
 
 pub fn buildLaneJoinChain(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, lj: LaneJoin, probe: op.Op) !op.Op {

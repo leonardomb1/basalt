@@ -31,6 +31,7 @@ const pqdecode = @import("../../format/parquet/read.zig");
 const trace = @import("../../exec/trace.zig");
 const types = @import("../../lang/types.zig");
 const runtime_filters = @import("../plan/runtime_filters.zig");
+const join_spill = @import("join_spill.zig");
 
 const max_csv_morsels: usize = 1 << 16;
 
@@ -45,6 +46,8 @@ pub const Morsels = union(enum) {
     /// Rows held in memory, a batch a morsel: what a run read into memory first, the
     /// joins before a semi or anti join's (`run/output.zig`).
     mem: struct { batches: []const Batch, schema: *const types.Schema },
+    /// A spilled lane join's partitions, each its join's output (`join_spill.zig`).
+    parts: struct { parts: *const join_spill.Parts, schema: *const types.Schema },
 
     /// A mapped file cut into ranges of about `bytes`.
     pub fn ofCsv(mapped: *csv.MappedCsv, sch: *const types.Schema, bytes: usize) Morsels {
@@ -82,6 +85,7 @@ pub const Morsels = union(enum) {
             .parquet => |m| m.items.len,
             .sql => |s| s.predicates.len,
             .mem => |x| x.batches.len,
+            .parts => |x| x.parts.count,
         };
     }
 
@@ -98,6 +102,7 @@ pub const Morsels = union(enum) {
             .parquet => |m| m.src_schema,
             .sql => |s| s.schema,
             .mem => |x| x.schema,
+            .parts => |x| x.schema,
         };
     }
 
@@ -107,6 +112,7 @@ pub const Morsels = union(enum) {
             .parquet => "parquet",
             .sql => |s| @tagName(s.split.kind),
             .mem => "memory",
+            .parts => "join partitions",
         };
     }
 
@@ -116,6 +122,7 @@ pub const Morsels = union(enum) {
             .parquet => |m| if (m.items.len > 0 and m.items[0].rg_end == null) "files" else "row groups",
             .sql => |s| if (s.split.reach.inner) "page ranges" else "key ranges",
             .mem => "batches",
+            .parts => "partitions",
         };
     }
 
@@ -140,6 +147,7 @@ pub const Morsels = union(enum) {
                 src.* = .{ .m = .{ .schema = x.schema.*, .batches = x.batches[i..][0..1] } };
                 return src.source();
             },
+            .parts => |x| return x.parts.open(i, scratch),
         }
     }
 };
@@ -258,8 +266,9 @@ const Drive = struct { p: Pipeline, snk: ParallelSink, queue: WorkQueue };
 
 /// Run `p` into `snk` on min(`lanes`, morsels) workers, then finalize it; returns the
 /// workers used. A morsel that holds nothing is still sunk, empty, so a sink sees
-/// every index.
+/// every index. A pipeline with a spilled join runs partitioned (`join_spill.drive`).
 pub fn drive(arena: std.mem.Allocator, p: Pipeline, snk: ParallelSink, lanes: usize) !usize {
+    for (p.joins, 0..) |lj, k| if (lj.spill != null) return join_spill.drive(arena, p, k, snk, lanes);
     var ctx = Drive{ .p = p, .snk = snk, .queue = .{ .nitems = p.m.count() } };
     const used = try parallel.spawnJoin(arena, p.m.workers(lanes), driveLane, &ctx);
     if (ctx.queue.failure()) |e| return e;
@@ -305,7 +314,7 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
 /// read, and are not again.
 fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator) !op.Op {
     var counted = src;
-    if (p.m.* != .mem) {
+    if (p.m.* != .mem and p.m.* != .parts) {
         const cs = try wa.create(obs.CountingSource);
         cs.* = .{ .inner = src, .count = p.rows_read };
         counted = cs.source();

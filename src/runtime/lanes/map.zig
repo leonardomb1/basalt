@@ -484,7 +484,7 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
             var joins: []const LaneJoin = try env.arena.dupe(LaneJoin, &.{f.lane});
             var out_schema = f.out_schema;
             if (k < js.suffix.len) {
-                const chain = (try resolveLaneJoins(env, js.suffix[k..], out_schema, &.{}, null)) orelse return false;
+                const chain = (try resolveLaneJoins(env, js.suffix[k..], out_schema, &.{}, null, 0)) orelse return false;
                 joins = try std.mem.concat(env.arena, LaneJoin, &.{ joins, chain.joins });
                 out_schema = chain.out_schema;
             }
@@ -505,7 +505,7 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
             out_schema = lp.out_schema;
         } else {
             const held: ?[]const Batch = if (m == .mem and map.recs.len == 0) m.mem.batches else null;
-            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held)) orelse return false;
+            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held, 0)) orelse return false;
             joins = chain.joins;
             out_schema = chain.out_schema;
         }

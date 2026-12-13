@@ -15,6 +15,7 @@ const ParamArg = basalt.env.ParamArg;
 const run = basalt.runtime.run;
 const runScript = @import("harness.zig").runScript;
 const exec = @import("harness.zig").exec;
+const runScriptOpts = @import("harness.zig").runScriptOpts;
 const checkAndRun = @import("harness.zig").checkAndRun;
 const expectFile = @import("harness.zig").expectFile;
 const expectRefusedAlike = @import("harness.zig").expectRefusedAlike;
@@ -369,6 +370,107 @@ test "an explained loop prints one report per plan, rows grouped in order, the s
     try std.testing.expect(std.mem.indexOf(u8, r, "3 of 4 rows differ here") != null);
     try std.testing.expect(std.mem.indexOf(u8, r, "CASE: arm") == null);
     for ([_][]const u8{ "never_a.csv", "never_c.csv", "never_c2.csv" }) |f| try std.testing.expectError(error.FileNotFound, tmp.dir.access(f, .{}));
+}
+
+test "a lane join whose build side passes --op-memory is partitioned to disk and joined on the lanes, as in memory, for inner, left, semi and anti joins, the same at every -j" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var build = std.array_list.Managed(u8).init(alloc);
+    defer build.deinit();
+    try build.appendSlice("k,v\n");
+    for (0..120_000) |j| {
+        if (j % 101 == 9) {
+            try build.writer().print(",{d}\n", .{j % 1000});
+        } else try build.writer().print("{d},{d}\n", .{ j % 60_000, j % 1000 });
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "b.csv", .data = build.items });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const spill_dir = try std.fs.path.join(alloc, &.{ base, "spill" });
+    defer alloc.free(spill_dir);
+    {
+        var ar = std.heap.ArenaAllocator.init(alloc);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const T = basalt.types.Type;
+        const schema = basalt.types.Schema{ .fields = &.{
+            .{ .name = "i", .ty = T.init(.int).asNullable() },
+            .{ .name = "k", .ty = T.init(.int).asNullable() },
+            .{ .name = "x", .ty = T.init(.int).asNullable() },
+            .{ .name = "g", .ty = T.init(.int).asNullable() },
+        } };
+        var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "p.parquet" }), schema, .snappy, .truncate);
+        w.group_rows = 5000;
+        var cols: [4]basalt.column.Builder = undefined;
+        for (&cols, schema.fields) |*c, f| c.* = basalt.column.Builder.init(a, f.ty);
+        for (0..300_000) |i| {
+            try cols[0].append(.{ .int = @intCast(i) });
+            try cols[1].append(if (i % 97 == 5) .null else .{ .int = @intCast((i * 7) % 80_000) });
+            try cols[2].append(.{ .int = @intCast(i % 100) });
+            try cols[3].append(.{ .int = @intCast(i % 7) });
+        }
+        var done: [4]basalt.column.Column = undefined;
+        for (&done, &cols) |*d, *c| d.* = try c.finish();
+        try w.writeBatch(a, .{ .schema = &schema, .columns = &done, .len = 300_000 });
+        try w.close();
+    }
+    const load = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/b.parquet' AS SELECT * FROM '{s}/b.csv';", .{ base, base });
+    defer alloc.free(load);
+    var ldiag: Diag = .{};
+    _ = try exec(alloc, load, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &ldiag);
+
+    const queries = [_][]const u8{
+        "SELECT count(*) AS n, sum(b.v) AS sv, sum(p.x) AS sx FROM '$B/p.parquet' p JOIN '$B/b.parquet' b ON p.k = b.k",
+        "SELECT count(*) AS n, count(b.v) AS m, sum(b.v) AS sv FROM '$B/p.parquet' p LEFT JOIN '$B/b.parquet' b ON p.k = b.k",
+        "SELECT count(*) AS n, sum(p.x) AS sx FROM '$B/p.parquet' p WHERE p.k IN (SELECT k FROM '$B/b.parquet')",
+        "SELECT count(*) AS n, sum(p.x) AS sx FROM '$B/p.parquet' p WHERE NOT EXISTS (SELECT 1 FROM '$B/b.parquet' b WHERE b.k = p.k)",
+        "SELECT count(*) AS n, sum(b.v) AS sv FROM '$B/p.parquet' p JOIN '$B/b.parquet' b ON p.k = b.k AND b.v > p.x * 5",
+        "SELECT p.g, count(*) AS n, sum(b.v) AS sv FROM '$B/p.parquet' p JOIN '$B/b.parquet' b ON p.k = b.k GROUP BY p.g ORDER BY p.g",
+    };
+    for (queries, 0..) |tmpl, qi| {
+        const q = try std.mem.replaceOwned(u8, alloc, tmpl, "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        const want = try runScriptOpts(alloc, &tmp, script, .{ .threads = 1 });
+        defer alloc.free(want);
+        errdefer std.debug.print("query {d}\n", .{qi});
+        for ([_]usize{ 4 << 20, 1 }) |budget| {
+            const got = try runScriptOpts(alloc, &tmp, script, .{ .threads = 4, .op_memory = budget, .spill_dir = spill_dir });
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    const fq = try std.mem.replaceOwned(u8, alloc, "SELECT p.g, sum(CAST(b.v AS DOUBLE) / 7) AS f, sum(CAST(p.x AS DOUBLE) / 3) AS h FROM '$B/p.parquet' p JOIN '$B/b.parquet' b ON p.k = b.k GROUP BY p.g ORDER BY p.g", "$B", base);
+    defer alloc.free(fq);
+    const fscript = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, fq });
+    defer alloc.free(fscript);
+    const two = try runScriptOpts(alloc, &tmp, fscript, .{ .threads = 2, .op_memory = 4 << 20, .spill_dir = spill_dir });
+    defer alloc.free(two);
+    const three = try runScriptOpts(alloc, &tmp, fscript, .{ .threads = 3, .op_memory = 4 << 20, .spill_dir = spill_dir });
+    defer alloc.free(three);
+    try std.testing.expectEqualStrings(two, three);
+
+    const q = try std.mem.replaceOwned(u8, alloc, queries[0], "$B", base);
+    defer alloc.free(q);
+    const explain = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q });
+    defer alloc.free(explain);
+    var rdiag: Diag = .{};
+    var cap = try StderrCapture.begin(tmp.dir);
+    const res = exec(alloc, explain, .{ .threads = 4, .op_memory = 4 << 20, .spill_dir = spill_dir, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+    const prof = try cap.end(alloc);
+    defer alloc.free(prof);
+    _ = try res;
+    errdefer std.debug.print("{s}\n", .{prof});
+    try std.testing.expect(std.mem.indexOf(u8, prof, "parallel aggregate over joins") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "Spilled to disk") != null);
+
+    var dir = try tmp.dir.openDir("spill", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    try std.testing.expect((try it.next()) == null);
 }
 
 test "a lane aggregate over many row groups counts only the partials it still holds against --op-memory, and stays in memory" {
