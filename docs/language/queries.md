@@ -18,6 +18,13 @@ ORDER BY p.num DESC
 LIMIT 100 OFFSET 20;
 ```
 
+A CTE streams: each reference to it reads its sources again, narrowed to what that
+reference takes, and one that aggregates runs once into memory first. A CTE that
+CTEs above it would read more than 64 times between them (each reading the one
+below twice, seven levels deep) is refused with a message; hold it in a table `LET`
+([Scripts](scripts.md)) and read that. A chain of CTEs nested deeper than the stack
+holds, tens of thousands of levels, fails with a message too.
+
 ## Operators
 
 | clause | plan stage |
