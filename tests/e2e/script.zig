@@ -529,7 +529,7 @@ test "a lane aggregate over many row groups counts only the partials it still ho
     defer alloc.free(script);
     var rdiag: Diag = .{};
     var cap = try StderrCapture.begin(tmp.dir);
-    const res = exec(alloc, script, .{ .threads = 4, .op_memory = 96 << 20, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+    const res = exec(alloc, script, .{ .threads = 4, .op_memory = 128 << 20, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
     const prof = try cap.end(alloc);
     defer alloc.free(prof);
     _ = try res;
@@ -543,7 +543,7 @@ test "a lane aggregate over many row groups counts only the partials it still ho
     defer alloc.free(lanes);
     var sdiag: Diag = .{};
     _ = try exec(alloc, serial, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &sdiag);
-    _ = try exec(alloc, lanes, .{ .threads = 4, .op_memory = 96 << 20, .log = .{ .quiet = true, .summary = .none } }, &sdiag);
+    _ = try exec(alloc, lanes, .{ .threads = 4, .op_memory = 128 << 20, .log = .{ .quiet = true, .summary = .none } }, &sdiag);
     const a = try tmp.dir.readFileAlloc(alloc, "serial.csv", 1 << 24);
     defer alloc.free(a);
     const b = try tmp.dir.readFileAlloc(alloc, "lanes.csv", 1 << 24);

@@ -368,6 +368,8 @@ const AggSink = struct {
     /// Bytes of partials past which the sink gives up; 0 never does.
     budget: usize,
     held: std.atomic.Value(usize) = .init(0),
+    /// What the partials still folding hold, as each last told it (`Probe`).
+    live: std.atomic.Value(usize) = .init(0),
     t0: std.time.Instant,
 
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
@@ -426,6 +428,7 @@ const AggSink = struct {
         ls.parts.init(gpa);
         self.partials[i] = ls;
         var probe = Probe{ .g = self, .ls = ls };
+        defer probe.sealed();
         ls.sets = try self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, if (self.budget > 0) probe.past() else null);
         for (ls.sets) |*st| if (st.table) |t| {
             t.deinit();
@@ -447,11 +450,14 @@ const AggSink = struct {
     }
 
     /// A partial in its fold, checked against the budget with what the lanes' sealed
-    /// partials hold: one partial a worker folds the worker's every morsel, so waiting
-    /// for it to seal had held near all the groups past any budget.
+    /// partials hold and what the partials still folding beside it hold (`live`, each
+    /// adding its growth): one partial a worker folds the worker's every morsel, so
+    /// counting only its own had eight lanes past the budget together, each under it
+    /// alone, until they sealed at the end of the input.
     const Probe = struct {
         g: *AggSink,
         ls: *const Partial,
+        told: usize = 0,
 
         fn past(self: *Probe) op.Aggregate.Past {
             return .{ .ctx = self, .f = f };
@@ -459,7 +465,17 @@ const AggSink = struct {
 
         fn f(ctx: *anyopaque) bool {
             const self: *Probe = @ptrCast(@alignCast(ctx));
-            return self.g.held.load(.monotonic) + self.ls.bytes() > self.g.budget;
+            const now = self.ls.bytes();
+            const grew = now -| self.told;
+            self.told = @max(self.told, now);
+            const live = self.g.live.fetchAdd(grew, .monotonic) + grew;
+            return self.g.held.load(.monotonic) + live > self.g.budget;
+        }
+
+        /// The partial sealed: what it told `live` moves to `held`.
+        fn sealed(self: *Probe) void {
+            _ = self.g.live.fetchSub(self.told, .monotonic);
+            self.told = 0;
         }
     };
 

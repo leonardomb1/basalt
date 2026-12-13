@@ -329,6 +329,7 @@ pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
         try initPairs(self, false);
         errdefer dropPairs(self.pairs);
         while (try self.child.next(pull)) |b| {
+            if (self.past) |p| try p.check();
             if (b.len != 0) try self.foldSingle(pull, b, layout, tail.ptr);
             _ = scratch.reset(.retain_capacity);
         }
