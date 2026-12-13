@@ -259,6 +259,8 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
 
     env.tables = &tables;
     env.held_tables = table_store;
+    env.own_tables = &own_tables;
+    env.fresh_tables = opts.fresh_tables;
     env.space = scratch.space();
     env.op_memory = opts.op_memory;
     env.stdin_free = opts.stdin_free;
@@ -373,7 +375,7 @@ fn checkFirst(gpa: std.mem.Allocator, program: ast.Program, opts: RunOptions, ta
     const overrides = try arena.alloc(analyze.ParamOverride, opts.params.len);
     for (opts.params, overrides) |kv, *o| o.* = .{ .name = kv.key, .value = kv.val };
     var adiag = analyze.Diag{};
-    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables, .held_tables = try held.facts(arena) }, &adiag) catch |e| switch (e) {
+    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables, .held_tables = try held.factsExcept(arena, opts.fresh_tables) }, &adiag) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.AnalyzeFailed => {
             const err = planErr(diag, adiag.msg);
@@ -552,7 +554,7 @@ fn runScalarLet(env: *Env, l: ast.LetConst, of_explain: bool, opts: RunOptions, 
 /// not run again, as a LET keeps the value it was given.
 fn runTableLet(env: *Env, l: ast.LetTable, opts: RunOptions, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) !void {
     defer env.endStatement(false);
-    const store = env.held_tables.?;
+    const store = env_mod.tableStoreOf(env, l.name);
     const t = store.find(l.name) orelse try buildTableLet(env, store, l, opts, lanes_used, batch_arena);
     const held = try ast.heldName(env.arena, l.name);
     try env.materialized.put(env.arena, held, .{ .schema = t.schema, .batches = t.batches });

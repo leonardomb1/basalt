@@ -243,6 +243,13 @@ def table_lets(binary):
     _, st2 = k.run("SELECT * FROM u;")
     report("table LET: one whose declaration does not stand is neither declared nor held",
            not st["ok"] and not st2["ok"], (st, st2))
+    data, st = k.run(f"LET t = TABLE (SELECT nope FROM '{src}');\nSELECT * FROM t;")
+    _, st2 = k.run(f"LET t = TABLE (SELECT nope FROM '{src}');")
+    data3, st3 = k.run("SELECT * FROM t;")
+    report("table LET: declared anew by a query that fails, the cell fails saying why, never reading the rows held, which the session keeps",
+           not st["ok"] and "unknown field `nope`" in st["error"]["msg"] and not data
+           and not st2["ok"] and "unknown field `nope`" in st2["error"]["msg"]
+           and rows(data3) == [{"b": 2}], (st, data, st2, st3))
 
     k.send(op="reset", id="tr")
     _, st = k.reply()

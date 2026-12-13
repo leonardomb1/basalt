@@ -531,6 +531,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
     const pending = entry.pending;
 
     const stands = try declarationsStand(a, &sess.decls, pending);
+    const fresh = try @import("../prepare.zig").freshTables(a, stands, pending);
     if (stands) for (pending) |p| try sess.decls.put(p.id, p.text);
 
     if (entry.executable == 0) {
@@ -547,6 +548,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
                 .on_let = freezer.hook(),
                 .held = try sess.decls.heldLets(a),
                 .table_store = &sess.decls.tables,
+                .fresh_tables = fresh,
             }, &rdiag) catch |e| {
                 sess.decls.pruneTables();
                 if (e == error.OutOfMemory) return e;
@@ -570,7 +572,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
 
     if (prog.explain == .plan) {
         var adiag: analyze.Diag = .{};
-        const plan = analyze.analyzeOpts(a, prepared, .{ .lanes = (runtime.RunOptions{}).lanes(), .held_tables = try sess.decls.tables.facts(a) }, &adiag) catch |e| switch (e) {
+        const plan = analyze.analyzeOpts(a, prepared, .{ .lanes = (runtime.RunOptions{}).lanes(), .held_tables = try sess.decls.tables.factsExcept(a, fresh) }, &adiag) catch |e| switch (e) {
             error.OutOfMemory => return e,
             error.AnalyzeFailed => {
                 try msg.print("error: {s}\n", .{adiag.msg});
@@ -597,6 +599,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
         .on_let = freezer.hook(),
         .held = try sess.decls.heldLets(a),
         .table_store = &sess.decls.tables,
+        .fresh_tables = fresh,
         .catalog_cache = sess.catalog_cache,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = sess.format,
@@ -996,4 +999,26 @@ test "REPL EXPLAIN names the path for the lanes the REPL runs on, not two" {
     try std.testing.expect(std.mem.indexOf(u8, out, "error") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "serial") != null);
     try std.testing.expectEqual((runtime.RunOptions{}).lanes() > 1, std.mem.indexOf(u8, out, "parallel") != null);
+}
+
+test "REPL: a table LET declared anew by a query that fails says why, the held rows neither read nor let go" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "k\n1\n" });
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+
+    var sess = Session{ .decls = DeclStore.init(std.testing.allocator), .catalog = Catalog.init(std.testing.allocator), .announce = false };
+    defer sess.decls.deinit();
+    defer sess.catalog.deinit();
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    try runBlock(std.testing.allocator, "LET one = TABLE (SELECT 1 AS old);", &sess, &aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "error") == null);
+    try runBlock(std.testing.allocator, try msgfmt.allocPrint(a, "LET one = TABLE (SELECT nope FROM '{s}/t.csv');", .{dir}), &sess, &aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "unknown field `nope`") != null);
+    const held = sess.decls.tables.find("one") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("old", held.schema.fields[0].name);
 }

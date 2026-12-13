@@ -93,6 +93,13 @@ pub const HeldTable = struct {
     }
 };
 
+/// Whether table LET `name` is one `fresh` names: declared anew by an entry the
+/// session does not take, so a run neither reads nor replaces the session's table.
+pub fn freshTable(fresh: []const []const u8, name: []const u8) bool {
+    for (fresh) |f| if (std.ascii.eqlIgnoreCase(f, name)) return true;
+    return false;
+}
+
 pub const TableStore = struct {
     gpa: std.mem.Allocator,
     list: std.ArrayListUnmanaged(*HeldTable) = .empty,
@@ -211,6 +218,16 @@ pub const TableStore = struct {
         const out = try a.alloc(KnownTable, self.list.items.len);
         for (self.list.items, out) |t, *o| o.* = try t.fact(a);
         return out;
+    }
+
+    /// `facts`, but for the tables `fresh` names (`freshTable`), whose queries a run
+    /// checks anew.
+    pub fn factsExcept(self: *TableStore, a: std.mem.Allocator, fresh: []const []const u8) ![]const KnownTable {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var out = std.ArrayListUnmanaged(KnownTable).empty;
+        for (self.list.items) |t| if (!freshTable(fresh, t.name)) try out.append(a, try t.fact(a));
+        return out.items;
     }
 
     /// A store of the same tables' names, columns and rows without their rows, for a

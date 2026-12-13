@@ -10,6 +10,7 @@
 //! 15% yellow, on a terminal without `NO_COLOR`.
 
 const Env = @import("../env.zig").Env;
+const env_mod = @import("../env.zig");
 const Profile = @import("../../exec/profile.zig").Profile;
 const RunOptions = @import("../env.zig").RunOptions;
 const Guard = @import("../../exec/guard.zig").Guard;
@@ -172,13 +173,13 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
 /// The table LETs the run holds that their names read here: each one no CTE of its
 /// name stands in for, as the statement EXPLAIN explains reads it.
 fn heldInScope(env: *Env) ![]const analyze.KnownTable {
-    const store = env.held_tables orelse return &.{};
+    if (env.held_tables == null) return &.{};
     var out = std.array_list.Managed(analyze.KnownTable).init(env.arena);
     var it = env.table_lets.iterator();
     while (it.next()) |kv| {
         const b = env.bindings.get(kv.key_ptr.*) orelse continue;
         if (b.stages.ptr != kv.value_ptr.stages.ptr) continue;
-        const t = store.find(kv.key_ptr.*) orelse continue;
+        const t = env_mod.tableStoreOf(env, kv.key_ptr.*).find(kv.key_ptr.*) orelse continue;
         try out.append(try t.fact(env.arena));
     }
     return out.items;
@@ -187,8 +188,9 @@ fn heldInScope(env: *Env) ![]const analyze.KnownTable {
 /// A scan of a held table LET's rows (`ast.heldName`), as the tree names it.
 fn heldText(env: *Env, name: []const u8) !?[]const u8 {
     if (!std.mem.startsWith(u8, name, ast.held_prefix)) return null;
-    const store = env.held_tables orelse return null;
-    const t = store.find(name[ast.held_prefix.len..]) orelse return null;
+    if (env.held_tables == null) return null;
+    const bare = name[ast.held_prefix.len..];
+    const t = env_mod.tableStoreOf(env, bare).find(bare) orelse return null;
     return try analyze.heldDetail(env.arena, try t.fact(env.arena));
 }
 

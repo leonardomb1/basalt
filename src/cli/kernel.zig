@@ -1109,6 +1109,7 @@ fn runScript(
 
     const stands = try cli.declarationsStand(a, decls, entry.pending);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
+    const fresh = try cli.freshTables(a, stands, entry.pending);
     {
         shared.lock.lock();
         defer shared.lock.unlock();
@@ -1135,6 +1136,7 @@ fn runScript(
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
                 .table_store = &decls.tables,
+                .fresh_tables = fresh,
             }, &rdiag) catch |e| {
                 const left = blk: {
                     shared.lock.lock();
@@ -1186,7 +1188,7 @@ fn runScript(
     var failed: ?anyerror = null;
     if (entry.prog.explain == .plan) {
         var adiag: analyze.Diag = .{};
-        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = (runtime.RunOptions{ .threads = opts.threads }).lanes(), .held_tables = try decls.tables.facts(a) }, &adiag)) |plan| {
+        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = (runtime.RunOptions{ .threads = opts.threads }).lanes(), .held_tables = try decls.tables.factsExcept(a, fresh) }, &adiag)) |plan| {
             var aw = std.Io.Writer.Allocating.init(a);
             try analyze.render(plan, &aw.writer);
             if (format == .arrow) {
@@ -1217,6 +1219,7 @@ fn runScript(
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
+            .fresh_tables = fresh,
             .on_load = .{ .ctx = &cap, .f = Capture.onLoad },
             .summary_out = &summary,
         }, &rdiag) catch |e| {
@@ -1323,6 +1326,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
 
     const stands = try cli.declarationsStand(a, decls, entry.pending);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
+    const fresh = try cli.freshTables(a, stands, entry.pending);
     for (kept) |p| {
         const stmt = withComments(script, entry, p.text);
         try decls.putAt(p.id, stmt, declaredAt(req.id orelse "", script, entry, stmt));
@@ -1335,7 +1339,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     var failed: ?anyerror = null;
     if (entry.executable == 0 and stands and !declaresLet(entry.pending)) {} else if (entry.executable > 0 and entry.prog.explain == .plan) {
         var adiag: analyze.Diag = .{};
-        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = 1, .held_tables = try decls.tables.facts(a) }, &adiag)) |plan| {
+        if (analyze.analyzeOpts(a, entry.prog, .{ .lanes = 1, .held_tables = try decls.tables.factsExcept(a, fresh) }, &adiag)) |plan| {
             var aw = std.Io.Writer.Allocating.init(a);
             try analyze.render(plan, &aw.writer);
             std.fs.File.stdout().writeAll(aw.written()) catch {};
@@ -1359,6 +1363,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
+            .fresh_tables = fresh,
         }, &rdiag) catch |e| {
             failed = e;
         };

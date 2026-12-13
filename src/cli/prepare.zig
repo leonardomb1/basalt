@@ -120,6 +120,16 @@ pub fn declarationsStand(a: std.mem.Allocator, decls: *const DeclStore, pending:
     return true;
 }
 
+/// The table LETs an entry declares anew whose declarations do not stand: the run
+/// that reports why runs their queries, never reading the session's tables of those
+/// names (`RunOptions.fresh_tables`).
+pub fn freshTables(a: std.mem.Allocator, stands: bool, pending: []const Pending) ![]const []const u8 {
+    if (stands) return &.{};
+    var out = std.array_list.Managed([]const u8).init(a);
+    for (pending) |p| if (p.id.kind == .let and p.id.table) try out.append(p.id.name);
+    return out.toOwnedSlice();
+}
+
 /// Collects the values an entry's LETs are given as it runs, copied out of the run,
 /// for the session to hold once the entry stands.
 pub const LetFreezer = struct {

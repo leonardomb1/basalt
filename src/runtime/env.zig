@@ -188,6 +188,10 @@ pub const RunOptions = struct {
     /// A session's table LETs, kept across its runs: one it holds is read as held, and
     /// one the run declares is held there. Null gives the run a store of its own.
     table_store: ?*TableStore = null,
+    /// Table LETs the run declares anew that the session does not take (their
+    /// declarations did not stand): each runs its query into the run's own store, the
+    /// session's table of the name neither read nor replaced.
+    fresh_tables: []const []const u8 = &.{},
 
     /// The lanes a query may fan out on: the `-j` given, or one per physical core.
     pub fn lanes(self: RunOptions) usize {
@@ -227,6 +231,15 @@ pub const HeldLet = struct { name: []const u8, value: Value };
 pub fn heldValue(held: []const HeldLet, name: []const u8) ?Value {
     for (held) |h| if (std.mem.eql(u8, h.name, name)) return h.value;
     return null;
+}
+
+pub const freshTable = @import("held.zig").freshTable;
+
+/// The store table LET `name` is held in for this run: the run's own for a fresh
+/// one, else the session's.
+pub fn tableStoreOf(env: *const Env, name: []const u8) *TableStore {
+    if (freshTable(env.fresh_tables, name)) if (env.own_tables) |o| return o;
+    return env.held_tables.?;
 }
 
 pub const LetHook = struct {
@@ -408,6 +421,9 @@ pub const Env = struct {
     held: []const HeldLet = &.{},
     /// The run's table LETs (`held.zig`): the session's, or the run's own.
     held_tables: ?*TableStore = null,
+    /// The run's own store, for the table LETs `fresh_tables` names.
+    own_tables: ?*TableStore = null,
+    fresh_tables: []const []const u8 = &.{},
     /// The bindings a table LET reads by name, `t` reading `__held_t`, each put back
     /// as a statement ends after a CTE of the name stood in for it.
     table_lets: std.StringArrayHashMapUnmanaged(ast.Pipeline) = .empty,
