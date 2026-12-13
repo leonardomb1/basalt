@@ -34,6 +34,7 @@ const spill_parts = @import("../../exec/op/spill_parts.zig");
 const types = @import("../../lang/types.zig");
 const writeTailFrom = @import("agg.zig").writeTailFrom;
 const drainChain = @import("join.zig").drainChain;
+const ast = @import("../../lang/ast.zig");
 
 const fanout = spill_parts.fanout;
 
@@ -217,6 +218,8 @@ const PartCtx = struct {
     results: []?spill.Run,
     paths: []std.heap.ArenaAllocator,
     queue: WorkQueue,
+    /// A global aggregate's partitions each give their row, even an empty one's.
+    global: bool = false,
 };
 
 fn aggregatePart(ctx: *PartCtx, p: usize) !void {
@@ -229,7 +232,7 @@ fn aggregatePart(ctx: *PartCtx, p: usize) !void {
     };
     var ms = MergeSource{ .schema = ctx.route.schema, .lanes = lanes.items };
     defer ms.source().close();
-    if (lanes.items.len == 0) return;
+    if (lanes.items.len == 0 and !ctx.global) return;
 
     const agg = try gpa.create(op.Aggregate);
     defer gpa.destroy(agg);
@@ -321,7 +324,41 @@ pub fn run(
     tail: []const analyze.Resolved,
     stats: *Stats,
 ) !usize {
-    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = plan.in_schema, .by = plan.by };
+    return runBy(env, p, plan, plan.by, null, lanes, snk, tail, stats);
+}
+
+/// A global aggregate whose DISTINCT values are past `--op-memory`, kept parallel the
+/// same way: its rows partitioned by its one DISTINCT argument, column `by` of the
+/// input, so each partition holds every row of its values and none of another's;
+/// each partition's row (counts, sums, extremes, its own distinct count) is then
+/// combined by `combine`, which sums counts and sums and takes the extremes. Each is
+/// exact in any order, so the result is `-j 1`'s.
+pub fn runGlobal(
+    env: *Env,
+    p: Pipeline,
+    plan: op.Aggregate,
+    by: usize,
+    combine: []const op.Aggregate.Agg,
+    lanes: usize,
+    snk: driver.Sink,
+    tail: []const analyze.Resolved,
+    stats: *Stats,
+) !usize {
+    return runBy(env, p, plan, try env.arena.dupe(usize, &.{by}), combine, lanes, snk, tail, stats);
+}
+
+fn runBy(
+    env: *Env,
+    p: Pipeline,
+    plan: op.Aggregate,
+    by: []const usize,
+    combine: ?[]const op.Aggregate.Agg,
+    lanes: usize,
+    snk: driver.Sink,
+    tail: []const analyze.Resolved,
+    stats: *Stats,
+) !usize {
+    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = plan.in_schema, .by = by };
     defer rs.deinit();
     var pp = p;
     pp.per_lane = false;
@@ -352,11 +389,52 @@ pub fn run(
         .results = results,
         .paths = paths,
         .queue = .{ .nitems = fanout },
+        .global = combine != null,
     };
     var groups = GroupsSource{ .schema = plan.out_schema, .results = results };
     defer groups.source().close();
     _ = try parallel.spawnJoin(env.arena, workers, partWorker, &ctx);
     if (ctx.queue.failure()) |e| return e;
-    try writeTailFrom(env, snk, groups.source(), tail, stats, .aggregate);
+    const aggs = combine orelse {
+        try writeTailFrom(env, snk, groups.source(), tail, stats, .aggregate);
+        return used;
+    };
+    var scan = op.Scan{ .src = groups.source() };
+    var st = std.heap.ArenaAllocator.init(env.gpa);
+    const comb = try env.arena.create(op.Aggregate);
+    comb.* = .{ .child = .{ .scan = &scan }, .in_schema = plan.out_schema, .by = &.{}, .aggs = aggs, .out_schema = plan.out_schema, .err = plan.err, .state = st.allocator(), .own_state = &st, .gpa = env.gpa };
+    try @import("agg.zig").writeTailOver(env, snk, .{ .aggregate = comb }, tail, stats, .aggregate);
     return used;
+}
+
+/// The global aggregate `aggs` as partitions of its rows split by the value of its
+/// DISTINCT argument can each compute and `runGlobal` combine: every DISTINCT over
+/// the one column (its index in `in`, returned), the rest counts, sums of integers or
+/// decimals, extremes and bitwise or boolean folds; with the combining aggregates
+/// over the partitions' rows of `out`. Null for any other, a float sum included,
+/// whose rounding follows the order its rows are added in.
+pub fn globalSplit(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, in: *const types.Schema, out: *const types.Schema) !?struct { by: usize, combine: []const op.Aggregate.Agg } {
+    var by: ?usize = null;
+    const combine = try arena.alloc(op.Aggregate.Agg, aggs.len);
+    for (aggs, combine, 0..) |a, *c, i| {
+        if (a.distinct) {
+            if (a.func != .count) return null;
+            const e = a.arg orelse return null;
+            if (e.* != .field) return null;
+            const col = in.resolve(e.field.parts) orelse return null;
+            if (by) |b| if (b != col) return null;
+            by = col;
+        }
+        const func: ast.AggFunc = switch (a.func) {
+            .count, .count_if => .sum,
+            .sum => if ((a.arg_ty orelse return null).kind == .float) return null else .sum,
+            .min, .max, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => a.func,
+            else => return null,
+        };
+        const parts = try arena.alloc([]const u8, 1);
+        parts[0] = out.fields[i].name;
+        const arg = try ast.mk(arena, .{ .field = .{ .parts = parts } });
+        c.* = .{ .func = func, .arg = arg, .ty = a.ty, .arg_ty = out.fields[i].ty };
+    }
+    return .{ .by = by orelse return null, .combine = combine };
 }

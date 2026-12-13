@@ -11,6 +11,12 @@
 //! by its text, so each partition unions on its own and the partitions' states fold
 //! in partition order.
 //!
+//! A global aggregate over text keeps its values as text (the boxed store), never
+//! interned: fifty million distinct strings interned paid a shared table and a
+//! cache for each, three times the boxed pairs; a dictionary-coded batch still
+//! pairs each code of its dictionary once. A grouped one interns, as its groups'
+//! keys do, where the ids are what its merge re-keys by.
+//!
 //! A global aggregate over an INT-like argument whose result the order of its
 //! values cannot change (`orderFree`) keeps its values as bits instead
 //! (`bits.zig`): one bit set a row, the lanes' sets unioned by OR. Its partitions
@@ -81,7 +87,7 @@ pub const Pairs = struct {
     pub fn init(a: std.mem.Allocator, j: usize, arg_ty: ?types.Type, grouped: bool, nparts: usize, allocs: []const std.mem.Allocator, table_alloc: std.mem.Allocator, bounded: bool, expect: usize, order_free: bool) !Pairs {
         var ty = arg_ty orelse types.Type.init(.string);
         if (arg_ty == null) ty.unknown = true;
-        const kind = if (ty.unknown) null else keyhash.keyKindOf(ty.kind);
+        const kind = if (ty.unknown or (!grouped and ty.kind == .string)) null else keyhash.keyKindOf(ty.kind);
         const parts = try a.alloc(Part, nparts);
         var made: usize = 0;
         errdefer for (parts[0..made]) |*p| p.table.deinit();
@@ -289,8 +295,17 @@ pub const Pairs = struct {
             }
         } else {
             probes = try scratch.alloc(Value, n * nk);
+            const d = if (rows == null) col.dict else null;
+            var none = [_]u64{};
+            const seen: []u64 = if (d) |dd| try self.seenOf(dd) else &none;
             for (0..n) |r| {
                 if (!col.validity.get(r)) continue;
+                if (d) |dd| {
+                    const c = dd.codes[r];
+                    const bit = @as(u64, 1) << @truncate(c);
+                    if (seen[c >> 6] & bit != 0) continue;
+                    seen[c >> 6] |= bit;
+                }
                 const k = probes[m * nk ..][0..nk];
                 const v = keyhash.canonValue(col.getValue(r));
                 if (rows) |rs| {

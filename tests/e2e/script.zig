@@ -473,6 +473,41 @@ test "a lane join whose build side passes --op-memory is partitioned to disk and
     try std.testing.expect((try it.next()) == null);
 }
 
+test "EXPLAIN ANALYZE names a global aggregate past --op-memory partitioned by its distinct values, and AVG or a float SUM beside it keeps the serial plan" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var csv = std.array_list.Managed(u8).init(alloc);
+    defer csv.deinit();
+    try csv.appendSlice("i,s\n");
+    for (0..250_000) |i| try csv.writer().print("{d},s{d}\n", .{ i, (i * 31) % 200_000 });
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv.items });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const spill_dir = try std.fs.path.join(alloc, &.{ base, "spill" });
+    defer alloc.free(spill_dir);
+    const load = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/in.parquet' AS SELECT * FROM '{s}/in.csv';", .{ base, base });
+    defer alloc.free(load);
+    var ldiag: Diag = .{};
+    _ = try exec(alloc, load, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &ldiag);
+    for ([_]struct { aggs: []const u8, path: []const u8 }{
+        .{ .aggs = "count(*) AS n, count(DISTINCT s) AS d", .path = "Path: parquet parallel aggregate partitioned to disk by its distinct values" },
+        .{ .aggs = "count(DISTINCT s) AS d, avg(i) AS a", .path = "Path: serial" },
+        .{ .aggs = "count(DISTINCT s) AS d, sum(CAST(i AS DOUBLE)) AS f", .path = "Path: serial" },
+    }) |c| {
+        const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS SELECT {s} FROM '{s}/in.parquet';", .{ base, c.aggs, base });
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        var cap = try StderrCapture.begin(tmp.dir);
+        const res = exec(alloc, script, .{ .threads = 4, .op_memory = 1, .spill_dir = spill_dir, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+        const prof = try cap.end(alloc);
+        defer alloc.free(prof);
+        _ = try res;
+        errdefer std.debug.print("{s}\n", .{prof});
+        try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+    }
+}
+
 test "a lane aggregate over many row groups counts only the partials it still holds against --op-memory, and stays in memory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

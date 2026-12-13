@@ -727,6 +727,11 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
     const read0 = env.rows_read.load(.monotonic);
     const used = drive(env.arena, p, g.parallelSink(), opts.lanes()) catch |e| {
         if (e != error.AggregatePastMemory) return e;
+        if (la.by.len == 0) if (try agg_spill.globalSplit(env.arena, la.aggs, la.in_schema, la.out_schema)) |gs| {
+            g.deinit();
+            g_live = false;
+            return runSpilledGlobal(env, p, la, gs.by, gs.combine, shape.tail, w, opts, stats, lanes_used, env.rows_read.load(.monotonic) - read0);
+        };
         if (la.by.len == 0) {
             for (env.sources.items[src_base..]) |sc| sc.close();
             env.sources.shrinkRetainingCapacity(src_base);
@@ -745,6 +750,36 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));
         } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}, {d} {s}", .{ m.label(), if (joins.len > 0) " over joins" else "", mm.count(), m.unitName() });
     }
+    return true;
+}
+
+/// A global aggregate whose DISTINCT values passed --op-memory, read again with its
+/// rows partitioned to disk by its DISTINCT argument (`agg_spill.runGlobal`).
+fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, by: usize, combine: []const op.Aggregate.Agg, tail: []const ast.Stage, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize, first: u64) !bool {
+    env.log.log(.info, "the aggregate's distinct values are past {d} bytes (--op-memory); its rows are partitioned to disk by them and each partition aggregated on its own", .{env.op_memory});
+    var again = obs.RowCounter{};
+    var pp = p;
+    pp.rows_read = &again;
+    const template = op.Aggregate{
+        .child = undefined,
+        .in_schema = la.in_schema,
+        .by = &.{},
+        .aggs = la.aggs,
+        .out_schema = la.out_schema,
+        .err = la.err,
+        .state = undefined,
+        .gpa = env.gpa,
+        .space = env.space,
+    };
+    const after = try chainAt(env, la.out_schema.*, tail);
+    const snk = try openTailSink(env, w, after.out.*);
+    var guard = SinkGuard.init(snk);
+    defer guard.abort();
+    const used = try agg_spill.runGlobal(env, pp, template, by, combine, opts.lanes(), snk, after.recs, stats);
+    try guard.close();
+    _ = env.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
+    lanes_used.* = @max(lanes_used.*, used);
+    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate partitioned to disk by its distinct values, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
     return true;
 }
 

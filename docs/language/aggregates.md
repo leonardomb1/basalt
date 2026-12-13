@@ -220,4 +220,9 @@ bounded by `--spill-cap`. On parallel lanes, a `GROUP BY` whose groups pass
 `--op-memory` reads its input again with each row sent to one of 16 files by its
 key, and the lanes aggregate the files side by side, each with a sixteenth of
 `--op-memory`: the result is the one `-j 1` gives, and the same at every `-j`. An
-aggregate with no `GROUP BY` that outgrows memory runs on one lane instead.
+aggregate with no `GROUP BY` whose `COUNT(DISTINCT x)` values outgrow memory does
+the same by the value of `x`, when every `DISTINCT` names that one column and the
+other aggregates are counts, integer or decimal sums, `MIN`, `MAX` or bitwise and
+boolean folds: each file's row is combined into one, exactly the result `-j 1`
+gives. Any other aggregate with no `GROUP BY` that outgrows memory, a float `SUM`
+among them, runs on one lane instead.

@@ -416,6 +416,64 @@ test "variance and standard deviation: sample by default, population on request,
     try std.testing.expectEqualStrings(want, threaded);
 }
 
+test "a global aggregate whose DISTINCT values pass --op-memory runs on the lanes partitioned by them, as in memory, an empty input counting 0" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var csv = std.array_list.Managed(u8).init(alloc);
+    defer csv.deinit();
+    try csv.appendSlice("i,s,k,f\n");
+    for (0..250_000) |i| {
+        if (i % 53 == 7) {
+            try csv.writer().print("{d},,{d},{d}.5\n", .{ i, i % 11, i % 9 });
+        } else try csv.writer().print("{d},s{d},{d},{d}.5\n", .{ i, (i * 7919) % 150_000, i % 11, i % 9 });
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = csv.items });
+    try tmp.dir.writeFile(.{ .sub_path = "dim.csv", .data = "k,name\n0,a\n1,b\n2,c\n3,a\n4,d\n5,e\n6,b\n7,f\n8,g\n9,h\n10,a\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const spill_dir = try std.fs.path.join(alloc, &.{ base, "spill" });
+    defer alloc.free(spill_dir);
+    const load = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/in.parquet' AS SELECT * FROM '{s}/in.csv';", .{ base, base });
+    defer alloc.free(load);
+    var ldiag: Diag = .{};
+    _ = try exec(alloc, load, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &ldiag);
+
+    const queries = [_][]const u8{
+        "SELECT count(DISTINCT s) AS d FROM '$B/in.parquet'",
+        "SELECT count(*) AS n, count(DISTINCT s) AS d, sum(i) AS si, min(s) AS lo, max(s) AS hi, count_if(k > 5) AS c, bit_xor(i) AS bx FROM '$B/in.parquet'",
+        "SELECT count(*) AS n, count(DISTINCT d.name) AS d, sum(t.i) AS si FROM '$B/in.parquet' t JOIN '$B/dim.csv' d ON t.k = d.k",
+        "SELECT count(*) AS n, count(DISTINCT s) AS d, sum(i) AS si, min(s) AS lo FROM '$B/in.parquet' WHERE i < 0",
+        "SELECT count(DISTINCT s) AS d, avg(i) AS a FROM '$B/in.parquet'",
+    };
+    for (queries, 0..) |tmpl, qi| {
+        const q = try std.mem.replaceOwned(u8, alloc, tmpl, "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        const want = try runScriptOpts(alloc, &tmp, script, .{ .threads = 1 });
+        defer alloc.free(want);
+        errdefer std.debug.print("query {d}\n", .{qi});
+        for ([_]usize{ 2, 4 }) |j| {
+            const got = try runScriptOpts(alloc, &tmp, script, .{ .threads = j, .op_memory = 1, .spill_dir = spill_dir });
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+    const empty = try std.mem.replaceOwned(u8, alloc, queries[3], "$B", base);
+    defer alloc.free(empty);
+    const escript = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, empty });
+    defer alloc.free(escript);
+    const got = try runScriptOpts(alloc, &tmp, escript, .{ .threads = 4, .op_memory = 1, .spill_dir = spill_dir });
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("n,d,si,lo\n0,0,,\n", got);
+
+    var dir = try tmp.dir.openDir("spill", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    try std.testing.expect((try it.next()) == null);
+}
+
 test "GROUP BY and DISTINCT past --op-memory spill to disk and return what they return in memory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
