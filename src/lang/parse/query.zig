@@ -852,7 +852,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                         q = try self.singleName(b.name);
                         if (!b.item) {
                             if (grouped) |g| {
-                                const r = try groupedSortKey(self, e, g, first, stages.items, &sort_aggs, kpos);
+                                const r = try groupedSortKey(self, try groupingOrder(self, e, first.grouping, kpos), g, first, stages.items, &sort_aggs, kpos);
                                 if (r.* == .field and r.field.parts.len == 1) {
                                     q = r.field;
                                 } else if (!providesName(computed.items, b.name)) {
@@ -864,7 +864,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                                 if (containsAgg(e))
                                     return self.fail(kpos, "an aggregate in ORDER BY must repeat one the SELECT list computes — or give that one an alias and order by it", .{});
                                 if (!providesName(computed.items, b.name))
-                                    try computed.append(.{ .computed = .{ .name = b.name, .expr = try self.stripExpr(e, &first.aliases) } });
+                                    try computed.append(.{ .computed = .{ .name = b.name, .expr = try self.stripExpr(try groupingOrder(self, e, first.grouping, kpos), &first.aliases) } });
                             }
                         }
                     },
@@ -2197,10 +2197,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             ri.item.computed.expr = try groupingCalls(self, ri.item.computed.expr, group, grouping_used, group_pos);
         };
         if (having) |h| having = try groupingCalls(self, h, group, grouping_used, group_pos);
-        var all = std.array_list.Managed(ast.QualName).init(self.arena);
-        try all.appendSlice(group);
-        for (group, grouping_used) |k, used| if (used) try all.append(try self.singleName(try groupingName(self, k)));
-        group = try all.toOwnedSlice();
+        if (groupingAhead(self)) @memset(grouping_used, true);
+    } else if (group.len > 0) {
+        for (raw_items.items) |*ri| if (ri.* == .item and ri.item == .computed) {
+            ri.item.computed.expr = try groupingZero(self, ri.item.computed.expr, group, group_pos);
+        };
+        if (having) |h| having = try groupingZero(self, h, group, group_pos);
     }
 
     var qualify: ?*ast.Expr = null;
@@ -2221,12 +2223,19 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     for (win_calls.items, specs) |*c, *sp| {
         const r = try self.resolveSpec(c.spec, named.items, 0);
         try self.checkCall(c.*, r);
-        if (c.arg) |a| c.arg = try self.stripExpr(a, &aliases);
+        if (c.arg) |a| c.arg = try self.stripExpr(try groupingIn(self, a, grouping_sets != null, group, grouping_used, group_pos), &aliases);
         const part = try self.arena.alloc(*ast.Expr, r.partition.len);
-        for (r.partition, part) |e, *o| o.* = try self.stripExpr(e, &aliases);
+        for (r.partition, part) |e, *o| o.* = try self.stripExpr(try groupingIn(self, e, grouping_sets != null, group, grouping_used, group_pos), &aliases);
         const ord = try self.arena.alloc(Window.OrderExpr, r.order.len);
-        for (r.order, ord) |k, *o| o.* = .{ .e = try self.stripExpr(k.e, &aliases), .desc = k.desc, .nulls_first = k.nulls_first };
+        for (r.order, ord) |k, *o| o.* = .{ .e = try self.stripExpr(try groupingIn(self, k.e, grouping_sets != null, group, grouping_used, group_pos), &aliases), .desc = k.desc, .nulls_first = k.nulls_first };
         sp.* = .{ .partition = part, .order = ord, .frame = r.frame, .pos = r.pos };
+    }
+    if (qualify) |q| qualify = try groupingIn(self, q, grouping_sets != null, group, grouping_used, group_pos);
+    if (grouping_sets != null) {
+        var all = std.array_list.Managed(ast.QualName).init(self.arena);
+        try all.appendSlice(group);
+        for (group, grouping_used) |k, used| if (used) try all.append(try self.singleName(try groupingName(self, k)));
+        group = try all.toOwnedSlice();
     }
 
     var items = std.array_list.Managed(ast.SelectItem).init(self.arena);
@@ -2604,6 +2613,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         .expr_aliases = try expr_aliases.toOwnedSlice(),
         .out_keys = out_keys,
         .group = if (agg_mode and win_calls.items.len == 0) group else null,
+        .grouping = if (agg_mode) group else &.{},
         .dups = try dups.toOwnedSlice(),
         .final_names = final_names,
         .where_end = where_end,
@@ -2888,14 +2898,66 @@ fn groupedKeyName(self: *Parser, k: ast.QualName) Error![]const u8 {
     return std.fmt.allocPrint(self.arena, "__gk_{s}", .{k.last()});
 }
 
+/// An ORDER BY key's `GROUPING(...)` calls over the grouping sets' hidden columns,
+/// which `groupingAhead` had the GROUP BY keep for every key; 0 under a plain GROUP
+/// BY, `e` as it stands with none.
+fn groupingOrder(self: *Parser, e: *ast.Expr, group: []const ast.QualName, pos: Pos) Error!*ast.Expr {
+    var keys = std.array_list.Managed(ast.QualName).init(self.arena);
+    var sets = false;
+    for (group) |k| {
+        if (std.mem.startsWith(u8, k.last(), "__gb_")) sets = true else try keys.append(k);
+    }
+    if (!sets) return if (keys.items.len > 0) groupingZero(self, e, keys.items, pos) else e;
+    const used = try self.arena.alloc(bool, keys.items.len);
+    return groupingCalls(self, e, keys.items, used, pos);
+}
+
+/// `groupingCalls` over grouping sets, `groupingZero` under a plain GROUP BY, `e` as
+/// it stands without either.
+fn groupingIn(self: *Parser, e: *ast.Expr, sets: bool, keys: []const ast.QualName, used: []bool, pos: Pos) Error!*ast.Expr {
+    if (!sets) return if (keys.len > 0) groupingZero(self, e, keys, pos) else e;
+    return groupingCalls(self, e, keys, used, pos);
+}
+
+/// Whether a `GROUPING(` call follows in what is left of this query (its QUALIFY,
+/// WINDOW and ORDER BY, read after its grouping sets are laid out), up to the
+/// parenthesis that closes the query or the statement's end.
+fn groupingAhead(self: *Parser) bool {
+    var depth: usize = 0;
+    var j = self.i;
+    while (j + 1 < self.toks.len) : (j += 1) switch (self.toks[j].tag) {
+        .lparen => depth += 1,
+        .rparen => {
+            if (depth == 0) return false;
+            depth -= 1;
+        },
+        .semi, .eof => return false,
+        .ident => if (eqlNoCase(self.toks[j].text, "grouping") and self.toks[j + 1].tag == .lparen) return true,
+        else => {},
+    };
+    return false;
+}
+
 /// `e` with each `GROUPING(a, b)` turned into its hidden columns, a bit each, the last
 /// key the lowest, and `used` marking those keys.
 fn groupingCalls(self: *Parser, e: *ast.Expr, keys: []const ast.QualName, used: []bool, pos: Pos) Error!*ast.Expr {
+    return groupingRewrite(self, e, keys, used, pos, false);
+}
+
+/// `groupingCalls` with every call 0, as each key is in every group of a GROUP BY
+/// without grouping sets.
+fn groupingZero(self: *Parser, e: *ast.Expr, keys: []const ast.QualName, pos: Pos) Error!*ast.Expr {
+    const used = try self.arena.alloc(bool, keys.len);
+    return groupingRewrite(self, e, keys, used, pos, true);
+}
+
+fn groupingRewrite(self: *Parser, e: *ast.Expr, keys: []const ast.QualName, used: []bool, pos: Pos, zero: bool) Error!*ast.Expr {
     const Cx = struct {
         p: *Parser,
         keys: []const ast.QualName,
         used: []bool,
         pos: Pos,
+        zero: bool,
         fn recur(cx: @This(), n: *const ast.Expr) Error!*ast.Expr {
             if (n.* != .call or !std.mem.eql(u8, n.call.name, "grouping")) return ast.rebuildExpr(cx.p.arena, n, cx, recur);
             if (n.call.args.len == 0) return cx.p.fail(cx.pos, "GROUPING takes the grouping keys it reports on", .{});
@@ -2906,6 +2968,7 @@ fn groupingCalls(self: *Parser, e: *ast.Expr, keys: []const ast.QualName, used: 
                     if (std.mem.eql(u8, k.last(), a.field.last())) break i;
                 } else return cx.p.fail(cx.pos, "GROUPING names `{s}`, which is not a grouping key", .{a.field.last()});
                 cx.used[at] = true;
+                if (cx.zero) continue;
                 const bit = try cx.p.mk(.{ .field = try cx.p.singleName(try groupingName(cx.p, cx.keys[at])) });
                 acc = if (acc) |have| blk: {
                     const two = try cx.p.mk(.{ .int_lit = 2 });
@@ -2913,10 +2976,10 @@ fn groupingCalls(self: *Parser, e: *ast.Expr, keys: []const ast.QualName, used: 
                     break :blk try cx.p.mk(.{ .binary = .{ .op = .add, .l = doubled, .r = bit } });
                 } else bit;
             }
-            return acc.?;
+            return acc orelse cx.p.mk(.{ .int_lit = 0 });
         }
     };
-    return Cx.recur(.{ .p = self, .keys = keys, .used = used, .pos = pos }, e);
+    return Cx.recur(.{ .p = self, .keys = keys, .used = used, .pos = pos, .zero = zero }, e);
 }
 
 const PreAggregated = struct { aggs: []const ast.AggItem, counts: []const []const u8 };

@@ -1295,6 +1295,9 @@ pub const Parser = struct {
         expr_aliases: []const ExprAlias = &.{},
         out_keys: ?[]const ast.QualName = null,
         group: ?[]const ast.QualName = null,
+        /// The GROUP BY keys, a grouping set's hidden `__gb_` columns included, for
+        /// an ORDER BY's `GROUPING(...)`; none without a GROUP BY.
+        grouping: []const ast.QualName = &.{},
         dups: []const DupName = &.{},
         final_names: ?[]const ast.SelectItem = null,
         where_end: usize = 0,

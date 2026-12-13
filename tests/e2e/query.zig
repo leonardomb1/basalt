@@ -2302,6 +2302,29 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "GROUPING() reads in a window, QUALIFY and ORDER BY as in the SELECT list, and is 0 under a plain GROUP BY, as DuckDB has it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { out: []const u8, sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .out = "window", .sql = "SELECT grp, sum(amt) AS s, rank() OVER (PARTITION BY grouping(grp) ORDER BY sum(amt) DESC) AS rk FROM '$B/a.csv' GROUP BY ROLLUP (grp) ORDER BY grp NULLS LAST", .want = "grp,s,rk\na,30,1\nb,5,2\n,35,1\n" },
+        .{ .out = "order", .sql = "SELECT grp, sum(amt) AS s FROM '$B/a.csv' GROUP BY ROLLUP (grp) ORDER BY grouping(grp) DESC, grp", .want = "grp,s\n,35\na,30\nb,5\n" },
+        .{ .out = "qualify", .sql = "SELECT grp, sum(amt) AS s FROM '$B/a.csv' GROUP BY ROLLUP (grp) QUALIFY row_number() OVER (PARTITION BY grouping(grp) ORDER BY sum(amt) DESC) = 1 ORDER BY s", .want = "grp,s\na,30\n,35\n" },
+        .{ .out = "plain", .sql = "SELECT grp, sum(amt) AS s, grouping(grp) AS g FROM '$B/a.csv' GROUP BY grp ORDER BY grp", .want = "grp,s,g\na,30,0\nb,5,0\n" },
+    };
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        for (cases) |c| {
+            var name: [32]u8 = undefined;
+            try expectFile(&tmp, try std.fmt.bufPrint(&name, "{s}.csv", .{c.out}), c.want);
+        }
+    }
+}
+
 test "a query in parentheses stands wherever a SELECT may, as an operand, a derived table, a subquery or a statement, as DuckDB reads it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
