@@ -327,12 +327,10 @@ pub fn run(
     return runBy(env, p, plan, plan.by, null, lanes, snk, tail, stats);
 }
 
-/// A global aggregate whose DISTINCT values are past `--op-memory`, kept parallel the
-/// same way: its rows partitioned by its one DISTINCT argument, column `by` of the
-/// input, so each partition holds every row of its values and none of another's;
-/// each partition's row (counts, sums, extremes, its own distinct count) is then
-/// combined by `combine`, which sums counts and sums and takes the extremes. Each is
-/// exact in any order, so the result is `-j 1`'s.
+/// The distinct counts `plan` (a global aggregate of COUNT DISTINCTs over column `by`
+/// of the input) past `--op-memory`, kept parallel the same way: its rows
+/// partitioned by that column, so each partition counts values no other holds, and
+/// the partitions' counts summed by `combine` into `row`, exact at every `-j`.
 pub fn runGlobal(
     env: *Env,
     p: Pipeline,
@@ -340,19 +338,19 @@ pub fn runGlobal(
     by: usize,
     combine: []const op.Aggregate.Agg,
     lanes: usize,
-    snk: driver.Sink,
-    tail: []const analyze.Resolved,
-    stats: *Stats,
+    row: *Batch,
 ) !usize {
-    return runBy(env, p, plan, try env.arena.dupe(usize, &.{by}), combine, lanes, snk, tail, stats);
+    return runBy(env, p, plan, try env.arena.dupe(usize, &.{by}), .{ .combine = combine, .row = row }, lanes, undefined, &.{}, undefined);
 }
+
+const Combine = struct { combine: []const op.Aggregate.Agg, row: *Batch };
 
 fn runBy(
     env: *Env,
     p: Pipeline,
     plan: op.Aggregate,
     by: []const usize,
-    combine: ?[]const op.Aggregate.Agg,
+    combine: ?Combine,
     lanes: usize,
     snk: driver.Sink,
     tail: []const analyze.Resolved,
@@ -395,46 +393,55 @@ fn runBy(
     defer groups.source().close();
     _ = try parallel.spawnJoin(env.arena, workers, partWorker, &ctx);
     if (ctx.queue.failure()) |e| return e;
-    const aggs = combine orelse {
+    const c = combine orelse {
         try writeTailFrom(env, snk, groups.source(), tail, stats, .aggregate);
         return used;
     };
     var scan = op.Scan{ .src = groups.source() };
     var st = std.heap.ArenaAllocator.init(env.gpa);
-    const comb = try env.arena.create(op.Aggregate);
-    comb.* = .{ .child = .{ .scan = &scan }, .in_schema = plan.out_schema, .by = &.{}, .aggs = aggs, .out_schema = plan.out_schema, .err = plan.err, .state = st.allocator(), .own_state = &st, .gpa = env.gpa };
-    try @import("agg.zig").writeTailOver(env, snk, .{ .aggregate = comb }, tail, stats, .aggregate);
+    var comb = op.Aggregate{ .child = .{ .scan = &scan }, .in_schema = plan.out_schema, .by = &.{}, .aggs = c.combine, .out_schema = plan.out_schema, .err = plan.err, .state = st.allocator(), .own_state = &st, .gpa = env.gpa };
+    const o: op.Op = .{ .aggregate = &comb };
+    defer o.release();
+    const b = (try o.next(env.arena)) orelse return error.AggregateGaveNoRow;
+    c.row.* = try b.deepCopy(env.arena);
     return used;
 }
 
-/// The global aggregate `aggs` as partitions of its rows split by the value of its
-/// DISTINCT argument can each compute and `runGlobal` combine: every DISTINCT over
-/// the one column (its index in `in`, returned), the rest counts, sums of integers or
-/// decimals, extremes and bitwise or boolean folds; with the combining aggregates
-/// over the partitions' rows of `out`. Null for any other, a float sum included,
-/// whose rounding follows the order its rows are added in.
-pub fn globalSplit(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, in: *const types.Schema, out: *const types.Schema) !?struct { by: usize, combine: []const op.Aggregate.Agg } {
+/// A global aggregate split for `runGlobal`: its DISTINCT aggregates (`distinct`,
+/// their places among `aggs`), every one a COUNT over the one column `by` of the
+/// input, and the rest (`rest`), which the lanes fold as they do in memory.
+pub const GlobalSplit = struct { by: usize, distinct: []const usize, rest: []const usize };
+
+/// `aggs` as `GlobalSplit` takes them; null when one DISTINCT is not a COUNT of a
+/// plain column, or two name different columns.
+pub fn globalSplit(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, in: *const types.Schema) !?GlobalSplit {
     var by: ?usize = null;
+    var distinct = std.ArrayListUnmanaged(usize).empty;
+    var rest = std.ArrayListUnmanaged(usize).empty;
+    for (aggs, 0..) |a, i| {
+        if (!a.distinct) {
+            try rest.append(arena, i);
+            continue;
+        }
+        if (a.func != .count) return null;
+        const e = a.arg orelse return null;
+        if (e.* != .field) return null;
+        const col = in.resolve(e.field.parts) orelse return null;
+        if (by) |b| if (b != col) return null;
+        by = col;
+        try distinct.append(arena, i);
+    }
+    return .{ .by = by orelse return null, .distinct = distinct.items, .rest = rest.items };
+}
+
+/// The aggregates combining partitions' rows of distinct counts `out` into one: each
+/// partition's counts summed, its values being none of another's.
+pub fn distinctCombine(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, out: *const types.Schema) ![]const op.Aggregate.Agg {
     const combine = try arena.alloc(op.Aggregate.Agg, aggs.len);
     for (aggs, combine, 0..) |a, *c, i| {
-        if (a.distinct) {
-            if (a.func != .count) return null;
-            const e = a.arg orelse return null;
-            if (e.* != .field) return null;
-            const col = in.resolve(e.field.parts) orelse return null;
-            if (by) |b| if (b != col) return null;
-            by = col;
-        }
-        const func: ast.AggFunc = switch (a.func) {
-            .count, .count_if => .sum,
-            .sum => if ((a.arg_ty orelse return null).kind == .float) return null else .sum,
-            .min, .max, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => a.func,
-            else => return null,
-        };
         const parts = try arena.alloc([]const u8, 1);
         parts[0] = out.fields[i].name;
-        const arg = try ast.mk(arena, .{ .field = .{ .parts = parts } });
-        c.* = .{ .func = func, .arg = arg, .ty = a.ty, .arg_ty = out.fields[i].ty };
+        c.* = .{ .func = .sum, .arg = try ast.mk(arena, .{ .field = .{ .parts = parts } }), .ty = a.ty, .arg_ty = out.fields[i].ty };
     }
-    return .{ .by = by orelse return null, .combine = combine };
+    return combine;
 }

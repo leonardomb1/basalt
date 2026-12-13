@@ -190,7 +190,11 @@ test "a grouped aggregate past --op-memory partitions its rows to disk and gives
     try testing.expectEqualStrings(four_u, sixteen_u);
 
     const whole = try msgfmt.allocPrint(a, "SELECT COUNT(DISTINCT k) AS ks, SUM(f) AS s FROM '{s}/in.csv'", .{base});
-    try testing.expectEqualStrings(try resultOf(a, tmp.dir, base, "", whole, 1, opts), try resultOf(a, tmp.dir, base, "", whole, 4, opts));
+    var fits = opts;
+    fits.op_memory = 1 << 30;
+    const lanes_fit = try resultOf(a, tmp.dir, base, "", whole, 4, fits);
+    try testing.expectEqualStrings(lanes_fit, try resultOf(a, tmp.dir, base, "", whole, 4, opts));
+    try testing.expectEqualStrings(lanes_fit, try resultOf(a, tmp.dir, base, "", whole, 8, opts));
 }
 
 test "a parallel ORDER BY or window past --op-memory writes runs from every lane, merges more than its fan-in, and gives -j 1's rows, ties in input order" {

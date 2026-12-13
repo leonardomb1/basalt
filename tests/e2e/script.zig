@@ -473,7 +473,7 @@ test "a lane join whose build side passes --op-memory is partitioned to disk and
     try std.testing.expect((try it.next()) == null);
 }
 
-test "EXPLAIN ANALYZE names a global aggregate past --op-memory partitioned by its distinct values, and AVG or a float SUM beside it keeps the serial plan" {
+test "EXPLAIN ANALYZE names a global aggregate past --op-memory partitioned by its distinct values, AVG and a float SUM beside them, and DISTINCTs over two columns keep the serial plan" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -492,8 +492,8 @@ test "EXPLAIN ANALYZE names a global aggregate past --op-memory partitioned by i
     _ = try exec(alloc, load, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &ldiag);
     for ([_]struct { aggs: []const u8, path: []const u8 }{
         .{ .aggs = "count(*) AS n, count(DISTINCT s) AS d", .path = "Path: parquet parallel aggregate partitioned to disk by its distinct values" },
-        .{ .aggs = "count(DISTINCT s) AS d, avg(i) AS a", .path = "Path: serial" },
-        .{ .aggs = "count(DISTINCT s) AS d, sum(CAST(i AS DOUBLE)) AS f", .path = "Path: serial" },
+        .{ .aggs = "count(DISTINCT s) AS d, avg(i) AS a, sum(CAST(i AS DOUBLE)) AS f", .path = "Path: parquet parallel aggregate partitioned to disk by its distinct values" },
+        .{ .aggs = "count(DISTINCT s) AS d, count(DISTINCT i) AS e", .path = "Path: serial" },
     }) |c| {
         const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS SELECT {s} FROM '{s}/in.parquet';", .{ base, c.aggs, base });
         defer alloc.free(script);
