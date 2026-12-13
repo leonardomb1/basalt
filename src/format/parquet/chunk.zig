@@ -14,6 +14,8 @@ const Levels = struct {
 };
 const basaltType = @import("logical.zig").basaltType;
 const bitWidth = @import("encoding.zig").bitWidth;
+const encoding = @import("encoding.zig");
+const codecs = @import("../compress/codecs.zig");
 const capacity_hint = @import("encoding.zig").capacity_hint;
 const column = @import("../../exec/column.zig");
 const decodeByteStreamSplit = @import("encoding.zig").decodeByteStreamSplit;
@@ -107,12 +109,17 @@ fn readPages(
         .defs = try std.array_list.Managed(u32).initCapacity(arena, reserve),
     } else null;
 
-    var b = try column.Builder.initCapacity(arena, cast.ty, reserve);
-    b.codes_only = codes_only and rows != null and (cast.ty.kind == .string or cast.ty.kind == .bytes);
-    var dict: ?Dict = null;
     const at = std.math.cast(u64, meta.startOffset()) orelse return Error.CorruptParquetPage;
     if (at < base_offset) return Error.CorruptParquetPage;
     var offset: usize = std.math.cast(usize, at - base_offset) orelse return Error.CorruptParquetPage;
+    if (rows) |n| if (try adoptPlain(arena, file_bytes, offset, meta, cast, n, max_def)) |col| {
+        readUnsigned(elem, col);
+        return .{ .vals = col, .levels = null };
+    };
+
+    var b = try column.Builder.initCapacity(arena, cast.ty, reserve);
+    b.codes_only = codes_only and rows != null and (cast.ty.kind == .string or cast.ty.kind == .bytes);
+    var dict: ?Dict = null;
     var produced: usize = 0;
 
     while (produced < entries) {
@@ -133,6 +140,66 @@ fn readPages(
     const vals = try b.finish();
     readUnsigned(elem, vals);
     return .{ .vals = vals, .levels = levels };
+}
+
+/// A chunk that is one PLAIN data page of 8-byte numbers the column stores as they
+/// are (DOUBLE, INT64, microsecond times), every row present: the page decompressed
+/// straight into the column's values, which the column then is, rather than into a
+/// page buffer `pushPlain` copies out of. A writer that puts a row group's column in
+/// one page (DuckDB, basalt) made each lane move every value through memory three
+/// more times than this, past what the cache holds once several lanes read. Null for
+/// any other chunk, which `readPages` decodes page by page; a page whose levels are
+/// not all present is told apart before anything is decompressed.
+fn adoptPlain(arena: std.mem.Allocator, file_bytes: []const u8, offset: usize, meta: parquet.ColumnMetaData, cast: Cast, n: usize, max_def: u32) ReadError!?column.Column {
+    if (comptime @import("builtin").cpu.arch.endian() != .little) return null;
+    const wide = switch (meta.ty) {
+        .double => cast.ty.kind == .float,
+        .int64 => !cast.unsigned and (cast.ty.kind == .int or ((cast.ty.kind == .timestamp or cast.ty.kind == .time) and cast.tick == .us)),
+        else => false,
+    };
+    if (!wide or n == 0) return null;
+    const fr = parquet.pageAt(file_bytes, offset) catch return null;
+    const h = fr.header;
+    if (h.encoding != .plain or h.num_values != n) return null;
+    const ulen = std.math.cast(usize, h.uncompressed_page_size) orelse return null;
+    const vals_len = n * 8;
+    const width = bitWidth(max_def);
+    var src = fr.body;
+    var codec = meta.compression;
+    var skip: usize = 0;
+    switch (h.ty) {
+        .data_page_v2 => {
+            if (h.rep_levels_len != 0) return null;
+            const dl = std.math.cast(usize, h.def_levels_len) orelse return null;
+            if (dl > src.len) return null;
+            if (max_def > 0 and !encoding.rleAllEqual(src[0..dl], width, n, max_def)) return null;
+            src = src[dl..];
+            if (!h.is_compressed) codec = .uncompressed;
+            if (ulen != dl + vals_len) return null;
+        },
+        .data_page => {
+            if (max_def > 0) {
+                const head = switch (codec) {
+                    .uncompressed => src,
+                    .snappy => codecs.snappyHead(src) orelse return null,
+                    else => return null,
+                };
+                if (head.len < 4) return null;
+                const len: usize = std.mem.readInt(u32, head[0..4], .little);
+                if (head.len - 4 < len or !encoding.rleAllEqual(head[4..][0..len], width, n, max_def)) return null;
+                skip = 4 + len;
+            }
+            if (ulen != skip + vals_len) return null;
+        },
+        else => return null,
+    }
+    const lead = (8 - skip % 8) % 8;
+    const buf = try arena.alignedAlloc(u8, .@"8", lead + skip + vals_len);
+    const out = buf[lead..][0 .. skip + vals_len];
+    try codecs.decompressInto(arena, codec, src, out);
+    const vals: []align(8) u8 = @alignCast(out[skip..]);
+    const data: column.Column.Data = if (meta.ty == .double) .{ .f64 = std.mem.bytesAsSlice(f64, vals) } else .{ .i64 = std.mem.bytesAsSlice(i64, vals) };
+    return .{ .ty = cast.ty, .len = n, .validity = try column.Bitmap.initFull(arena, n), .data = data };
 }
 
 /// Compressed bytes per entry a chunk is pre-sized for at most: 64 entries a byte

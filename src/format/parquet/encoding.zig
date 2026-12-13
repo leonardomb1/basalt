@@ -113,6 +113,28 @@ pub fn decodeRleHybrid(
     return out.toOwnedSlice(arena);
 }
 
+/// Whether an RLE/bit-packed hybrid section of `count` levels is RLE runs of `want`
+/// alone: a column's every row present, known without decoding a level. A
+/// bit-packed run answers false, as does a section short of `count`.
+pub fn rleAllEqual(src: []const u8, width: u6, count: usize, want: u32) bool {
+    if (width == 0) return want == 0;
+    const vb = (@as(usize, width) + 7) / 8;
+    var pos: usize = 0;
+    var seen: usize = 0;
+    while (seen < count) {
+        const header = readVarint(src, &pos) catch return false;
+        if (header & 1 == 1) return false;
+        const run = std.math.cast(usize, header >> 1) orelse return false;
+        if (run == 0 or pos + vb > src.len) return false;
+        var v: u32 = 0;
+        for (0..vb) |k| v |= @as(u32, src[pos + k]) << @intCast(8 * k);
+        if (v != want) return false;
+        pos += vb;
+        seen +|= run;
+    }
+    return true;
+}
+
 /// The whole groups of eight `w`-bit values at the start of a bit-packed run, each
 /// group's shifts fixed at compile time; returns how many values it wrote. Stops at
 /// the first group whose last word would read past `run`, which the caller finishes.
@@ -596,4 +618,13 @@ test "decodeDeltaBinaryPacked: a count past the header's total, or past what the
         sum += d;
         try testing.expectEqual(sum, v);
     }
+}
+
+test "rleAllEqual: RLE runs of the wanted level answer true; another value, a bit-packed run or a short section, false" {
+    try std.testing.expect(rleAllEqual(&.{ 10, 1 }, 1, 5, 1));
+    try std.testing.expect(rleAllEqual(&.{ 6, 1, 4, 1 }, 1, 5, 1));
+    try std.testing.expect(!rleAllEqual(&.{ 10, 0 }, 1, 5, 1));
+    try std.testing.expect(!rleAllEqual(&.{ 3, 0xff }, 1, 8, 1));
+    try std.testing.expect(!rleAllEqual(&.{ 6, 1 }, 1, 5, 1));
+    try std.testing.expect(!rleAllEqual(&.{}, 1, 5, 1));
 }

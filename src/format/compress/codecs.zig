@@ -62,6 +62,45 @@ pub fn decompress(
     }
     try plausible(codec, src, uncompressed_len);
     const out = try arena.alloc(u8, uncompressed_len);
+    try decodeInto(arena, codec, src, out);
+    return out;
+}
+
+/// `decompress` into `out`, whose length is the promised uncompressed size: a page
+/// decompressed where its values are to stay.
+pub fn decompressInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8) Error!void {
+    if (!supported(codec)) return Error.UnsupportedCodec;
+    if (codec == .uncompressed) {
+        if (src.len != out.len) return Error.CorruptCompressedData;
+        @memcpy(out, src);
+        return;
+    }
+    try plausible(codec, src, out.len);
+    try decodeInto(arena, codec, src, out);
+}
+
+/// Snappy's first literal, the first bytes the block decompresses to, or null when
+/// the block opens with a copy: what a page's level section is checked by before
+/// the page is decompressed.
+pub fn snappyHead(src: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    _ = varint.read(src, &pos) catch return null;
+    if (pos >= src.len or src[pos] & 3 != 0) return null;
+    const tag = src[pos] >> 2;
+    pos += 1;
+    var len: usize = tag;
+    if (tag >= 60) {
+        const extra: usize = tag - 59;
+        if (pos + extra > src.len) return null;
+        len = 0;
+        for (0..extra) |k| len |= @as(usize, src[pos + k]) << @intCast(8 * k);
+        pos += extra;
+    }
+    len += 1;
+    return src[pos..][0..@min(len, src.len - pos)];
+}
+
+fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8) Error!void {
     switch (codec) {
         .snappy => try snappyBlock(src, out),
         .lz4_raw => try lz4Block(src, out),
@@ -70,7 +109,6 @@ pub fn decompress(
         .zstd => try zstdDecode(arena, src, out),
         else => unreachable,
     }
-    return out;
 }
 
 /// A declared size the bytes cannot produce is refused before it is allocated:
@@ -669,4 +707,15 @@ test "a size the bytes cannot produce is refused before it is allocated" {
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .snappy, &.{ 0x05, 0x10, 'a', 'b', 'c', 'd', 'e' }, huge));
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .lz4_raw, &.{ 0x50, 'a', 'b', 'c', 'd', 'e' }, huge));
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .lz4, &.{ 0x50, 'a', 'b', 'c', 'd', 'e' }, huge));
+}
+
+test "snappyHead: a block's first literal, short or long-tagged; null when it opens with a copy" {
+    try t.expectEqualStrings("hello", snappyHead("\x05\x10hello").?);
+    var long: [3 + 70]u8 = undefined;
+    long[0] = 70;
+    long[1] = 60 << 2;
+    long[2] = 69;
+    @memset(long[3..], 'z');
+    try t.expectEqual(@as(usize, 70), snappyHead(&long).?.len);
+    try t.expect(snappyHead("\x05\x01\x00") == null);
 }
