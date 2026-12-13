@@ -405,16 +405,18 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
 
 /// `stages` but those at `gone`, given from the last to the first.
 fn without(arena: std.mem.Allocator, stages: []ast.Stage, gone: []const usize) ![]ast.Stage {
-    var kept = try std.array_list.Managed(ast.Stage).initCapacity(arena, stages.len - gone.len);
+    const kept = try arena.alloc(ast.Stage, stages.len - gone.len);
     var next = gone.len;
+    var w: usize = 0;
     for (stages, 0..) |st, j| {
         if (next > 0 and gone[next - 1] == j) {
             next -= 1;
             continue;
         }
-        kept.appendAssumeCapacity(st);
+        kept[w] = st;
+        w += 1;
     }
-    return kept.toOwnedSlice();
+    return kept;
 }
 
 /// The window's functions a later stage reads or that may fail on a row, none when
