@@ -4,7 +4,7 @@ Usage: python tests/integration/parquet_nested.py <basalt> <scratch dir>
 Random rows (seeded) with nulls at every level — lists of structs holding
 lists and structs, maps of lists, lists of lists of structs, a struct holding a
 list and a map — written in three page layouts. Every cell basalt returns must
-equal pyarrow's value, rendered as JSON. Exits non-zero on any mismatch.
+equal pyarrow's value, as the JSON output renders it. Exits non-zero on any mismatch.
 """
 import sys, json, random, subprocess, datetime as dt
 import pyarrow as pa, pyarrow.parquet as pq
@@ -46,23 +46,12 @@ for name, kw in [('v1', dict(data_page_version='1.0', data_page_size=512, row_gr
     got = [json.loads(l) for l in out.stdout.splitlines()]
     assert len(got) == N, (name, len(got))
     exp_rows = t.to_pylist()
-    # flat struct fields: st.v is a flat column; st.tags and st.kv are nested
     for r, e in zip(got, exp_rows):
-        for col, ty in [('recs', schema.field('recs').type), ('mp', schema.field('mp').type), ('ll', schema.field('ll').type)]:
-            want = norm(e[col], ty)
-            have = None if r[col] is None else json.loads(r[col])
-            if want != have:
+        for col in ('recs', 'mp', 'll', 'st'):
+            want = norm(e[col], schema.field(col).type)
+            if want != r[col]:
                 bad += 1
-                if bad < 5: print(name, 'row', e['id'], col, 'want', want, 'have', have)
-        st = e['st']
-        for sub, ty in [('tags', schema.field('st').type.field('tags').type), ('kv', schema.field('st').type.field('kv').type)]:
-            want = None if st is None else norm(st.get(sub), ty)
-            have = None if r['st.' + sub] is None else json.loads(r['st.' + sub])
-            if want != have:
-                bad += 1
-                if bad < 5: print(name, 'row', e['id'], 'st.' + sub, 'want', want, 'have', have)
-        if (None if st is None else st['v']) != r['st.v']:
-            bad += 1
+                if bad < 5: print(name, 'row', e['id'], col, 'want', want, 'have', r[col])
     print(name, 'checked', N, 'rows; columns:', sorted(got[0].keys()))
 print('MISMATCHES', bad)
 
