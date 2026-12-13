@@ -1033,6 +1033,35 @@ test "join: computed keys of bare columns take their side from where the columns
     }
 }
 
+test "join: bare column keys take their side from where the columns are, in either order, under a narrowed read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "l.csv", .data = "k,t,v\n1,10,a\n2,20,b\n3,30,c\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "r.csv", .data = "rk,rt,rv,pad\n1,10,x,p\n3,99,y,p\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "g.csv", .data = "gk,gname\nx,ex\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const out_path = try std.fs.path.join(alloc, &.{ base, "out.csv" });
+    defer alloc.free(out_path);
+
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON rk = k AND rt = t ORDER BY k", .want = "k,rv\n1,x\n2,\n3,\n" },
+        .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON k = rk AND rt = t ORDER BY k", .want = "k,rv\n1,x\n2,\n3,\n" },
+        .{ .sql = "SELECT v, rv FROM '{s}/l.csv' l JOIN '{s}/r.csv' r ON rk = k ORDER BY v", .want = "v,rv\na,x\nc,y\n" },
+        .{ .sql = "SELECT k, gname FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON (rk = k), '{s}/g.csv' g WHERE rv = gk", .want = "k,gname\n1,ex\n" },
+    };
+    for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, alloc, c.sql, "{s}", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}' AS {s};", .{ out_path, q });
+        defer alloc.free(script);
+        const out = try runScript(alloc, &tmp, script, &[_]ParamArg{});
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(c.want, out);
+    }
+}
+
 test "LIKE over a column: a piece across two rows is no match, NULL stays NULL, anchored, multi-piece, _ and NOT LIKE" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

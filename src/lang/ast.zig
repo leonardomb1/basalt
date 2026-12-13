@@ -689,6 +689,13 @@ pub const Join = struct {
         return self.kind != .cross and self.asof == null and self.left_keys.len == 0 and self.deferred.len == 0;
     }
 
+    /// Whether key pair `i` is loose: its side is known only once each side's
+    /// columns are, so either name may be either side's.
+    pub fn looseKey(self: Join, i: usize) bool {
+        const p = if (i < self.pins.len) self.pins[i] else KeyPin{};
+        return !p.left and !p.right;
+    }
+
     pub fn rightStages(self: Join, arena: std.mem.Allocator, stages: []const Stage) ![]const Stage {
         const f = self.right_filter orelse return stages;
         const out = try arena.alloc(Stage, stages.len + 1);

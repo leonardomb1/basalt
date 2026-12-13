@@ -164,12 +164,15 @@ pub fn readProjection(env: *Env, rd: ast.Read, hints: []const ast.Hint, after: [
 }
 
 /// The names a join and the stages after it (`after`) may take from its right side:
-/// its keys and every name its ON uses, then what the rest uses that is the side's
+/// its keys (both names of a loose pair) and every name its ON uses, then what the rest uses that is the side's
 /// (qualified by its alias) or could be (unqualified, a clash's `_r` suffix also read
 /// as the bare name). Null when the rest keeps every column or cannot be read.
 pub fn rightNeeds(env: *Env, j: ast.Join, after: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env.arena, if (j.alias.len > 0) j.alias else j.binding);
-    for (j.right_keys) |q| try w.key(q);
+    for (j.right_keys, 0..) |q, i| {
+        try w.key(q);
+        if (j.looseKey(i)) try w.key(j.left_keys[i]);
+    }
     if (j.asof) |a| try w.key(a.right);
     for (j.deferred) |d| {
         try w.expr(d.a);
@@ -253,7 +256,10 @@ const Needs = struct {
                     for (wd.funcs) |f| try self.made.put(f.out, {});
                 },
                 .join => |j| {
-                    for (j.left_keys) |q| try self.key(q);
+                    for (j.left_keys, 0..) |q, i| {
+                        try self.key(q);
+                        if (j.looseKey(i)) try self.key(j.right_keys[i]);
+                    }
                     if (j.asof) |a| try self.key(a.left);
                     for (j.deferred) |d| {
                         try self.expr(d.a);
@@ -507,7 +513,10 @@ fn stageReads(arena: std.mem.Allocator, st: ast.Stage, set: *std.StringHashMap(v
             }
         },
         .join => |j| {
-            for (j.left_keys) |q| try qualNames(q, set);
+            for (j.left_keys, 0..) |q, i| {
+                try qualNames(q, set);
+                if (j.looseKey(i)) try qualNames(j.right_keys[i], set);
+            }
             if (j.asof) |a| try qualNames(a.left, set);
             for (j.own_cols) |q| try qualNames(q, set);
             for (j.deferred) |d| {
