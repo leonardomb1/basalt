@@ -1321,6 +1321,62 @@ pub const stmtPos = ast.stmtPos;
 /// A join's `join_order` hint, which only names 'auto' or 'written', its
 /// `join_pushdown`, true or false, and its `max_build`, a size unless a loop row
 /// renders it.
+/// How many times one statement may read a CTE: each reference to a CTE reads its
+/// sources again, so CTEs that each read the one before more than once multiply.
+const max_rereads = 64;
+
+/// Fails when a CTE `stages` reaches would be read more than `max_rereads` times:
+/// the number of reference paths from the statement down to it, so a chain of CTEs
+/// each reading the one before twice is refused seven levels deep, and a CTE many
+/// independent references read stays well under.
+pub fn checkRereads(arena: std.mem.Allocator, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline), diag: *Diag) Error!void {
+    var order = std.array_list.Managed([]const u8).init(arena);
+    var seen = std.StringHashMap(void).init(arena);
+    var direct = std.array_list.Managed([]const u8).init(arena);
+    try refsOf(stages, &direct);
+    for (direct.items) |r| try visitRefs(r, bindings, &seen, &order, diag);
+    var reads = std.StringHashMap(u64).init(arena);
+    for (direct.items) |r| if (bindings.contains(r)) {
+        const g = try reads.getOrPutValue(r, 0);
+        g.value_ptr.* +|= 1;
+    };
+    var i = order.items.len;
+    while (i > 0) {
+        i -= 1;
+        const name = order.items[i];
+        const n = reads.get(name) orelse continue;
+        if (n > max_rereads) return fail(diag, "`{s}` would be read {d} times by this query: each reference to a CTE reads it again, and the CTEs above it read each other more than once — hold it in a table LET (`LET {s} = TABLE (SELECT ...)`) and read that", .{ name, n, name });
+        var under = std.array_list.Managed([]const u8).init(arena);
+        try refsOf(bindings.get(name).?.stages, &under);
+        for (under.items) |r| if (bindings.contains(r)) {
+            const g = try reads.getOrPutValue(r, 0);
+            g.value_ptr.* +|= n;
+        };
+    }
+}
+
+/// The bindings below `name`, then `name`, each once (`order`, children first).
+fn visitRefs(name: []const u8, bindings: *const std.StringHashMap(ast.Pipeline), seen: *std.StringHashMap(void), order: *std.array_list.Managed([]const u8), diag: *Diag) Error!void {
+    if (stack.exhausted()) return fail(diag, "{s}", .{stack.message});
+    const b = bindings.get(name) orelse return;
+    if ((try seen.getOrPut(name)).found_existing) return;
+    var under = std.array_list.Managed([]const u8).init(order.allocator);
+    try refsOf(b.stages, &under);
+    for (under.items) |r| try visitRefs(r, bindings, seen, order, diag);
+    try order.append(name);
+}
+
+/// Each binding `stages` reads, once per reference: its head, its joined sides and
+/// its union branches' pipelines.
+fn refsOf(stages: []const ast.Stage, out: *std.array_list.Managed([]const u8)) !void {
+    for (stages) |st| switch (st.node) {
+        .ref => |r| try out.append(r),
+        .join => |j| try out.append(j.binding),
+        .union_ => |u| for (u.branches) |br| if (br.pipeline) |p| try refsOf(p.stages, out),
+        else => {},
+    };
+}
+
 pub fn checkJoinHints(arena: std.mem.Allocator, stages: []const ast.Stage, diag: *Diag) Error!void {
     for (stages) |st| if (st.node == .join) {
         if (joinorder.mode(st.hints) == .invalid) return failPos(diag, st.pos, "{s}", .{joinorder.invalid_msg});
@@ -1785,6 +1841,7 @@ const Ctx = struct {
         }
         const stages = try laterStages(self.arena, stages_seen);
         try checkJoinHints(self.arena, stages, self.diag);
+        try checkRereads(self.arena, stages, self.bindings, self.diag);
 
         var source = self.resolveSource(stages[0]) catch |e| {
             self.diag.stamp(stages[0].pos);

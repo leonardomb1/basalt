@@ -2302,6 +2302,24 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "a CTE read again through CTEs that each read the one before twice is refused once past 64 reads, and runs under it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "a.csv", .data = "id,grp,amt\n1,a,10\n2,a,20\n3,b,5\n" });
+    for ([_]usize{ 6, 7 }) |levels| {
+        var script = std.array_list.Managed(u8).init(alloc);
+        defer script.deinit();
+        try script.appendSlice("LOAD INTO '$B/twice.csv' AS\nWITH c0 AS (SELECT id, amt FROM '$B/a.csv')");
+        for (1..levels + 1) |i| try script.writer().print(",\n     c{d} AS (SELECT id, amt FROM c{d} WHERE amt > 5 UNION ALL SELECT id, amt FROM c{d} WHERE amt <= 5)", .{ i, i - 1, i - 1 });
+        try script.writer().print("\nSELECT count(*) AS n FROM c{d};\n", .{levels});
+        if (levels == 6) {
+            try checkAndRun(alloc, &tmp, script.items, 1, &.{});
+            try expectFile(&tmp, "twice.csv", "n\n3\n");
+        } else try expectRefusedAlike(alloc, &tmp, script.items, "`c0` would be read 128 times");
+    }
+}
+
 test "a window function no later query reads is left out, and what is read of the CTE stays right" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
