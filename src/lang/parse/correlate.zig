@@ -395,7 +395,7 @@ pub fn existsSubquery(self: *Parser, negated: bool, pos: Pos) Error!*ast.Expr {
     if (self.query_depth == 0)
         return self.fail(pos, "EXISTS (SELECT ...) is only supported inside a query — bind it first with `LET x = (SELECT count(*) > 0 FROM ...);`", .{});
     _ = try self.expect(.lparen);
-    if (!self.isKw("select") and !self.isKw("with"))
+    if (!self.atQuery())
         return self.fail(self.curPos(), "EXISTS takes a subquery: `EXISTS (SELECT ...)`", .{});
     const cap = try self.captureSubquery();
     if (cap.refs.len == 0) {

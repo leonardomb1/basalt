@@ -461,7 +461,7 @@ pub fn parseSubqueryPipeline(self: *Parser) Error!ast.Pipeline {
 
 /// Output name of a pipeline's single column, or null, walked back from the last
 /// stage as the plan will resolve it. A positional set operation is named by its
-/// first branch, a binding still pending.
+/// first branch, a binding still pending, and so is a `SELECT *` over one.
 pub fn firstOutName(self: *const Parser, stages: []const ast.Stage) ?[]const u8 {
     var i = stages.len;
     while (i > 0) {
@@ -472,9 +472,11 @@ pub fn firstOutName(self: *const Parser, stages: []const ast.Stage) ?[]const u8 
                 return switch (items[0]) {
                     .field => |f| f.last(),
                     .computed => |c| c.name,
+                    .star => continue,
                     else => null,
                 };
             },
+            .ref => |name| return pendingOutName(self, name),
             .aggregate => |ag| {
                 if (ag.by.len + ag.aggs.len != 1) return null;
                 if (ag.aggs.len == 1) return ag.aggs[0].name;
@@ -484,16 +486,21 @@ pub fn firstOutName(self: *const Parser, stages: []const ast.Stage) ?[]const u8 
                 if (!u.positional or u.branches.len == 0) return null;
                 const bp = u.branches[0].pipeline orelse return null;
                 if (bp.stages.len != 1 or bp.stages[0].node != .ref) return null;
-                const name = bp.stages[0].node.ref;
-                for (self.pending_bindings.items) |st| {
-                    if (st == .binding and std.mem.eql(u8, st.binding.name, name))
-                        return self.firstOutName(st.binding.pipeline.stages);
-                }
-                return null;
+                return pendingOutName(self, bp.stages[0].node.ref);
             },
             .filter, .sort, .limit, .distinct => {},
             else => return null,
         }
+    }
+    return null;
+}
+
+/// `firstOutName` of the binding `name` the query being parsed has made, as a derived
+/// table or a set operation's operand; null for any other.
+fn pendingOutName(self: *const Parser, name: []const u8) ?[]const u8 {
+    for (self.pending_bindings.items) |st| {
+        if (st == .binding and std.mem.eql(u8, st.binding.name, name))
+            return self.firstOutName(st.binding.pipeline.stages);
     }
     return null;
 }

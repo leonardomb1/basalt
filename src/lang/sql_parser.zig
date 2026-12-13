@@ -767,6 +767,49 @@ pub const Parser = struct {
         }
         return false;
     }
+    /// Whether a query in parentheses starts here: `(`, any more `(`, then SELECT,
+    /// WITH or VALUES, as SQL lets a query or a set operation's operand be written.
+    pub fn parenQueryAhead(self: *Parser) bool {
+        return self.parenQueryAt(self.i);
+    }
+
+    /// `parenQueryAhead` at the token `j0`.
+    pub fn parenQueryAt(self: *Parser, j0: usize) bool {
+        var j = j0;
+        while (j < self.toks.len and self.toks[j].tag == .lparen) j += 1;
+        if (j == j0 or j >= self.toks.len or self.toks[j].tag != .ident) return false;
+        const w = self.toks[j].text;
+        if (eqlNoCase(w, "select") or eqlNoCase(w, "with")) return true;
+        return eqlNoCase(w, "values") and j + 1 < self.toks.len and self.toks[j + 1].tag == .lparen;
+    }
+
+    /// Whether the `(` at `j0` opens a query that a set operation, ORDER BY or LIMIT
+    /// follows, `((SELECT ...) UNION (SELECT ...))`: where a list of values may also
+    /// stand (`x IN ((SELECT 1), 2)`), only that makes it a query.
+    pub fn setOperandAt(self: *Parser, j0: usize) bool {
+        if (j0 >= self.toks.len or !self.parenQueryAt(j0)) return false;
+        var depth: usize = 0;
+        var j = j0;
+        while (j < self.toks.len) : (j += 1) switch (self.toks[j].tag) {
+            .lparen => depth += 1,
+            .rparen => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            .eof => return false,
+            else => {},
+        };
+        if (j + 1 >= self.toks.len or self.toks[j + 1].tag != .ident) return false;
+        const w = self.toks[j + 1].text;
+        for ([_][]const u8{ "union", "intersect", "except", "order", "limit", "offset", "fetch" }) |k| if (eqlNoCase(w, k)) return true;
+        return false;
+    }
+
+    /// Whether a query starts here, bare or in parentheses.
+    pub fn atQuery(self: *Parser) bool {
+        return self.isKw("with") or self.isKw("select") or (self.isKw("values") and self.peekTag() == .lparen) or self.parenQueryAhead();
+    }
+
     pub noinline fn isKw(self: *Parser, kw: []const u8) bool {
         const t = self.cur();
         return t.tag == .ident and eqlNoCase(t.text, kw);

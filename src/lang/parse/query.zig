@@ -10,6 +10,7 @@ const ExprAlias = Parser.ExprAlias;
 const LateralKey = Parser.LateralKey;
 const perRowHint = @import("tablefn.zig").perRowHint;
 const Pos = @import("../sql_parser.zig").Pos;
+const Token = @import("../sql_parser.zig").Token;
 const SetOpTok = Parser.SetOpTok;
 const Window = @import("window.zig");
 const Correlate = @import("correlate.zig");
@@ -1427,6 +1428,20 @@ pub fn resolveExprAlias(map: []const ExprAlias, synth: []const u8) []const u8 {
 /// types meeting as a UNION's do; every row holds as many values. Rows of values
 /// known before the run are one read (`ReadForm.values`); a row holding a subquery
 /// makes each row a SELECT with no FROM and the rows a UNION ALL by position.
+/// `( query )` where a SELECT may stand, as an operand of a set operation or a whole
+/// query, read as `SELECT * FROM ( query )`: the derived table SQL means by it, so its
+/// own ORDER BY and LIMIT apply inside.
+fn parseParenCore(self: *Parser) Error!Core {
+    const at = self.toks[self.i];
+    const lead = [_]Token{
+        .{ .tag = .ident, .text = "SELECT", .line = at.line, .col = at.col, .file = at.file },
+        .{ .tag = .star, .text = "*", .line = at.line, .col = at.col, .file = at.file },
+        .{ .tag = .ident, .text = "FROM", .line = at.line, .col = at.col, .file = at.file },
+    };
+    self.toks = try std.mem.concat(self.arena, Token, &.{ self.toks[0..self.i], &lead, self.toks[self.i..] });
+    return parseSelectCore(self);
+}
+
 fn parseValuesCore(self: *Parser) Error!Core {
     const pos = self.curPos();
     try self.expectKw("values");
@@ -1486,6 +1501,7 @@ const join_words = std.StaticStringMapWithEql(ast.JoinKind, std.static_string_ma
 
 pub fn parseSelectCore(self: *Parser) Error!Core {
     if (self.isKw("values") and self.peekTag() == .lparen) return parseValuesCore(self);
+    if (self.parenQueryAhead()) return parseParenCore(self);
     const pos = self.curPos();
     try self.expectKw("select");
     const out_names = self.top_names;

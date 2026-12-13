@@ -21,7 +21,7 @@ pub fn parseForEach(self: *Parser, pre: *std.array_list.Managed(ast.Stmt)) Error
         source = .{ .json_path = try self.parseDollarPath() };
     } else if (self.at(.string)) {
         source = .{ .read = .{ .connector = "csv", .form = .{ .path = self.advance().text } } };
-    } else if (self.isKw("select") or self.isKw("with")) {
+    } else if (self.atQuery()) {
         source = .{ .pipeline = try self.parseSubQuery(pos) };
         try pre.appendSlice(self.pending_bindings.items);
         self.pending_bindings.clearRetainingCapacity();

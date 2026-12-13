@@ -105,7 +105,7 @@ pub fn parseStatement(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Err
     if (self.isKw("explain")) return self.parseExplainStmt(out);
     if (self.isKw("describe") or self.isKw("desc")) return self.parseDescribe(out);
     if (self.isKw("show")) return self.parseShow(out);
-    if (self.isKw("with") or self.isKw("select") or (self.isKw("values") and self.peekTag() == .lparen)) return self.parseTerminalQuery(out);
+    if (self.atQuery()) return self.parseTerminalQuery(out);
     return self.fail(self.curPos(), "expected a statement (CREATE / PARAM / LET / PRINT / THROW / EXPLAIN / DESCRIBE / SHOW / LOAD INTO / SELECT / FOR / CASE / CALL), found {s}", .{self.curTag().describe()});
 }
 
@@ -115,7 +115,7 @@ pub fn parseDescribe(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
     const pos = self.curPos();
     _ = self.advance();
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);
-    if (self.isKw("select") or self.isKw("with")) {
+    if (self.atQuery()) {
         self.top_names = .show;
         try self.parseQuery(out, &stages);
     } else {
@@ -222,7 +222,7 @@ pub fn parseExplainStmt(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) E
         try self.parseDeleteFrom(out);
     } else if (self.isKw("update")) {
         try self.parseUpdate(out);
-    } else if (self.isKw("with") or self.isKw("select")) {
+    } else if (self.atQuery()) {
         try self.parseTerminalQuery(out);
     } else {
         return self.fail(self.curPos(), "expected SELECT, WITH, LOAD INTO, INSERT INTO, DELETE FROM, UPDATE, CALL, FOR EACH or CASE after EXPLAIN, found {s}", .{self.curTag().describe()});
@@ -246,7 +246,7 @@ pub fn parseLetStmt(self: *Parser) Error!ast.LetConst {
     try self.expectKw("let");
     const name = try self.ownName(.variable, try self.expectIdent());
     _ = try self.expect(.assign);
-    if (self.at(.lparen) and (self.peekKw("select") or self.peekKw("with"))) {
+    if (self.at(.lparen) and (self.peekKw("select") or self.peekKw("with") or self.setOperandAt(self.i + 1))) {
         _ = self.advance();
         const pipe = try self.parseSubqueryPipeline();
         try self.endStmt();
@@ -267,7 +267,7 @@ pub fn parseLetTable(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
     try self.expectKw("table");
     _ = try self.expect(.lparen);
     const qpos = self.curPos();
-    if (!self.isKw("select") and !self.isKw("with") and !(self.isKw("values") and self.peekTag() == .lparen))
+    if (!self.atQuery())
         return self.fail(qpos, "`LET {s} = TABLE (...)` holds a query's rows: expected SELECT, WITH or VALUES, found {s}", .{ name, self.curTag().describe() });
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);
     self.top_names = .table;

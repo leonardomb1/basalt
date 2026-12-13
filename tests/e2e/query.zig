@@ -2302,6 +2302,35 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "a query in parentheses stands wherever a SELECT may, as an operand, a derived table, a subquery or a statement, as DuckDB reads it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "u.csv", .data = "id\n1\n3\n" });
+    const Case = struct { out: []const u8, sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .out = "operands", .sql = "(SELECT id FROM '$B/a.csv' WHERE amt > 5) EXCEPT (SELECT id FROM '$B/a.csv' WHERE amt > 15) ORDER BY id", .want = "id\n1\n" },
+        .{ .out = "derived", .sql = "SELECT count(*) AS n FROM ((SELECT id FROM '$B/a.csv') INTERSECT (SELECT id FROM '$B/u.csv')) x", .want = "n\n2\n" },
+        .{ .out = "inner_limit", .sql = "((SELECT id FROM '$B/a.csv' ORDER BY id DESC LIMIT 1)) UNION ALL (SELECT id FROM '$B/u.csv' ORDER BY id LIMIT 1) ORDER BY id", .want = "id\n1\n3\n" },
+        .{ .out = "cte", .sql = "WITH c AS ((SELECT id FROM '$B/a.csv') EXCEPT (SELECT id FROM '$B/u.csv')) SELECT * FROM c", .want = "id\n2\n" },
+        .{ .out = "in_set", .sql = "SELECT id FROM '$B/a.csv' WHERE id IN ((SELECT id FROM '$B/u.csv') UNION (SELECT 2)) ORDER BY id", .want = "id\n1\n2\n3\n" },
+        .{ .out = "in_list", .sql = "SELECT id FROM '$B/a.csv' WHERE id IN ((SELECT 1), 2) ORDER BY id", .want = "id\n1\n2\n" },
+        .{ .out = "scalar", .sql = "SELECT id, ((SELECT 7) UNION ALL (SELECT 8) ORDER BY 1 LIMIT 1) AS m FROM '$B/a.csv' ORDER BY id", .want = "id,m\n1,7\n2,7\n3,7\n" },
+        .{ .out = "exists", .sql = "SELECT id FROM '$B/a.csv' WHERE EXISTS ((SELECT 1 FROM '$B/u.csv') EXCEPT (SELECT 1 FROM '$B/u.csv' WHERE id > 5)) ORDER BY id", .want = "id\n1\n2\n3\n" },
+        .{ .out = "chained", .sql = "((SELECT id FROM '$B/a.csv') UNION (SELECT id FROM '$B/u.csv')) EXCEPT (SELECT 1) ORDER BY id", .want = "id\n2\n3\n" },
+    };
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        for (cases) |c| {
+            var name: [32]u8 = undefined;
+            try expectFile(&tmp, try std.fmt.bufPrint(&name, "{s}.csv", .{c.out}), c.want);
+        }
+    }
+}
+
 test "ORDER BY a position over a SELECT list with a `*` orders by that column of the output, as DuckDB does" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

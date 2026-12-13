@@ -232,7 +232,7 @@ pub fn parseBin(self: *Parser, min_bp: u8) Error!*ast.Expr {
             const inpos = self.curPos();
             _ = self.advance();
             _ = try self.expect(.lparen);
-            if (self.isKw("select") or self.isKw("with")) {
+            if (self.isKw("select") or self.isKw("with") or self.setOperandAt(self.i)) {
                 if (!self.in_where)
                     return self.fail(inpos, "IN (SELECT ...) is only supported in a WHERE clause", .{});
                 const cap = try self.captureSubquery();
@@ -465,7 +465,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
             return self.mk(.{ .field = q });
         },
         .lparen => {
-            if (self.peekKw("select") or self.peekKw("with")) {
+            if (self.peekKw("select") or self.peekKw("with") or self.setOperandAt(self.i + 1)) {
                 const spos = self.curPos();
                 if (self.query_depth == 0)
                     return self.fail(spos, "a scalar subquery is only supported inside a query — bind it first with `LET x = (SELECT ...);`", .{});
@@ -523,9 +523,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                 return e;
             };
             if (eqlNoCase(t.text, "case")) return self.parseCaseExpr();
-            if (eqlNoCase(t.text, "exists") and self.peekTag() == .lparen and self.i + 2 < self.toks.len and
-                self.toks[self.i + 2].tag == .ident and (eqlNoCase(self.toks[self.i + 2].text, "select") or eqlNoCase(self.toks[self.i + 2].text, "with")))
-            {
+            if (eqlNoCase(t.text, "exists") and self.peekTag() == .lparen and self.parenQueryAt(self.i + 1)) {
                 _ = self.advance();
                 return self.existsSubquery(false, .{ .line = t.line, .col = t.col, .file = t.file });
             }
