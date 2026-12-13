@@ -23,13 +23,16 @@ SELECT * FROM conn.orders WHERE ts > $hi;
 ```
 
 The subquery of `IN` must produce exactly one named column — a `UNION`,
-`INTERSECT` or `EXCEPT` of such queries is named by its first — and the test must sit
-as a **top-level AND condition of `WHERE`** — under an `OR`, a `NOT` or a `CASE`
-it cannot be lifted into a join without changing what the predicate means, so
-those shapes are parse errors (spell them as an explicit join). The left side
-may be any expression of the row (`WHERE sha256(c.text) NOT IN (...)`): one that
-is not a plain column is computed into a hidden join key. A correlated `IN` takes
-a plain column. The literal-list form `IN (1, 2, 3)` is unchanged.
+`INTERSECT` or `EXCEPT` of such queries is named by its first. As a top-level AND
+condition of `WHERE` the test runs as a semi join (an anti join for `NOT IN`); under
+an `OR`, a `NOT` or a `CASE` it runs as a mark join, as DuckDB's does: the subquery,
+grouped by its value, is LEFT JOINed and each row reads whether it matched, with
+SQL's three answers — true on a match, false over a subquery of no rows, and
+otherwise NULL when the left side is NULL or the subquery holds a NULL. As a top-level
+condition the left side may be any expression of the row (`WHERE sha256(c.text) NOT
+IN (...)`): one that is not a plain column is computed into a hidden join key; under
+an `OR`, and in a correlated `IN`, it is a plain column. The literal-list form
+`IN (1, 2, 3)` is unchanged.
 
 A scalar query — inline or as `LET x = (SELECT ...);` — must produce exactly one
 column; one row is the value, zero rows read as `NULL` (standard SQL), and more
@@ -113,8 +116,9 @@ least one equality; besides it, a condition on the outer row alone
 subquery's value over no rows. The two sides of an equality must compare: an
 `int` against a `string` is refused, as in an `ON`.
 
-A correlated `EXISTS`, `IN` or `NOT IN` sits as a top-level AND condition of
-`WHERE`, like an uncorrelated `IN`. A correlated scalar subquery may stand
+A correlated `EXISTS`, `IN` or `NOT IN` in `WHERE` runs as a semi or anti join
+on the AND spine and as a mark join under an `OR`, a `NOT` or a `CASE`, where its
+correlation must be equalities alone. A correlated scalar subquery may stand
 anywhere in a `SELECT` item or a `WHERE` expression — under `OR`, in a `CASE`,
 inside an aggregate's argument (`sum((SELECT ...))`).
 
@@ -137,5 +141,5 @@ Refused, each with a message naming the reason:
   per outer row, which one join cannot. Pick a single row with `max` or `min`;
 - a correlated `EXISTS` over an aggregate (an ungrouped aggregate always returns a
   row), and a correlated `IN` over one (compare with a scalar subquery);
-- a correlated `EXISTS` outside a top-level AND of `WHERE` (an uncorrelated one may
-  stand anywhere).
+- a correlated `EXISTS` outside `WHERE` (an uncorrelated one may stand anywhere),
+  and one under an `OR`, a `NOT` or a `CASE` correlated by more than equalities.

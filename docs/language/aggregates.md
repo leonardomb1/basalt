@@ -117,7 +117,9 @@ GROUP BY ROLLUP(region, status);
 
 A key a grouping leaves out is NULL in its rows, apart from a group whose own key is
 NULL: `GROUPING(a)` is 1 in the first and 0 in the second, and `GROUPING(a, b)` makes
-a number of those bits, the last key the lowest. A key keeps its value inside an
+a number of those bits, the last key the lowest. It reads alike in the `SELECT` list,
+`HAVING`, a window's `PARTITION BY` and `ORDER BY`, `QUALIFY` and the query's `ORDER
+BY`; under a plain `GROUP BY` it is 0. A key keeps its value inside an
 aggregate (`MAX(region)` over the grand total). Over no input rows a grouping of no
 keys still answers one row, as a plain aggregate does; one with keys answers none.
 Such a query runs on one lane. When every aggregate combines from partial results

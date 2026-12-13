@@ -165,8 +165,12 @@ GROUP BY DATE_TRUNC('minute', EventTime);          -- binds to m
 - `GROUP BY <expr>` accepts a computed key (`GROUP BY ClientIP - 1`). A key the
   `SELECT` list does not name groups the rows but is not written out:
   `SELECT COUNT(*) AS c ... GROUP BY k` has the one column `c`.
-- `ORDER BY <n>` is positional too — it sorts by the *n*-th `SELECT` item, so the
-  list may not be `*` before it.
+- `ORDER BY <n>` is positional too — it sorts by the *n*-th `SELECT` item, or with
+  a `*` in the list by the *n*-th column the query outputs, as DuckDB does.
+- A query in parentheses stands wherever a `SELECT` may: as a whole statement, a
+  CTE, a derived table, a subquery, or an operand of `UNION`, `INTERSECT` or
+  `EXCEPT` with its own `ORDER BY` and `LIMIT` (`(SELECT ... LIMIT 1) UNION ALL
+  (SELECT ...)`).
 - `ORDER BY` may name a column the `SELECT` list does not project, or an
   expression over the columns (`ORDER BY price - discount`). It is carried
   through the projection as a hidden column and dropped after the `LIMIT`, so
