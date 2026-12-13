@@ -2302,6 +2302,37 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "EXISTS and IN (SELECT ...) under OR, NOT or CASE answer as DuckDB's mark join does, NULLs included" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t2.csv", .data = "id,grp,amt\n1,a,10\n2,a,20\n3,b,5\n,b,7\n4,c,1\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "u2.csv", .data = "id,grp\n1,a\n3,a\n,b\n4,c\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "u3.csv", .data = "id,grp\n1,a\n3,a\n" });
+    const Case = struct { out: []const u8, sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .out = "exists_or", .sql = "SELECT id FROM '$B/t2.csv' t WHERE amt > 15 OR EXISTS (SELECT 1 FROM '$B/u2.csv' u WHERE u.grp = t.grp) ORDER BY id", .want = "id\n1\n2\n3\n4\n\n" },
+        .{ .out = "not_exists_or", .sql = "SELECT id FROM '$B/t2.csv' t WHERE NOT EXISTS (SELECT 1 FROM '$B/u2.csv' u WHERE u.grp = t.grp) OR amt = 5 ORDER BY id", .want = "id\n3\n" },
+        .{ .out = "exists_case", .sql = "SELECT id, amt FROM '$B/t2.csv' t WHERE CASE WHEN EXISTS (SELECT 1 FROM '$B/u2.csv' u WHERE u.id = t.id) THEN amt > 5 ELSE amt < 6 END ORDER BY id", .want = "id,amt\n1,10\n" },
+        .{ .out = "in_or", .sql = "SELECT id FROM '$B/t2.csv' WHERE amt > 15 OR id IN (SELECT id FROM '$B/u2.csv') ORDER BY id", .want = "id\n1\n2\n3\n4\n" },
+        .{ .out = "not_in_or", .sql = "SELECT id FROM '$B/t2.csv' WHERE amt > 15 OR id NOT IN (SELECT id FROM '$B/u3.csv') ORDER BY id", .want = "id\n2\n4\n" },
+        .{ .out = "not_in_null", .sql = "SELECT id FROM '$B/t2.csv' WHERE amt > 15 OR id NOT IN (SELECT id FROM '$B/u2.csv') ORDER BY id", .want = "id\n2\n" },
+        .{ .out = "not_in_empty", .sql = "SELECT id FROM '$B/t2.csv' WHERE amt = 1 OR id NOT IN (SELECT id FROM '$B/u3.csv' WHERE id > 100) ORDER BY id", .want = "id\n1\n2\n3\n4\n\n" },
+        .{ .out = "corr_in_or", .sql = "SELECT id FROM '$B/t2.csv' t WHERE amt > 15 OR id IN (SELECT id FROM '$B/u2.csv' u WHERE u.grp = t.grp) ORDER BY id", .want = "id\n1\n2\n4\n" },
+        .{ .out = "corr_not_in_or", .sql = "SELECT id FROM '$B/t2.csv' t WHERE amt > 15 OR id NOT IN (SELECT id FROM '$B/u2.csv' u WHERE u.grp = t.grp) ORDER BY id", .want = "id\n2\n" },
+    };
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        for (cases) |c| {
+            var name: [32]u8 = undefined;
+            try expectFile(&tmp, try std.fmt.bufPrint(&name, "{s}.csv", .{c.out}), c.want);
+        }
+    }
+}
+
 test "GROUPING() reads in a window, QUALIFY and ORDER BY as in the SELECT list, and is 0 under a plain GROUP BY, as DuckDB has it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

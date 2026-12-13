@@ -697,6 +697,11 @@ pub const Parser = struct {
         pos: Pos,
         what: []const u8 = "IN (SELECT ...)",
         corr: ?Corr = null,
+        /// Under OR, NOT or CASE, where no semi or anti join can stand: LEFT JOINed
+        /// as a mark the WHERE tests instead (`Correlate.markJoins`).
+        mark: bool = false,
+        /// A correlated IN's correlation before its `x = y`, `right_col` its value.
+        in_corr: ?Corr = null,
     };
 
     /// A correlated subquery's join: the outer columns as written (stripped once

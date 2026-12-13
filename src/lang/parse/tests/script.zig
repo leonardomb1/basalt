@@ -807,7 +807,7 @@ test "sql: a refused correlated subquery fails its statement alone; the statemen
     const prog = try parseSourceOpts(a,
         \\SELECT a.k, (SELECT max(b.v) FROM 'r.csv' b WHERE b.d <= a.d) AS m FROM 'l.csv' a;
         \\SELECT a.k FROM 'l.csv' a WHERE EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.k = a.k);
-        \\SELECT a.k FROM 'l.csv' a WHERE a.k = 1 OR EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.k = a.k);
+        \\SELECT a.k FROM 'l.csv' a WHERE a.k = 1 OR EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.k = a.k AND b.d < a.d);
         \\SELECT a.k, (SELECT count(*) FROM 'r.csv' b WHERE b.k = a.k) AS n FROM 'l.csv' a;
     , &diag, .{ .errors = &errs });
     try testing.expectEqual(@as(usize, 2), errs.items.len);

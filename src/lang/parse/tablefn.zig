@@ -592,8 +592,8 @@ pub fn isSentinel(self: *Parser, e: *const ast.Expr) bool {
 }
 
 /// Remove the semi-join sentinels from a WHERE's top-level AND spine, returning what
-/// remains (null if nothing). A sentinel under OR, NOT or CASE is an error: dropping
-/// it there would change the predicate.
+/// remains (null if nothing). A sentinel under OR, NOT or CASE stays where it is,
+/// marked for a mark join the predicate reads (`Correlate.markJoins`).
 pub fn liftSemiJoins(self: *Parser, e: *ast.Expr, pos: Pos) Error!?*ast.Expr {
     if (self.isSentinel(e)) return null;
     if (e.* == .binary and e.binary.op == .@"and") {
@@ -605,9 +605,8 @@ pub fn liftSemiJoins(self: *Parser, e: *ast.Expr, pos: Pos) Error!?*ast.Expr {
         e.binary.r = r.?;
         return e;
     }
-    for (self.pending_semijoins.items) |sj| {
-        if (containsExpr(e, sj.sentinel))
-            return self.fail(sj.pos, "{s} is only supported as a top-level AND condition of WHERE — not under OR, NOT or CASE", .{sj.what});
+    for (self.pending_semijoins.items) |*sj| {
+        if (containsExpr(e, sj.sentinel)) sj.mark = true;
     }
     return e;
 }

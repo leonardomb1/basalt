@@ -955,14 +955,15 @@ test "sql: IN (SELECT ...) lifts to a semi join stage beside the filter" {
     try testing.expectEqual(ast.JoinKind.anti, st2[1].node.join.kind);
 }
 
-test "sql: IN (SELECT ...) under OR / outside WHERE / multi-column are parse errors" {
+test "sql: IN (SELECT ...) outside WHERE / multi-column are parse errors, and under OR a mark join" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
 
-    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT k FROM 'f.csv' WHERE v = 1 OR k IN (SELECT k FROM 'd.csv');", &diag));
-    try testing.expectEqualStrings("IN (SELECT ...) is only supported as a top-level AND condition of WHERE — not under OR, NOT or CASE", diag.msg);
+    _ = try parseSource(a, "SELECT k FROM 'f.csv' WHERE v = 1 OR k IN (SELECT k FROM 'd.csv');", &diag);
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT k FROM 'f.csv' WHERE v = 1 OR k + 1 IN (SELECT k FROM 'd.csv');", &diag));
+    try testing.expectEqualStrings("IN (SELECT ...) under OR, NOT or CASE takes a plain column on its left", diag.msg);
     try testing.expectError(error.ParseFailed, parseSource(a, "SELECT (k IN (SELECT k FROM 'd.csv')) AS f FROM 'f.csv';", &diag));
     try testing.expectEqualStrings("IN (SELECT ...) is only supported in a WHERE clause", diag.msg);
     try testing.expectError(error.ParseFailed, parseSource(a, "SELECT k FROM 'f.csv' WHERE k IN (SELECT k, v FROM 'd.csv');", &diag));
@@ -994,7 +995,7 @@ test "sql: a qualifier naming no table of its query is a correlated subquery's, 
         .{ .src = "SELECT (SELECT max(k) FROM 'r.csv' b WHERE b.s = a.s GROUP BY b.t) AS m FROM 'l.csv' a;", .want = "a correlated scalar subquery with GROUP BY is not supported" },
         .{ .src = "SELECT (SELECT b.k FROM 'r.csv' b WHERE b.s = a.s LIMIT 1) AS m FROM 'l.csv' a;", .want = "a correlated scalar subquery with LIMIT or OFFSET is not supported" },
         .{ .src = "SELECT a.s, (SELECT max(k) FROM 'r.csv' b WHERE b.s = a.s) AS m FROM 'l.csv' a GROUP BY a.s;", .want = "a correlated subquery in the SELECT list of a grouped query" },
-        .{ .src = "SELECT * FROM 'l.csv' a WHERE a.k = 1 OR EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.s = a.s);", .want = "EXISTS is only supported as a top-level AND condition of WHERE" },
+        .{ .src = "SELECT * FROM 'l.csv' a WHERE a.k = 1 OR EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.s = a.s AND b.d < a.d);", .want = "EXISTS under OR, NOT or CASE correlates by equalities `inner = outer` alone" },
         .{ .src = "SELECT EXISTS (SELECT 1 FROM 'r.csv' b WHERE b.s = a.s) AS e FROM 'l.csv' a;", .want = "a correlated EXISTS is only supported as a top-level AND condition of WHERE" },
         .{ .src = "SELECT * FROM 'l.csv' a WHERE EXISTS (SELECT count(*) FROM 'r.csv' b WHERE b.s = a.s);", .want = "a correlated EXISTS over an aggregate" },
         .{ .src = "SELECT * FROM 'l.csv' a WHERE EXISTS (SELECT b.k FROM 'r.csv' b WHERE b.s = a.s UNION SELECT 1);", .want = "cannot be a UNION, INTERSECT or EXCEPT" },

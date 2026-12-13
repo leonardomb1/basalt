@@ -454,6 +454,12 @@ pub fn correlatedIn(self: *Parser, lhs: *ast.Expr, cap: Captured, negated: bool,
     for (try w.hidden(self)) |n| try fin.append(.{ .field = try self.singleName(n) });
     try w.stages.append(.{ .node = .{ .select = try fin.toOwnedSlice() }, .pos = w.pos });
     const v = try fieldExpr(self, vn);
+    const before: Corr = .{
+        .outer_keys = try self.arena.dupe(ast.QualName, w.outer_keys.items),
+        .right_keys = try self.arena.dupe(ast.QualName, w.right_keys.items),
+        .residual = w.residual,
+        .refs = w.refs,
+    };
     if (!negated) {
         try w.outer_keys.append(lhs.field);
         try w.right_keys.append(try self.singleName(vn));
@@ -464,7 +470,11 @@ pub fn correlatedIn(self: *Parser, lhs: *ast.Expr, cap: Captured, negated: bool,
         const any = try self.mk(.{ .binary = .{ .op = .@"or", .l = try self.mk(.{ .binary = .{ .op = .@"or", .l = eq, .r = ln } }), .r = rn } });
         w.residual = if (w.residual) |r| try self.mk(.{ .binary = .{ .op = .@"and", .l = r, .r = any } }) else any;
     }
-    return sentinelFor(self, &w, lhs, negated, what, pos);
+    const sentinel = try sentinelFor(self, &w, lhs, negated, what, pos);
+    const sj = &self.pending_semijoins.items[self.pending_semijoins.items.len - 1];
+    sj.in_corr = before;
+    sj.right_col = vn;
+    return sentinel;
 }
 
 /// A correlated scalar subquery: a LEFT JOIN registered with the select core and
@@ -701,10 +711,15 @@ pub fn lowerWhere(
     for (scalars) |s| try checkCorrRefs(self, s.corr.refs, aliases);
     for (self.pending_semijoins.items[sj_base..]) |sj| if (sj.corr) |c| try checkCorrRefs(self, c.refs, aliases);
 
+    var marks = std.array_list.Managed(ast.Stage).init(self.arena);
+    var mark_names = std.array_list.Managed([]const u8).init(self.arena);
+    for (self.pending_semijoins.items[sj_base..]) |*sj| if (sj.mark) try markJoins(self, sj, aliases, &marks, &mark_names);
+
     var pre: ?*ast.Expr = remaining;
     var post: ?*ast.Expr = null;
     var where_names = std.array_list.Managed([]const u8).init(self.arena);
     for (scalars) |s| if (s.in_where) try where_names.appendSlice(s.hidden);
+    try where_names.appendSlice(mark_names.items);
     if (remaining != null and where_names.items.len > 0) {
         var conj = std.array_list.Managed(*ast.Expr).init(self.arena);
         try ast.splitAnd(*ast.Expr, remaining.?, &conj);
@@ -726,8 +741,11 @@ pub fn lowerWhere(
         try hidden.appendSlice(s.hidden);
         try stages.append(.{ .node = .{ .join = try corrJoin(self, .left, s.binding, s.corr, aliases) }, .pos = s.pos });
     }
+    try stages.appendSlice(marks.items);
+    try hidden.appendSlice(mark_names.items);
     if (post) |e| try stages.append(.{ .node = .{ .filter = try self.stripExpr(e, aliases) }, .pos = fpos });
     for (self.pending_semijoins.items[sj_base..]) |sj| {
+        if (sj.mark) continue;
         const kind: ast.JoinKind = if (sj.negated) .anti else .semi;
         const j: ast.Join = if (sj.corr) |c| try corrJoin(self, kind, sj.binding, c, aliases) else if (isColumn(sj.lhs.?, aliases)) .{
             .kind = kind,
@@ -740,6 +758,113 @@ pub fn lowerWhere(
         try stages.append(.{ .node = .{ .join = j }, .pos = sj.pos });
     }
     self.pending_semijoins.shrinkRetainingCapacity(sj_base);
+}
+
+/// An EXISTS or IN under OR, NOT or CASE as DuckDB's mark join has it: LEFT JOINs
+/// to the subquery grouped by its keys, and the sentinel rewritten to the answer
+/// they give each outer row. EXISTS is whether a group matched. IN keeps SQL's
+/// three values: true on a match, false over no rows, else null when the left side
+/// is null or the subquery holds a null, else false. The joined columns are added
+/// to `names`, which no `*` shows.
+fn markJoins(self: *Parser, sj: *Parser.PendingSemiJoin, aliases: *AliasSet, out: *std.array_list.Managed(ast.Stage), names: *std.array_list.Managed([]const u8)) Error!void {
+    const corr: ?Corr = if (sj.lhs != null) (sj.in_corr orelse sj.corr) else sj.corr;
+    if (corr) |c| if (c.residual != null)
+        return self.fail(sj.pos, "{s} under OR, NOT or CASE correlates by equalities `inner = outer` alone", .{sj.what});
+    const keys: []const ast.QualName = if (corr) |c| c.right_keys else &.{};
+    const ref = ast.Stage{ .node = .{ .ref = sj.binding }, .pos = sj.pos };
+    for (keys) |k| try names.append(k.last());
+    const matched_n = try self.freshName("__mk{d}");
+    try names.append(matched_n);
+    const count = ast.AggItem{ .name = matched_n, .func = .count, .arg = null };
+    if (sj.lhs == null) {
+        const c = corr orelse return self.fail(sj.pos, "{s} under OR, NOT or CASE needs a correlated subquery", .{sj.what});
+        const st = try self.arena.dupe(ast.Stage, &.{ ref, .{ .node = .{ .aggregate = .{ .aggs = try self.arena.dupe(ast.AggItem, &.{count}), .by = keys } }, .pos = sj.pos } });
+        try out.append(.{ .node = .{ .join = try corrJoin(self, .left, try markBinding(self, aliases, st, sj.pos), c, aliases) }, .pos = sj.pos });
+        sj.sentinel.* = .{ .is_null = .{ .e = try fieldExpr(self, matched_n), .negated = !sj.negated } };
+        return;
+    }
+    const lhs = sj.lhs.?;
+    if (!isColumn(lhs, aliases))
+        return self.fail(sj.pos, "{s} under OR, NOT or CASE takes a plain column on its left", .{sj.what});
+    const value_n = try self.freshName("__mkv{d}");
+    try names.append(value_n);
+    var proj = std.array_list.Managed(ast.SelectItem).init(self.arena);
+    for (keys) |k| try proj.append(.{ .field = k });
+    try proj.append(.{ .computed = .{ .name = value_n, .expr = try fieldExpr(self, sj.right_col) } });
+    const set = try self.arena.dupe(ast.SelectItem, proj.items);
+    const present = try self.mk(.{ .is_null = .{ .e = try fieldExpr(self, value_n), .negated = true } });
+    const by = try std.mem.concat(self.arena, ast.QualName, &.{ keys, &.{try self.singleName(value_n)} });
+    const st1 = try self.arena.dupe(ast.Stage, &.{
+        ref,
+        .{ .node = .{ .select = set }, .pos = sj.pos },
+        .{ .node = .{ .filter = present }, .pos = sj.pos },
+        .{ .node = .{ .aggregate = .{ .aggs = try self.arena.dupe(ast.AggItem, &.{count}), .by = by } }, .pos = sj.pos },
+    });
+    var j1: ast.Join = if (corr) |c| try corrJoin(self, .left, try markBinding(self, aliases, st1, sj.pos), c, aliases) else .{
+        .kind = .left,
+        .binding = try markBinding(self, aliases, st1, sj.pos),
+        .left_keys = &.{},
+        .right_keys = &.{},
+    };
+    j1.alias = j1.binding;
+    j1.left_keys = try std.mem.concat(self.arena, ast.QualName, &.{ j1.left_keys, &.{stripQual(lhs.field, aliases)} });
+    j1.right_keys = try std.mem.concat(self.arena, ast.QualName, &.{ j1.right_keys, &.{try self.singleName(value_n)} });
+    const pins = try self.arena.alloc(ast.KeyPin, j1.left_keys.len);
+    @memset(pins, .{ .left = true, .right = true });
+    j1.pins = pins;
+    try out.append(.{ .node = .{ .join = j1 }, .pos = sj.pos });
+
+    const rows_n = try self.freshName("__mkn{d}");
+    const vals_n = try self.freshName("__mkc{d}");
+    try names.append(rows_n);
+    try names.append(vals_n);
+    var proj2 = std.array_list.Managed(ast.SelectItem).init(self.arena);
+    var keys2 = std.array_list.Managed(ast.QualName).init(self.arena);
+    for (keys) |k| {
+        const kn = try self.freshName("__mkk{d}");
+        try names.append(kn);
+        try proj2.append(.{ .computed = .{ .name = kn, .expr = try self.mk(.{ .field = k }) } });
+        try keys2.append(try self.singleName(kn));
+    }
+    try proj2.append(.{ .computed = .{ .name = value_n, .expr = try fieldExpr(self, sj.right_col) } });
+    const st2 = try self.arena.dupe(ast.Stage, &.{
+        ref,
+        .{ .node = .{ .select = try proj2.toOwnedSlice() }, .pos = sj.pos },
+        .{ .node = .{ .aggregate = .{ .aggs = try self.arena.dupe(ast.AggItem, &.{
+            .{ .name = rows_n, .func = .count, .arg = null },
+            .{ .name = vals_n, .func = .count, .arg = try fieldExpr(self, value_n) },
+        }), .by = try keys2.toOwnedSlice() } }, .pos = sj.pos },
+    });
+    const b2 = try markBinding(self, aliases, st2, sj.pos);
+    const j2: ast.Join = if (corr) |c| blk: {
+        var c2 = c;
+        var rk = std.array_list.Managed(ast.QualName).init(self.arena);
+        for (st2[2].node.aggregate.by) |k| try rk.append(k);
+        c2.right_keys = try rk.toOwnedSlice();
+        break :blk try corrJoin(self, .left, b2, c2, aliases);
+    } else .{ .kind = .cross, .binding = b2, .alias = b2, .left_keys = &.{}, .right_keys = &.{} };
+    try out.append(.{ .node = .{ .join = j2 }, .pos = sj.pos });
+
+    const t = try self.mk(.{ .bool_lit = true });
+    const f = try self.mk(.{ .bool_lit = false });
+    const nul = try self.mk(.null_lit);
+    const zero = try self.mk(.{ .int_lit = 0 });
+    const rows = try self.mk(.{ .call = .{ .name = "coalesce", .args = try self.arena.dupe(*ast.Expr, &.{ try fieldExpr(self, rows_n), zero }) } });
+    const empty = try self.mk(.{ .binary = .{ .op = .eq, .l = rows, .r = zero } });
+    const left_null = try self.mk(.{ .is_null = .{ .e = lhs, .negated = false } });
+    const holds_null = try self.mk(.{ .binary = .{ .op = .gt, .l = try fieldExpr(self, rows_n), .r = try fieldExpr(self, vals_n) } });
+    const unknown = try self.mk(.{ .binary = .{ .op = .@"or", .l = left_null, .r = holds_null } });
+    const hit = try self.mk(.{ .is_null = .{ .e = try fieldExpr(self, matched_n), .negated = true } });
+    const ans = try self.mk(.{ .cond = .{ .cond = hit, .then = t, .els = try self.mk(.{ .cond = .{ .cond = empty, .then = f, .els = try self.mk(.{ .cond = .{ .cond = unknown, .then = nul, .els = f } }) } }) } });
+    sj.sentinel.* = if (sj.negated) .{ .unary = .{ .op = .not, .e = ans } } else ans.*;
+}
+
+/// A hidden binding for one of `markJoins`' sides, claimed as an alias of the FROM.
+fn markBinding(self: *Parser, aliases: *AliasSet, stages: []const ast.Stage, pos: Pos) Error![]const u8 {
+    const name = try self.freshName("__mkb{d}");
+    try self.bindHidden(name, stages, pos);
+    try self.claimAlias(aliases, name, pos, .reserved);
+    return name;
 }
 
 /// Whether the left side of `x IN (SELECT ...)` is a column of a table of this
