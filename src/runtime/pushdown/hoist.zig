@@ -57,7 +57,8 @@ fn bindingNames(
 }
 
 /// Every name the output of `stages` has, appended to `out`; false when unknowable.
-/// A local file read is asked for its header or footer.
+/// A local file read is asked for its header or footer, a positional set operation
+/// its first branch.
 fn stageNames(
     bindings: *const std.StringHashMap(ast.Pipeline),
     stages: []const ast.Stage,
@@ -121,6 +122,11 @@ fn stageNames(
             .ref => |r| {
                 const pipe = bindings.get(r) orelse return false;
                 return stageNames(bindings, pipe.stages, out, depth + 1, tables);
+            },
+            .union_ => |u| {
+                if (!u.positional or u.branches.len == 0) return false;
+                const first = u.branches[0].pipeline orelse return false;
+                return stageNames(bindings, first.stages, out, depth + 1, tables);
             },
             else => return false,
         }
@@ -422,11 +428,324 @@ pub fn hoistFilters(
         changed = true;
         if (try hoistThroughSelects(arena, cur)) |t| cur = t;
     }
+    if (try keyCrossJoins(arena, cur, bindings, tables)) |s| {
+        cur = s;
+        changed = true;
+        if (try hoistThroughJoins(arena, gpa, cur, bindings, tables)) |t| cur = t;
+    }
     if (try pushIntoJoinSides(arena, cur, bindings, tables)) |s| {
         cur = s;
         changed = true;
     }
     return if (changed) cur else null;
+}
+
+/// Each WHERE equality of two bare columns, `a_k = b_k` over `FROM a, b`, made a key
+/// of the CROSS JOIN that brings the later of their two relations in, as the parser
+/// makes one of an equality written with tables (`whereJoinKeys`): which relation
+/// owns a bare name is known only from the relations' names, here. Each column must
+/// be one relation's alone, the one of them a join's right side and the other the
+/// input ahead of it or an earlier join's; the equality stays the condition its
+/// pairs are tested by when the hash cannot compare the two (`orientKeys`).
+pub fn keyCrossJoins(
+    arena: std.mem.Allocator,
+    stages: []const ast.Stage,
+    bindings: *const std.StringHashMap(ast.Pipeline),
+    tables: ?*Tables,
+) !?[]const ast.Stage {
+    var list = std.array_list.Managed(ast.Stage).init(arena);
+    try list.appendSlice(stages);
+    var changed = false;
+    var i: usize = 1;
+    while (i < list.items.len) : (i += 1) {
+        if (list.items[i].node != .filter) continue;
+        if (try orderCommaJoins(arena, &list, i, bindings, tables)) |moved_to| {
+            i = moved_to;
+            changed = true;
+        }
+        var parts = std.array_list.Managed(*ast.Expr).init(arena);
+        try ast.splitAnd(*ast.Expr, list.items[i].node.filter, &parts);
+        var stay: ?*ast.Expr = null;
+        var keyed = false;
+        for (parts.items) |whole| {
+            var terms = std.array_list.Managed(*ast.Expr).init(arena);
+            try factorOr(arena, whole, &terms);
+            var keys = std.array_list.Managed(?Keyed).init(arena);
+            var any = false;
+            for (terms.items) |c| {
+                const k = try keyedAt(arena, c, list.items[0..i], bindings, tables);
+                any = any or k != null;
+                try keys.append(k);
+            }
+            if (!any) {
+                stay = try andWith(arena, stay, whole);
+                continue;
+            }
+            for (terms.items, keys.items) |c, found| {
+                const k = found orelse {
+                    stay = try andWith(arena, stay, c);
+                    continue;
+                };
+                var j = list.items[k.at].node.join;
+                const key: ast.DeferredKey = .{ .a = k.left, .b = k.right, .left_name = "", .right_name = "", .pos = list.items[i].pos, .a_left = k.left_qualified, .where = c };
+                j.kind = .inner;
+                j.deferred = try std.mem.concat(arena, ast.DeferredKey, &.{ j.deferred, &.{key} });
+                list.items[k.at].node = .{ .join = j };
+                keyed = true;
+            }
+        }
+        if (!keyed) continue;
+        changed = true;
+        if (stay) |rest| {
+            list.items[i].node = .{ .filter = rest };
+        } else {
+            _ = list.orderedRemove(i);
+            i -= 1;
+        }
+    }
+    if (!changed) return null;
+    return try list.toOwnedSlice();
+}
+
+/// The joins of a comma FROM ahead of the WHERE at `at` put in an order where each
+/// relation, as far as one can, meets one before it by an equality of that WHERE:
+/// the next is the first, as written, an equality ties to those already placed,
+/// else the next as written. A relation no equality ties to what precedes it would
+/// otherwise make a cross product (`FROM f, d2, c WHERE f.k = c.k AND c.d = d2.d`).
+/// Only plain comma joins are moved, cross or keyed by this WHERE alone; the keys a
+/// WHERE gave them and the filters between them go back to it, for `keyCrossJoins`
+/// to place in the new order and `hoistThroughJoins` to move down again. Where the
+/// WHERE then stands, when it moved any.
+fn orderCommaJoins(
+    arena: std.mem.Allocator,
+    list: *std.array_list.Managed(ast.Stage),
+    at: usize,
+    bindings: *const std.StringHashMap(ast.Pipeline),
+    tables: ?*Tables,
+) !?usize {
+    var b = at;
+    while (b > 0) : (b -= 1) switch (list.items[b - 1].node) {
+        .filter => {},
+        .join => |j| if (!commaJoin(j)) break,
+        else => break,
+    };
+    if (b == 0 or list.items[b - 1].node == .join) return null;
+    var region = std.array_list.Managed(ast.Stage).init(arena);
+    var where: ?*ast.Expr = null;
+    for (list.items[b..at]) |st| switch (st.node) {
+        .join => try region.append(st),
+        .filter => |f| where = try andWith(arena, where, f),
+        else => unreachable,
+    };
+    const n = region.items.len;
+    if (n < 2) return null;
+    var flat = std.array_list.Managed(ast.Stage).init(arena);
+    try flat.appendSlice(list.items[0..b]);
+    try flat.appendSlice(region.items);
+    var eqs = std.array_list.Managed(*ast.Expr).init(arena);
+    var conj = std.array_list.Managed(*ast.Expr).init(arena);
+    try ast.splitAnd(*ast.Expr, list.items[at].node.filter, &conj);
+    if (where) |w| try ast.splitAnd(*ast.Expr, w, &conj);
+    for (conj.items) |c| try factorOr(arena, c, &eqs);
+    for (region.items) |st| for (st.node.join.deferred) |d| try eqs.append(d.where.?);
+    const ties = try arena.alloc(bool, (n + 1) * (n + 1));
+    @memset(ties, false);
+    for (eqs.items) |c| {
+        if (c.* != .binary or c.binary.op != .eq) continue;
+        const l = columnRef(c.binary.l) orelse continue;
+        const r = columnRef(c.binary.r) orelse continue;
+        const lo = (try ownerOf(arena, l, flat.items, bindings, tables)) orelse continue;
+        const ro = (try ownerOf(arena, r, flat.items, bindings, tables)) orelse continue;
+        if (lo == ro or lo < b and lo != 0 or ro < b and ro != 0) continue;
+        const li = if (lo == 0) 0 else lo - b;
+        const ri = if (ro == 0) 0 else ro - b;
+        ties[li * (n + 1) + ri] = true;
+        ties[ri * (n + 1) + li] = true;
+    }
+    const placed = try arena.alloc(bool, n + 1);
+    @memset(placed, false);
+    placed[0] = true;
+    const order = try arena.alloc(usize, n);
+    var moved = false;
+    for (order, 0..) |*o, pos| {
+        var pick: ?usize = null;
+        for (1..n + 1) |r| {
+            if (placed[r]) continue;
+            for (0..n + 1) |p| if (placed[p] and ties[r * (n + 1) + p]) {
+                pick = r;
+                break;
+            };
+            if (pick != null) break;
+        }
+        const r = pick orelse for (1..n + 1) |x| {
+            if (!placed[x]) break x;
+        } else unreachable;
+        placed[r] = true;
+        o.* = r;
+        if (r != pos + 1) moved = true;
+    }
+    if (!moved) return null;
+    var all = try andWith(arena, where, list.items[at].node.filter);
+    var out = std.array_list.Managed(ast.Stage).init(arena);
+    try out.appendSlice(list.items[0..b]);
+    for (order) |r| {
+        var st = region.items[r - 1];
+        var j = st.node.join;
+        for (j.deferred) |d| all = try andWith(arena, all, d.where.?);
+        j.deferred = &.{};
+        j.kind = .cross;
+        st.node = .{ .join = j };
+        try out.append(st);
+    }
+    const new_at = out.items.len;
+    var wst = list.items[at];
+    wst.node = .{ .filter = all };
+    try out.append(wst);
+    try out.appendSlice(list.items[at + 1 ..]);
+    list.clearRetainingCapacity();
+    try list.appendSlice(out.items);
+    return new_at;
+}
+
+/// A join a comma FROM made: a CROSS JOIN, or one whose keys only its WHERE gave.
+fn commaJoin(j: ast.Join) bool {
+    if (j.left_keys.len > 0 or j.residual != null or j.own_cols.len > 0 or j.asof != null or j.null_aware) return false;
+    if (j.kind == .cross) return j.deferred.len == 0;
+    if (j.kind != .inner or j.deferred.len == 0) return false;
+    for (j.deferred) |d| if (d.where == null) return false;
+    return true;
+}
+
+/// `c`'s conjuncts, an OR's terms every branch shares taken out ahead of what is
+/// left of it: `(a = b AND x) OR (a = b AND y)` is `a = b AND (x OR y)`, in SQL's
+/// three values too, and an OR one of whose branches is only shared terms is gone.
+fn factorOr(arena: std.mem.Allocator, c: *ast.Expr, out: *std.array_list.Managed(*ast.Expr)) !void {
+    if (c.* != .binary or c.binary.op != .@"or") return out.append(c);
+    var branches = std.array_list.Managed(*ast.Expr).init(arena);
+    try splitOr(c, &branches);
+    var first = std.array_list.Managed(*ast.Expr).init(arena);
+    try ast.splitAnd(*ast.Expr, branches.items[0], &first);
+    var common = std.array_list.Managed(*ast.Expr).init(arena);
+    for (first.items) |t| {
+        for (branches.items[1..]) |br| {
+            if (!try holdsConjunct(arena, br, t)) break;
+        } else try common.append(t);
+    }
+    if (common.items.len == 0) return out.append(c);
+    var rest: ?*ast.Expr = null;
+    for (branches.items) |br| {
+        var terms = std.array_list.Managed(*ast.Expr).init(arena);
+        try ast.splitAnd(*ast.Expr, br, &terms);
+        var keep: ?*ast.Expr = null;
+        for (terms.items) |t| {
+            const shared = for (common.items) |x| {
+                if (try holdsConjunct(arena, x, t)) break true;
+            } else false;
+            if (!shared) keep = try andWith(arena, keep, t);
+        }
+        const k = keep orelse {
+            rest = null;
+            break;
+        };
+        rest = if (rest) |r| try mkExpr(arena, .{ .binary = .{ .op = .@"or", .l = r, .r = k } }) else k;
+    }
+    try out.appendSlice(common.items);
+    if (rest) |r| try out.append(r);
+}
+
+/// A WHERE equality as one join's key: the join, its value of the left side (as
+/// written, `left_qualified` when a left table's name qualifies it) and of the
+/// right side (its own alias taken off).
+const Keyed = struct { at: usize, left: *ast.Expr, right: *ast.Expr, left_qualified: bool };
+
+/// The join `c`, an `=` of two columns each bare or written with a relation's name,
+/// keys: the later of the two relations owning them, when that is a CROSS JOIN or an
+/// inner one with no key but those a WHERE gave it (its ON then a condition beside
+/// the key, as SQL reads an inner join's ON and the WHERE alike), among the joins
+/// and filters ending `stages`.
+fn keyedAt(
+    arena: std.mem.Allocator,
+    c: *ast.Expr,
+    stages: []const ast.Stage,
+    bindings: *const std.StringHashMap(ast.Pipeline),
+    tables: ?*Tables,
+) !?Keyed {
+    if (c.* != .binary or c.binary.op != .eq) return null;
+    const l = columnRef(c.binary.l) orelse return null;
+    const r = columnRef(c.binary.r) orelse return null;
+    if (l.parts.len == 1 and r.parts.len == 1) {} else if (l.parts.len == 2 and r.parts.len == 2) return null;
+    const lo = (try ownerOf(arena, l, stages, bindings, tables)) orelse return null;
+    const ro = (try ownerOf(arena, r, stages, bindings, tables)) orelse return null;
+    if (lo == ro) return null;
+    const at = @max(lo, ro) - 1;
+    const j = stages[at].node.join;
+    if (j.kind != .cross and j.kind != .inner or j.left_keys.len > 0 or j.asof != null or j.null_aware) return null;
+    for (j.deferred) |d| if (d.where == null) return null;
+    for (stages[at + 1 ..]) |st| switch (st.node) {
+        .join => |later| if (later.kind == .right or later.kind == .full) return null,
+        .filter => {},
+        else => return null,
+    };
+    const r_right = ro > lo;
+    const right_e = if (r_right) c.binary.r else c.binary.l;
+    const right_q = if (r_right) r else l;
+    const left_e = if (r_right) c.binary.l else c.binary.r;
+    const left_q = if (r_right) l else r;
+    return .{
+        .at = at,
+        .left = left_e,
+        .right = if (right_q.parts.len == 2) try unqualify(arena, right_e, right_q.parts[0]) else right_e,
+        .left_qualified = left_q.parts.len == 2,
+    };
+}
+
+fn columnRef(e: *const ast.Expr) ?ast.QualName {
+    if (e.* != .field or e.field.dollar or e.field.parts.len == 0 or e.field.parts.len > 2) return null;
+    return e.field;
+}
+
+/// Which of the relations ending `stages` alone has the column `q`: 0 for the input
+/// ahead of the trailing joins and filters, `k + 1` for the join at `k`; null when a
+/// relation's names are not known, or none or several have it. A column written
+/// with a join's alias is that join's; with any other name, the input's if it has it.
+fn ownerOf(
+    arena: std.mem.Allocator,
+    q: ast.QualName,
+    stages: []const ast.Stage,
+    bindings: *const std.StringHashMap(ast.Pipeline),
+    tables: ?*Tables,
+) !?usize {
+    var b = stages.len;
+    while (b > 0 and (stages[b - 1].node == .filter or stages[b - 1].node == .join)) b -= 1;
+    if (b == 0) return null;
+    var head = std.array_list.Managed([]const u8).init(arena);
+    if (!try stageNames(bindings, stages[0..b], &head, 0, tables)) return null;
+    const name = q.last();
+    const one = [_][]const u8{name};
+    if (q.parts.len == 2) {
+        for (stages[b..], b..) |st, k| {
+            if (st.node != .join) continue;
+            const j = st.node.join;
+            if (!std.mem.eql(u8, j.alias, q.parts[0]) and !std.mem.eql(u8, j.binding, q.parts[0])) continue;
+            if (j.kind != .cross and j.kind != .inner) return null;
+            const side = (try bindingNames(arena, bindings, j.binding, tables)) orelse return null;
+            return if (ast.nameIn(side, name)) k + 1 else null;
+        }
+        return if (ast.nameIn(head.items, name)) 0 else null;
+    }
+    var owner: ?usize = if (anyRightName(&one, head.items)) 0 else null;
+    for (stages[b..], b..) |st, k| {
+        if (st.node != .join) continue;
+        const jk = st.node.join.kind;
+        if (jk == .semi or jk == .anti) continue;
+        const side = (try bindingNames(arena, bindings, st.node.join.binding, tables)) orelse {
+            return null;
+        };
+        if (!anyRightName(&one, side)) continue;
+        if (owner != null or jk != .cross and jk != .inner) return null;
+        owner = k + 1;
+    }
+    return owner;
 }
 
 pub fn pushIntoJoinSides(
@@ -1189,4 +1508,103 @@ test "derive: only for an inner join, and only when every ref is a right-side ke
     for ([_][]const []const u8{ &.{ "l", "rk" }, &.{"rk"} }) |ref| {
         try std.testing.expect((try deriveProbePredicate(a, a, (try eqFilter(a, ref, 7)).node.filter, j)) == null);
     }
+}
+
+test "keyCrossJoins: an equality of bare columns over FROM a, b, c keys the CROSS JOIN of the later relation, and a name two relations have stays in the WHERE" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const tu = @import("testing_util.zig");
+    var binds = std.StringHashMap(ast.Pipeline).init(a);
+    defer binds.deinit();
+    for ([_][]const u8{ "c", "n" }, [_][2][]const u8{ .{ "c_k", "c_n" }, .{ "n_k", "o_v" } }) |name, cols| {
+        const st = try a.alloc(ast.Stage, 2);
+        st[0] = readStage();
+        st[1] = tu.selectStage(a, try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, cols[0]), try tu.fieldItem(a, cols[1]) }));
+        try binds.put(name, .{ .stages = st, .pos = .{ .line = 0, .col = 0 } });
+    }
+    var jc = try joinStage(a, .cross, "c", "", "");
+    jc.node.join.left_keys = &.{};
+    jc.node.join.right_keys = &.{};
+    var jn = try joinStage(a, .cross, "n", "", "");
+    jn.node.join.left_keys = &.{};
+    jn.node.join.right_keys = &.{};
+    const oc = try bin(a, .eq, try fld(a, "o_k"), try fld(a, "c_k"));
+    const cn = try bin(a, .eq, try fld(a, "n_k"), try fld(a, "c_n"));
+    const twice = try bin(a, .eq, try fld(a, "o_v"), try fld(a, "c_k"));
+    const where = try bin(a, .@"and", try bin(a, .@"and", oc, cn), twice);
+    const head = try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, "o_k"), try tu.fieldItem(a, "o_v") });
+    const stages = [_]ast.Stage{ readStage(), tu.selectStage(a, head), jc, jn, filterStage(where), writeStage() };
+    const out = (try keyCrossJoins(a, &stages, &binds, null)).?;
+    try std.testing.expectEqual(ast.JoinKind.inner, out[2].node.join.kind);
+    try std.testing.expectEqual(@as(usize, 1), out[2].node.join.deferred.len);
+    try std.testing.expect(out[2].node.join.deferred[0].where == oc);
+    try std.testing.expectEqual(ast.JoinKind.inner, out[3].node.join.kind);
+    try std.testing.expect(out[3].node.join.deferred[0].where == cn);
+    try std.testing.expect(out[4].node == .filter and out[4].node.filter == twice);
+}
+
+test "keyCrossJoins: an equality every branch of an OR shares, or one side written with the joined table's alias, keys the join too" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const tu = @import("testing_util.zig");
+    var binds = std.StringHashMap(ast.Pipeline).init(a);
+    defer binds.deinit();
+    const st = try a.alloc(ast.Stage, 2);
+    st[0] = readStage();
+    st[1] = tu.selectStage(a, try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, "c_k"), try tu.fieldItem(a, "c_n") }));
+    try binds.put("c", .{ .stages = st, .pos = .{ .line = 0, .col = 0 } });
+    var jc = try joinStage(a, .cross, "c", "", "");
+    jc.node.join.left_keys = &.{};
+    jc.node.join.right_keys = &.{};
+    jc.node.join.alias = "c1";
+    const head = try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, "o_k"), try tu.fieldItem(a, "o_v") });
+
+    const eq = try bin(a, .eq, try fld(a, "o_k"), try fld(a, "c_k"));
+    const x = try bin(a, .gt, try fld(a, "o_v"), try intLit(a, 1));
+    const y = try bin(a, .lt, try fld(a, "c_n"), try intLit(a, 9));
+    const either = try bin(a, .@"or", try bin(a, .@"and", eq, x), try bin(a, .@"and", eq, y));
+    const shared = [_]ast.Stage{ readStage(), tu.selectStage(a, head), jc, filterStage(either), writeStage() };
+    const out = (try keyCrossJoins(a, &shared, &binds, null)).?;
+    try std.testing.expectEqual(@as(usize, 1), out[2].node.join.deferred.len);
+    try std.testing.expect(out[3].node == .filter and out[3].node.filter.binary.op == .@"or");
+
+    const mixed = try bin(a, .eq, try fld(a, "o_k"), try qfld(a, &.{ "c1", "c_k" }));
+    const qualified = [_]ast.Stage{ readStage(), tu.selectStage(a, head), jc, filterStage(mixed), writeStage() };
+    const out2 = (try keyCrossJoins(a, &qualified, &binds, null)).?;
+    const d = out2[2].node.join.deferred[0];
+    try std.testing.expect(d.b.* == .field and d.b.field.parts.len == 1);
+    try std.testing.expect(out2[3].node != .filter);
+}
+
+test "keyCrossJoins: a comma join no equality ties to the relations before it moves after the one that ties it, so neither is a cross product" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const tu = @import("testing_util.zig");
+    var binds = std.StringHashMap(ast.Pipeline).init(a);
+    defer binds.deinit();
+    for ([_][]const u8{ "d2", "c" }, [_][2][]const u8{ .{ "d_k", "d_n" }, .{ "c_k", "c_d" } }) |name, cols| {
+        const st = try a.alloc(ast.Stage, 2);
+        st[0] = readStage();
+        st[1] = tu.selectStage(a, try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, cols[0]), try tu.fieldItem(a, cols[1]) }));
+        try binds.put(name, .{ .stages = st, .pos = .{ .line = 0, .col = 0 } });
+    }
+    var jd = try joinStage(a, .cross, "d2", "", "");
+    jd.node.join.left_keys = &.{};
+    jd.node.join.right_keys = &.{};
+    var jc = try joinStage(a, .cross, "c", "", "");
+    jc.node.join.left_keys = &.{};
+    jc.node.join.right_keys = &.{};
+    const fc = try bin(a, .eq, try fld(a, "f_c"), try fld(a, "c_k"));
+    const cd = try bin(a, .eq, try fld(a, "c_d"), try fld(a, "d_k"));
+    const head = try a.dupe(ast.SelectItem, &.{ try tu.fieldItem(a, "f_c"), try tu.fieldItem(a, "f_v") });
+    const stages = [_]ast.Stage{ readStage(), tu.selectStage(a, head), jd, jc, filterStage(try bin(a, .@"and", fc, cd)), writeStage() };
+    const out = (try keyCrossJoins(a, &stages, &binds, null)).?;
+    try std.testing.expectEqualStrings("c", out[2].node.join.binding);
+    try std.testing.expectEqualStrings("d2", out[3].node.join.binding);
+    try std.testing.expect(out[2].node.join.deferred.len == 1 and out[2].node.join.deferred[0].where == fc);
+    try std.testing.expect(out[3].node.join.deferred.len == 1 and out[3].node.join.deferred[0].where == cd);
+    try std.testing.expect(out[4].node != .filter);
 }

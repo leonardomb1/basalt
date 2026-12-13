@@ -2302,6 +2302,29 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "a comma join whose WHERE equalities name bare columns joins by hash and answers as its JOIN ... ON form" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "o.csv", .data = "o_id,o_cust,o_amt\n1,10,5\n2,10,7\n3,20,1\n4,30,2\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "c_id,c_nation,c_amt\n10,1,0\n20,2,0\n40,1,0\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "n.csv", .data = "n_id,n_name\n1,br\n2,pt\n" });
+    const script =
+        \\LOAD INTO '$B/comma.csv' AS
+        \\SELECT n_name, count(*) AS k, sum(o_amt) AS s FROM '$B/o.csv' o, '$B/c.csv' c, '$B/n.csv' n
+        \\WHERE o_cust = c_id AND c_nation = n_id AND o_amt > c_amt GROUP BY n_name ORDER BY n_name;
+        \\LOAD INTO '$B/joined.csv' AS
+        \\SELECT n_name, count(*) AS k, sum(o_amt) AS s FROM '$B/o.csv' o JOIN '$B/c.csv' c ON o_cust = c_id JOIN '$B/n.csv' n ON c_nation = n_id
+        \\WHERE o_amt > c_amt GROUP BY n_name ORDER BY n_name;
+        \\
+    ;
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script, threads, &.{});
+        try expectFile(&tmp, "comma.csv", "n_name,k,s\nbr,2,12\npt,1,1\n");
+        try expectFile(&tmp, "joined.csv", "n_name,k,s\nbr,2,12\npt,1,1\n");
+    }
+}
+
 test "EXISTS and IN (SELECT ...) under OR, NOT or CASE answer as DuckDB's mark join does, NULLs included" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

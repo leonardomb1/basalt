@@ -562,6 +562,30 @@ pub fn materializeNamed(env: *Env, opts: RunOptions, name: []const u8, lanes_use
     return true;
 }
 
+/// The bindings, each one run into memory first standing as the select of its
+/// columns, for the filter hoist to know their names by (a union or a CTE held in
+/// memory, read by joins of a comma FROM whose WHERE names its columns bare); the
+/// bindings themselves when none was. Never planned from: the plan reads a held one
+/// from memory.
+fn namedBindings(env: *Env) !*const std.StringHashMap(ast.Pipeline) {
+    if (env.materialized.count() == 0) return env.bindings;
+    const out = try env.arena.create(std.StringHashMap(ast.Pipeline));
+    out.* = try env.bindings.cloneWithAllocator(env.arena);
+    var it = env.materialized.iterator();
+    while (it.next()) |m| {
+        const items = try env.arena.alloc(ast.SelectItem, m.value_ptr.schema.fields.len);
+        for (m.value_ptr.schema.fields, items) |f, *o| {
+            const parts = try env.arena.alloc([]const u8, 1);
+            parts[0] = f.name;
+            o.* = .{ .field = .{ .parts = parts } };
+        }
+        const st = try env.arena.alloc(ast.Stage, 1);
+        st[0] = .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
+        try out.put(m.key_ptr.*, .{ .stages = st, .pos = .{ .line = 0, .col = 0 } });
+    }
+    return out;
+}
+
 /// The rows a union run into memory first may hold, its branches each and itself;
 /// past them it runs as planned.
 const union_mem_rows: u64 = 1 << 23;
@@ -1312,7 +1336,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
 
     stages = try analyze.substFilterParams(arena, stages, env.params_expr);
 
-    if (try pushdown.hoistFilters(arena, env.gpa, stages, env.bindings, env.tables)) |hoisted| {
+    if (try pushdown.hoistFilters(arena, env.gpa, stages, try namedBindings(env), env.tables)) |hoisted| {
         env.log.log(.debug, "filter hoisted through a projection or join: {d} -> {d} stages", .{ stages.len, hoisted.len });
         stages = hoisted;
     }
@@ -1357,7 +1381,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         head_stages = joined;
     }
     if (inlined > 0) {
-        if (try pushdown.hoistFilters(arena, env.gpa, head_stages, env.bindings, env.tables)) |h| head_stages = h;
+        if (try pushdown.hoistFilters(arena, env.gpa, head_stages, try namedBindings(env), env.tables)) |h| head_stages = h;
         head_stages = try pruneKnown(env, head_stages);
     }
     const path_facts: path.Facts = .{
