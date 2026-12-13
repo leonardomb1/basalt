@@ -630,7 +630,7 @@ pub const Parser = struct {
     pub fn keepSortedCopies(self: *Parser, stages: []ast.Stage, keys: []const ast.SortKey) Error![]const []const u8 {
         var kept = std.array_list.Managed([]const u8).init(self.arena);
         for (keys) |k| {
-            if (k.field.parts.len != 1 or ast.nameIn(kept.items, k.field.parts[0])) continue;
+            if (k.position != 0 or k.field.parts.len != 1 or ast.nameIn(kept.items, k.field.parts[0])) continue;
             const n = k.field.parts[0];
             var buf: [max_way]usize = undefined;
             const way = try excludedOnWay(self.arena, stages, n, &buf);

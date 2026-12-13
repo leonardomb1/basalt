@@ -950,9 +950,19 @@ pub fn resolve(arena: std.mem.Allocator, in: types.Schema, st: ast.Stage, params
             break :blk .{ .distinct = on };
         },
         .sort => |s| blk: {
-            const qs = try arena.alloc(ast.QualName, s.keys.len);
-            for (s.keys, qs) |sk, *q| q.* = sk.field;
-            const idxs = try fieldIndices(arena, in, qs, diag);
+            var qs = std.array_list.Managed(ast.QualName).init(arena);
+            for (s.keys) |sk| if (sk.position == 0) try qs.append(sk.field);
+            const named = try fieldIndices(arena, in, qs.items, diag);
+            const idxs = try arena.alloc(usize, s.keys.len);
+            var ni: usize = 0;
+            for (s.keys, idxs) |sk, *idx| {
+                if (sk.position == 0) {
+                    idx.* = named[ni];
+                    ni += 1;
+                } else if (sk.position > in.fields.len) {
+                    return fail(diag, "ORDER BY position {d} is out of range: the query has {d} columns", .{ sk.position, in.fields.len });
+                } else idx.* = sk.position - 1;
+            }
             const ks = try arena.alloc(op.Sort.Key, s.keys.len);
             for (s.keys, idxs, ks) |sk, idx, *k| k.* = .{ .idx = idx, .desc = sk.desc, .nulls_first = sk.nulls_first };
             break :blk .{ .sort = ks };

@@ -1014,7 +1014,7 @@ pub fn buildTopN(env: *Env, srt: analyze.Resolved, lim: ast.Limit, child: op.Op)
     const o = try arena.create(op.TopN);
     o.* = .{ .child = child, .in_schema = srt.in, .keys = srt.plan.sort, .count = lim.count, .offset = lim.offset, .state = arena, .gpa = env.gpa };
 
-    if (env.pipe.pq_readers == 1 and s.keys.len == 1 and s.keys[0].field.parts.len == 1) {
+    if (env.pipe.pq_readers == 1 and s.keys.len == 1 and s.keys[0].position == 0 and s.keys[0].field.parts.len == 1) {
         if (env.pipe.pq_reader != null or env.pipe.pq_folder != null) {
             const t = try arena.create(Threshold);
             t.* = .{ .column = s.keys[0].field.last(), .desc = s.keys[0].desc, .nulls_first = s.keys[0].nulls_first };

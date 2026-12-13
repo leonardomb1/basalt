@@ -407,10 +407,13 @@ pub const Limit = struct { count: u64, offset: u64 = 0, count_expr: ?*Expr = nul
 pub const Distinct = struct { on: ?[]const QualName };
 
 /// `nulls_first` is resolved at parse time: as written, or else as DESC.
+/// `position`, when not 0, is `ORDER BY n` over a SELECT list with a `*`: the n-th
+/// column of the input, known once its schema is; `field` then spells n.
 pub const SortKey = struct {
     field: QualName,
     desc: bool,
     nulls_first: bool,
+    position: u32 = 0,
 
     pub fn nullsLabel(self: SortKey) []const u8 {
         if (self.nulls_first == self.desc) return "";

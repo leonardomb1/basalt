@@ -2302,6 +2302,30 @@ test "a long chain of CTEs, each reading the one before, plans and runs in time 
     }
 }
 
+test "ORDER BY a position over a SELECT list with a `*` orders by that column of the output, as DuckDB does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { out: []const u8, sql: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .out = "first_desc", .sql = "SELECT * FROM '$B/a.csv' ORDER BY 1 DESC", .want = "id,grp,amt\n3,b,5\n2,a,20\n1,a,10\n" },
+        .{ .out = "two_keys", .sql = "SELECT * FROM '$B/a.csv' ORDER BY 2, 3 DESC", .want = "id,grp,amt\n2,a,20\n1,a,10\n3,b,5\n" },
+        .{ .out = "computed", .sql = "SELECT *, amt * 2 AS d FROM '$B/a.csv' ORDER BY 4 DESC LIMIT 2", .want = "id,grp,amt,d\n2,a,20,40\n1,a,10,20\n" },
+        .{ .out = "except", .sql = "SELECT * EXCEPT (id) FROM '$B/a.csv' ORDER BY 2", .want = "grp,amt\nb,5\na,10\na,20\n" },
+    };
+    var script = std.array_list.Managed(u8).init(alloc);
+    defer script.deinit();
+    for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp, script.items, threads, &.{});
+        for (cases) |c| {
+            var name: [32]u8 = undefined;
+            try expectFile(&tmp, try std.fmt.bufPrint(&name, "{s}.csv", .{c.out}), c.want);
+        }
+    }
+    try expectRefusedAlike(alloc, &tmp, "SELECT * FROM '$B/a.csv' ORDER BY 4;", "ORDER BY position 4 is out of range: the query has 3 columns");
+}
+
 test "a CTE read again through CTEs that each read the one before twice is refused once past 64 reads, and runs under it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

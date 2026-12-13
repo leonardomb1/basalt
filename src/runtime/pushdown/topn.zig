@@ -71,6 +71,10 @@ pub fn classifyTopN(arena: std.mem.Allocator, stages: []const ast.Stage, why: *[
     const s = sort orelse return .{ .rows = rows };
     const keys = try arena.alloc(TopN.Key, s.keys.len);
     for (s.keys, keys) |k, *out| {
+        if (k.position != 0) {
+            why.* = try msgfmt.allocPrint(arena, "ORDER BY {d} names a column by its position", .{k.position});
+            return null;
+        }
         const src = (try sourceName(arena, mid[sel_start..selects_end], k.field)) orelse {
             why.* = try msgfmt.allocPrint(arena, "ORDER BY `{s}` is not a plain source column", .{k.field.last()});
             return null;

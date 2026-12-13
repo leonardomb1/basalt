@@ -344,7 +344,7 @@ fn renderStage(arena: std.mem.Allocator, src: ast.Stage, lr: LoopRow) anyerror!a
         },
         .sort => |st| {
             const keys = try arena.alloc(ast.SortKey, st.keys.len);
-            for (st.keys, keys) |k, *o| o.* = .{ .field = try renderQual(arena, k.field, lr), .desc = k.desc, .nulls_first = k.nulls_first };
+            for (st.keys, keys) |k, *o| o.* = .{ .field = try renderQual(arena, k.field, lr), .desc = k.desc, .nulls_first = k.nulls_first, .position = k.position };
             dst.node = .{ .sort = .{ .keys = keys } };
         },
         .limit => |l| {

@@ -803,6 +803,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
         while (true) {
             var q: ast.QualName = undefined;
             var was_qual = false;
+            var position: u32 = 0;
             if (self.isKw("identifier") and self.peekTag() == .lparen) {
                 q = try self.parseColRef();
             } else {
@@ -830,11 +831,16 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                     if (f.parts.len == 1 and namesOutput(first.out_keys, f.parts[0])) q.sides = &.{};
                 } else switch (e.*) {
                     .int_lit => |n| {
-                        const outs = first.out_keys orelse
-                            return self.fail(kpos, "ORDER BY {d} needs a SELECT list without `*` — name the column instead", .{n});
-                        if (n < 1 or n > outs.len)
-                            return self.fail(kpos, "ORDER BY position {d} is out of range", .{n});
-                        q = stripQual(outs[@intCast(n - 1)], &first.aliases);
+                        if (first.out_keys) |outs| {
+                            if (n < 1 or n > outs.len)
+                                return self.fail(kpos, "ORDER BY position {d} is out of range", .{n});
+                            q = stripQual(outs[@intCast(n - 1)], &first.aliases);
+                        } else {
+                            if (n < 1 or n > std.math.maxInt(u32))
+                                return self.fail(kpos, "ORDER BY position {d} is out of range", .{n});
+                            position = @intCast(n);
+                            q = try self.singleName(try std.fmt.allocPrint(self.arena, "{d}", .{n}));
+                        }
                     },
                     .str_lit => |s| {
                         try unambiguous(self, first.dups, s, "ORDER BY", kpos);
@@ -867,7 +873,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
             if (self.eatKw("desc")) {
                 desc = true;
             } else _ = self.eatKw("asc");
-            try keys.append(.{ .field = q, .desc = desc, .nulls_first = try self.parseNullsFirst(desc) });
+            try keys.append(.{ .field = q, .desc = desc, .nulls_first = try self.parseNullsFirst(desc), .position = position });
             try stripped.append(was_qual);
             if (!self.eat(.comma)) break;
         }

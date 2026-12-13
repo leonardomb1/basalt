@@ -630,6 +630,7 @@ const AggSink = struct {
         const tn = topNTail(self.tail) orelse return null;
         var keys = std.array_list.Managed(op.Sort.Key).init(arena);
         for (tn.keys) |k| {
+            if (k.position != 0) return null;
             const idx = self.la.out_schema.resolve(k.field.parts) orelse return null;
             try keys.append(.{ .idx = idx, .desc = k.desc, .nulls_first = k.nulls_first });
         }
