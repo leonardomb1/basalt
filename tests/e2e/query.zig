@@ -2312,6 +2312,8 @@ test "a window function no later query reads is left out, and what is read of th
         .{ .out = "one_read", .sql = "WITH c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY amt) AS rn, RANK() OVER (ORDER BY grp) AS rk FROM '$B/a.csv') SELECT id, rk FROM c ORDER BY id", .want = "id,rk\n1,1\n2,1\n3,3\n" },
         .{ .out = "filtered", .sql = "WITH c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY amt DESC) AS rn, COUNT(*) OVER (PARTITION BY grp) AS n FROM '$B/a.csv') SELECT id FROM c WHERE rn = 1", .want = "id\n2\n" },
         .{ .out = "joined", .sql = "WITH c AS (SELECT id, MAX(amt) OVER (PARTITION BY grp) AS top FROM '$B/a.csv') SELECT a.grp FROM c JOIN '$B/a.csv' a ON c.id = a.id ORDER BY a.id", .want = "grp\na\na\nb\n" },
+        .{ .out = "float_sum", .sql = "WITH d AS (SELECT id, grp, CAST(amt AS DOUBLE) AS f FROM '$B/a.csv'), c AS (SELECT id, SUM(f) OVER (PARTITION BY grp ORDER BY id) AS s, AVG(f) OVER (PARTITION BY grp) AS m FROM d) SELECT id FROM c ORDER BY id", .want = "id\n1\n2\n3\n" },
+        .{ .out = "int_sum_kept", .sql = "WITH c AS (SELECT id, SUM(amt) OVER (PARTITION BY grp ORDER BY id) AS s, SUM(CAST(amt AS DOUBLE)) OVER (PARTITION BY grp) AS t FROM '$B/a.csv') SELECT id, s FROM c ORDER BY id", .want = "id,s\n1,10\n2,30\n3,5\n" },
     };
     var script = std.array_list.Managed(u8).init(alloc);
     defer script.deinit();

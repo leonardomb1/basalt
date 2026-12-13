@@ -421,14 +421,48 @@ fn without(arena: std.mem.Allocator, stages: []ast.Stage, gone: []const usize) !
 
 /// The window's functions a later stage reads or that may fail on a row, none when
 /// no later stage reads any; null when that is all of them, when what follows is
-/// unprovable, or when the window also keeps only its top rows (`top_k`).
+/// unprovable, or when the window also keeps only its top rows (`top_k`). An unread
+/// SUM or AVG is kept marked `unread`, for `buildStage` to drop over a float.
 fn windowKept(arena: std.mem.Allocator, wd: ast.Window, after: []const ast.Stage) !?[]const ast.WindowFunc {
     if (wd.top_k != null) return null;
     const used = (try laterNames(arena, after)) orelse return null;
     var keep = std.array_list.Managed(ast.WindowFunc).init(arena);
-    for (wd.funcs) |f| if (used.contains(f.out) or !windowTotal(f)) try keep.append(f);
-    if (keep.items.len == wd.funcs.len) return null;
+    var marked = false;
+    for (wd.funcs) |f| {
+        if (used.contains(f.out)) {
+            try keep.append(f);
+        } else if (!windowTotal(f)) {
+            var k = f;
+            k.unread = sumOverFloat(f, null);
+            marked = marked or k.unread;
+            try keep.append(k);
+        }
+    }
+    if (keep.items.len == wd.funcs.len and !marked) return null;
     return try keep.toOwnedSlice();
+}
+
+/// Whether `f` is a SUM or AVG without expressions of its own, over a float when
+/// `in` says the argument's type: a float sum has no overflow to fail on.
+fn sumOverFloat(f: ast.WindowFunc, in: ?types.Schema) bool {
+    if (f.offset_expr != null or f.default != null or f.distinct) return false;
+    if (f.func != .agg or (f.func.agg != .sum and f.func.agg != .avg)) return false;
+    const q = f.arg orelse return false;
+    const s = in orelse return true;
+    const i = s.resolve(q.parts) orelse return false;
+    return s.fields[i].ty.kind == .float;
+}
+
+/// `stage`, a window, without its unread functions that cannot fail over `in`; null
+/// when it drops none.
+pub fn withoutUnread(arena: std.mem.Allocator, stage: ast.Stage, in: types.Schema) !?ast.Stage {
+    const wd = stage.node.window;
+    var keep = std.array_list.Managed(ast.WindowFunc).init(arena);
+    for (wd.funcs) |f| if (!f.unread or !sumOverFloat(f, in)) try keep.append(f);
+    if (keep.items.len == wd.funcs.len) return null;
+    var out = stage;
+    out.node.window.funcs = try keep.toOwnedSlice();
+    return out;
 }
 
 /// Whether `f` has a value on every row: a ranking, or an offset or a count, min or
@@ -1015,6 +1049,10 @@ pub const discoverRowsJson = @import("plan/discover.zig").discoverRowsJson;
 pub fn buildStage(env: *Env, stage: ast.Stage, child: op.Op, schema: types.Schema) anyerror!PipeRes {
     errdefer env.diag.stamp(stage.pos);
     if (stage.node == .join) return buildJoin(env, stage.node.join, stage.hints, schema, child, null);
+    if (stage.node == .window) if (try withoutUnread(env.arena, stage, schema)) |w| {
+        if (w.node.window.funcs.len == 0) return .{ .op = child, .schema = schema };
+        return buildOp(env, try resolveAt(env, schema, w), child);
+    };
     return buildOp(env, try resolveAt(env, schema, stage), child);
 }
 
@@ -1742,6 +1780,30 @@ test "pruneSelects: a window function no later stage reads is dropped, and the w
             return e;
         };
     }
+}
+
+test "withoutUnread: an unread SUM or AVG goes over a float and stays over an integer, which may overflow" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const out = try pruneSelects(a, try cteAndReader(a, "WITH c AS (SELECT k, f, SUM(f) OVER (ORDER BY k) AS s, AVG(k) OVER (ORDER BY k) AS m FROM 't.csv') SELECT k FROM c;"));
+    const w = for (out) |st| {
+        if (st.node == .window) break st;
+    } else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), w.node.window.funcs.len);
+    for (w.node.window.funcs) |f| try std.testing.expect(f.unread);
+    const in = types.Schema{ .fields = &[_]types.Schema.Field{
+        .{ .name = "k", .ty = types.Type.init(.int) },
+        .{ .name = "f", .ty = types.Type.init(.float) },
+    } };
+    const kept = (try withoutUnread(a, w, in)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), kept.node.window.funcs.len);
+    try std.testing.expectEqual(ast.AggFunc.avg, kept.node.window.funcs[0].func.agg);
+    const all_float = types.Schema{ .fields = &[_]types.Schema.Field{
+        .{ .name = "k", .ty = types.Type.init(.float) },
+        .{ .name = "f", .ty = types.Type.init(.float) },
+    } };
+    try std.testing.expectEqual(@as(usize, 0), (try withoutUnread(a, w, all_float)).?.node.window.funcs.len);
 }
 
 test "pruneSelects: a select stays whole before a plain DISTINCT, a `*`, a search or the output, or keeps what may fail" {

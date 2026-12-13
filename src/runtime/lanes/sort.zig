@@ -25,6 +25,7 @@ const op = @import("../../exec/op.zig");
 const openTailSink = @import("agg.zig").openTailSink;
 const profile = @import("../../exec/profile.zig");
 const resolveAt = @import("../plan.zig").resolveAt;
+const withoutUnread = @import("../plan.zig").withoutUnread;
 const SinkGuard = @import("../../exec/guard.zig").SinkGuard;
 const sinkLabel = @import("../connect.zig").sinkLabel;
 const std = @import("std");
@@ -99,6 +100,8 @@ pub fn runParallelSort(env: *Env, m: *const Morsels, shape: SortShape, w: ast.Wr
     const arena = env.arena;
     const pre = try chainAt(env, m.schema().*, shape.prefix);
     const row_schema = pre.out;
+    const srt = if (shape.srt.node == .window) (try withoutUnread(arena, shape.srt, row_schema.*)) orelse shape.srt else shape.srt;
+    if (srt.node == .window and srt.node.window.funcs.len == 0) return false;
 
     env.src_name = m.label();
     env.sink_name = sinkLabel(env, w);
@@ -106,7 +109,7 @@ pub fn runParallelSort(env: *Env, m: *const Morsels, shape: SortShape, w: ast.Wr
     var none = OneBatch{ .b = null, .sch = row_schema.* };
     var scan = op.Scan{ .src = none.source() };
     scan.stats.at = profile.merged_at;
-    const built = try buildOp(env, try resolveAt(env, row_schema.*, shape.srt), .{ .scan = &scan });
+    const built = try buildOp(env, try resolveAt(env, row_schema.*, srt), .{ .scan = &scan });
     var base: op.Sort = switch (built.op) {
         .sort => |so| so.*,
         .window => |wo| .{ .child = .{ .scan = &scan }, .in_schema = row_schema, .keys = try std.mem.concat(arena, op.Sort.Key, &.{ wo.part, wo.ord }), .threads = opts.lanes(), .space = env.space, .gpa = env.gpa },

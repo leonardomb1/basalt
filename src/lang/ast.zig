@@ -853,6 +853,9 @@ pub const WindowFunc = struct {
     distinct: bool = false,
     ignore_nulls: bool = false,
     frame: ?WinFrame = null,
+    /// No later stage reads it, but only its argument's type, known when the plan is
+    /// built, says whether it may fail (`plan.windowKept`).
+    unread: bool = false,
 };
 pub const FrameUnit = enum { rows, range };
 pub const IntervalUnit = enum { day, hour, minute, second };
