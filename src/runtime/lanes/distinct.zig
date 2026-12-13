@@ -70,7 +70,7 @@ const Item = struct {
 const Local = struct {
     mem: *LaneMem,
     arena: std.heap.ArenaAllocator,
-    cache: std.StringHashMapUnmanaged(keytable.StrId) = .empty,
+    cache: keytable.StrCache = .{},
 };
 
 /// DISTINCT as a parallel sink: each morsel deduped on its own into its item, so the

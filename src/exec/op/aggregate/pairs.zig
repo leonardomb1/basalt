@@ -487,7 +487,7 @@ test "pairs: a dictionary seen again is not re-interned into the state" {
     defer scratch.deinit();
     const sa = state.allocator();
     var strs: ?*keytable.StrTable = null;
-    var cache: std.StringHashMapUnmanaged(keytable.StrId) = .empty;
+    var cache: keytable.StrCache = .{};
     const in = keytable.Interner{ .table = &strs, .cache = &cache, .alloc = sa };
 
     const vals = try sa.alloc([]const u8, 10_000);

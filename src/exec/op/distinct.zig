@@ -46,7 +46,7 @@ pub const Distinct = struct {
     gpa: std.mem.Allocator,
     seen: ?Seen = null,
     strs: ?*keytable.StrTable = null,
-    str_cache: std.StringHashMapUnmanaged(keytable.StrId) = .empty,
+    str_cache: keytable.StrCache = .{},
     shared_strs: ?keytable.Interner = null,
     scratch: ?std.heap.ArenaAllocator = null,
     track_ords: bool = false,

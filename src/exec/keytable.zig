@@ -766,7 +766,7 @@ pub const StrTable = struct {
     const Shard = struct {
         mtx: std.Thread.Mutex = .{},
         arena: std.heap.ArenaAllocator,
-        map: std.StringHashMapUnmanaged(u32) = .empty,
+        map: std.HashMapUnmanaged(HStr, u32, HStr.Ctx, 80) = .empty,
         strs: std.ArrayListUnmanaged([]const u8) = .empty,
     };
 
@@ -788,14 +788,24 @@ pub const StrTable = struct {
         sh.mtx.lock();
         defer sh.mtx.unlock();
         const a = sh.arena.allocator();
-        const gop = try sh.map.getOrPut(a, s);
+        const gop = try sh.map.getOrPut(a, .{ .s = s, .h = h });
         if (!gop.found_existing) {
             const own = try a.dupe(u8, s);
-            gop.key_ptr.* = own;
+            gop.key_ptr.* = .{ .s = own, .h = h };
             gop.value_ptr.* = @intCast(sh.strs.items.len);
             try sh.strs.append(a, own);
         }
-        return .{ .id = (gop.value_ptr.* << shard_bits) | part, .own = gop.key_ptr.* };
+        return .{ .id = (gop.value_ptr.* << shard_bits) | part, .own = gop.key_ptr.s };
+    }
+
+    /// `s`'s id when the table holds it, never interning it.
+    fn find(self: *StrTable, s: []const u8, h: u64) ?u32 {
+        const part: u32 = @intCast(h & (shard_count - 1));
+        const sh = &self.parts[part];
+        sh.mtx.lock();
+        defer sh.mtx.unlock();
+        const v = sh.map.get(.{ .s = s, .h = h }) orelse return null;
+        return (v << shard_bits) | part;
     }
 
     pub fn at(self: *const StrTable, id: u32) []const u8 {
@@ -805,12 +815,56 @@ pub const StrTable = struct {
 
 pub const absent_id = std.math.maxInt(u32);
 
+/// A string beside its hash: what the shared table and a cache key by, so a lookup
+/// hashes the string once and neither map hashes its keys again as it grows.
+pub const HStr = struct {
+    s: []const u8,
+    h: u64,
+
+    pub const Ctx = struct {
+        pub fn hash(_: Ctx, k: HStr) u64 {
+            return k.h;
+        }
+        pub fn eql(_: Ctx, a: HStr, b: HStr) bool {
+            return a.h == b.h and std.mem.eql(u8, a.s, b.s);
+        }
+    };
+};
+
+/// An operator's private cache of interned strings. It pays where strings repeat,
+/// a lock saved per row, even while it warms up over a million names; where nearly
+/// every string is new it only doubles the work and the memory (fifty million
+/// distinct strings: a second map of them all, grown over and over). So, judged a
+/// window of `window` lookups at a time, one already past `big` strings that hit
+/// under a quarter of its window is dropped and the operator goes to the shared
+/// table directly.
+pub const StrCache = struct {
+    map: std.HashMapUnmanaged(HStr, StrId, HStr.Ctx, 80) = .empty,
+    met: u32 = 0,
+    hits: u32 = 0,
+    off: bool = false,
+
+    pub const window = 1 << 16;
+    pub const big = 1 << 22;
+
+    fn judge(self: *StrCache, alloc: std.mem.Allocator) void {
+        if (self.met < window) return;
+        if (self.map.count() >= big and self.hits < window / 4) {
+            self.off = true;
+            self.map.deinit(alloc);
+            self.map = .empty;
+        }
+        self.met = 0;
+        self.hits = 0;
+    }
+};
+
 /// One operator's view of the shared `StrTable`: a private cache in front of it, so
 /// a string already met costs no lock. `lookup` never interns, for a table frozen
 /// by spilling: a string never met is `absent_id`, which no held key can contain.
 pub const Interner = struct {
     table: *?*StrTable,
-    cache: *std.StringHashMapUnmanaged(StrId),
+    cache: *StrCache,
     alloc: std.mem.Allocator,
 
     fn shared(self: Interner) !*StrTable {
@@ -822,22 +876,37 @@ pub const Interner = struct {
     }
 
     pub fn id(self: Interner, s: []const u8) !StrId {
-        const gop = try self.cache.getOrPut(self.alloc, s);
-        if (!gop.found_existing) {
-            const h = std.hash.Wyhash.hash(0x5bd1e995, s);
-            const got = (try self.shared()).intern(s, h) catch |e| {
-                self.cache.removeByPtr(gop.key_ptr);
-                return e;
-            };
-            gop.key_ptr.* = got.own;
-            gop.value_ptr.* = .{ .id = got.id, .h = h };
+        const h = std.hash.Wyhash.hash(0x5bd1e995, s);
+        const c = self.cache;
+        if (c.off) return .{ .id = (try (try self.shared()).intern(s, h)).id, .h = h };
+        const gop = try c.map.getOrPut(self.alloc, .{ .s = s, .h = h });
+        c.met += 1;
+        if (gop.found_existing) {
+            c.hits += 1;
+            const v = gop.value_ptr.*;
+            c.judge(self.alloc);
+            return v;
         }
-        return gop.value_ptr.*;
+        const got = (try self.shared()).intern(s, h) catch |e| {
+            c.map.removeByPtr(gop.key_ptr);
+            return e;
+        };
+        gop.key_ptr.* = .{ .s = got.own, .h = h };
+        gop.value_ptr.* = .{ .id = got.id, .h = h };
+        c.judge(self.alloc);
+        return .{ .id = got.id, .h = h };
     }
 
+    /// `s`'s id where it was met, else `absent_id`: from the cache, or from the shared
+    /// table once the cache is dropped.
     pub fn lookup(self: Interner, s: []const u8) StrId {
-        if (self.cache.get(s)) |e| return e;
-        return .{ .id = absent_id, .h = std.hash.Wyhash.hash(0x5bd1e995, s) };
+        const h = std.hash.Wyhash.hash(0x5bd1e995, s);
+        if (self.cache.off) {
+            const t = self.table.* orelse return .{ .id = absent_id, .h = h };
+            return .{ .id = t.find(s, h) orelse absent_id, .h = h };
+        }
+        if (self.cache.map.get(.{ .s = s, .h = h })) |e| return e;
+        return .{ .id = absent_id, .h = h };
     }
 };
 
@@ -1296,9 +1365,29 @@ test "encode: a key with no word of the kind it meets is absent on a building si
     var enc = try Encoder.init(a, &.{0}, &.{.i64k});
     enc.want = &.{.int};
     var table: ?*StrTable = null;
-    var cache: std.StringHashMapUnmanaged(StrId) = .empty;
+    var cache: StrCache = .{};
     const in = Interner{ .table = &table, .cache = &cache, .alloc = a };
     const e = try enc.encode(a, &cols, 2, in, false);
     try std.testing.expectEqual(@as(i64, 3), e.keys[0]);
     try std.testing.expectEqualSlices(bool, &.{ false, true }, e.absent);
+}
+
+test "an interner whose cache is dropped takes ids from the shared table and looks strings up there, never interning on lookup" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var table: ?*StrTable = null;
+    defer if (table) |t| t.deinit();
+    var cache: StrCache = .{};
+    const in = Interner{ .table = &table, .cache = &cache, .alloc = a };
+    const before = try in.id("kept");
+    cache.off = true;
+    cache.map = .empty;
+    try std.testing.expectEqual(before.id, (try in.id("kept")).id);
+    const after = try in.id("new");
+    try std.testing.expect(after.id != before.id);
+    try std.testing.expectEqual(before.id, in.lookup("kept").id);
+    try std.testing.expectEqual(after.id, in.lookup("new").id);
+    try std.testing.expectEqual(absent_id, in.lookup("never").id);
+    try std.testing.expectEqual(absent_id, in.lookup("never").id);
 }

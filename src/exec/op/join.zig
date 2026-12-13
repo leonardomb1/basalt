@@ -383,7 +383,7 @@ pub const JoinIndex = struct {
     kinds: []const keyhash.KeyKind = &.{},
     want: []const types.TypeKind = &.{},
     strs: ?*keytable.StrTable = null,
-    str_cache: std.StringHashMapUnmanaged(keytable.StrId) = .empty,
+    str_cache: keytable.StrCache = .{},
     /// Each build row's key hash, as `probe` hashes a probe row, and whether its key
     /// has a null: what `filter` is built from.
     hashes: []const u64 = &.{},

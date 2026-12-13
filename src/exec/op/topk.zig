@@ -55,7 +55,7 @@ pub const TopK = struct {
     groups: std.ArrayListUnmanaged(Group) = .empty,
     lookup: ?Lookup = null,
     strs: ?*keytable.StrTable = null,
-    str_cache: std.StringHashMapUnmanaged(keytable.StrId) = .empty,
+    str_cache: keytable.StrCache = .{},
     stored: usize = 0,
     live: usize = 0,
 
