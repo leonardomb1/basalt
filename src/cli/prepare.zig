@@ -186,6 +186,28 @@ test "a declaration under a leading comment replaces the session's own, so the e
     for (try checkText(a, second.text, "<repl>", ".", .{})) |is| try std.testing.expect(is.warning);
 }
 
+test "a LET whose query holds a WITH is one declaration, its whole text, and stands; the CTE is no statement of the entry" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var decls = DeclStore.init(std.testing.allocator);
+    defer decls.deinit();
+    var diag: include.Diag = .{};
+    const cases = [_]struct { entry: []const u8, decl: []const u8, table: bool, executable: usize }{
+        .{ .entry = "LET a = TABLE (WITH b AS (SELECT 5 AS n) SELECT n FROM b); SELECT * FROM a;", .decl = "LET a = TABLE (WITH b AS (SELECT 5 AS n) SELECT n FROM b)", .table = true, .executable = 1 },
+        .{ .entry = "LET x = (WITH b AS (SELECT 6 AS n) SELECT n FROM b);", .decl = "LET x = (WITH b AS (SELECT 6 AS n) SELECT n FROM b)", .table = false, .executable = 0 },
+        .{ .entry = "LET t = TABLE (SELECT n FROM (WITH b AS (SELECT 7 AS n) SELECT n FROM b) s);", .decl = "LET t = TABLE (SELECT n FROM (WITH b AS (SELECT 7 AS n) SELECT n FROM b) s)", .table = true, .executable = 0 },
+    };
+    for (cases) |c| {
+        const e = try prepareEntry(a, &decls, c.entry, &diag, null);
+        try std.testing.expectEqual(@as(usize, 1), e.pending.len);
+        try std.testing.expectEqualStrings(c.decl, e.pending[0].text);
+        try std.testing.expectEqual(c.table, e.pending[0].id.table);
+        try std.testing.expectEqual(c.executable, e.executable);
+        try std.testing.expect(try declarationsStand(a, &decls, e.pending));
+    }
+}
+
 test "an entry's @include runs after the session has declarations, its lines keeping their numbers" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

@@ -250,6 +250,14 @@ def table_lets(binary):
            not st["ok"] and "unknown field `nope`" in st["error"]["msg"] and not data
            and not st2["ok"] and "unknown field `nope`" in st2["error"]["msg"]
            and rows(data3) == [{"b": 2}], (st, data, st2, st3))
+    data, st = k.run("LET t = TABLE (WITH w AS (SELECT 5 AS n) SELECT n FROM w); SELECT * FROM t;")
+    data2, st2 = k.run("SELECT * FROM t;")
+    _, st3 = k.run("LET x = (WITH w AS (SELECT 6 AS n) SELECT n FROM w);")
+    data4, _ = k.run("SELECT $x AS v;")
+    report("table LET: one whose query holds a WITH is declared and held, and so is a scalar LET's",
+           st.get("declared") == [{"kind": "let", "name": "t", "table": True, "rows": 1}] and rows(data) == [{"n": 5}]
+           and rows(data2) == [{"n": 5}] and st3.get("declared") == [{"kind": "let", "name": "x"}] and rows(data4) == [{"v": 6}],
+           (st, data2, st3, data4))
 
     k.send(op="reset", id="tr")
     _, st = k.reply()

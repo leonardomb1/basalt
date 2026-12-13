@@ -351,7 +351,8 @@ fn offsetOf(text: []const u8, pos: ast.Pos) ?usize {
 
 /// The entry's statements, each cut at its own last top-level `;`, so a statement
 /// function is one statement however many `;`s its body holds. Engine-made bindings
-/// (`__scalar1`, `__derived2`) are not the person's and are skipped.
+/// (`__scalar1`, `__derived2`) are not the person's and are skipped, and so is a
+/// statement the parser made inside another's text (a WITH's CTE in a LET's query).
 pub fn entryStatements(arena: std.mem.Allocator, text: []const u8, entry_at: usize, prog: ast.Program) ![]EntryStmt {
     const Found = struct { off: usize, stmt: ast.Stmt };
     var found = std.array_list.Managed(Found).init(arena);
@@ -369,9 +370,17 @@ pub fn entryStatements(arena: std.mem.Allocator, text: []const u8, entry_at: usi
             return x.off < y.off;
         }
     }.lt);
-    var out = std.array_list.Managed(EntryStmt).init(arena);
+    var outer = std.array_list.Managed(Found).init(arena);
+    var until: usize = 0;
     for (found.items, 0..) |f, i| {
         if (i + 1 < found.items.len and found.items[i + 1].off == f.off) continue;
+        if (f.off < until) continue;
+        try outer.append(f);
+        until = if (f.stmt == .func and f.stmt.func.body == .stmts) f.off + 1 else if (nextTopSemi(text, f.off)) |p| p + 1 else text.len;
+    }
+    found.items = outer.items;
+    var out = std.array_list.Managed(EntryStmt).init(arena);
+    for (found.items, 0..) |f, i| {
         const end = if (i + 1 < found.items.len) found.items[i + 1].off else text.len;
         var piece = text[f.off..end];
         const id: ?DeclId = switch (f.stmt) {
