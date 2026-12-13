@@ -87,10 +87,13 @@ const LaneParts = struct {
         for (&self.arenas) |*a| a.deinit();
     }
 
-    /// Release partition `p` once merged, leaving a fresh empty arena so `deinit` stays unconditional.
-    fn free(self: *LaneParts, p: usize) void {
+    /// Release partition `p` once merged, leaving a fresh empty arena so `deinit` stays
+    /// unconditional; the bytes it held.
+    fn free(self: *LaneParts, p: usize) usize {
+        const n = self.arenas[p].queryCapacity();
         self.arenas[p].deinit();
         self.arenas[p] = std.heap.ArenaAllocator.init(self.backing());
+        return n;
     }
 
     fn backing(self: *const LaneParts) std.mem.Allocator {
@@ -471,6 +474,8 @@ const AggSink = struct {
     /// its partials, whose DISTINCT pairs its merge reads when it settles.
     fn drain(self: *AggSink, p: usize) !void {
         const dst = &self.parts[p];
+        const grown = dst.arena.queryCapacity();
+        defer self.heldGrew(dst.arena.queryCapacity() -| grown);
         while (dst.next < self.partials.len and self.done[dst.next].load(.acquire)) : (dst.next += 1) {
             const ls = self.partials[dst.next].?;
             if (self.la.by.len == 0) {
@@ -492,8 +497,23 @@ const AggSink = struct {
             if (st.pairs.len > 0) return self.drainPairs(p);
             try dst.merge.?.addSet(st);
             st.freeTable();
-            ls.parts.free(p);
+            self.heldFreed(ls.parts.free(p));
         }
+    }
+
+    /// What `held` counts is what the lanes hold: each sealed partial's bytes until
+    /// its partitions are merged and freed, and the merged partitions as they grow.
+    /// Counting the sealed partials alone, and never the ones merged away, summed
+    /// every morsel's groups: a million groups over fifty row groups passed a 2 GiB
+    /// budget holding under one, and the aggregate went to disk.
+    fn heldGrew(self: *AggSink, n: usize) void {
+        if (self.budget > 0 and n > 0) _ = self.held.fetchAdd(n, .monotonic);
+    }
+
+    fn heldFreed(self: *AggSink, n: usize) void {
+        if (self.budget == 0 or n == 0) return;
+        var cur = self.held.load(.monotonic);
+        while (self.held.cmpxchgWeak(cur, cur -| n, .monotonic, .monotonic)) |seen| cur = seen;
     }
 
     /// The rest of `drain` for an aggregate with DISTINCT pairs: every partial done
@@ -514,7 +534,7 @@ const AggSink = struct {
             const ls = lp.?;
             if (ls.sets.len <= p or ls.sets[p].len == 0) continue;
             ls.sets[p].freeTable();
-            ls.parts.free(p);
+            self.heldFreed(ls.parts.free(p));
         }
         dst.next = end;
     }

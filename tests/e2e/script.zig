@@ -371,6 +371,49 @@ test "an explained loop prints one report per plan, rows grouped in order, the s
     for ([_][]const u8{ "never_a.csv", "never_c.csv", "never_c2.csv" }) |f| try std.testing.expectError(error.FileNotFound, tmp.dir.access(f, .{}));
 }
 
+test "a lane aggregate over many row groups counts only the partials it still holds against --op-memory, and stays in memory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var input = std.array_list.Managed(u8).init(alloc);
+    defer input.deinit();
+    try input.appendSlice("i,k,v\n");
+    for (0..1_200_000) |i| try input.writer().print("{d},{d},{d}\n", .{ i, i % 50_000, i % 7 });
+    try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = input.items });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const load = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/in.parquet' AS SELECT * FROM '{s}/in.csv';", .{ base, base });
+    defer alloc.free(load);
+    var ldiag: Diag = .{};
+    _ = try exec(alloc, load, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &ldiag);
+
+    const q = "SELECT k, count(*) AS c, sum(CAST(v AS DOUBLE)) AS s FROM '{s}/in.parquet' GROUP BY k ORDER BY k";
+    const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/lanes.csv' AS " ++ q ++ ";", .{ base, base });
+    defer alloc.free(script);
+    var rdiag: Diag = .{};
+    var cap = try StderrCapture.begin(tmp.dir);
+    const res = exec(alloc, script, .{ .threads = 4, .op_memory = 96 << 20, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+    const prof = try cap.end(alloc);
+    defer alloc.free(prof);
+    _ = try res;
+    errdefer std.debug.print("{s}\n", .{prof});
+    try std.testing.expect(std.mem.indexOf(u8, prof, "Path: parquet parallel aggregate, ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prof, "partitioned to disk") == null);
+
+    const serial = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/serial.csv' AS " ++ q ++ ";", .{ base, base });
+    defer alloc.free(serial);
+    const lanes = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/lanes.csv' AS " ++ q ++ ";", .{ base, base });
+    defer alloc.free(lanes);
+    var sdiag: Diag = .{};
+    _ = try exec(alloc, serial, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &sdiag);
+    _ = try exec(alloc, lanes, .{ .threads = 4, .op_memory = 96 << 20, .log = .{ .quiet = true, .summary = .none } }, &sdiag);
+    const a = try tmp.dir.readFileAlloc(alloc, "serial.csv", 1 << 24);
+    defer alloc.free(a);
+    const b = try tmp.dir.readFileAlloc(alloc, "lanes.csv", 1 << 24);
+    defer alloc.free(b);
+    try std.testing.expectEqualStrings(a, b);
+}
+
 test "EXPLAIN ANALYZE on lanes names the path, the in-memory or build-side scan, and the load's sink" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
