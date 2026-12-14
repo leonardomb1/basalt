@@ -11,6 +11,7 @@ const runToString = @import("harness.zig").runToString;
 const runCsvThreaded = @import("harness.zig").runCsvThreaded;
 const exec = @import("harness.zig").exec;
 const runScript = @import("harness.zig").runScript;
+const sortedLines = @import("harness.zig").sortedLines;
 const runScriptOpts = @import("harness.zig").runScriptOpts;
 const checkAndRun = @import("harness.zig").checkAndRun;
 const expectFile = @import("harness.zig").expectFile;
@@ -624,18 +625,6 @@ test "join probe side spanning multiple batches" {
     try std.testing.expectEqual(@as(usize, 2501), std.mem.count(u8, out, "\n"));
     try std.testing.expect(std.mem.startsWith(u8, out, "id,label\n0,Apple\n1,Banana\n"));
     try std.testing.expect(std.mem.indexOf(u8, out, "\n2499,Banana\n") != null);
-}
-
-fn sortedLines(alloc: std.mem.Allocator, text: []const u8) ![][]const u8 {
-    var lines = std.array_list.Managed([]const u8).init(alloc);
-    var it = std.mem.splitScalar(u8, std.mem.trimRight(u8, text, "\n"), '\n');
-    while (it.next()) |l| try lines.append(l);
-    std.mem.sort([]const u8, lines.items, {}, struct {
-        fn lt(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.lt);
-    return lines.toOwnedSlice();
 }
 
 test "join spill: a build side past --op-memory spills to disk, serially and under -j, and gives every row" {

@@ -201,3 +201,16 @@ pub const PeakAlloc = struct {
         _ = self.live.fetchSub(m.len, .monotonic);
     }
 };
+
+/// `text`'s lines sorted, for outputs whose row order is not promised.
+pub fn sortedLines(alloc: std.mem.Allocator, text: []const u8) ![][]const u8 {
+    var lines = std.array_list.Managed([]const u8).init(alloc);
+    var it = std.mem.splitScalar(u8, std.mem.trimRight(u8, text, "\n"), '\n');
+    while (it.next()) |l| try lines.append(l);
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return lines.toOwnedSlice();
+}

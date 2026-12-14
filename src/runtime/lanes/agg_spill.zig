@@ -200,9 +200,9 @@ pub const MergeSource = struct {
             ln.at += 1;
         }
         if (ln.reader == null) ln.reader = try spill.Reader.open(ln.run);
-        const b = (try ln.reader.?.next(arena)) orelse return error.CorruptSpill;
-        ln.left -= 1;
-        return b;
+        const j = (try ln.reader.?.nextJoined(arena, spill.joined_rows, ln.left)) orelse return error.CorruptSpill;
+        ln.left -= j.frames;
+        return j.batch;
     }
 
     fn closeFn(ptr: *anyopaque) void {

@@ -516,16 +516,16 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
     var out_schema = map.out.*;
     if (jshape) |js| {
         if (nextJoin(js.suffix) == js.suffix.len) {
-            const lp = (try resolveLaneJoin(env, js.join, js.join_hints, js.suffix, out_schema)) orelse return false;
+            const lp = (try resolveLaneJoin(env, js.join, js.join_hints, js.suffix, out_schema, m.count())) orelse return false;
             joins = try env.arena.dupe(LaneJoin, &.{lp.lane});
             out_schema = lp.out_schema;
         } else {
             const held: ?[]const Batch = if (m == .mem and map.recs.len == 0) m.mem.batches else null;
-            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held, 0)) orelse return false;
+            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held, m.count())) orelse return false;
             joins = chain.joins;
             out_schema = chain.out_schema;
         }
-        if (m == .parquet) m.parquet.keys = try laneParquetKeys(env, js, joins[0], map_stages);
+        if (m == .parquet and joins[0].spill == null) m.parquet.keys = try laneParquetKeys(env, js, joins[0], map_stages);
     }
     try mapDrive(env, &m, map.recs, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, 0);
     return true;
@@ -652,7 +652,7 @@ pub fn runParallelSqlMapJoin(env: *Env, stages: []const ast.Stage, shape: MapJoi
     for (env.sources.items[src_base..]) |sc| sc.close();
     env.sources.shrinkRetainingCapacity(src_base);
 
-    const lp = (try resolveLaneJoin(env, shape.join, shape.join_hints, shape.suffix, pre.out.*)) orelse return false;
+    const lp = (try resolveLaneJoin(env, shape.join, shape.join_hints, shape.suffix, pre.out.*, 0)) orelse return false;
 
     var where_extra: ?[]const u8 = null;
     if (try narrowingKeyExprs(arena, shape, lp.lane, shape.prefix)) |exprs| {

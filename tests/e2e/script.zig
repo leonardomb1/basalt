@@ -16,6 +16,7 @@ const run = basalt.runtime.run;
 const runScript = @import("harness.zig").runScript;
 const exec = @import("harness.zig").exec;
 const runScriptOpts = @import("harness.zig").runScriptOpts;
+const sortedLines = @import("harness.zig").sortedLines;
 const checkAndRun = @import("harness.zig").checkAndRun;
 const expectFile = @import("harness.zig").expectFile;
 const expectRefusedAlike = @import("harness.zig").expectRefusedAlike;
@@ -372,7 +373,7 @@ test "an explained loop prints one report per plan, rows grouped in order, the s
     for ([_][]const u8{ "never_a.csv", "never_c.csv", "never_c2.csv" }) |f| try std.testing.expectError(error.FileNotFound, tmp.dir.access(f, .{}));
 }
 
-test "a lane join whose build side passes --op-memory is partitioned to disk and joined on the lanes, as in memory, for inner, left, semi and anti joins, the same at every -j" {
+test "a lane join whose build side passes --op-memory is partitioned to disk and joined on the lanes, as in memory, for inner, left, semi and anti joins, under an aggregate or writing its rows, the same at every -j" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -452,6 +453,47 @@ test "a lane join whose build side passes --op-memory is partitioned to disk and
     const three = try runScriptOpts(alloc, &tmp, fscript, .{ .threads = 3, .op_memory = 4 << 20, .spill_dir = spill_dir });
     defer alloc.free(three);
     try std.testing.expectEqualStrings(two, three);
+
+    const row_queries = [_][]const u8{
+        "SELECT p.i, b.v FROM '$B/p.parquet' p JOIN '$B/b.parquet' b ON p.k = b.k",
+        "SELECT p.i, p.k, b.v FROM '$B/p.parquet' p LEFT JOIN '$B/b.parquet' b ON p.k = b.k",
+        "SELECT p.i FROM '$B/p.parquet' p WHERE NOT EXISTS (SELECT 1 FROM '$B/b.parquet' b WHERE b.k = p.k)",
+    };
+    for (row_queries, 0..) |tmpl, qi| {
+        const rq = try std.mem.replaceOwned(u8, alloc, tmpl, "$B", base);
+        defer alloc.free(rq);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, rq });
+        defer alloc.free(script);
+        const want = try runScriptOpts(alloc, &tmp, script, .{ .threads = 1 });
+        defer alloc.free(want);
+        const want_lines = try sortedLines(alloc, want);
+        defer alloc.free(want_lines);
+        errdefer std.debug.print("row query {d}\n", .{qi});
+        const on_two = try runScriptOpts(alloc, &tmp, script, .{ .threads = 2, .op_memory = 4 << 20, .spill_dir = spill_dir });
+        defer alloc.free(on_two);
+        const on_three = try runScriptOpts(alloc, &tmp, script, .{ .threads = 3, .op_memory = 4 << 20, .spill_dir = spill_dir });
+        defer alloc.free(on_three);
+        try std.testing.expectEqualStrings(on_two, on_three);
+        const got_lines = try sortedLines(alloc, on_two);
+        defer alloc.free(got_lines);
+        try std.testing.expectEqual(want_lines.len, got_lines.len);
+        for (want_lines, got_lines) |w, g| try std.testing.expectEqualStrings(w, g);
+    }
+    {
+        const rq = try std.mem.replaceOwned(u8, alloc, row_queries[0], "$B", base);
+        defer alloc.free(rq);
+        const rexplain = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, rq });
+        defer alloc.free(rexplain);
+        var mdiag: Diag = .{};
+        var mcap = try StderrCapture.begin(tmp.dir);
+        const mres = exec(alloc, rexplain, .{ .threads = 4, .op_memory = 4 << 20, .spill_dir = spill_dir, .log = .{ .quiet = true, .summary = .none } }, &mdiag);
+        const mprof = try mcap.end(alloc);
+        defer alloc.free(mprof);
+        _ = try mres;
+        errdefer std.debug.print("{s}\n", .{mprof});
+        try std.testing.expect(std.mem.indexOf(u8, mprof, "parallel map+join") != null);
+        try std.testing.expect(std.mem.indexOf(u8, mprof, "Spilled to disk") != null);
+    }
 
     const q = try std.mem.replaceOwned(u8, alloc, queries[0], "$B", base);
     defer alloc.free(q);

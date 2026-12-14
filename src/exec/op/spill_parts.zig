@@ -36,6 +36,34 @@ pub fn partOf(h: u64, depth: u8) u8 {
     return @intCast(keyhash.fmix64(h ^ (0x9E3779B97F4A7C15 *% (@as(u64, depth) + 1))) >> 60);
 }
 
+/// A batch's rows grouped by the partition each goes to, in input order within each:
+/// one pass to count, one to place, where a pass per partition costs `parts` times.
+pub const Order = struct {
+    order: []usize,
+    starts: []usize,
+
+    pub fn rowsOf(self: Order, p: usize) []const usize {
+        return self.order[self.starts[p]..self.starts[p + 1]];
+    }
+};
+
+/// `dest[r]`, each below `parts` or else dropped, as an `Order`.
+pub fn orderBy(scratch: std.mem.Allocator, dest: anytype, parts: usize) !Order {
+    const starts = try scratch.alloc(usize, parts + 1);
+    @memset(starts, 0);
+    for (dest) |d| {
+        if (d < parts) starts[d + 1] += 1;
+    }
+    for (1..parts + 1) |p| starts[p] += starts[p - 1];
+    const order = try scratch.alloc(usize, starts[parts]);
+    const fill = try scratch.dupe(usize, starts[0..parts]);
+    for (dest, 0..) |d, r| if (d < parts) {
+        order[fill[d]] = r;
+        fill[d] += 1;
+    };
+    return .{ .order = order, .starts = starts };
+}
+
 /// An allocator that counts the bytes it hands out, never what is freed: over an
 /// arena that is closer to what is held than counting frees would be.
 pub const Meter = struct {
@@ -153,18 +181,14 @@ pub const Parts = struct {
     }
 
     fn write(self: *Parts, scratch: std.mem.Allocator, b: Batch, dest: []const u8) !void {
-        const mask = try scratch.alloc(bool, b.len);
+        const by = try orderBy(scratch, dest[0..b.len], fanout);
+        const cols = try scratch.alloc(column.Column, b.columns.len);
         for (0..fanout) |p| {
-            var n: usize = 0;
-            for (dest[0..b.len], mask) |d, *m| {
-                m.* = d == p;
-                if (m.*) n += 1;
-            }
-            if (n == 0) continue;
-            const cols = try scratch.alloc(column.Column, b.columns.len);
-            try column.gatherColumns(scratch, b.columns, cols, mask, n);
+            const idx = by.rowsOf(p);
+            if (idx.len == 0) continue;
+            for (cols, b.columns) |*out, col| out.* = try column.permute(scratch, col, idx);
             if (self.writers[p] == null) self.writers[p] = try spill.Writer.init(self.space, self.alloc, self.schema, self.tag);
-            try self.writers[p].?.write(.{ .schema = self.schema, .columns = cols, .len = n });
+            try self.writers[p].?.write(.{ .schema = self.schema, .columns = cols, .len = idx.len });
         }
     }
 
@@ -281,4 +305,15 @@ pub fn Replay(comptime T: type) type {
             self.idx = self.runs.len;
         }
     };
+}
+
+test "orderBy: rows grouped by partition in input order, rows past the partitions dropped" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const dest = [_]u8{ 2, 0, keep, 2, 1, 0, keep, 2 };
+    const by = try orderBy(ar.allocator(), &dest, 3);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 5 }, by.rowsOf(0));
+    try std.testing.expectEqualSlices(usize, &.{4}, by.rowsOf(1));
+    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 7 }, by.rowsOf(2));
+    try std.testing.expectEqual(@as(usize, 6), by.order.len);
 }

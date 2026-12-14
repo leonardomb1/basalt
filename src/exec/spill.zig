@@ -289,6 +289,23 @@ pub const Writer = struct {
     }
 };
 
+/// What `Reader.nextJoined` hands out: a batch and how many of the file's it holds.
+pub const Joined = struct { batch: Batch, frames: u32 };
+
+/// The rows a read-back batch is joined up to (`Reader.nextJoined`).
+pub const joined_rows = 4096;
+
+/// A reader whose `next` joins small batches up to `joined_rows`, for a caller that
+/// pulls batches by `next` and never counts them.
+pub const Joining = struct {
+    r: *Reader,
+
+    pub fn next(self: Joining, arena: std.mem.Allocator) !?Batch {
+        const j = (try self.r.nextJoined(arena, joined_rows, std.math.maxInt(u32))) orelse return null;
+        return j.batch;
+    }
+};
+
 pub const Reader = struct {
     map: filemap.Map,
     schema: *const types.Schema,
@@ -398,6 +415,42 @@ pub const Reader = struct {
             };
         }
         return .{ .schema = self.schema, .columns = cols, .len = @intCast(rows) };
+    }
+
+    /// The rows of the batch `next` would hand out, null at the end, nothing read.
+    fn peekRows(self: *const Reader) ?u64 {
+        if (self.c.left() < @sizeOf(u64)) return null;
+        return std.mem.bytesToValue(u64, self.map[self.c.i..][0..@sizeOf(u64)]);
+    }
+
+    /// The next batches in order, at most `max_frames` of them, laid end to end in
+    /// `arena` while they hold fewer than `min_rows` rows and the next is small too,
+    /// and how many were taken. A batch that stands alone is handed out as `next`
+    /// hands it, a view of the mapping. Hash partitioning writes a batch's rows as
+    /// many small ones, which everything reading them back pays for per batch.
+    pub fn nextJoined(self: *Reader, arena: std.mem.Allocator, min_rows: usize, max_frames: u32) !?Joined {
+        const first = (try self.next(arena)) orelse return null;
+        var total: usize = first.len;
+        var frames: u32 = 1;
+        if (total >= min_rows or frames >= max_frames) return .{ .batch = first, .frames = 1 };
+        var parts = std.ArrayListUnmanaged(Batch).empty;
+        try parts.append(arena, first);
+        while (total < min_rows and frames < max_frames) {
+            const n = self.peekRows() orelse break;
+            if (n >= min_rows) break;
+            const b = (try self.next(arena)) orelse break;
+            try parts.append(arena, b);
+            total += b.len;
+            frames += 1;
+        }
+        if (parts.items.len == 1) return .{ .batch = first, .frames = 1 };
+        const cols = try arena.alloc(Column, first.columns.len);
+        const chunks = try arena.alloc(Column, parts.items.len);
+        for (cols, 0..) |*c, k| {
+            for (chunks, parts.items) |*ch, b| ch.* = b.columns[k];
+            c.* = try column.concat(arena, chunks, total);
+        }
+        return .{ .batch = .{ .schema = self.schema, .columns = cols, .len = total }, .frames = frames };
     }
 
     /// Nested storage of type `ty` for `rows` rows, its children mapped in place as a
@@ -803,4 +856,39 @@ test "spill writes a nested column's children as columns and maps them back, acr
         r.releaseRead();
     }
     try testing.expectEqual(@as(usize, 3), n);
+}
+
+test "spill reader joins small batches up to a row count and a batch limit, in order, a large batch standing alone" {
+    var td = try TestDir.init(std.math.maxInt(u64));
+    defer td.deinit();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const lens = [_]usize{ 3, 0, 5, 2, 40, 4, 4, 1 };
+    var batches: [lens.len]Batch = undefined;
+    var seed: usize = 0;
+    for (&batches, lens) |*b, n| {
+        b.* = try allKindsBatch(a, n, seed);
+        seed += n;
+    }
+    var w = try Writer.init(td.ds.space(), a, &all_schema, "joined");
+    errdefer w.abort();
+    for (batches) |b| try w.write(b);
+    const run = try w.finish();
+    defer discard(run);
+
+    var r = try Reader.open(run);
+    defer r.close();
+    const want = [_]struct { rows: usize, frames: u32 }{ .{ .rows = 10, .frames = 4 }, .{ .rows = 40, .frames = 1 }, .{ .rows = 8, .frames = 2 }, .{ .rows = 1, .frames = 1 } };
+    const limits = [_]u32{ 10, 10, 2, 10 };
+    seed = 0;
+    for (want, limits) |wnt, lim| {
+        const j = (try r.nextJoined(a, 12, lim)).?;
+        try testing.expectEqual(wnt.rows, j.batch.len);
+        try testing.expectEqual(wnt.frames, j.frames);
+        try expectSameBatch(try allKindsBatch(a, wnt.rows, seed), j.batch);
+        seed += wnt.rows;
+    }
+    try testing.expect((try r.nextJoined(a, 12, 10)) == null);
 }

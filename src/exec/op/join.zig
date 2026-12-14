@@ -224,31 +224,15 @@ const Split = struct {
         if (b.len == 0) return;
         const classes = try partClasses(scratch, b, self.keys, self.mixed);
         const parts = try scratch.alloc(u8, b.len);
-        var counts = [_]usize{0} ** (grace_parts + 1);
-        for (parts, 0..) |*p, r| {
-            p.* = partOf(b.columns, self.keys, classes, r, self.depth, self.nulls);
-            if (p.* != drop_row) counts[p.*] += 1;
-        }
-        var starts: [grace_parts + 1]usize = undefined;
-        var at: usize = 0;
-        for (&starts, counts) |*s, c| {
-            s.* = at;
-            at += c;
-        }
-        const order = try scratch.alloc(usize, at);
-        var fill = starts;
-        for (parts, 0..) |p, r| {
-            if (p == drop_row) continue;
-            order[fill[p]] = r;
-            fill[p] += 1;
-        }
-        for (&self.ws, starts, counts) |*w, s, c| {
-            if (c == 0) continue;
-            const idx = order[s..][0..c];
-            const cols = try scratch.alloc(column.Column, b.columns.len);
+        for (parts, 0..) |*p, r| p.* = partOf(b.columns, self.keys, classes, r, self.depth, self.nulls);
+        const by = try spill_parts.orderBy(scratch, parts, grace_parts + 1);
+        const cols = try scratch.alloc(column.Column, b.columns.len);
+        for (&self.ws, 0..) |*w, p| {
+            const idx = by.rowsOf(p);
+            if (idx.len == 0) continue;
             for (cols, b.columns) |*out, col| out.* = try column.permute(scratch, col, idx);
             if (w.* == null) w.* = try spill.Writer.init(self.space, self.arena.allocator(), self.schema, self.tag);
-            try w.*.?.write(.{ .schema = b.schema, .columns = cols, .len = c });
+            try w.*.?.write(.{ .schema = b.schema, .columns = cols, .len = idx.len });
         }
     }
 
@@ -257,7 +241,7 @@ const Split = struct {
         defer r.close();
         var scratch = std.heap.ArenaAllocator.init(pagecache.process);
         defer scratch.deinit();
-        while (try r.next(scratch.allocator())) |b| {
+        while (try (spill.Joining{ .r = &r }).next(scratch.allocator())) |b| {
             try self.add(scratch.allocator(), b);
             _ = scratch.reset(.retain_capacity);
         }
@@ -1348,7 +1332,7 @@ pub const Join = struct {
         while (true) {
             if (g.index) |ix| {
                 if (!self.probe_done) {
-                    if (g.reader) |*r| if (try self.probeStep(arena, ix, r)) |b| return b;
+                    if (g.reader) |*r| if (try self.probeStep(arena, ix, spill.Joining{ .r = r })) |b| return b;
                     self.probe_done = true;
                 }
                 if (try self.drain(arena, ix)) |b| return b;
@@ -1357,7 +1341,7 @@ pub const Join = struct {
                 continue;
             }
             if (g.lone) |*r| {
-                if (try r.next(arena)) |b| {
+                if (try (spill.Joining{ .r = r }).next(arena)) |b| {
                     if (b.len > 0) return try self.loneOut(arena, b);
                     continue;
                 }
@@ -1498,7 +1482,7 @@ pub const Join = struct {
         defer r.close();
         var held = std.array_list.Managed(Batch).init(pa);
         var bytes: usize = 0;
-        while (try r.next(pa)) |b| {
+        while (try (spill.Joining{ .r = &r }).next(pa)) |b| {
             try held.append(b);
             bytes += b.heapBytes();
         }

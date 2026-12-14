@@ -165,18 +165,14 @@ pub const Router = struct {
         const dest = try scratch.alloc(u32, b.len);
         const active = if (self.active > 0) self.active else self.parts;
         for (dest, 0..) |*d, r| d.* = @intCast(rowHash(b, self.by, r) % fine % active);
-        const mask = try scratch.alloc(bool, b.len);
+        const by = try spill_parts.orderBy(scratch, dest, self.parts);
         const cols = try scratch.alloc(column.Column, b.columns.len);
         for (0..self.parts) |p| {
-            var n: usize = 0;
-            for (dest, mask) |d, *m| {
-                m.* = d == p;
-                n += @intFromBool(m.*);
-            }
-            if (n == 0) continue;
-            try column.gatherColumns(scratch, b.columns, cols, mask, n);
+            const idx = by.rowsOf(p);
+            if (idx.len == 0) continue;
+            for (cols, b.columns) |*out, col| out.* = try column.permute(scratch, col, idx);
             if (l.writers[p] == null) l.writers[p] = try spill.Writer.init(self.space, l.arena.allocator(), self.schema, "join-lanes");
-            try l.writers[p].?.write(.{ .schema = self.schema, .columns = cols, .len = n });
+            try l.writers[p].?.write(.{ .schema = self.schema, .columns = cols, .len = idx.len });
             const tags = &l.tags[p];
             if (tags.items.len > 0 and tags.items[tags.items.len - 1].morsel == morsel) {
                 tags.items[tags.items.len - 1].batches += 1;
@@ -353,14 +349,25 @@ fn shareOf(op_memory: usize) usize {
     return @max(op_memory / spill_parts.fanout, 1);
 }
 
+/// The levels a grace join holding `cap` bytes splits a build side of `bytes`
+/// through, `fanout` ways a level, before each piece fits.
+fn levels(bytes: u64, cap: u64) u32 {
+    var n = bytes;
+    var d: u32 = 0;
+    while (n > cap) : (d += 1) n /= spill_parts.fanout;
+    return d;
+}
+
 /// Whether a build side of `bytes` split into `parts` probe partitions (fewer than
-/// `fine` taken as they are) gives partitions that fit their share: past it each
-/// would spill level after level, slower than the serial plan's one spilling join
-/// under the whole budget. It depends on the data and `--op-memory`, never on `-j`.
+/// `fine` taken as they are) gives partitions that spill no deeper under their share
+/// than the serial plan's one join does under the whole budget: each level rewrites
+/// every row, and deeper than that the lanes lose what they gain. It depends on the
+/// data and `--op-memory`, never on `-j`.
 pub fn fits(bytes: u64, parts: usize, op_memory: usize) bool {
     const split = @min(parts, fine);
     if (split == 0) return false;
-    return bytes * index_factor / split <= shareOf(op_memory);
+    const held = bytes * index_factor;
+    return levels(held / split, shareOf(op_memory)) <= levels(held, op_memory);
 }
 
 /// `p`, whose join `k` is spilled: the probe rows routed through the stages and
@@ -391,12 +398,12 @@ pub fn drive(arena: std.mem.Allocator, p: Pipeline, k: usize, snk: ParallelSink,
     return @max(used, try @import("morsels.zig").drive(arena, pc, snk, lanes));
 }
 
-test "fits: partitions fit their share of --op-memory by the build's bytes over at most `fine` of them, whatever -j" {
-    const gb: usize = 1 << 30;
-    try std.testing.expect(fits(800 << 20, 50, 2 * gb));
-    try std.testing.expect(!fits(800 << 20, 2, 2 * gb));
-    try std.testing.expect(!fits(40 << 20, 49, 16 << 20));
-    try std.testing.expect(fits(2 << 20, 60, 4 << 20));
-    try std.testing.expectEqual(fits(800 << 20, 64, 2 * gb), fits(800 << 20, 5000, 2 * gb));
-    try std.testing.expect(!fits(1, 0, 2 * gb));
+test "fits: partitions spill no deeper than the serial join would, whatever -j" {
+    const mb: usize = 1 << 20;
+    try std.testing.expect(fits(800 * mb, 50, 256 * mb));
+    try std.testing.expect(fits(50 * mb, 13, 16 * mb));
+    try std.testing.expect(!fits(12 * mb, 2, 16 * mb));
+    try std.testing.expect(fits(2 * mb, 60, 4 * mb));
+    try std.testing.expectEqual(fits(800 * mb, 64, 2048 * mb), fits(800 * mb, 5000, 2048 * mb));
+    try std.testing.expect(!fits(1, 0, 2048 * mb));
 }

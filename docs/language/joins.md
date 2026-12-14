@@ -309,12 +309,15 @@ raise `--op-memory` or `max_build`, or filter that key out; one under it is held
 whole. A partition still past that after 4 levels fails too. A `NOT IN` build side
 never spills, since one null on it changes every row's answer, and fails with
 an error naming the limit once it passes `--op-memory`.
-Under `-j`, an aggregate over an inner, left, semi or anti join whose build side
-is a local Parquet read stays on the lanes past the limit, when the probe side has
-enough row groups that each partition's share of the build fits a sixteenth of
-`--op-memory`: the lanes read the build side again and split it by key into
-files, then split the probe side the same way as they read it, and join the
-partitions in parallel, each spilling further within its share as above. Any
+Under `-j`, an inner, left, semi or anti join whose build side is a local Parquet
+read stays on the lanes past the limit, whether an aggregate follows it or its
+rows are written out, when the probe side has enough row groups or ranges that
+its partitions, each given a sixteenth of `--op-memory`, split no more levels
+than the one serial join would under all of it: the lanes read the build side
+again and split it by key into files, then split the probe side the same way as
+they read it, and join the partitions in parallel, each spilling further within
+its share as above. Its rows come out partition by partition, the same at every
+`-j`. Any
 other build side past the limit sends the pipeline back to a serial run, which
 reads that side again — a second query for a SQL source. `--spill-cap`
 bounds the disk a run's spills hold at once (8 GiB by default; a partition's files

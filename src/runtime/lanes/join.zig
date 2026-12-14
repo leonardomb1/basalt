@@ -410,9 +410,9 @@ fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analy
 /// a join that could spill serially, or when its keys all turned out to be filters
 /// (a nested-loop join): its reads are closed and the caller falls back to the
 /// serial plan, which reads that side again.
-pub fn resolveLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, left_schema: types.Schema) anyerror!?LaneJoinPlan {
+pub fn resolveLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, left_schema: types.Schema, spill_parts: usize) anyerror!?LaneJoinPlan {
     var pj = (try planLaneJoin(env, j, join_hints, suffix, left_schema, suffix)) orelse return null;
-    return indexLaneJoin(env, &pj, pj.build, 0);
+    return indexLaneJoin(env, &pj, pj.build, spill_parts);
 }
 
 /// The join resolved over its planned build side, nothing read yet; null, its reads
