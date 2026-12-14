@@ -59,12 +59,35 @@ fn abortLaneStreamInsert(ctx: *anyopaque) void {
 /// INSERT names, emptied), the Stream Load target until one `INSERT ... SELECT`
 /// moves the rows into the target.
 pub fn streamInsertPlan(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema) !*ReplacePlan {
+    return stagedPlan(env, conn, w, schema, false);
+}
+
+fn stagedPlan(env: *Env, conn: ast.Connection, w: ast.Write, schema: types.Schema, changes: bool) !*ReplacePlan {
     const info = sqlConnInfo(conn).?;
     const cfg = try resolveDbConfig(env, conn, info.port);
     const p = try env.arena.create(ReplacePlan);
-    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .insert = true };
+    p.* = .{ .gpa = env.gpa, .kind = info.kind, .cfg = cfg, .dialect = info.dialect, .target = w.target, .schema = schema, .how = env.cutover, .errctx = env.errctx, .insert = true, .changes = changes };
     p.prepare(env.arena) catch |e| return planErr(env.diag, try @import("sink.zig").insertSetupFailed(env, conn.connector, w.target, e));
     return p;
+}
+
+/// A StarRocks or Doris change load's staging (`USING changes`, an UPSERT without
+/// PARTIAL COLS): the target set up as any UPSERT's (made when missing), then a
+/// table of the run's own the lanes load, its rows moved into the target by one
+/// `INSERT ... SELECT` once they are all there, which a primary key table takes as
+/// an upsert. Loaded straight into the target, each lane's transactions commit as
+/// they fill, so a run stopped between them leaves the target's largest position,
+/// `$since`, past rows another lane never committed; the next run would skip them.
+/// Null for any other write.
+pub fn streamChangePlan(env: *Env, conn: ast.Connection, flavor: streamload.Flavor, cfg: streamload.Config, w: ast.Write, schema: types.Schema) !?*ReplacePlan {
+    if (w.changes == null or w.mode != .upsert or w.mode.upsert.partial != null) return null;
+    const setup = streamload.StreamLoadSink.open(env.gpa, cfg, w.target, schema, w.mode) catch |e|
+        return srOpenErr(env, e, try msgfmt.allocPrint(env.arena, "{s} setup failed", .{flavor.name()}));
+    setup.logger = env.log;
+    setup.errctx = env.errctx;
+    setup.sink().close() catch |e|
+        return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} setup close failed: {s}", .{ flavor.name(), @errorName(e) }));
+    return try stagedPlan(env, conn, w, schema, true);
 }
 
 fn openLaneStreamLoadSink(ctx_ptr: *anyopaque, gpa: std.mem.Allocator, lane_idx: usize) anyerror!driver.Sink {
@@ -109,6 +132,12 @@ pub const ReplacePlan = struct {
     staging: []const u8 = "",
     /// An INSERT: staged by its own columns, applied by one `INSERT … SELECT`.
     insert: bool = false,
+    /// A change load's INSERT (`streamChangePlan`), named so in its errors. Its
+    /// staging table is made when the first lane loads a row (`ready`), so a run
+    /// with nothing new makes, fills and drops none.
+    changes: bool = false,
+    ready: bool = false,
+    ready_mtx: std.Thread.Mutex = .{},
     /// A SQL Server UPSERT's keys: staged by its own columns, refused when a key is
     /// staged twice, applied by one `MERGE`.
     upsert: ?[]const []const u8 = null,
@@ -126,6 +155,21 @@ pub const ReplacePlan = struct {
     /// Names this run's staging table, in `arena`, and creates it.
     pub fn prepare(self: *ReplacePlan, arena: std.mem.Allocator) !void {
         self.staging = try replace.stagingName(arena, self.target, std.crypto.random.int(u32));
+        if (self.changes) return;
+        try self.makeStaging();
+    }
+
+    /// A change load's staging table, made by the first lane to load a row.
+    pub fn ensure(ptr: *anyopaque) anyerror!void {
+        const self: *ReplacePlan = @ptrCast(@alignCast(ptr));
+        self.ready_mtx.lock();
+        defer self.ready_mtx.unlock();
+        if (self.ready) return;
+        try self.makeStaging();
+        self.ready = true;
+    }
+
+    fn makeStaging(self: *ReplacePlan) !void {
         var aa = std.heap.ArenaAllocator.init(self.gpa);
         defer aa.deinit();
         const a = aa.allocator();
@@ -139,6 +183,7 @@ pub const ReplacePlan = struct {
     }
 
     pub fn finish(self: *ReplacePlan) !void {
+        if (self.changes and !self.ready) return;
         var aa = std.heap.ArenaAllocator.init(self.gpa);
         defer aa.deinit();
         const a = aa.allocator();
@@ -211,6 +256,7 @@ pub const ReplacePlan = struct {
     }
 
     pub fn abort(self: *ReplacePlan) void {
+        if (self.changes and !self.ready) return;
         var aa = std.heap.ArenaAllocator.init(self.gpa);
         defer aa.deinit();
         const drop = replace.dropSql(aa.allocator(), self.dialect, self.staging) catch return;
@@ -255,7 +301,7 @@ pub const ReplacePlan = struct {
         var prng = retry.jitterPrng();
         var t = Try{ .plan = self, .stmts = stmts, .again = again, .msg = std.array_list.Managed(u8).init(self.gpa) };
         defer t.msg.deinit();
-        const what: []const u8 = if (self.insert) "INSERT" else if (self.upsert != null) "UPSERT" else "REPLACE";
+        const what: []const u8 = if (self.changes) "change load" else if (self.insert) "INSERT" else if (self.upsert != null) "UPSERT" else "REPLACE";
         retry.retry(.{ .rand = prng.random(), .base_ms = 250 }, &t, Try.attempt) catch |e| {
             if (self.errctx) |ec| {
                 if (t.unknown)
@@ -461,9 +507,11 @@ fn buildStreamLoadSpec(env: *Env, w: ast.Write, schema: types.Schema) !?*StreamL
     const flavor = streamload.Flavor.of(conn.connector) orelse return null;
     var cfg = try resolveStreamLoadConfig(env, conn, flavor);
     cfg.run_id = if (cfg.run_id != 0) cfg.run_id else @intCast(std.time.milliTimestamp());
-    if (w.insert != null) {
-        const plan = try streamInsertPlan(env, conn, w, schema);
+    const changed = try streamChangePlan(env, conn, flavor, cfg, w, schema);
+    if (w.insert != null or changed != null) {
+        const plan = changed orelse try streamInsertPlan(env, conn, w, schema);
         cfg.auto_create = false;
+        if (plan.changes) cfg.before_load = .{ .ctx = plan, .f = ReplacePlan.ensure };
         const spec = try env.arena.create(StreamLoadSpec);
         spec.* = .{ .cfg = cfg, .target = plan.stagingTarget(), .schema = schema, .mode = .append, .logger = env.log, .errctx = env.errctx, .insert_plan = plan };
         return spec;

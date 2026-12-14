@@ -139,7 +139,12 @@ pub const Config = struct {
     compression: Compression = .none,
     space: ?Space = null,
     errctx: ?*op.ErrCtx = null,
+    /// Run once before the sink's first transaction begins: a load whose table is
+    /// made only when a row comes (a change load's staging, `lane_sink.zig`).
+    before_load: ?Hook = null,
 };
+
+pub const Hook = struct { ctx: *anyopaque, f: *const fn (*anyopaque) anyerror!void };
 
 pub fn genCreateTable(
     arena: std.mem.Allocator,
@@ -379,6 +384,8 @@ pub const StreamLoadSink = struct {
     headers: std.array_list.Managed(std.http.Header),
     txn: ?Txn = null,
     txn_bytes: u64 = 0,
+    /// Whether `cfg.before_load` ran.
+    hooked: bool = false,
     body_bytes: u64 = 0,
     z: ?*deflate.Deflate = null,
     tee: std.Io.Writer = .failing,
@@ -661,6 +668,10 @@ pub const StreamLoadSink = struct {
     /// Opens the transaction's request: chunked, one connection of its own, with
     /// send and receive timeouts so a server that stops reading cannot hang the lane.
     fn begin(self: *StreamLoadSink) !void {
+        if (!self.hooked) {
+            if (self.cfg.before_load) |h| try h.f(h.ctx);
+            self.hooked = true;
+        }
         const uri = try std.Uri.parse(self.url);
         try self.reachable(uri);
         const req = try self.client.request(.PUT, uri, .{

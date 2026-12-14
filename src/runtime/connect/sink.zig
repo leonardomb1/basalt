@@ -375,8 +375,11 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
         var cfg = try resolveStreamLoadConfig(env, conn, flavor);
         if (streamload.unquotableName(flavor, cfg.database, w.target, schema)) |name|
             return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} cannot name a database, table or column `{s}`: it drops a backtick from a quoted name, so the rows would land under another name", .{ flavor.name(), name }));
-        const plan: ?*ReplacePlan = if (w.insert != null) try @import("lane_sink.zig").streamInsertPlan(env, conn, w, schema) else null;
-        if (plan != null) cfg.auto_create = false;
+        const plan: ?*ReplacePlan = if (w.insert != null) try @import("lane_sink.zig").streamInsertPlan(env, conn, w, schema) else try @import("lane_sink.zig").streamChangePlan(env, conn, flavor, cfg, w, schema);
+        if (plan) |pl| {
+            cfg.auto_create = false;
+            if (pl.changes) cfg.before_load = .{ .ctx = pl, .f = @import("lane_sink.zig").ReplacePlan.ensure };
+        }
         const s = streamload.StreamLoadSink.open(env.gpa, cfg, if (plan) |p| p.stagingTarget() else w.target, schema, if (plan != null) .append else w.mode) catch |e| {
             if (plan) |p| p.abort();
             return srOpenErr(env, e, try msgfmt.allocPrint(env.arena, "{s} sink open failed", .{flavor.name()}));

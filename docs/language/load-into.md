@@ -194,6 +194,12 @@ AS SELECT * FROM erp.dbo.orders WITH (changes_from = $since);
   reads only what is new, and a run with nothing new writes nothing. A position
   compares as its type does: a text one (a SQL Server LSN) must keep a fixed width
   to order as the source does. `$since` is reserved under `USING changes`.
+- Into StarRocks and Doris, whose loads commit as they fill, the lanes load a
+  staging table of the run's own and one `INSERT ... SELECT` moves the rows into
+  the table at the end, so a run that stops midway leaves the table and `$since`
+  as they were and the next run applies its changes again (not under `PARTIAL
+  COLS`, which loads the table directly). A Delta table takes a run's changes in
+  one commit.
 - A source whose change feed no longer reaches back to `$since` (SQL Server's
   cleanup job removed the changes since, as on a table quiet for longer than its
   retention) is read whole instead, with a warning. A read with `$since` NULL into

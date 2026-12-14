@@ -639,6 +639,36 @@ CONTRACT
 # has it (StarRocks and Doris: a PRIMARY or UNIQUE KEY table, as an UPSERT creates
 # it); on MySQL another unique key the load writes is refused too, as it would
 # match rows as well.
+changesrt() { # $1 starrocks|doris, $2 CREATE CONNECTION db ... (load_size tiny)
+  # A change load lands whole or not at all: loaded straight into the target, each
+  # transaction committed as it filled, so a load failing midway left rows past the
+  # ones that never landed, and the next run's $since skipped those.
+  local decl=$2 bad=0 got
+  local apply="LOAD INTO db.it_chg UPSERT ON (id) USING changes (sequence_by = lsn, delete_when = op = 'd', position = lsn) AS SELECT * FROM '$out/chg.csv' WHERE lsn > coalesce(\$since, 0);"
+  docker compose -f tests/integration/compose.yaml exec -T "$1" mysql -h127.0.0.1 -P9030 -uroot it -e "DROP TABLE IF EXISTS it_chg" >/dev/null 2>&1
+  printf 'id,v,lsn,op\n1,a,1,i\n2,b,2,i\n3,c,3,i\n' >"$out/chg.csv"
+  brun run -c "$decl $apply" || bad=1
+  printf 'id,v,lsn,op\n1,a,1,i\n2,b,2,i\n3,c,3,i\n2,b2,4,u\n3,c,5,d\n9,z,6,i\n' >"$out/chg.csv"
+  brun run -j 4 -c "$decl $apply" || bad=1
+  got=$($B run -q --format csv -c "$decl SELECT id, v, lsn, _deleted FROM db.it_chg ORDER BY id;" | tr '\n' ' ')
+  [ "$got" = "id,v,lsn,_deleted 1,a,1,0 2,b2,4,0 3,c,5,1 9,z,6,0 " ] || { bad=1; echo "  $1: after two change loads got $got"; }
+  python3 -c "
+import sys
+with open(sys.argv[1], 'w') as f:
+    f.write('id,v,lsn,op\n')
+    for i in range(200000): f.write(f'{100 + i},v{i},{7 + i},i\n')
+    f.write('300000,\\\\N,300000,i\n')
+" "$out/chg.csv"
+  if $B run -q -j 4 -c "$decl $apply" >"$out/chg.log" 2>&1; then
+    bad=1; echo "  $1: a change load with a refused value did not fail"
+  fi
+  got=$($B run -q --format csv -c "$decl SELECT count(*) AS n FROM db.it_chg;" | tail -1)
+  [ "$got" = 4 ] || { bad=1; echo "  $1: the failed change load left $got rows, want the 4 before it"; head -2 "$out/chg.log"; }
+  got=$($B run -q --format csv -c "$decl SELECT count(*) AS n FROM db.QUERY(\$\$SELECT table_name FROM information_schema.tables WHERE table_schema = 'it' AND table_name LIKE '_basalt_stage%'\$\$);" | tail -1)
+  [ "$got" = 0 ] || { bad=1; echo "  $1: $got staging tables left"; }
+  if [ $bad = 0 ]; then report "$1-changes-atomic" ok; else report "$1-changes-atomic" bad; fi
+}
+
 upsertkeyrt() { # $1 mysql|postgres|starrocks|doris, $2 CREATE CONNECTION db ...
   local decl=$2 bad=0 got
   ddl() {
@@ -1781,6 +1811,7 @@ LOAD INTO sr.it_replace_nc REPLACE AS SELECT 7 AS range;"; then
   trimrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_trim" "REGEXP_REPLACE("
   pushrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_push"
   upsertkeyrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');"
+  changesrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '', load_size = '2KB');"
   olapdmlrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "PRIMARY KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 2"
   boolrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" "db.it_bool" lossy
   catalogrt starrocks "CREATE CONNECTION db TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, be_url = 'http://127.0.0.1:38040', database = 'it', user = 'root', password = '');" it
@@ -2070,6 +2101,7 @@ LOAD INTO '$out/dr_up_out.csv' AS SELECT k, v FROM dr.it_upsert ORDER BY k;"; th
   trimrt doris "$DB" "db.it_trim" "REGEXP_REPLACE("
   pushrt doris "$DB" "db.it_push"
   upsertkeyrt doris "$DB"
+  changesrt doris "CREATE CONNECTION db TYPE doris OPTIONS (host = '127.0.0.1', port = 49030, load_url = 'http://127.0.0.1:48040', database = 'it', user = 'root', password = '', load_size = '2KB');"
   olapdmlrt doris "$DB" "UNIQUE KEY (id) DISTRIBUTED BY HASH(id) BUCKETS 2 PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true')"
   boolrt doris "$DB" "db.it_bool" lossy
   catalogrt doris "$DB" it
