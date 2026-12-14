@@ -94,6 +94,8 @@ pub const LoadDone = @import("env.zig").LoadDone;
 pub const LoadHook = @import("env.zig").LoadHook;
 pub const ResultInfo = arrow.ResultInfo;
 pub const CatalogCache = @import("env.zig").CatalogCache;
+pub const ConnPool = @import("connect/pool.zig").Pool;
+pub const session_idle_ms = @import("connect/pool.zig").session_idle_ms;
 pub const SummaryMode = @import("env.zig").SummaryMode;
 pub const terminate = @import("env.zig").terminate;
 
@@ -239,8 +241,8 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     var shared_arena = std.heap.ArenaAllocator.init(gpa);
     defer shared_arena.deinit();
     var shared = std.heap.ThreadSafeAllocator{ .child_allocator = shared_arena.allocator() };
-    var conn_pool = @import("connect/pool.zig").Pool.init(gpa);
-    defer conn_pool.deinit();
+    var own_pool = @import("connect/pool.zig").Pool.init(gpa);
+    defer own_pool.deinit();
     var sources = std.array_list.Managed(driver.Source).init(arena);
     defer for (sources.items) |sc| sc.close();
     var env = Env{ .arena = arena, .shared = shared.allocator(), .gpa = gpa, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = diag, .log = &logger, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows_read, .json_params = &json_params, .stdout_format = opts.stdout_format, .explain = opts.explain, .line_base = opts.line_base, .on_result = opts.on_result, .max_rows = opts.max_rows, .on_let = opts.on_let, .held = opts.held, .on_load = opts.on_load, .fns = &fns };
@@ -273,7 +275,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     env.catalog_cache = catalog;
     env.catalog_run = catalog.beginRun();
     defer catalog.endRun();
-    env.conn_pool = &conn_pool;
+    env.conn_pool = opts.conn_pool orelse &own_pool;
     env.loads = &loads;
     env.items = opts.items and (manyLoads(program.stmts[1..]) or opts.log.format == .json);
 

@@ -185,6 +185,9 @@ pub const RunOptions = struct {
     /// A session's catalog answers, kept across its runs (the kernel's, the REPL's);
     /// null gives the run one of its own.
     catalog_cache: ?*CatalogCache = null,
+    /// A session's idle SQL connections, kept across its runs (the kernel's, the
+    /// REPL's) so a script does not log in again; null gives the run a pool of its own.
+    conn_pool: ?*@import("connect/pool.zig").Pool = null,
     /// A session's table LETs, kept across its runs: one it holds is read as held, and
     /// one the run declares is held there. Null gives the run a store of its own.
     table_store: ?*TableStore = null,

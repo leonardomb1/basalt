@@ -43,6 +43,12 @@ after its columns were read to plan this statement`, so running it again asks th
 catalog afresh. An answer made of a failure (a catalog that could not be asked) is
 kept for its script only.
 
+It keeps its SQL connections between scripts too, so a script polling a database
+does not log in again each time. A connection goes back to the session only once
+its query was read to the end with no transaction open; one that ran a statement,
+failed or was cut short is closed, and one the server dropped meanwhile is dialed
+again. One idle for five minutes is closed, as `reset` closes them all.
+
 ## Requests
 
 Requests are NDJSON on stdin, one object per line:

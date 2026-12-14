@@ -42,6 +42,8 @@ pub const Session = struct {
     announce: bool = true,
     /// What database catalogs answered, kept across entries until `\reset`.
     catalog_cache: ?*runtime.CatalogCache = null,
+    /// Idle SQL connections, kept across entries until `\reset`.
+    conn_pool: ?*runtime.ConnPool = null,
 
     pub fn completer(self: *Session) Completer {
         return .{ .gpa = self.decls.gpa, .decls = &self.decls, .catalog = &self.catalog };
@@ -199,6 +201,10 @@ pub fn cmdRepl(alloc: std.mem.Allocator) !u8 {
     var catalog_cache = runtime.CatalogCache.init(alloc);
     defer catalog_cache.deinit();
     sess.catalog_cache = &catalog_cache;
+    var conn_pool = runtime.ConnPool.init(alloc);
+    conn_pool.max_idle_ms = runtime.session_idle_ms;
+    defer conn_pool.deinit();
+    sess.conn_pool = &conn_pool;
 
     var editor: ?Editor = if (sess.tty) Editor.init(alloc) else null;
     defer if (editor) |*e| e.deinit();
@@ -465,6 +471,7 @@ fn metaCommand(t: []const u8, sess: *Session, msg: *std.Io.Writer) !void {
     if (std.mem.eql(u8, cmd, "\\reset")) {
         sess.decls.clear();
         if (sess.catalog_cache) |c| c.clear();
+        if (sess.conn_pool) |c| c.clear();
         return msg.writeAll("reset: declarations forgotten\n");
     }
     if (std.mem.eql(u8, cmd, "\\format") or std.mem.eql(u8, cmd, "\\f")) {
@@ -553,6 +560,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
             _ = runtime.run(alloc, prog, .{
                 .log = .{ .summary = .none, .level = .err },
                 .catalog_cache = sess.catalog_cache,
+                .conn_pool = sess.conn_pool,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try sess.decls.heldLets(a),
@@ -610,6 +618,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
         .table_store = &sess.decls.tables,
         .fresh_tables = fresh,
         .catalog_cache = sess.catalog_cache,
+        .conn_pool = sess.conn_pool,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = sess.format,
         .explain = prog.explain == .analyze,
@@ -653,6 +662,7 @@ fn rerunWithSearch(gpa: std.mem.Allocator, sess: *Session, text: []const u8, acc
         .held = try sess.decls.heldLets(a),
         .table_store = &sess.decls.tables,
         .catalog_cache = sess.catalog_cache,
+        .conn_pool = sess.conn_pool,
         .log = .{ .summary = .none, .level = .err },
         .stdout_format = .table,
         .progress = sess.tty and std.posix.isatty(std.fs.File.stderr().handle),

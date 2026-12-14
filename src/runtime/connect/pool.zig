@@ -22,7 +22,11 @@
 //! A connection is matched by every setting it was dialed with, so a connection
 //! whose options a loop renders differently never meets the wrong server or login;
 //! the pool keeps its own copy of those settings, as a FOR EACH row's arena is gone
-//! by the next row. The pool closes what it holds when the run ends.
+//! by the next row. The pool closes what it holds when the run ends; a session's
+//! pool (the kernel's, the REPL's) outlives its runs, so a script does not log in
+//! again, and closes a connection idle longer than `max_idle_ms` rather than lend it:
+//! a server, firewall or NAT may have dropped it meanwhile, and the server holds a
+//! session for it.
 
 const std = @import("std");
 const DbConfig = @import("../env.zig").DbConfig;
@@ -38,23 +42,41 @@ const Batch = @import("../../exec/batch.zig").Batch;
 /// The idle connections kept for one server and login; one more is closed on return.
 pub const max_idle = 4;
 
+/// How long a session's pool keeps a connection no script has used.
+pub const session_idle_ms: i64 = 5 * std.time.ms_per_min;
+
 pub const Pool = struct {
     gpa: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
     idle: std.ArrayListUnmanaged(Idle) = .empty,
+    /// Past this long idle a connection is closed rather than lent; null keeps it
+    /// (a run's own pool, which ends with the run).
+    max_idle_ms: ?i64 = null,
 
-    const Idle = struct { kind: SqlKind, cfg: DbConfig, conn: sql.Conn };
+    const Idle = struct { kind: SqlKind, cfg: DbConfig, conn: sql.Conn, since: i64 };
 
     pub fn init(gpa: std.mem.Allocator) Pool {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Pool) void {
-        for (self.idle.items) |i| {
+        self.clear();
+        self.idle.deinit(self.gpa);
+    }
+
+    /// Closes every idle connection: a session reset.
+    pub fn clear(self: *Pool) void {
+        self.mutex.lock();
+        const all = self.idle.toOwnedSlice(self.gpa) catch {
+            self.mutex.unlock();
+            return;
+        };
+        self.mutex.unlock();
+        defer self.gpa.free(all);
+        for (all) |i| {
             i.conn.close();
             freeConfig(self.gpa, i.cfg);
         }
-        self.idle.deinit(self.gpa);
     }
 
     /// A connection to `cfg`'s server, idle from an earlier query or dialed now (a
@@ -74,6 +96,7 @@ pub const Pool = struct {
     }
 
     fn take(self: *Pool, kind: SqlKind, cfg: DbConfig) ?sql.Conn {
+        self.expire(std.time.milliTimestamp());
         self.mutex.lock();
         defer self.mutex.unlock();
         var i = self.idle.items.len;
@@ -88,6 +111,29 @@ pub const Pool = struct {
         return null;
     }
 
+    /// Closes the connections idle past `max_idle_ms` at `now`.
+    fn expire(self: *Pool, now: i64) void {
+        const limit = self.max_idle_ms orelse return;
+        var gone: std.ArrayListUnmanaged(Idle) = .empty;
+        defer gone.deinit(self.gpa);
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            var i = self.idle.items.len;
+            while (i > 0) {
+                i -= 1;
+                const it = self.idle.items[i];
+                if (now - it.since <= limit) continue;
+                gone.append(self.gpa, it) catch break;
+                _ = self.idle.swapRemove(i);
+            }
+        }
+        for (gone.items) |it| {
+            it.conn.close();
+            freeConfig(self.gpa, it.cfg);
+        }
+    }
+
     /// Takes `conn` and `cfg`, the pool's own copy, back; closes them past `max_idle`.
     fn put(self: *Pool, kind: SqlKind, cfg: DbConfig, conn: sql.Conn) void {
         const kept = blk: {
@@ -98,7 +144,7 @@ pub const Pool = struct {
                 if (it.kind == kind and sameConfig(it.cfg, cfg)) same += 1;
             }
             if (same >= max_idle) break :blk false;
-            self.idle.append(self.gpa, .{ .kind = kind, .cfg = cfg, .conn = conn }) catch break :blk false;
+            self.idle.append(self.gpa, .{ .kind = kind, .cfg = cfg, .conn = conn, .since = std.time.milliTimestamp() }) catch break :blk false;
             break :blk true;
         };
         if (kept) return;

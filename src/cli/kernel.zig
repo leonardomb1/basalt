@@ -299,6 +299,8 @@ const Opts = struct {
     log: runtime.LogConfig = .{},
     /// The session's catalog answers, kept across its scripts until `reset`.
     catalog: ?*runtime.CatalogCache = null,
+    /// The session's idle SQL connections, kept across its scripts until `reset`.
+    conn_pool: ?*runtime.ConnPool = null,
 };
 
 pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
@@ -310,6 +312,9 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var fl = Flags{ .log = .{ .level = .warn, .summary = .none } };
     var catalog_cache = runtime.CatalogCache.init(alloc);
     defer catalog_cache.deinit();
+    var conn_pool = runtime.ConnPool.init(alloc);
+    conn_pool.max_idle_ms = runtime.session_idle_ms;
+    defer conn_pool.deinit();
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
@@ -327,7 +332,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache };
+    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -386,6 +391,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             catalog = cli.Catalog.init(alloc);
             shared.catalog_mu.unlock();
             catalog_cache.clear();
+            conn_pool.clear();
             try reply(a, &out, req.id, .{ .ok = true });
         } else if (std.mem.eql(u8, req.op, "close")) {
             try reply(a, &out, req.id, .{ .ok = true });
@@ -1132,6 +1138,7 @@ fn runScript(
                 .params = params,
                 .log = opts.log,
                 .catalog_cache = opts.catalog,
+                .conn_pool = opts.conn_pool,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
@@ -1209,6 +1216,7 @@ fn runScript(
             .threads = opts.threads,
             .log = opts.log,
             .catalog_cache = opts.catalog,
+            .conn_pool = opts.conn_pool,
             .explain = entry.prog.explain == .analyze,
             .stdout_format = format,
             .items = false,
