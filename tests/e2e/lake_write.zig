@@ -1000,6 +1000,36 @@ test "Delta deletion vectors: an UPSERT marks the rows it replaces in a vector a
     try testing.expectEqualStrings("id,grp,amt\n1,a,11\n2,a,99\n3,b,0\n4,b,7\n", try rows(a, &tmp, "SELECT * FROM '$B/t/' ORDER BY id"));
 }
 
+test "Delta deletion vectors: an UPSERT with no change data feed reads only the key columns of the files it touches" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const marker = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+    try load(&tmp, "LOAD INTO '$B/t/' WITH (format = 'delta', compression = 'none', table_properties = 'delta.enableDeletionVectors=true') AS SELECT id, amt, '" ++ marker ++ "' || CAST(id AS VARCHAR) AS note FROM '$B/a.csv';", 1);
+    var dir = try tmp.dir.openDir("t", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var corrupted: usize = 0;
+    while (try it.next()) |e| if (std.mem.endsWith(u8, e.name, ".parquet")) {
+        const bytes = try dir.readFileAlloc(a, e.name, 1 << 20);
+        const footer = bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes[0..footer], at, marker)) |i| : (at = i + 1) {
+            if (i < 4 or std.mem.readInt(u32, bytes[i - 4 ..][0..4], .little) != marker.len + 1) continue;
+            std.mem.writeInt(u32, bytes[i - 4 ..][0..4], std.math.maxInt(u32), .little);
+            corrupted += 1;
+        }
+        try dir.writeFile(.{ .sub_path = e.name, .data = bytes });
+    };
+    try testing.expect(corrupted > 0);
+
+    try load(&tmp, "LOAD INTO '$B/t/' UPSERT ON (id) AS SELECT 2 AS id, 99 AS amt, 'new' AS note UNION ALL SELECT 9, 7, 'ins';", 1);
+    try testing.expectEqualStrings("id,amt\n1,10\n2,99\n3,5\n9,7\n", try rows(a, &tmp, "SELECT id, amt FROM '$B/t/' ORDER BY id"));
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "t", 1), "\"deletionVector\":{\"storageType\":\"u\"") != null);
+}
+
 test "Delta deletion vectors on a table tracking row ids: a file added again keeps its row-id base, so its kept rows keep their ids" {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();

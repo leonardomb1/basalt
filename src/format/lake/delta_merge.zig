@@ -607,11 +607,17 @@ pub const Merge = struct {
         var jn: ?*op.Join = null;
         defer if (jn) |j| j.release();
         if (lay) |l| {
-            const folder = try Folder.openLayout(a, l, null);
+            const want = try self.liveColumns(a, l);
+            const folder = try Folder.openLayout(a, l, want);
             const fd = try a.create(Feed);
             const parts = try a.alloc(Feed.Part, 1);
             parts[0] = .{ .src = folder.source() };
-            fd.* = .{ .parts = parts, .schema = folder.schema };
+            if (want != null) {
+                const outs = try a.alloc(fit.Fit.Out, l.schema.fields.len);
+                for (outs, l.schema.fields) |*o, f| o.* = if (folder.schema.indexOf(f.name)) |i| .{ .column = i } else .{ .value = .null };
+                parts[0].fit = try fitOf(a, l.schema.fields, outs);
+            }
+            fd.* = .{ .parts = parts, .schema = l.schema };
             feed = fd;
             const rk = try a.alloc(usize, p.keys.len);
             for (rk, p.keys) |*x, k| x.* = p.cols[k].src;
@@ -638,6 +644,20 @@ pub const Merge = struct {
         }
         if (jn) |j| self.spilled = self.spilled or j.grace != null;
         if (sort) |s| self.spilled = self.spilled or s.runs > 0;
+    }
+
+    /// The columns the rewrite reads from the touched files of layout `l`, null for
+    /// all. Merging on read, a kept row is not written again and a merged or deleted
+    /// one takes the incoming row's values, so only the keys, the row tracking and
+    /// partition columns and each row's file and position are read; a column a merged
+    /// row keeps (PARTIAL COLS) and a change data feed's old row images need the rest.
+    fn liveColumns(self: *Merge, a: std.mem.Allocator, l: *const fit.Layout) !?[]const []const u8 {
+        if (!self.dv or self.feed != null or self.plan.partial != null) return null;
+        var names = std.array_list.Managed([]const u8).init(a);
+        for (self.plan.keys) |k| try names.append(self.plan.cols[k].name);
+        for (l.part_fields) |fi| try names.append(l.schema.fields[fi].name);
+        for (l.schema.fields[self.plan.cols.len..]) |f| try names.append(f.name);
+        return names.items;
     }
 
     /// One batch of the FULL join as the table's rows: the kept rows, then the
