@@ -91,6 +91,11 @@ pub const Bounds = struct {
     part: []const bool,
     spans: []Span,
     float32: []const bool = &.{},
+    /// Every incoming key's value, by key column, when there are few enough to
+    /// test one by one (`key_value_cap`): a file then holds a key only if some
+    /// value of each column lies within its statistics, where the spans alone
+    /// take in every file between one old key and one new one.
+    values: ?[]const []const Value = null,
 
     fn narrowed(self: *const Bounds, j: usize, v: Value) Value {
         if (v != .float or j >= self.float32.len or !self.float32[j]) return v;
@@ -114,15 +119,49 @@ pub const Bounds = struct {
                 if (e != .string) continue;
                 const v = self.narrowed(j, (try table.partitionValue(arena, e.string, ty)) orelse continue);
                 if (v == .null or before(v, lo) or before(hi, v)) return false;
+                if (self.values) |vals| if (!anyWithin(vals[j], v, v)) return false;
                 continue;
             }
             const s = stats orelse continue;
             if (dtypes.allNull(s, name)) return false;
             if (hi == .float and std.math.isNan(hi.float)) continue;
-            if (try dtypes.statValue(arena, s, .max, name, ty)) |x| if (before(self.narrowed(j, x), lo)) return false;
-            if (try dtypes.statValue(arena, s, .min, name, ty)) |x| if (before(hi, self.narrowed(j, x))) return false;
+            const fmax = if (try dtypes.statValue(arena, s, .max, name, ty)) |x| self.narrowed(j, x) else null;
+            const fmin = if (try dtypes.statValue(arena, s, .min, name, ty)) |x| self.narrowed(j, x) else null;
+            if (fmax) |x| if (before(x, lo)) return false;
+            if (fmin) |x| if (before(hi, x)) return false;
+            if (self.values) |vals| if (fmin != null and fmax != null and !anyWithin(vals[j], fmin.?, fmax.?)) return false;
         }
         return true;
+    }
+
+    /// Whether some value of `vals` may lie within `[lo, hi]`: false only when each
+    /// provably lies outside.
+    fn anyWithin(vals: []const Value, lo: Value, hi: Value) bool {
+        for (vals) |v| {
+            if (v == .float and std.math.isNan(v.float)) return true;
+            const below_lo = pqstats.cmp(v, lo) orelse return true;
+            const above_hi = pqstats.cmp(hi, v) orelse return true;
+            if (below_lo != .lt and above_hi != .lt) return true;
+        }
+        return false;
+    }
+
+    /// The keys as row-group tests for a read of the table's files: each column's
+    /// values, else its span.
+    fn groupKeys(self: *const Bounds, a: std.mem.Allocator) ![]const pqstats.KeyBound {
+        var out = std.array_list.Managed(pqstats.KeyBound).init(a);
+        for (self.names, self.spans, self.part, 0..) |name, sp, is_part, j| {
+            if (is_part) continue;
+            if (self.values) |vals| {
+                try out.append(.{ .column = name, .values = vals[j] });
+                continue;
+            }
+            const lo = sp.min orelse continue;
+            const hi = sp.max.?;
+            if (hi == .float and std.math.isNan(hi.float)) continue;
+            try out.append(.{ .column = name, .min = lo, .max = hi });
+        }
+        return out.items;
     }
 
     fn mayHoldAdd(ctx: *const anyopaque, arena: std.mem.Allocator, add: std.json.ObjectMap) anyerror!bool {
@@ -150,6 +189,9 @@ const KeyOrder = struct {
 
 /// One key column's smallest and largest incoming value; a NaN sorts above all.
 pub const Span = minmax.MinMax(KeyOrder, .ordered);
+
+/// The incoming rows past which their key values are not kept one by one.
+const key_value_cap = 4096;
 
 /// The files an UPSERT rewrote and the ones it read, for its commit.
 pub const Outcome = struct {
@@ -190,6 +232,9 @@ pub const Merge = struct {
     /// the row number.
     schema: types.Schema,
     bounds: Bounds,
+    /// The incoming keys' values by key column while their rows number at most
+    /// `key_value_cap` (`Bounds.values`); null past it.
+    key_values: ?[]std.ArrayListUnmanaged(Value) = null,
     rows: u64 = 0,
     writer: ?spill.Writer = null,
     run: ?spill.Run = null,
@@ -231,6 +276,9 @@ pub const Merge = struct {
             sp.* = .{};
         }
         self.bounds = .{ .names = names, .tys = tys, .part = part, .spans = spans, .float32 = f32s };
+        const kv = try a.alloc(std.ArrayListUnmanaged(Value), nk);
+        @memset(kv, .empty);
+        self.key_values = kv;
         if (p.snap) |st| self.dv = write.writesDeletionVectors(st);
         return self;
     }
@@ -288,9 +336,14 @@ pub const Merge = struct {
         for (0..b.len) |r| try bd.append(.{ .int = @intCast(self.rows + r) });
         cols[n_in] = try bd.finish();
         const a = self.mem.allocator();
+        if (self.rows + b.len > key_value_cap) self.key_values = null;
         for (p.keys, 0..) |k, j| {
             const c = cols[p.cols[k].src];
-            for (0..b.len) |r| try self.bounds.spans[j].fold(a, c.getValue(r));
+            for (0..b.len) |r| {
+                const v = c.getValue(r);
+                try self.bounds.spans[j].fold(a, v);
+                if (self.key_values) |kv| if (v != .null) try kv[j].append(a, try v.own(a));
+            }
         }
         const nb = Batch{ .schema = &self.schema, .columns = cols, .len = b.len };
         if (self.opts.space) |sp| {
@@ -360,6 +413,11 @@ pub const Merge = struct {
         const p = self.plan;
         const a = self.mem.allocator();
         if (out.feed) self.feed = out;
+        if (self.key_values) |kv| {
+            const vals = try a.alloc([]const Value, kv.len);
+            for (vals, kv) |*v, l| v.* = l.items;
+            self.bounds.values = vals;
+        }
         var cands = std.array_list.Managed(delta.Add).init(a);
         if (p.snap) |st| for (st.files.values()) |f| if (try self.bounds.mayHold(a, f.parts, f.stats)) try cands.append(f);
         const read_set = try a.alloc([]const u8, cands.items.len);
@@ -534,6 +592,7 @@ pub const Merge = struct {
         try parts.append(.{ .src = spooled.source() });
         if (lay) |l| {
             const folder = try Folder.openLayout(a, l, names);
+            folder.keys = try self.bounds.groupKeys(a);
             const file_outs = try a.alloc(fit.Fit.Out, nk + 2);
             for (names, 0..) |nm, j| file_outs[j] = .{ .column = folder.schema.indexOf(nm).? };
             file_outs[nk + 1] = .{ .value = .null };
@@ -609,6 +668,7 @@ pub const Merge = struct {
         if (lay) |l| {
             const want = try self.liveColumns(a, l);
             const folder = try Folder.openLayout(a, l, want);
+            if (want != null) folder.keys = try self.bounds.groupKeys(a);
             const fd = try a.create(Feed);
             const parts = try a.alloc(Feed.Part, 1);
             parts[0] = .{ .src = folder.source() };
@@ -953,6 +1013,39 @@ const Feed = struct {
 
     const vtable = driver.sourceVTable(Feed);
 };
+
+test "bounds: the incoming key values rule out a file between them that their span takes in, and give the row-group tests" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var sp = [_]Span{ .{ .min = .{ .int = 10 }, .max = .{ .int = 900 } }, .{ .min = .{ .string = "eu" }, .max = .{ .string = "us" } } };
+    var b = Bounds{
+        .names = &.{ "id", "region" },
+        .tys = &.{ types.Type.init(.int), types.Type.init(.string) },
+        .part = &.{ false, true },
+        .spans = &sp,
+    };
+    const eu = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"region\":\"eu\"}", .{});
+    const mid = "{\"numRecords\":3,\"minValues\":{\"id\":100},\"maxValues\":{\"id\":200},\"nullCount\":{\"id\":0}}";
+    const low = "{\"numRecords\":3,\"minValues\":{\"id\":5},\"maxValues\":{\"id\":10},\"nullCount\":{\"id\":0}}";
+    try testing.expect(try b.mayHold(a, eu, mid));
+    b.values = &.{ &.{ .{ .int = 10 }, .{ .int = 900 } }, &.{ .{ .string = "eu" }, .{ .string = "us" } } };
+    try testing.expect(!try b.mayHold(a, eu, mid));
+    try testing.expect(try b.mayHold(a, eu, low));
+    try testing.expect(!try b.mayHold(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"region\":\"fr\"}", .{}), low));
+    b.values = &.{ &.{.{ .float = std.math.nan(f64) }}, &.{.{ .string = "eu" }} };
+    try testing.expect(try b.mayHold(a, eu, mid));
+
+    b.values = &.{ &.{ .{ .int = 10 }, .{ .int = 900 } }, &.{.{ .string = "eu" }} };
+    const gk = try b.groupKeys(a);
+    try testing.expectEqual(@as(usize, 1), gk.len);
+    try testing.expectEqualStrings("id", gk[0].column);
+    try testing.expectEqual(@as(usize, 2), gk[0].values.len);
+    b.values = null;
+    const sk = try b.groupKeys(a);
+    try testing.expectEqual(@as(usize, 1), sk.len);
+    try testing.expectEqual(@as(i64, 900), sk[0].max.?.int);
+}
 
 test "bounds: partition values and statistics rule a file out only when provably outside" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
