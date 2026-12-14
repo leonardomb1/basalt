@@ -1370,6 +1370,10 @@ pub const Sink = struct {
     committed: ?u64 = null,
     row_counts: std.ArrayListUnmanaged(u64) = .empty,
     ict: ?i64 = null,
+    /// Where in the commit its `commitInfo` timestamp and in-commit timestamp are
+    /// written, set again to the time the commit is made (`stamp`).
+    ts_at: ?usize = null,
+    ict_at: ?usize = null,
     compacting: ?[]const delta.Add = null,
     /// A DELETE's or UPDATE's files to remove, the ones it read, and those it adds
     /// again with a deletion vector.
@@ -1544,6 +1548,40 @@ pub const Sink = struct {
         return try std.json.Stringify.valueAlloc(a, tree, .{});
     }
 
+    /// Opens the `commitInfo` with its timestamp, `now` until `stamp` sets it again.
+    fn stampAt(self: *Sink, w: *std.Io.Writer, now: i64) !void {
+        try w.writeAll("{\"commitInfo\":{\"timestamp\":");
+        self.ts_at = self.adds.written().len;
+        try w.print("{d}", .{now});
+    }
+
+    /// The commit's timestamps set to the time it is made, not the time its write
+    /// began: a write of minutes otherwise reads as committed that long before it
+    /// was. The in-commit timestamp stays past the table's last one. A time of
+    /// another width than the one written (never, within this millennium's
+    /// milliseconds) leaves it as it was.
+    fn stamp(self: *Sink) void {
+        const now = std.time.milliTimestamp();
+        const buf = self.adds.written();
+        _ = patchNumber(@constCast(buf), self.ts_at, now);
+        if (self.ict_at) |at| {
+            const last = if (self.plan.snap) |st| st.last_ict orelse 0 else 0;
+            const ict = @max(now, last + 1);
+            if (patchNumber(@constCast(buf), at, ict)) self.ict = ict;
+        }
+    }
+
+    fn patchNumber(buf: []u8, at_opt: ?usize, v: i64) bool {
+        const at = at_opt orelse return false;
+        var tmp: [24]u8 = undefined;
+        const text = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch return false;
+        var end = at;
+        while (end < buf.len and std.ascii.isDigit(buf[end])) end += 1;
+        if (end - at != text.len) return false;
+        @memcpy(buf[at..end], text);
+        return true;
+    }
+
     /// Begins the commit with its `commitInfo` (and, creating the table, its
     /// protocol and `metaData`); each file's `add` follows as it is finished and
     /// the removes at `close`, so the commit is built once, in place.
@@ -1562,22 +1600,26 @@ pub const Sink = struct {
         try pb.writer.writeByte(']');
         switch (p.mode) {
             .upsert => |u| {
-                try w.print("{{\"commitInfo\":{{\"timestamp\":{d},\"operation\":\"MERGE\",\"operationParameters\":{{\"predicate\":", .{now});
+                try self.stampAt(w, now);
+                try w.writeAll(",\"operation\":\"MERGE\",\"operationParameters\":{\"predicate\":");
                 var pred = std.Io.Writer.Allocating.init(a);
                 for (u.keys, 0..) |k, i| try pred.writer.print("{s}target.`{s}` = source.`{s}`", .{ if (i > 0) " AND " else "", k, k });
                 try jsontext.string(w, pred.written());
             },
             else => if (p.optimize) {
-                try w.print("{{\"commitInfo\":{{\"timestamp\":{d},\"operation\":\"OPTIMIZE\",\"operationParameters\":{{\"predicate\":\"[]\"", .{now});
+                try self.stampAt(w, now);
+                try w.writeAll(",\"operation\":\"OPTIMIZE\",\"operationParameters\":{\"predicate\":\"[]\"");
             } else if (p.dml) |dml| {
-                try w.print("{{\"commitInfo\":{{\"timestamp\":{d},\"operation\":\"{s}\",\"operationParameters\":{{\"predicate\":", .{ now, dml.op });
+                try self.stampAt(w, now);
+                try w.print(",\"operation\":\"{s}\",\"operationParameters\":{{\"predicate\":", .{dml.op});
                 var pa = std.Io.Writer.Allocating.init(a);
                 try pa.writer.writeByte('[');
                 if (dml.predicate.len > 0) try jsontext.string(&pa.writer, dml.predicate);
                 try pa.writer.writeByte(']');
                 try jsontext.string(w, pa.written());
             } else {
-                try w.print("{{\"commitInfo\":{{\"timestamp\":{d},\"operation\":\"WRITE\",\"operationParameters\":{{\"mode\":\"{s}\",\"partitionBy\":", .{ now, if (p.mode == .append) "Append" else "Overwrite" });
+                try self.stampAt(w, now);
+                try w.print(",\"operation\":\"WRITE\",\"operationParameters\":{{\"mode\":\"{s}\",\"partitionBy\":", .{if (p.mode == .append) "Append" else "Overwrite"});
                 try jsontext.string(w, pb.written());
             },
         }
@@ -1585,11 +1627,15 @@ pub const Sink = struct {
         if (p.snap) |st| if (st.property("delta.enableInCommitTimestamps")) |on| if (textconv.boolText(.delta_property, on) orelse false) {
             const ict = @max(now, (st.last_ict orelse 0) + 1);
             self.ict = ict;
-            try w.print(",\"inCommitTimestamp\":{d}", .{ict});
+            try w.writeAll(",\"inCommitTimestamp\":");
+            self.ict_at = self.adds.written().len;
+            try w.print("{d}", .{ict});
         };
         if (p.snap == null) for (p.properties) |pr| if (std.ascii.eqlIgnoreCase(pr.key, "delta.enableInCommitTimestamps") and isTrue(pr.value)) {
             self.ict = now;
-            try w.print(",\"inCommitTimestamp\":{d}", .{now});
+            try w.writeAll(",\"inCommitTimestamp\":");
+            self.ict_at = self.adds.written().len;
+            try w.print("{d}", .{now});
         };
         try w.print(",\"isBlindAppend\":{s},\"engineInfo\":\"basalt/{s}\",\"txnId\":\"{s}\"}}}}\n", .{ if (p.mode == .append and p.snap != null and !p.optimize and p.dml == null) "true" else "false", @import("build_options").version, &self.txn });
         if (p.protocol) |pr| try w.writeAll(pr);
@@ -2057,6 +2103,7 @@ pub const Sink = struct {
             us = .{ .root = p.root, .url = u.url, .uuid = u.uuid, .uri = u.uri };
             break :blk us.store();
         } else ts.store()) else ts.store();
+        self.stamp();
         self.committed = dlog.commit(a, store, p.name, .{
             .kind = if (p.snap == null) .create else if (self.compacting != null or self.dml != null) .upsert else switch (p.mode) {
                 .append => .append,

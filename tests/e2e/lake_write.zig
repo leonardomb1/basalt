@@ -1753,3 +1753,31 @@ test "Delta and Iceberg plain writes on four lanes: row groups encoded on the la
     try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "delta", 0), "numRecords\\\":1000000") != null);
     try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "delta", 0), "\\\"maxValues\\\":{\\\"id\\\":999999") != null);
 }
+
+/// The largest `"key":<number>` in `text`.
+fn largestNumber(text: []const u8, key: []const u8) !i64 {
+    var best: i64 = std.math.minInt(i64);
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, text, at, key)) |i| : (at = i + key.len) {
+        var end = i + key.len;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        best = @max(best, try std.fmt.parseInt(i64, text[i + key.len .. end], 10));
+    }
+    return best;
+}
+
+test "Delta commit: its timestamp and in-commit timestamp are the time it commits, after every file it adds was written" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/t/' WITH (format = 'delta', table_properties = 'delta.enableInCommitTimestamps=true') AS SELECT range AS id, range % 7 AS g FROM range(3000000);", 1);
+    try load(&tmp, "LOAD INTO '$B/t/' AS SELECT range AS id, range % 7 AS g FROM range(3000000);", 1);
+    for ([_]u64{ 0, 1 }) |v| {
+        const text = try logFile(a, &tmp, "t", v);
+        const written = try largestNumber(text, "\"modificationTime\":");
+        try testing.expect(try largestNumber(text, "{\"commitInfo\":{\"timestamp\":") >= written);
+        try testing.expect(try largestNumber(text, "\"inCommitTimestamp\":") >= written);
+    }
+}
