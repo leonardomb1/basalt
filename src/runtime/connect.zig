@@ -321,6 +321,10 @@ pub const mem_connector = "__memory";
 
 pub fn sinkLabel(env: *Env, w: ast.Write) []const u8 {
     if (std.mem.eql(u8, w.connector, mem_connector)) return "memory";
+    if (std.mem.eql(u8, w.connector, "csv")) switch (env.write_opts) {
+        .delta, .iceberg => return @tagName(env.write_opts),
+        else => {},
+    };
     if (std.mem.eql(u8, w.connector, "csv") and pqwrite.Writer.isPath(w.target)) return "parquet";
     if (std.mem.eql(u8, w.connector, "csv") and arrowread.isPath(w.target)) return "arrow";
     if (std.mem.eql(u8, w.connector, "csv")) if (analyze.formatOfPath(w.target)) |f| return @tagName(f);

@@ -1467,6 +1467,18 @@ test "summary: --max-rows counts the printed rows, and a parallel FOR EACH names
     try std.testing.expectEqual(@as(u64, 8), loop_summary.rows_written);
     try std.testing.expectEqualStrings("csv", loop_summary.source);
     try std.testing.expectEqualStrings("parquet", loop_summary.sink);
+
+    for ([_][]const u8{ "LOAD INTO '{s}/lake/' WITH (format = 'delta') AS SELECT id FROM '{s}/in.csv';", "LOAD INTO '{s}/lake/' UPSERT ON (id) AS SELECT id FROM '{s}/in.csv';" }) |tmpl| {
+        var darena = std.heap.ArenaAllocator.init(alloc);
+        defer darena.deinit();
+        const da = darena.allocator();
+        const dscript = try std.mem.replaceOwned(u8, da, try std.mem.replaceOwned(u8, da, tmpl, "{s}/lake", try std.fmt.allocPrint(da, "{s}/lake", .{base})), "{s}/in.csv", try std.fmt.allocPrint(da, "{s}/in.csv", .{base}));
+        var ddiag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        var drdiag: Diag = .{};
+        var dsummary: obs.Summary = .{ .run_id = 0 };
+        _ = try run(alloc, try parser.parseSource(da, dscript, &ddiag), .{ .threads = 2, .summary_out = &dsummary, .log = .{ .quiet = true, .summary = .none } }, &drdiag);
+        try std.testing.expectEqualStrings("delta", dsummary.sink);
+    }
 }
 
 test "for-each discovers its rows from an in-engine SELECT" {
