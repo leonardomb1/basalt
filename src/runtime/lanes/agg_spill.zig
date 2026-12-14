@@ -33,6 +33,14 @@ const spill = @import("../../exec/spill.zig");
 const spill_parts = @import("../../exec/op/spill_parts.zig");
 const types = @import("../../lang/types.zig");
 const writeTailFrom = @import("agg.zig").writeTailFrom;
+const rowwise = @import("agg.zig").rowwise;
+const OrderedOut = @import("map.zig").OrderedOut;
+const orderedWorker = @import("map.zig").orderedWorker;
+const Reader = @import("morsels.zig").Reader;
+const chainOps = @import("../plan.zig").chainOps;
+const platform = @import("../../base/platform.zig");
+const profile = @import("../../exec/profile.zig");
+const Profile = profile.Profile;
 const drainChain = @import("join.zig").drainChain;
 const ast = @import("../../lang/ast.zig");
 
@@ -236,7 +244,10 @@ const PartCtx = struct {
     route: *RouteSink,
     part: PartOp,
     spill_at: usize,
-    results: []?spill.Run,
+    results: []Runs,
+    /// The rows a result run holds at most, so a unit-encoding sink's lanes may
+    /// encode the runs as units of their own.
+    run_rows: usize,
     paths: []std.heap.ArenaAllocator,
     queue: WorkQueue,
     /// A global aggregate's partitions each give their row, even an empty one's.
@@ -281,15 +292,67 @@ fn aggregatePart(ctx: *PartCtx, p: usize) !void {
     };
     defer o.release();
 
-    var out = try spill.Writer.init(ctx.env.space.?, ctx.paths[p].allocator(), ctx.part.outSchema(), "group-by-groups");
-    errdefer out.abort();
+    const pa = ctx.paths[p].allocator();
+    var out: ?spill.Writer = null;
+    errdefer if (out) |*w| w.abort();
+    var rows: usize = 0;
     var work = std.heap.ArenaAllocator.init(gpa);
     defer work.deinit();
     while (try o.next(work.allocator())) |b| {
-        if (b.len > 0) try out.write(b);
+        if (b.len > 0) {
+            if (out == null) out = try spill.Writer.init(ctx.env.space.?, pa, ctx.part.outSchema(), "group-by-groups");
+            try out.?.write(b);
+            rows += b.len;
+            if (rows >= ctx.run_rows) {
+                try ctx.results[p].append(pa, try out.?.finish());
+                out = null;
+                rows = 0;
+            }
+        }
         _ = work.reset(.retain_capacity);
     }
-    ctx.results[p] = try out.finish();
+    if (out) |*w| {
+        try ctx.results[p].append(pa, try w.finish());
+        out = null;
+    } else if (ctx.results[p].items.len == 0 and ctx.global) {
+        var empty = try spill.Writer.init(ctx.env.space.?, pa, ctx.part.outSchema(), "group-by-groups");
+        try ctx.results[p].append(pa, try empty.finish());
+    }
+}
+
+/// A partition's result runs, in order.
+const Runs = std.ArrayListUnmanaged(spill.Run);
+
+/// The units of the parallel write: result run `i` in partition order through the
+/// tail into unit `i`.
+const RunWriteCtx = struct {
+    runs: []?spill.Run,
+    tail: []const analyze.Resolved,
+    errctx: ?*op.ErrCtx,
+    queue: WorkQueue,
+    ordered: ?*OrderedOut,
+    rows_out: platform.Atomic(u64) = .init(0),
+    prof: ?*Profile,
+    top: ?profile.Id = null,
+    top_mtx: std.Thread.Mutex = .{},
+};
+
+const runWriteWorker = orderedWorker(RunWriteCtx, runWriteUnit);
+
+fn runWriteUnit(ctx: *RunWriteCtx, i: usize, mem: *LaneMem, _: *Reader) !void {
+    var rs = spill_parts.RunSource{ .run = ctx.runs[i].? };
+    ctx.runs[i] = null;
+    defer rs.end();
+    var scan = op.Scan{ .src = rs.src() };
+    scan.stats.at = profile.merged_at;
+    const chain = try chainOps(mem.work.allocator(), ctx.errctx, ctx.tail, .{ .scan = &scan });
+    _ = ctx.rows_out.fetchAdd(try ctx.ordered.?.pour(i, &ctx.queue.failed, chain, &mem.batch), .monotonic);
+    if (ctx.prof) |p| {
+        const top = try p.absorb(chain);
+        ctx.top_mtx.lock();
+        defer ctx.top_mtx.unlock();
+        ctx.top = top;
+    }
 }
 
 const partWorker = dispatchWorker(PartCtx, aggregatePart);
@@ -425,8 +488,9 @@ fn runBy(
         }
     }
 
-    const results = try env.arena.alloc(?spill.Run, fanout);
-    @memset(results, null);
+    const results = try env.arena.alloc(Runs, fanout);
+    @memset(results, .empty);
+    const unit_rows = if (combine == null) snk.unitRows() else 0;
     const paths = try env.arena.alloc(std.heap.ArenaAllocator, fanout);
     for (paths) |*a| a.* = .init(env.gpa);
     defer for (paths) |*a| a.deinit();
@@ -437,16 +501,40 @@ fn runBy(
         .part = part,
         .spill_at = @max(env.op_memory / fanout, 1),
         .results = results,
+        .run_rows = if (unit_rows > 0) unit_rows else std.math.maxInt(usize),
         .paths = paths,
         .queue = .{ .nitems = fanout },
         .global = combine != null,
     };
-    var groups = GroupsSource{ .schema = part.outSchema(), .results = results };
-    defer groups.source().close();
+    defer for (results) |r| for (r.items) |held| spill.discard(held);
     _ = try parallel.spawnJoin(env.arena, workers, partWorker, &ctx);
     if (ctx.queue.failure()) |e| return e;
+    var nruns: usize = 0;
+    for (results) |r| nruns += r.items.len;
+    const flat = try env.arena.alloc(?spill.Run, nruns);
+    var at: usize = 0;
+    for (results) |*r| {
+        for (r.items) |held| {
+            flat[at] = held;
+            at += 1;
+        }
+        r.items.len = 0;
+    }
+    var groups = GroupsSource{ .schema = part.outSchema(), .results = flat };
+    defer groups.source().close();
+    const feeds: profile.Kind = if (part == .distinct) .distinct else .aggregate;
+    if (unit_rows > 0 and workers >= 2 and nruns >= 2 and rowwise(tail)) {
+        var ord = try OrderedOut.init(env.arena, 2 * workers, snk);
+        defer ord.freeRest();
+        var wctx = RunWriteCtx{ .runs = flat, .tail = tail, .errctx = env.errctx, .queue = .{ .nitems = nruns }, .ordered = &ord, .prof = env.profile };
+        _ = try parallel.spawnJoin(env.arena, workers, runWriteWorker, &wctx);
+        if (wctx.queue.failure()) |e| return e;
+        stats.rows_out += wctx.rows_out.load(.monotonic);
+        if (env.profile) |pr| if (wctx.top) |top| if (pr.rootOf(feeds)) |below| try pr.graftLeaf(top, below);
+        return used;
+    }
     const c = combine orelse {
-        try writeTailFrom(env, snk, groups.source(), tail, stats, if (part == .distinct) .distinct else .aggregate);
+        try writeTailFrom(env, snk, groups.source(), tail, stats, feeds);
         return used;
     };
     const plan = part.aggregate;

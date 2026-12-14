@@ -86,9 +86,10 @@ pub const Distinct = struct {
         }
     };
 
-    /// A lane's partial whose merge keys text by its bytes interns text keys only
-    /// when `first` has them dictionary-coded, each code then interned once; text
-    /// that is not seldom repeats, so its rows are keyed boxed as the merge keys them.
+    /// Text keys are interned, without a lane's shared table, only when `first` has
+    /// them dictionary-coded, each code then interned once, or repeating
+    /// (`repeats`); text that does not is keyed as bytes (`KeyBytes`), interning
+    /// each new string only to look its id up once.
     fn seenSet(self: *Distinct, first: Batch) !*Seen {
         if (self.seen) |*s| return s;
         const key_idx = self.keys orelse blk: {
@@ -102,8 +103,8 @@ pub const Distinct = struct {
             fixed = false;
             break :blk .i64k;
         };
-        if (self.partial and self.shared_strs == null) for (key_idx, kinds) |ci, k| {
-            if (k == .strk and first.columns[ci].dict == null) fixed = false;
+        if (self.shared_strs == null) for (key_idx, kinds) |ci, k| {
+            if (k == .strk and first.columns[ci].dict == null and !repeats(first.columns[ci])) fixed = false;
         };
         self.seen = .{
             .key_idx = key_idx,
@@ -300,6 +301,29 @@ fn Dedup(comptime Store: type) type {
             c.nspill += 1;
         }
     };
+}
+
+/// The rows `repeats` samples, and the slots of the set it counts them in.
+const sample_rows = 1024;
+const sample_slots = 2048;
+
+/// Whether at most half the first `sample_rows` values of text column `c` are
+/// distinct, counted by their hashes.
+fn repeats(c: column.Column) bool {
+    const n = @min(c.len, sample_rows);
+    if (n == 0) return false;
+    var slots = [_]u64{0} ** sample_slots;
+    var distinct: usize = 0;
+    for (0..n) |r| {
+        const h = (if (c.validity.get(r)) std.hash.Wyhash.hash(0, c.data.bytes.at(r)) else 0) | 1;
+        var i: usize = @intCast(h & (sample_slots - 1));
+        while (slots[i] != 0 and slots[i] != h) i = (i + 1) & (sample_slots - 1);
+        if (slots[i] == 0) {
+            slots[i] = h;
+            distinct += 1;
+        }
+    }
+    return distinct * 2 <= n;
 }
 
 fn newIn(a: std.mem.Allocator, v: anytype) !*@TypeOf(v) {
