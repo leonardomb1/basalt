@@ -84,7 +84,10 @@ pub const Distinct = struct {
         }
     };
 
-    fn seenSet(self: *Distinct) !*Seen {
+    /// A lane's partial whose merge keys text by its bytes interns text keys only
+    /// when `first` has them dictionary-coded, each code then interned once; text
+    /// that is not seldom repeats, so its rows are keyed boxed as the merge keys them.
+    fn seenSet(self: *Distinct, first: Batch) !*Seen {
         if (self.seen) |*s| return s;
         const key_idx = self.keys orelse blk: {
             const all = try self.state.alloc(usize, self.in_schema.fields.len);
@@ -96,6 +99,9 @@ pub const Distinct = struct {
         for (key_idx, kinds) |ci, *k| k.* = keyhash.keyKindOf(self.in_schema.fields[ci].ty.kind) orelse blk: {
             fixed = false;
             break :blk .i64k;
+        };
+        if (self.partial and self.shared_strs == null) for (key_idx, kinds) |ci, k| {
+            if (k == .strk and first.columns[ci].dict == null) fixed = false;
         };
         self.seen = .{
             .key_idx = key_idx,
@@ -183,7 +189,6 @@ pub const Distinct = struct {
     /// order, inserted when new. Once frozen, a row whose key is held is dropped and one
     /// whose key is not goes to the spill file of its key hash.
     fn dedup(self: *Distinct, arena: std.mem.Allocator) anyerror!?Batch {
-        const seen = try self.seenSet();
         errdefer self.freeSeen();
         if (self.scratch == null) self.scratch = .init(self.gpa);
         const scratch = &self.scratch.?;
@@ -192,6 +197,7 @@ pub const Distinct = struct {
         while (true) {
             _ = scratch.reset(.retain_capacity);
             const b = (try self.child.next(pull)) orelse break;
+            const seen = try self.seenSet(b);
             const keep = try pull.alloc(bool, b.len);
             const frozen = self.overBudget();
             const dest: []u8 = if (frozen) try pull.alloc(u8, b.len) else &.{};
@@ -218,7 +224,8 @@ pub const Distinct = struct {
                     const nk = seen.key_idx.len;
                     const hashes = try pull.alloc(u64, b.len);
                     const probes = try pull.alloc(Value, b.len * nk);
-                    keytable.hashBatch(b.columns, seen.key_idx, b.len, probes, hashes);
+                    keytable.boxRows(b.columns, seen.key_idx, b.len, probes);
+                    keytable.hashColumns(b.columns, seen.key_idx, b.len, hashes);
                     var v = Dedup(BoxedStore){ .seen = seen, .tb = &seen.table, .st = st, .keep = keep, .dest = dest, .frozen = frozen, .depth = self.spill_depth };
                     try keytable.probe(BoxedStore, .dupe, &keytable.Runs(Value).over(nk, &.{}, hashes, probes, &.{}), 0, b.len, &v);
                     nspill = v.nspill;

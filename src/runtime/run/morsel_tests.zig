@@ -88,6 +88,8 @@ const queries = [_]Query{
     .{ .q = "SELECT k, MAX(f) AS mx FROM $IN GROUP BY k ORDER BY mx DESC, k LIMIT 7", .exact = true },
     .{ .q = "SELECT COUNT(*) AS n, MAX(c) AS t FROM (SELECT g, COUNT(*) AS c FROM $IN GROUP BY g) d", .exact = true },
     .{ .q = "SELECT DISTINCT k, g FROM $IN", .exact = true },
+    .{ .q = "SELECT DISTINCT g, CAST(k AS VARCHAR) AS ks, f FROM $IN WHERE id % 3 > 0", .exact = true },
+    .{ .q = "SELECT DISTINCT * FROM $IN", .exact = true },
     .{ .q = "SELECT DISTINCT g FROM $IN WHERE k > 50 ORDER BY g", .exact = true },
     .{ .q = "SELECT DISTINCT k FROM $IN ORDER BY k DESC LIMIT 9", .exact = true },
     .{ .q = "SELECT id, k, f FROM $IN ORDER BY f DESC, k LIMIT 25", .exact = true },

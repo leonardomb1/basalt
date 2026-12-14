@@ -32,6 +32,15 @@ const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
 const writeTail = @import("agg.zig").writeTail;
+const OneBatch = @import("../connect.zig").OneBatch;
+const OrderedOut = @import("map.zig").OrderedOut;
+const Profile = @import("../../exec/profile.zig").Profile;
+const Reader = @import("morsels.zig").Reader;
+const chainOps = @import("../plan.zig").chainOps;
+const driver = @import("../../exec/driver.zig");
+const orderedWorker = @import("map.zig").orderedWorker;
+const profile = @import("../../exec/profile.zig");
+const platform = @import("../../base/platform.zig");
 
 /// The key columns of the DISTINCT and how they are keyed: encoded fixed-width words
 /// when every key has a fixed encoding, else boxed values.
@@ -42,7 +51,10 @@ const Keys = struct {
     fn of(a: std.mem.Allocator, schema: *const types.Schema, idx: []const usize) !Keys {
         const kinds = try a.alloc(keyhash.KeyKind, idx.len);
         if (idx.len > keyhash.max_fixed_keys) return .{ .idx = idx, .kinds = null };
-        for (idx, kinds) |ci, *k| k.* = keyhash.keyKindOf(schema.fields[ci].ty.kind) orelse return .{ .idx = idx, .kinds = null };
+        for (idx, kinds) |ci, *k| {
+            k.* = keyhash.keyKindOf(schema.fields[ci].ty.kind) orelse return .{ .idx = idx, .kinds = null };
+            if (k.* == .strk) return .{ .idx = idx, .kinds = null };
+        }
         return .{ .idx = idx, .kinds = kinds };
     }
 };
@@ -84,7 +96,6 @@ const DistinctSink = struct {
     strs: *?*keytable.StrTable,
     items: []Item,
     threads: usize,
-    merged: Batch = undefined,
     locals: std.ArrayListUnmanaged(*Local) = .empty,
     mtx: std.Thread.Mutex = .{},
 
@@ -120,7 +131,7 @@ const DistinctSink = struct {
         const in = keytable.Interner{ .table = self.strs, .cache = &l.cache, .alloc = l.arena.allocator() };
         const item = &self.items[i];
         const ia = item.arena.allocator();
-        var d = op.Distinct{ .child = chain, .in_schema = self.row_schema, .keys = self.local_keys, .state = l.mem.work.allocator(), .gpa = l.mem.batch.allocator(), .track_ords = true, .partial = true, .shared_strs = in };
+        var d = op.Distinct{ .child = chain, .in_schema = self.row_schema, .keys = self.local_keys, .state = l.mem.work.allocator(), .gpa = l.mem.batch.allocator(), .track_ords = true, .partial = true, .shared_strs = if (self.keys.kinds != null) in else null };
         defer d.release();
         const dop: op.Op = .{ .distinct = &d };
 
@@ -131,13 +142,7 @@ const DistinctSink = struct {
             if (enc) |en| {
                 e = try en.encode(ia, b.columns, b.len, in, false);
                 for (hashes, 0..) |*h, r| h.* = e.?.hash(r);
-            } else {
-                const probe = try ia.alloc(Value, self.keys.idx.len);
-                for (hashes, 0..) |*h, r| {
-                    for (self.keys.idx, probe) |ci, *v| v.* = b.columns[ci].getValue(r);
-                    h.* = keyhash.MultiKeyCtx.hash(.{}, probe);
-                }
-            }
+            } else keytable.hashColumns(b.columns, self.keys.idx, b.len, hashes);
             const starts = try ia.alloc(u32, keytable.parts + 1);
             @memset(starts, 0);
             for (hashes) |h| starts[keytable.partOf(h) + 1] += 1;
@@ -165,7 +170,6 @@ const DistinctSink = struct {
         var mctx = MergeCtx{ .gpa = self.env.gpa, .keys = self.keys, .items = self.items, .queue = .{ .nitems = keytable.parts } };
         _ = try parallel.spawnJoin(self.env.arena, self.threads, mergeWorker, &mctx);
         if (mctx.queue.failure()) |e| return e;
-        self.merged = try gatherKept(self.env.arena, self.row_schema, self.items);
     }
 
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
@@ -229,7 +233,7 @@ fn KeepFirst(comptime Store: type) type {
 
 const no_payload = keytable.NoPayload{};
 
-/// Every item's kept rows, in input order, as one batch.
+/// The kept rows of `items`, in input order, as one batch.
 fn gatherKept(arena: std.mem.Allocator, row_schema: *const types.Schema, items: []const Item) !Batch {
     var parts_ = std.array_list.Managed(Batch).init(arena);
     var total: usize = 0;
@@ -242,6 +246,7 @@ fn gatherKept(arena: std.mem.Allocator, row_schema: *const types.Schema, items: 
         try parts_.append(.{ .schema = row_schema, .columns = cols, .len = kept });
         total += kept;
     };
+    if (parts_.items.len == 1) return parts_.items[0];
     const cols = try arena.alloc(column.Column, row_schema.fields.len);
     if (parts_.items.len == 0) {
         for (row_schema.fields, cols) |f, *c| {
@@ -310,13 +315,76 @@ pub fn runParallelDistinct(
     if (env.profile) |pr| {
         pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel distinct, {d} {s}", .{ m.label(), nitems, m.unitName() });
     }
-    const merged = g.merged;
 
     const after = try chainAt(env, row_schema.*, tail);
     const snk = try openTailSink(env, w, after.out.*);
     var guard = SinkGuard.init(snk);
     defer guard.abort();
-    try writeTail(env, snk, merged, row_schema.*, after.recs, stats, .distinct);
+    try writeKept(env, snk, items, row_schema, after.recs, g.threads, stats);
     try guard.close();
     return true;
+}
+
+/// Write the kept rows through `tail`: an item a unit across lanes, committed in file
+/// order, when the tail only filters and projects, else gathered into one batch.
+fn writeKept(env: *Env, snk: driver.Sink, items: []const Item, row_schema: *const types.Schema, tail: []const analyze.Resolved, threads: usize, stats: *Stats) !void {
+    const rowwise = for (tail) |r| switch (r.plan) {
+        .filter, .project => {},
+        else => break false,
+    } else true;
+    if (threads < 2 or items.len < 2 or !rowwise)
+        return writeTail(env, snk, try gatherKept(env.arena, row_schema, items), row_schema.*, tail, stats, .distinct);
+
+    var ord = try OrderedOut.init(env.arena, 2 * threads, snk);
+    defer ord.freeRest();
+    var ctx = KeptWriteCtx{
+        .items = items,
+        .row_schema = row_schema,
+        .tail = tail,
+        .errctx = env.errctx,
+        .queue = .{ .nitems = items.len },
+        .ordered = &ord,
+        .prof = env.profile,
+    };
+    _ = try parallel.spawnJoin(env.arena, @min(threads, items.len), keptWriteWorker, &ctx);
+    if (ctx.queue.failure()) |e| return e;
+    stats.rows_out += ctx.rows_out.load(.monotonic);
+    if (env.profile) |p| if (ctx.top) |top| if (p.rootOf(.distinct)) |d| try p.graftLeaf(top, d);
+}
+
+const KeptWriteCtx = struct {
+    items: []const Item,
+    row_schema: *const types.Schema,
+    tail: []const analyze.Resolved,
+    errctx: ?*op.ErrCtx,
+    queue: WorkQueue,
+    ordered: ?*OrderedOut,
+    rows_out: platform.Atomic(u64) = .init(0),
+    prof: ?*Profile,
+    top: ?profile.Id = null,
+    top_mtx: std.Thread.Mutex = .{},
+};
+
+const keptWriteWorker = orderedWorker(KeptWriteCtx, keptWriteUnit);
+
+fn keptWriteUnit(ctx: *KeptWriteCtx, i: usize, mem: *LaneMem, _: *Reader) !void {
+    const ord = ctx.ordered.?;
+    var f = (try ord.begin(i, &ctx.queue.failed)) orelse return;
+    {
+        errdefer f.drop();
+        const wa = mem.work.allocator();
+        var ob = OneBatch{ .b = try gatherKept(wa, ctx.row_schema, ctx.items[i..][0..1]), .sch = ctx.row_schema.* };
+        var scan = op.Scan{ .src = ob.source() };
+        scan.stats.at = profile.merged_at;
+        const chain = try chainOps(wa, ctx.errctx, ctx.tail, .{ .scan = &scan });
+        while (try chain.next(wa)) |b| try f.add(ord.snk, wa, b);
+        if (ctx.prof) |p| {
+            const top = try p.absorb(chain);
+            ctx.top_mtx.lock();
+            defer ctx.top_mtx.unlock();
+            ctx.top = top;
+        }
+    }
+    _ = ctx.rows_out.fetchAdd(f.rows, .monotonic);
+    try ord.hand(i, f);
 }

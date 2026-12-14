@@ -336,6 +336,14 @@ inline fn tableOf(v: anytype, h: u64) *GroupTable {
     return if (@hasDecl(@typeInfo(@TypeOf(v)).pointer.child, "table")) v.table(h) else v.tb;
 }
 
+/// The boxed keys of rows `0..n` of `cols` at `idx` into `probes`, `idx.len` a row.
+pub fn boxRows(cols: []const column.Column, idx: []const usize, n: usize, probes: []Value) void {
+    const nk = idx.len;
+    for (0..n) |r| for (idx, probes[r * nk ..][0..nk]) |ci, *v| {
+        v.* = cols[ci].getValue(r);
+    };
+}
+
 /// The boxed keys of rows `0..n` of `cols` at `idx` into `probes`, `idx.len` a row,
 /// and each row's `keyhash.MultiKeyCtx` hash into `hashes`.
 pub fn hashBatch(cols: []const column.Column, idx: []const usize, n: usize, probes: []Value, hashes: []u64) void {
@@ -345,6 +353,68 @@ pub fn hashBatch(cols: []const column.Column, idx: []const usize, n: usize, prob
         for (idx, key) |ci, *v| v.* = cols[ci].getValue(r);
         hashes[r] = keyhash.MultiKeyCtx.hash(.{}, key);
     }
+}
+
+/// Each row's hash of the keys at `idx` of `cols` into `hashes`, a typed loop a column
+/// where `hashBatch` boxes a cell at a time. Keys equal under `valueEq` hash alike (an
+/// INT as the FLOAT it equals, every float as `canonF64`), but not as `MultiKeyCtx.hash`
+/// does, so only a table whose every row is hashed here may use it.
+pub fn hashColumns(cols: []const column.Column, idx: []const usize, n: usize, hashes: []u64) void {
+    const hs = hashes[0..n];
+    @memset(hs, 0x9E3779B97F4A7C15);
+    for (idx) |ci| {
+        const c = cols[ci];
+        switch (c.data) {
+            .i64 => |xs| if (c.ty.kind == .int) mixWords(i64, hs, c, xs, intWord) else mixWords(i64, hs, c, xs, rawWord),
+            .f64 => |xs| mixWords(f64, hs, c, xs, floatWord),
+            .i32 => |xs| mixWords(i32, hs, c, xs, dateWord),
+            .b => |xs| mixWords(bool, hs, c, xs, boolWord),
+            .bytes => |bs| for (hs, 0..) |*h, r| {
+                const s = if (!c.validity.get(r)) null else if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else bs.at(r);
+                h.* = mix(h.*, if (s) |x| std.hash.Wyhash.hash(0, x) else null_word);
+            },
+            else => for (hs, 0..) |*h, r| {
+                var w = std.hash.Wyhash.init(0);
+                keyhash.hashValue(&w, c.getValue(r));
+                h.* = mix(h.*, w.final());
+            },
+        }
+    }
+}
+
+const null_word: u64 = 0x5851F42D4C957F2D;
+
+inline fn mix(h: u64, w: u64) u64 {
+    return keyhash.fmix64(h ^ (w *% 0xC2B2AE3D27D4EB4F));
+}
+
+fn mixWords(comptime T: type, hashes: []u64, c: column.Column, xs: []const T, comptime word: fn (T) u64) void {
+    const n = hashes.len;
+    if (c.validity.allSet(n)) {
+        for (hashes, xs[0..n]) |*h, x| h.* = mix(h.*, word(x));
+    } else for (hashes, xs[0..n], 0..) |*h, x, r| {
+        h.* = mix(h.*, if (c.validity.get(r)) word(x) else null_word);
+    }
+}
+
+fn intWord(x: i64) u64 {
+    return floatWord(@floatFromInt(x));
+}
+
+fn floatWord(x: f64) u64 {
+    return @bitCast(keyhash.canonF64(x));
+}
+
+fn rawWord(x: i64) u64 {
+    return @bitCast(x);
+}
+
+fn dateWord(x: i32) u64 {
+    return @as(u32, @bitCast(x));
+}
+
+fn boolWord(x: bool) u64 {
+    return @intFromBool(x);
 }
 
 /// Each word through murmur3's 64-bit finalizer. Wyhash's streaming form was a fifth
@@ -1390,4 +1460,32 @@ test "an interner whose cache is dropped takes ids from the shared table and loo
     try std.testing.expectEqual(after.id, in.lookup("new").id);
     try std.testing.expectEqual(absent_id, in.lookup("never").id);
     try std.testing.expectEqual(absent_id, in.lookup("never").id);
+}
+
+test "hashColumns: equal keys hash alike across INT and FLOAT, coded and spelled text" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ib = column.Builder.init(a, types.Type.init(.int));
+    var fb = column.Builder.init(a, types.Type.init(.float));
+    var sb = column.Builder.init(a, types.Type.init(.string));
+    for ([_]?i64{ 2, null, 0 }, [_]?f64{ 2, null, -0.0 }, [_]?[]const u8{ "x", null, "y" }) |i, f, s| {
+        try ib.append(if (i) |x| .{ .int = x } else .null);
+        try fb.append(if (f) |x| .{ .float = x } else .null);
+        try sb.append(if (s) |x| .{ .string = x } else .null);
+    }
+    const spelled = try sb.finish();
+    const dict = try a.create(column.Column.Dict);
+    dict.* = .{ .values = &.{ "y", "x" }, .codes = &.{ 1, 0, 0 } };
+    var coded = spelled;
+    coded.dict = dict;
+    coded.codes_only = true;
+    const ints = [_]column.Column{ try ib.finish(), spelled };
+    const floats = [_]column.Column{ try fb.finish(), coded };
+    var hi: [3]u64 = undefined;
+    var hf: [3]u64 = undefined;
+    hashColumns(&ints, &.{ 0, 1 }, 3, &hi);
+    hashColumns(&floats, &.{ 0, 1 }, 3, &hf);
+    try std.testing.expectEqualSlices(u64, &hi, &hf);
+    try std.testing.expect(hi[0] != hi[1] and hi[1] != hi[2] and hi[0] != hi[2]);
 }
