@@ -1,8 +1,9 @@
 //! What a `USING changes` statement settles before it runs, the same whatever its
 //! target, as the write is an ordinary UPSERT:
 //!   - `$since` is the largest value of the `position` column in the target table,
-//!     read through the target as any query reads it, NULL when the table or the
-//!     column is not there yet;
+//!     read through the target as any query reads it (a Delta table's from the
+//!     `txn` its last change load committed, when there is one), NULL when the
+//!     table or the column is not there yet;
 //!   - a source that reads its change feed from `$since` (`changes_from = $since`)
 //!     is asked whether its log still reaches back that far; when it does not,
 //!     the changes since are gone, so `$since` is NULL and the table is read whole;
@@ -113,14 +114,18 @@ fn field(a: std.mem.Allocator, name: []const u8) !*ast.Expr {
 }
 
 /// The largest `col` in the target: a database computes it (`SELECT MAX`); a Delta
-/// table takes it from its files' statistics when they give it exactly, and is read
-/// for it otherwise. A read for it is the target's, not the source's, so its rows
+/// table takes the position its last change load committed with (a `txn`), else
+/// its files' statistics when they give it exactly, and is read for it otherwise. A read for it is the target's, not the source's, so its rows
 /// are not counted among the rows the run read.
 fn largest(env: *Env, w: ast.Write, pos: ast.Pos, col: []const u8, opts: RunOptions, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) !Value {
     const a = env.arena;
     var rd = try targetRead(w, a);
     if (rd.form != .table) if (try lake.detect(a, w.target)) |found| if (found.kind == .delta) {
         const st = try delta.snapshot(a, w.target, .{}, found.listed);
+        if (st.txns.get(try @import("../../format/lake/delta_write.zig").changeApp(a, col))) |v| {
+            env.log.log(.debug, "$since: the largest `{s}` in {s} from the position its last change load committed", .{ col, w.target });
+            return .{ .int = v };
+        }
         switch (try delta.largestFromStats(a, st, w.target, col)) {
             .found => |v| {
                 env.log.log(.debug, "$since: the largest `{s}` in {s} from its files' statistics", .{ col, w.target });

@@ -189,7 +189,8 @@ AS SELECT * FROM erp.dbo.orders WITH (changes_from = $since);
   listed columns, `position` and `_deleted`.
 - `$since` is the table's largest `position`, NULL when the table or the column is
   not there yet, read before the query runs as any query of the table reads it (a
-  database computes `SELECT MAX`). `WHERE lsn > $since`, or `changes_from = $since`,
+  database computes `SELECT MAX`; a Delta table keeps a whole-number position in
+  its commit and reads it from there, [Delta Lake](formats.md#delta-lake)). `WHERE lsn > $since`, or `changes_from = $since`,
   reads only what is new, and a run with nothing new writes nothing. A position
   compares as its type does: a text one (a SQL Server LSN) must keep a fixed width
   to order as the source does. `$since` is reserved under `USING changes`.

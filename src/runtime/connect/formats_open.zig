@@ -360,6 +360,9 @@ const impls = struct {
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             if (o.properties) |entries| delta_write.applyProperties(env.arena, p, try delta_write.propertiesOf(env.arena, entries)) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+            if (w.changes) |ch| if (w.mode == .upsert) if (schema.indexOf(ch.position)) |i| if (schema.fields[i].ty.kind == .int) {
+                p.change = .{ .app = try delta_write.changeApp(env.arena, ch.position), .src = i };
+            };
             const ds = delta_write.Sink.open(env.gpa, env.arena, p, .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             return ds.sink();

@@ -39,13 +39,11 @@
 //! matched row (`delta_merge.zig`); under PARTIAL COLS the rows may leave out
 //! table columns other than the key and the listed ones.
 //!
-//! Under `USING changes` the UPSERT applies a change feed (`delta_merge.zig`):
-//! `Plan.change` says where the hidden change columns are among the incoming ones,
-//! the application the position is kept under, the position the table holds for
-//! it (null: none yet) and the position column's kind; the columns the feed's
-//! arguments read that the table lacks are not written, and the commit carries
-//! the batch's largest position as a `txn` action, a batch of no rows committing
-//! nothing.
+//! Under `USING changes` with a whole-number position, `Plan.change` says where the
+//! position is among the incoming columns and the application it is kept under:
+//! the commit carries the rows' largest position as that application's `txn`,
+//! which `$since` reads back, and a concurrent commit of the same application
+//! fails this one rather than both landing.
 //!
 //! A commit landing at a version the table checkpoints at (every tenth, or
 //! `delta.checkpointInterval`) is followed by a checkpoint (`delta_checkpoint.zig`);
@@ -651,6 +649,15 @@ pub const Col = struct {
 };
 
 /// A write planned against the table as it stands.
+/// Where a change feed's position is among a write's incoming columns, and the
+/// application its largest value is kept under (`changeApp`).
+pub const Change = struct { app: []const u8, src: usize };
+
+/// The `txn` application a change feed keyed by `position` keeps its place under.
+pub fn changeApp(arena: std.mem.Allocator, position: []const u8) ![]const u8 {
+    return std.mem.concat(arena, u8, &.{ "basalt.changes.", position });
+}
+
 pub const Plan = struct {
     name: []const u8,
     root: []const u8,
@@ -667,6 +674,10 @@ pub const Plan = struct {
     schema_string: []const u8,
     /// An UPSERT's key columns, as indices into `cols`.
     keys: []const usize = &.{},
+    /// Under `USING changes` with a whole-number position: the application the
+    /// largest position the rows carry is kept under as the commit's `txn`, and
+    /// where that column is among the incoming ones.
+    change: ?Change = null,
     /// Under PARTIAL COLS, the columns a matched row takes from the incoming one.
     partial: ?[]const usize = null,
     /// The incoming rows' columns.
@@ -1370,6 +1381,8 @@ pub const Sink = struct {
     committed: ?u64 = null,
     row_counts: std.ArrayListUnmanaged(u64) = .empty,
     ict: ?i64 = null,
+    /// The largest position the incoming rows carry (`Plan.change`).
+    position: ?i64 = null,
     /// Where in the commit its `commitInfo` timestamp and in-commit timestamp are
     /// written, set again to the time the commit is made (`stamp`).
     ts_at: ?usize = null,
@@ -1747,6 +1760,13 @@ pub const Sink = struct {
     };
 
     pub fn writeBatch(self: *Sink, arena: std.mem.Allocator, b: Batch) !void {
+        if (self.plan.change) |ch| {
+            const c = b.columns[ch.src];
+            for (0..b.len) |r| if (c.validity.get(r)) {
+                const v = c.getValue(r);
+                if (v == .int) self.position = @max(self.position orelse v.int, v.int);
+            };
+        }
         if (self.merging) |m| return m.take(b);
         return self.route(arena, b);
     }
@@ -2096,6 +2116,8 @@ pub const Sink = struct {
         }
         if (p.row != null and self.row_counts.items.len > 0)
             try w.writeAll("{\"domainMetadata\":{\"domain\":\"delta.rowTracking\",\"configuration\":\"{\\\"rowIdHighWaterMark\\\":@@H@@}\",\"removed\":false}}\n");
+        if (p.change) |ch| if (self.position) |v|
+            try w.print("{{\"txn\":{{\"appId\":\"{s}\",\"version\":{d},\"lastUpdated\":{d}}}}}\n", .{ ch.app, v, now });
         for (self.dirs.keys()) |d| try dlog.syncDir(d);
         var ts = dlog.TableStore{ .root = p.root };
         var us = @import("unity_catalog.zig").Store{ .root = p.root, .url = "", .uuid = "", .uri = "" };
@@ -2118,6 +2140,7 @@ pub const Sink = struct {
             .key_root = if (p.snap) |st| st.key_root else "",
             .hold = if (self.merging) |m| m.hold() else null,
             .ict = self.ict,
+            .app = if (p.change != null and self.position != null) p.change.?.app else null,
             .rows = if (p.row) |r| (if (self.row_counts.items.len > 0) dlog.RowIds{ .hwm = r.hwm, .counts = self.row_counts.items } else null) else null,
         }) catch |e| {
             if (e == dlog.Error.DeltaCommitUnknown or e == dlog.Error.DeltaCommitUnsynced or e == dlog.Error.DeltaStoreUnsafe) self.begun.clearRetainingCapacity();

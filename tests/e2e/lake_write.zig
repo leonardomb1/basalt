@@ -362,6 +362,33 @@ test "Delta USING changes: a run with nothing new reads no row, whether $since c
     }
 }
 
+test "Delta USING changes: the commit keeps its largest position as a txn, which $since reads without the table's files, deletion vectors or not" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const apply =
+        \\LOAD INTO '$B/t/' WITH (format = 'delta', table_properties = 'delta.enableDeletionVectors=true') UPSERT ON (id)
+        \\  USING changes (sequence_by = lsn, delete_when = op = 'd', position = lsn)
+        \\AS SELECT * FROM '$B/c.csv' WHERE lsn > coalesce($since, 0);
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "id,v,lsn,op\n1,a,1,i\n2,b,2,i\n3,c,3,i\n" });
+    try load(&tmp, apply, 1);
+    try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "id,v,lsn,op\n1,a,1,i\n2,b,2,i\n3,c,3,i\n2,b2,4,u\n3,c,5,d\n" });
+    try load(&tmp, apply, 1);
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "t", 1), "\"deletionVector\"") != null);
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "t", 1), "{\"txn\":{\"appId\":\"basalt.changes.lsn\",\"version\":5,") != null);
+    try testing.expectEqualStrings("id,v,lsn,_deleted\n1,a,1,false\n2,b2,4,false\n3,c,5,true\n", try rows(a, &tmp, "SELECT id, v, lsn, _deleted FROM '$B/t/' ORDER BY id"));
+
+    var dir = try tmp.dir.openDir("t", .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    while (try it.next()) |e| if (std.mem.endsWith(u8, e.name, ".parquet")) try dir.writeFile(.{ .sub_path = e.name, .data = "not parquet" });
+    try load(&tmp, apply, 1);
+    try testing.expect(!exists(&tmp, "t/_delta_log/00000000000000000002.json"));
+}
+
 test "Delta USING changes: each run applies the changes past the table's largest position, the latest per key, a delete kept as _deleted, once" {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
@@ -394,7 +421,7 @@ test "Delta USING changes: each run applies the changes past the table's largest
         try testing.expectEqualStrings(w, try rows(a, &tmp, view));
         try testing.expect(!exists(&tmp, try std.fmt.allocPrint(a, "t/_delta_log/{d:0>20}.json", .{i + 1})));
     }
-    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "t", 2), "\"txn\"") == null);
+    try testing.expect(std.mem.indexOf(u8, try logFile(a, &tmp, "t", 2), "{\"txn\":{\"appId\":\"basalt.changes.lsn\",\"version\":17,") != null);
 
     try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "id,name,region,op,seq,lsn\n4,d2,eu,u,10,18\n" });
     try load(&tmp, "LOAD INTO '$B/t/' UPSERT ON (id) PARTIAL COLS (name) USING changes (sequence_by = seq, delete_when = op = 'd', position = lsn) AS SELECT * FROM '$B/c.csv' WHERE lsn > $since;", 1);

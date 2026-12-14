@@ -459,7 +459,11 @@ matched row is written where its new values put it. An UPSERT into a folder with
 `USING changes (...)` applies a change feed to a Delta table as to any table
 that takes an UPSERT ([Change feeds](load-into.md#change-feeds)): the latest
 change per key is upserted, a delete kept as the row with `_deleted` true, and
-`$since` is the table's largest `position`, read as any query reads the table.
+`$since` is the table's largest `position`. A whole-number position is also kept
+in the commit, as a `txn` action of application `basalt.changes.<position>`, and
+`$since` reads it from the log without opening the table's files; any other
+position, or a table no change load has committed to yet, is read as any query
+reads the table.
 
 Only the live files that may hold an incoming key are read: those whose
 partition value (for a key column that partitions the table) or statistics
