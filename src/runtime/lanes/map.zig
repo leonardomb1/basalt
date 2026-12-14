@@ -203,6 +203,22 @@ pub const OrderedOut = struct {
         }
         try self.deposit(i, f.unit);
     }
+
+    /// Unit `i` filled on this lane with `chain`'s rows, pulled into `pull`, which is
+    /// reset after each batch is added, and handed over in turn: the rows it took, 0
+    /// once the run has failed.
+    pub fn pour(self: *OrderedOut, i: usize, failed: *std.atomic.Value(bool), chain: op.Op, pull: *std.heap.ArenaAllocator) !u64 {
+        var f = (try self.begin(i, failed)) orelse return 0;
+        {
+            errdefer f.drop();
+            while (try chain.next(pull.allocator())) |b| {
+                try f.add(self.snk, pull.allocator(), b);
+                _ = pull.reset(.retain_capacity);
+            }
+        }
+        try self.hand(i, f);
+        return f.rows;
+    }
 };
 
 /// A unit-encoding sink (Parquet) fed by one serial pipeline: a gzip CSV, stdin, a

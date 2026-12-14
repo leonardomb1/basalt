@@ -67,17 +67,19 @@ pub const Distinct = struct {
     const Spill = spill_parts.Spill(Distinct, "distinct", "DISTINCT");
 
     const FixedStore = keytable.FixedStore(keytable.NoPayload);
+    const BytesStore = keytable.BytesStore(keytable.NoPayload);
     const BoxedStore = keytable.GroupStore(keytable.NoPayload);
     const no_payload = keytable.NoPayload{};
 
-    /// The keys seen so far: one shared `GroupTable` over fixed-width encoded keys, or
-    /// over boxed ones when a key's kind has no fixed encoding.
+    /// The keys seen so far: one shared `GroupTable` over fixed-width encoded keys, over
+    /// each row's keys as bytes (`KeyBytes`) when they are not words but every kind has
+    /// a fixed width, or over boxed ones.
     const Seen = struct {
         key_idx: []const usize,
         enc: ?keytable.Encoder,
         direct: ?keytable.Direct,
         table: keytable.GroupTable,
-        store: union(enum) { fixed: *FixedStore, boxed: *BoxedStore },
+        store: union(enum) { fixed: *FixedStore, bytes: *BytesStore, boxed: *BoxedStore },
 
         fn len(self: *const Seen) usize {
             return self.table.len;
@@ -110,6 +112,8 @@ pub const Distinct = struct {
             .table = if (self.partial) try keytable.GroupTable.initBounded(self.tableAlloc(), lane_min, lane_max) else try keytable.GroupTable.init(self.tableAlloc(), 16),
             .store = if (fixed)
                 .{ .fixed = try newIn(self.state, FixedStore.init(self.state, key_idx.len, &no_payload)) }
+            else if (keytable.KeyBytes.serves(self.in_schema, key_idx))
+                .{ .bytes = try newIn(self.state, BytesStore.init(self.state, &no_payload)) }
             else
                 .{ .boxed = try newIn(self.state, BoxedStore.init(self.state, key_idx.len, &no_payload)) },
         };
@@ -217,6 +221,15 @@ pub const Distinct = struct {
                     }
                     var v = Dedup(FixedStore){ .seen = seen, .tb = &seen.table, .st = st, .keep = keep, .dest = dest, .frozen = frozen, .depth = self.spill_depth, .absent = e.absent };
                     try keytable.probe(FixedStore, .dupe, &keytable.Runs(i64).over(e.nk, rows, hashes, e.keys, e.masks), 0, n, &v);
+                    nspill = v.nspill;
+                    kept = v.kept;
+                },
+                .bytes => |st| {
+                    const hashes = try pull.alloc(u64, b.len);
+                    keytable.hashColumns(b.columns, seen.key_idx, b.len, hashes);
+                    const kb = try keytable.KeyBytes.encode(pull, b.columns, seen.key_idx, &.{}, b.len);
+                    var v = Dedup(BytesStore){ .seen = seen, .tb = &seen.table, .st = st, .keep = keep, .dest = dest, .frozen = frozen, .depth = self.spill_depth };
+                    try keytable.probe(BytesStore, .dupe, &keytable.ByteRows{ .keys = kb, .hashes = hashes, .rows = &.{} }, 0, b.len, &v);
                     nspill = v.nspill;
                     kept = v.kept;
                 },

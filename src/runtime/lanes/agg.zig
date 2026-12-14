@@ -22,6 +22,7 @@ const Pipe = @import("../env.zig").Pipe;
 const LaneJoin = @import("join.zig").LaneJoin;
 const OneBatch = @import("../connect.zig").OneBatch;
 const OrderedOut = @import("map.zig").OrderedOut;
+const UnitPipeline = @import("map.zig").UnitPipeline;
 const ParallelSink = @import("morsels.zig").ParallelSink;
 const Pipeline = @import("morsels.zig").Pipeline;
 const Profile = @import("../../exec/profile.zig").Profile;
@@ -211,6 +212,15 @@ pub fn openTailSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink 
     return openSink(env, try resolveUpsertKeys(env, w), schema);
 }
 
+/// Whether `tail` only filters and projects, so a breaker's result may go through it
+/// a piece at a time on the lanes and be written in order.
+pub fn rowwise(tail: []const analyze.Resolved) bool {
+    return for (tail) |r| switch (r.plan) {
+        .filter, .project => {},
+        else => break false,
+    } else true;
+}
+
 /// Emit merged groups and write them through `tail`: a partition at a time across lanes
 /// when the tail only filters and projects, else as one batch (which had been a third
 /// of a high-cardinality GROUP BY at -j 8).
@@ -226,11 +236,7 @@ fn writeGroups(
 ) !void {
     var total: usize = 0;
     for (sets) |st| total += st.len;
-    const rowwise = for (tail) |r| switch (r.plan) {
-        .filter, .project => {},
-        else => break false,
-    } else true;
-    if (sel != null or emitter.by.len == 0 or threads < 2 or sets.len < 2 or total < agg_combine_parallel_min or !rowwise) {
+    if (sel != null or emitter.by.len == 0 or threads < 2 or sets.len < 2 or total < agg_combine_parallel_min or !rowwise(tail)) {
         var em = emitter;
         const batch = try em.emitSets(env.arena, sets, sel);
         return writeTail(env, snk, batch, emitter.out_schema.*, tail, stats, .aggregate);
@@ -269,28 +275,21 @@ const GroupWriteCtx = struct {
 const groupWriteWorker = orderedWorker(GroupWriteCtx, groupWriteUnit);
 
 fn groupWriteUnit(ctx: *GroupWriteCtx, i: usize, mem: *LaneMem, _: *Reader) !void {
-    const ord = ctx.ordered.?;
-    var f = (try ord.begin(i, &ctx.queue.failed)) orelse return;
-    {
-        errdefer f.drop();
-        const wa = mem.work.allocator();
-        var em = ctx.emitter;
-        em.state = wa;
-        const out_schema = ctx.emitter.out_schema;
-        var ob = OneBatch{ .b = try em.emitSets(wa, ctx.sets[i..][0..1], null), .sch = out_schema.* };
-        var scan = op.Scan{ .src = ob.source() };
-        scan.stats.at = profile.merged_at;
-        const chain = try chainOps(wa, ctx.errctx, ctx.tail, .{ .scan = &scan });
-        while (try chain.next(wa)) |b| try f.add(ord.snk, wa, b);
-        if (ctx.prof) |p| {
-            const top = try p.absorb(chain);
-            ctx.top_mtx.lock();
-            defer ctx.top_mtx.unlock();
-            ctx.top = top;
-        }
+    const wa = mem.work.allocator();
+    var em = ctx.emitter;
+    em.state = wa;
+    const out_schema = ctx.emitter.out_schema;
+    var ob = OneBatch{ .b = try em.emitSets(wa, ctx.sets[i..][0..1], null), .sch = out_schema.* };
+    var scan = op.Scan{ .src = ob.source() };
+    scan.stats.at = profile.merged_at;
+    const chain = try chainOps(wa, ctx.errctx, ctx.tail, .{ .scan = &scan });
+    _ = ctx.rows_out.fetchAdd(try ctx.ordered.?.pour(i, &ctx.queue.failed, chain, &mem.batch), .monotonic);
+    if (ctx.prof) |p| {
+        const top = try p.absorb(chain);
+        ctx.top_mtx.lock();
+        defer ctx.top_mtx.unlock();
+        ctx.top = top;
     }
-    _ = ctx.rows_out.fetchAdd(f.rows, .monotonic);
-    try ord.hand(i, f);
 }
 
 /// Write a parallel breaker's merged result through `tail`; under a profile the tail's
@@ -314,7 +313,8 @@ pub fn writeTailFrom(env: *Env, snk: driver.Sink, src: driver.Source, tail: []co
     return writeTailOver(env, snk, .{ .scan = &scan }, tail, stats, feeds);
 }
 
-/// `writeTail` over the rows `start` hands out, released once written or abandoned.
+/// `writeTail` over the rows `start` hands out, released once written or abandoned;
+/// a unit-encoding sink's units are encoded on the lanes (`UnitPipeline`).
 pub fn writeTailOver(env: *Env, snk: driver.Sink, start: op.Op, tail: []const analyze.Resolved, stats: *Stats, feeds: profile.Kind) !void {
     var cur = start;
     defer cur.release();
@@ -327,19 +327,33 @@ pub fn writeTailOver(env: *Env, snk: driver.Sink, start: op.Op, tail: []const an
         cur = r.op;
         cur.stampNew(profile.keyOf(tail[if (cur == .top_n) i - 1 else i].stage.pos));
     }
-    var ping_pong: [2]std.heap.ArenaAllocator = .{ .init(env.gpa), .init(env.gpa) };
-    defer for (&ping_pong) |*a| a.deinit();
-    var pw = parallel.PipelinedSink{ .snk = snk, .gpa = env.gpa };
-    try pw.start();
-    defer pw.shutdown();
-    var at: usize = 0;
-    while (try cur.next(ping_pong[at].allocator())) |outb| {
-        try pw.submit(try outb.ownTypes(ping_pong[at].allocator()));
-        stats.rows_out += outb.len;
-        at ^= 1;
-        _ = ping_pong[at].reset(.retain_capacity);
+    if (snk.unitRows() > 0 and env.pipe.threads > 1) {
+        var pull = std.heap.ArenaAllocator.init(env.gpa);
+        defer pull.deinit();
+        var up: UnitPipeline = undefined;
+        try up.start(env.arena, env.gpa, snk, env.pipe.threads - 1);
+        defer up.shutdown();
+        while (try cur.next(pull.allocator())) |outb| {
+            try up.submit(outb);
+            stats.rows_out += outb.len;
+            _ = pull.reset(.retain_capacity);
+        }
+        try up.finish();
+    } else {
+        var ping_pong: [2]std.heap.ArenaAllocator = .{ .init(env.gpa), .init(env.gpa) };
+        defer for (&ping_pong) |*a| a.deinit();
+        var pw = parallel.PipelinedSink{ .snk = snk, .gpa = env.gpa };
+        try pw.start();
+        defer pw.shutdown();
+        var at: usize = 0;
+        while (try cur.next(ping_pong[at].allocator())) |outb| {
+            try pw.submit(try outb.ownTypes(ping_pong[at].allocator()));
+            stats.rows_out += outb.len;
+            at ^= 1;
+            _ = ping_pong[at].reset(.retain_capacity);
+        }
+        try pw.finish();
     }
-    try pw.finish();
     if (env.profile) |p| {
         const top = try p.absorb(cur);
         if (p.rootOf(feeds)) |below| try p.graftLeaf(top, below);

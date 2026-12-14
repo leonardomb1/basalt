@@ -199,6 +199,52 @@ test "a grouped aggregate past --op-memory partitions its rows to disk and gives
     try testing.expectEqualStrings(lanes_fit, try resultOf(a, tmp.dir, base, "", whole, 8, opts));
 }
 
+/// `text`'s lines in byte order, so results that differ only in row order compare equal.
+fn sortedLines(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
+    var lines = std.array_list.Managed([]const u8).init(a);
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| try lines.append(l);
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    return lines.items;
+}
+
+test "a parallel DISTINCT past --op-memory partitions its rows to disk: the rows held in memory, DISTINCT ON's first included, the same at -j 4 and 16" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeCsv(tmp.dir, "in.csv", a);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), 0, rows);
+    const tight = env_mod.RunOptions{ .morsel_bytes = 8 << 10, .op_memory = 64 << 10, .spill_dir = base };
+    var roomy = tight;
+    roomy.op_memory = 1 << 30;
+    var nowhere = tight;
+    nowhere.spill_dir = try std.fs.path.join(a, &.{ base, "in.csv" });
+    for ([_][]const u8{ "in.csv", "in.parquet" }) |file| {
+        const input = try msgfmt.allocPrint(a, "'{s}/{s}'", .{ base, file });
+        for ([_][]const u8{
+            "SELECT DISTINCT k, g FROM $IN",
+            "SELECT DISTINCT g, CAST(k AS VARCHAR) AS ks, f FROM $IN WHERE id % 3 > 0",
+            "SELECT DISTINCT ON (k) k, id, g FROM $IN",
+        }) |q| {
+            const held = try resultOf(a, tmp.dir, base, input, q, 4, roomy);
+            const four = try resultOf(a, tmp.dir, base, input, q, 4, tight);
+            try testing.expectEqualStrings(four, try resultOf(a, tmp.dir, base, input, q, 16, tight));
+            const want = try sortedLines(a, held);
+            const got = try sortedLines(a, four);
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |x, y| try testing.expectEqualStrings(x, y);
+            if (resultOf(a, tmp.dir, base, input, q, 4, nowhere)) |_| return error.TestExpectedSpill else |_| {}
+        }
+    }
+}
+
 test "a parallel ORDER BY or window past --op-memory writes runs from every lane, merges more than its fan-in, and gives -j 1's rows, ties in input order" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

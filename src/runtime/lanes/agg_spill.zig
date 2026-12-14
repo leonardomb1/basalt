@@ -209,11 +209,32 @@ pub const MergeSource = struct {
     }
 };
 
-/// The partition phase: each partition's rows aggregated into a file of groups.
+/// What each partition runs over its rows: the aggregate, or a DISTINCT keeping each
+/// key's first row (`keys` null: every column), which spills one level deeper alike.
+pub const PartOp = union(enum) {
+    aggregate: op.Aggregate,
+    distinct: struct { in_schema: *const types.Schema, keys: ?[]const usize, err: ?*op.ErrCtx },
+
+    fn inSchema(self: PartOp) *const types.Schema {
+        return switch (self) {
+            .aggregate => |a| a.in_schema,
+            .distinct => |d| d.in_schema,
+        };
+    }
+
+    fn outSchema(self: PartOp) *const types.Schema {
+        return switch (self) {
+            .aggregate => |a| a.out_schema,
+            .distinct => |d| d.in_schema,
+        };
+    }
+};
+
+/// The partition phase: each partition's rows run through `part` into a file.
 const PartCtx = struct {
     env: *Env,
     route: *RouteSink,
-    plan: op.Aggregate,
+    part: PartOp,
     spill_at: usize,
     results: []?spill.Run,
     paths: []std.heap.ArenaAllocator,
@@ -234,20 +255,33 @@ fn aggregatePart(ctx: *PartCtx, p: usize) !void {
     defer ms.source().close();
     if (lanes.items.len == 0 and !ctx.global) return;
 
-    const agg = try gpa.create(op.Aggregate);
-    defer gpa.destroy(agg);
     var st = std.heap.ArenaAllocator.init(gpa);
     var scan = op.Scan{ .src = ms.source() };
-    agg.* = ctx.plan;
-    agg.child = .{ .scan = &scan };
-    agg.state = st.allocator();
-    agg.own_state = &st;
-    agg.spill_at = ctx.spill_at;
-    agg.spill_depth = 1;
-    const o: op.Op = .{ .aggregate = agg };
+    const o: op.Op = switch (ctx.part) {
+        .aggregate => |plan| blk: {
+            const agg = try gpa.create(op.Aggregate);
+            agg.* = plan;
+            agg.child = .{ .scan = &scan };
+            agg.state = st.allocator();
+            agg.own_state = &st;
+            agg.spill_at = ctx.spill_at;
+            agg.spill_depth = 1;
+            break :blk .{ .aggregate = agg };
+        },
+        .distinct => |d| blk: {
+            const dist = try gpa.create(op.Distinct);
+            dist.* = .{ .child = .{ .scan = &scan }, .in_schema = d.in_schema, .keys = d.keys, .state = st.allocator(), .own_state = &st, .gpa = gpa, .err = d.err, .space = ctx.env.space, .spill_at = ctx.spill_at, .spill_depth = 1 };
+            break :blk .{ .distinct = dist };
+        },
+    };
+    defer switch (o) {
+        .aggregate => |x| gpa.destroy(x),
+        .distinct => |x| gpa.destroy(x),
+        else => unreachable,
+    };
     defer o.release();
 
-    var out = try spill.Writer.init(ctx.env.space.?, ctx.paths[p].allocator(), ctx.plan.out_schema, "group-by-groups");
+    var out = try spill.Writer.init(ctx.env.space.?, ctx.paths[p].allocator(), ctx.part.outSchema(), "group-by-groups");
     errdefer out.abort();
     var work = std.heap.ArenaAllocator.init(gpa);
     defer work.deinit();
@@ -324,7 +358,25 @@ pub fn run(
     tail: []const analyze.Resolved,
     stats: *Stats,
 ) !usize {
-    return runBy(env, p, plan, plan.by, null, lanes, snk, tail, stats);
+    return runBy(env, p, .{ .aggregate = plan }, plan.by, null, lanes, snk, tail, stats);
+}
+
+/// A parallel DISTINCT over `p` past `--op-memory`, its rows partitioned to disk by
+/// the hash of `by` (its keys, every column for a plain DISTINCT) and each partition
+/// deduplicated in morsel order, so a key keeps its first row; the rows are written
+/// through `tail` a partition at a time.
+pub fn runDistinct(
+    env: *Env,
+    p: Pipeline,
+    in_schema: *const types.Schema,
+    keys: ?[]const usize,
+    by: []const usize,
+    lanes: usize,
+    snk: driver.Sink,
+    tail: []const analyze.Resolved,
+    stats: *Stats,
+) !usize {
+    return runBy(env, p, .{ .distinct = .{ .in_schema = in_schema, .keys = keys, .err = env.errctx } }, by, null, lanes, snk, tail, stats);
 }
 
 /// The distinct counts `plan` (a global aggregate of COUNT DISTINCTs over column `by`
@@ -340,7 +392,7 @@ pub fn runGlobal(
     lanes: usize,
     row: *Batch,
 ) !usize {
-    return runBy(env, p, plan, try env.arena.dupe(usize, &.{by}), .{ .combine = combine, .row = row }, lanes, undefined, &.{}, undefined);
+    return runBy(env, p, .{ .aggregate = plan }, try env.arena.dupe(usize, &.{by}), .{ .combine = combine, .row = row }, lanes, undefined, &.{}, undefined);
 }
 
 const Combine = struct { combine: []const op.Aggregate.Agg, row: *Batch };
@@ -348,7 +400,7 @@ const Combine = struct { combine: []const op.Aggregate.Agg, row: *Batch };
 fn runBy(
     env: *Env,
     p: Pipeline,
-    plan: op.Aggregate,
+    part: PartOp,
     by: []const usize,
     combine: ?Combine,
     lanes: usize,
@@ -356,7 +408,7 @@ fn runBy(
     tail: []const analyze.Resolved,
     stats: *Stats,
 ) !usize {
-    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = plan.in_schema, .by = by };
+    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = part.inSchema(), .by = by };
     defer rs.deinit();
     var pp = p;
     pp.per_lane = false;
@@ -382,21 +434,22 @@ fn runBy(
     var ctx = PartCtx{
         .env = env,
         .route = &rs,
-        .plan = plan,
+        .part = part,
         .spill_at = @max(env.op_memory / fanout, 1),
         .results = results,
         .paths = paths,
         .queue = .{ .nitems = fanout },
         .global = combine != null,
     };
-    var groups = GroupsSource{ .schema = plan.out_schema, .results = results };
+    var groups = GroupsSource{ .schema = part.outSchema(), .results = results };
     defer groups.source().close();
     _ = try parallel.spawnJoin(env.arena, workers, partWorker, &ctx);
     if (ctx.queue.failure()) |e| return e;
     const c = combine orelse {
-        try writeTailFrom(env, snk, groups.source(), tail, stats, .aggregate);
+        try writeTailFrom(env, snk, groups.source(), tail, stats, if (part == .distinct) .distinct else .aggregate);
         return used;
     };
+    const plan = part.aggregate;
     var scan = op.Scan{ .src = groups.source() };
     var st = std.heap.ArenaAllocator.init(env.gpa);
     var comb = op.Aggregate{ .child = .{ .scan = &scan }, .in_schema = plan.out_schema, .by = &.{}, .aggs = c.combine, .out_schema = plan.out_schema, .err = plan.err, .state = st.allocator(), .own_state = &st, .gpa = env.gpa };

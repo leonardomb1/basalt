@@ -813,6 +813,156 @@ pub fn GroupStore(comptime P: type) type {
     };
 }
 
+/// Each row's keys at `idx` of `cols` as one byte string, so a table compares them
+/// with one `mem.eql` and holds them as packed bytes rather than a `Value` a cell:
+/// a cell is a NULL tag then its value, fixed-width keys as their words (a float as
+/// `canonF64`), text as its length then its bytes. Rows equal under `valueEq`, every
+/// key of a fixed-width kind (`keyhash.keyKindOf`), encode alike. Row `d` is row
+/// `rows[d]` of the columns, or row `d` when `rows` is empty.
+pub const KeyBytes = struct {
+    buf: []const u8,
+    offs: []const u32,
+
+    pub fn encode(a: std.mem.Allocator, cols: []const column.Column, idx: []const usize, rows: []const u32, n: usize) !KeyBytes {
+        const offs = try a.alloc(u32, n + 1);
+        var fixed: usize = 0;
+        for (idx) |ci| fixed += 1 + widthOf(cols[ci]);
+        offs[0] = 0;
+        for (0..n) |d| {
+            const r = if (rows.len == 0) d else rows[d];
+            var len = fixed;
+            for (idx) |ci| if (cols[ci].data == .bytes and cols[ci].validity.get(r)) {
+                len += textAt(cols[ci], r).len;
+            };
+            offs[d + 1] = offs[d] + @as(u32, @intCast(len));
+        }
+        const buf = try a.alloc(u8, offs[n]);
+        const cur = try a.dupe(u32, offs[0..n]);
+        for (idx) |ci| {
+            const c = cols[ci];
+            for (cur, 0..) |*o, d| {
+                const r = if (rows.len == 0) d else rows[d];
+                const out = buf[o.*..];
+                if (!c.validity.get(r)) {
+                    @memset(out[0 .. 1 + widthOf(c)], 0);
+                    o.* += @intCast(1 + widthOf(c));
+                    continue;
+                }
+                out[0] = 1;
+                const w: usize = switch (c.data) {
+                    .i64 => |xs| put(out[1..], xs[r]),
+                    .f64 => |xs| put(out[1..], keyhash.canonF64(xs[r])),
+                    .i32 => |xs| put(out[1..], xs[r]),
+                    .b => |xs| put(out[1..], @as(u8, @intFromBool(xs[r]))),
+                    .bytes => blk: {
+                        const t = textAt(c, r);
+                        _ = put(out[1..], @as(u32, @intCast(t.len)));
+                        @memcpy(out[5..][0..t.len], t);
+                        break :blk 4 + t.len;
+                    },
+                    else => unreachable,
+                };
+                o.* += @intCast(1 + w);
+            }
+        }
+        return .{ .buf = buf, .offs = offs };
+    }
+
+    /// Whether every column at `idx` of a batch of `schema` encodes as bytes.
+    pub fn serves(schema: *const types.Schema, idx: []const usize) bool {
+        for (idx) |ci| if (keyhash.keyKindOf(schema.fields[ci].ty.kind) == null) return false;
+        return true;
+    }
+
+    pub inline fn at(self: KeyBytes, d: usize) []const u8 {
+        return self.buf[self.offs[d]..self.offs[d + 1]];
+    }
+
+    fn widthOf(c: column.Column) usize {
+        return switch (c.data) {
+            .i64, .f64 => 8,
+            .i32, .bytes => 4,
+            .b => 1,
+            else => unreachable,
+        };
+    }
+
+    fn textAt(c: column.Column, r: usize) []const u8 {
+        return if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else c.data.bytes.at(r);
+    }
+
+    fn put(out: []u8, x: anytype) usize {
+        const T = @TypeOf(x);
+        @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(&x));
+        return @sizeOf(T);
+    }
+};
+
+/// `KeyBytes` read for `probe`: item `d` is row `rows[d]` (row `d` when `rows` is
+/// empty) of the hashes, and item `d` of `keys`.
+pub const ByteRows = struct {
+    keys: KeyBytes,
+    hashes: []const u64,
+    rows: []const u32,
+
+    pub inline fn row(self: ByteRows, d: usize) usize {
+        return if (self.rows.len == 0) d else self.rows[d];
+    }
+
+    pub inline fn hash(self: ByteRows, d: usize) u64 {
+        return self.hashes[self.row(d)];
+    }
+
+    pub inline fn probeKey(self: ByteRows, d: usize) []const u8 {
+        return self.keys.at(d);
+    }
+};
+
+/// Records keyed by a `KeyBytes` row: its hash, the key bytes (the probe's own under
+/// `alias`, else copied into the store's allocator) and the payload.
+pub fn BytesStore(comptime P: type) type {
+    return struct {
+        payload: *const P,
+        recs: RecBlocks,
+        len: usize = 0,
+
+        const Rec = struct { key: *[]const u8, tail: [*]u8 };
+
+        pub fn init(alloc: std.mem.Allocator, payload: *const P) @This() {
+            return .{ .payload = payload, .recs = .init(alloc, @sizeOf(u64) + @sizeOf([]const u8) + payload.size) };
+        }
+
+        pub fn hashAt(self: *const @This(), i: usize) u64 {
+            return @as(*const u64, @ptrCast(@alignCast(self.recs.base(i)))).*;
+        }
+
+        pub fn at(self: @This(), i: usize) Rec {
+            const base = self.recs.base(i) + @sizeOf(u64);
+            return .{ .key = @ptrCast(@alignCast(base)), .tail = base + @sizeOf([]const u8) };
+        }
+
+        fn eqlAt(self: *const @This(), i: usize, h: u64, key: []const u8) bool {
+            if (self.hashAt(i) != h) return false;
+            return std.mem.eql(u8, self.at(i).key.*, key);
+        }
+
+        pub fn push(self: *@This(), h: u64) !Rec {
+            try self.recs.reserve(self.len);
+            @as(*u64, @ptrCast(@alignCast(self.recs.base(self.len)))).* = h;
+            const rec = self.at(self.len);
+            self.len += 1;
+            self.payload.clear(rec.tail);
+            return rec;
+        }
+
+        pub fn pushKey(self: *@This(), h: u64, key: []const u8, comptime copy: KeyCopy) !Rec {
+            const nr = try self.push(h);
+            nr.key.* = if (copy == .alias) key else try self.recs.alloc.dupe(u8, key);
+            return nr;
+        }
+    };
+}
+
 /// The payload of a table that only holds keys.
 pub const NoPayload = struct {
     size: usize = 0,
@@ -1488,4 +1638,46 @@ test "hashColumns: equal keys hash alike across INT and FLOAT, coded and spelled
     hashColumns(&floats, &.{ 0, 1 }, 3, &hf);
     try std.testing.expectEqualSlices(u64, &hi, &hf);
     try std.testing.expect(hi[0] != hi[1] and hi[1] != hi[2] and hi[0] != hi[2]);
+}
+
+test "KeyBytes: equal keys encode alike, NULL apart from empty text, text split apart" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var fb = column.Builder.init(a, types.Type.init(.float));
+    var sb = column.Builder.init(a, types.Type.init(.string));
+    var tb = column.Builder.init(a, types.Type.init(.string));
+    for ([_]f64{ 0.0, -0.0, 1, 1, 1 }, [_]?[]const u8{ "x", "x", "", null, "ab" }, [_][]const u8{ "y", "y", "q", "q", "c" }) |f, s, t| {
+        try fb.append(.{ .float = f });
+        try sb.append(if (s) |x| .{ .string = x } else .null);
+        try tb.append(.{ .string = t });
+    }
+    var cb = column.Builder.init(a, types.Type.init(.string));
+    try cb.append(.{ .string = "a" });
+    var db = column.Builder.init(a, types.Type.init(.string));
+    try db.append(.{ .string = "bc" });
+    var one = column.Builder.init(a, types.Type.init(.float));
+    try one.append(.{ .float = 1 });
+    const cols = [_]column.Column{ try fb.finish(), try sb.finish(), try tb.finish() };
+    const kb = try KeyBytes.encode(a, &cols, &.{ 0, 1, 2 }, &.{}, 5);
+    try std.testing.expectEqualStrings(kb.at(0), kb.at(1));
+    try std.testing.expect(!std.mem.eql(u8, kb.at(2), kb.at(3)));
+    const split = [_]column.Column{ try one.finish(), try cb.finish(), try db.finish() };
+    const ks = try KeyBytes.encode(a, &split, &.{ 0, 1, 2 }, &.{}, 1);
+    try std.testing.expect(!std.mem.eql(u8, kb.at(4), ks.at(0)));
+
+    var spelled = column.Builder.init(a, types.Type.init(.string));
+    for ([_][]const u8{ "x", "y" }) |s| try spelled.append(.{ .string = s });
+    const words = try spelled.finish();
+    var coded = words;
+    const dict = try a.create(column.Column.Dict);
+    dict.* = .{ .values = &.{ "y", "x" }, .codes = &.{ 1, 0 } };
+    coded.dict = dict;
+    coded.codes_only = true;
+    const plain = [_]column.Column{words};
+    const dcol = [_]column.Column{coded};
+    const kp = try KeyBytes.encode(a, &plain, &.{0}, &.{ 1, 0 }, 2);
+    const kd = try KeyBytes.encode(a, &dcol, &.{0}, &.{ 1, 0 }, 2);
+    try std.testing.expectEqualStrings(kp.at(0), kd.at(0));
+    try std.testing.expectEqualStrings(kp.at(1), kd.at(1));
 }
