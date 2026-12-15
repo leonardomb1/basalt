@@ -68,8 +68,13 @@ pub fn shownIn(buf: []u8, msg: []const u8) []const u8 {
         var start = at;
         while (start > 0 and isSchemeChar(rest[start - 1])) start -= 1;
         var end = at + 3 + (std.mem.indexOfAny(u8, rest[at + 3 ..], url_end) orelse rest.len - at - 3);
-        if (start > 0 and rest[start - 1] == '\'') if (std.mem.lastIndexOfScalar(u8, rest[start..end], '\'')) |q| {
-            end = start + q;
+        if (std.mem.indexOf(u8, rest[at + 3 .. end], "://")) |next| {
+            end = at + 3 + next;
+            while (end > at + 3 and isSchemeChar(rest[end - 1])) end -= 1;
+        }
+        const host_end = at + 3 + (std.mem.indexOfAny(u8, rest[at + 3 .. end], "/?#") orelse end - at - 3);
+        if (start > 0 and rest[start - 1] == '\'') if (std.mem.lastIndexOfScalar(u8, rest[host_end..end], '\'')) |q| {
+            end = host_end + q;
         };
         n += copyClipped(buf[n..], rest[0..start]);
         var one: [2048]u8 = undefined;
@@ -81,8 +86,9 @@ pub fn shownIn(buf: []u8, msg: []const u8) []const u8 {
 }
 
 /// What ends a URL inside a message: the space, backtick or double quote the
-/// message closes it with, none of which a URL holds unencoded. A `'` may sit in a
-/// login, so it ends only a URL a `'` opened, at its last one.
+/// message closes it with, none of which a URL holds unencoded, or the scheme of
+/// the next URL. A `'` may sit in a login, so it ends only a URL a `'` opened, at
+/// its last one past the host.
 const url_end = " \t\r\n`\"";
 
 fn isSchemeChar(c: u8) bool {
@@ -152,6 +158,9 @@ test "shownIn shows every URL in a message as shown does and leaves the rest as 
         .{ "could not read `s3://b/k@v?x=1`", "could not read `s3://b/k@v?x=...`" },
         .{ "could not read `ftp://user:pa'ss@host/a.csv`", "could not read `ftp://host/a.csv`" },
         .{ "value 'sftp://u:pa'ss@h/x?k=v' is not an INT", "value 'sftp://h/x?k=...' is not an INT" },
+        .{ "CAST: 'smb://u:pa'ss@srv/s/a b.csv' is not an INT", "CAST: 'smb://srv/s/a b.csv' is not an INT" },
+        .{ "'ftp://u:p@h/x','ftp://a:secret@b/y'", "'ftp://h/x','ftp://b/y'" },
+        .{ "ftp://u:p@h/x,ftp://a:secret@b/y and 'sftp://u:p@h' failed", "ftp://h/x,ftp://b/y and 'sftp://h' failed" },
         .{ "`az://acct/ctr/x.csv?sv=2024&sig=abc` (403)", "`az://acct/ctr/x.csv?sv=...&sig=...` (403)" },
         .{ "`smb://d;u:p@w@srv/s/a b.csv`", "`smb://srv/s/a b.csv`" },
         .{ "http://u:pw@h", "http://h" },
