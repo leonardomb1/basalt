@@ -43,6 +43,10 @@ pub const buffer_len = history_len + (256 << 10);
 const max_match = 258;
 const out_slack = max_match + 16;
 
+/// The most bytes DEFLATE decodes from one input byte: a 258-byte match in two
+/// bits, the bound zlib documents. A size declared past it cannot be decoded.
+pub const max_ratio = 1032;
+
 pub const Error = error{
     BadGzipHeader,
     BadZlibHeader,

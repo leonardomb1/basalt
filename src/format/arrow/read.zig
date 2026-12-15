@@ -451,7 +451,7 @@ fn bytesOf(arena: std.mem.Allocator, b: Buf, c: ?Codec) Error![]const u8 {
     const rest = b.raw[8..];
     if (ulen == -1) return rest;
     if (ulen < 0) return Error.CorruptArrow;
-    if (ulen > @as(i64, @intCast(rest.len)) * 1024 + (1 << 20)) return Error.CorruptArrow;
+    if (@as(u64, @intCast(ulen)) > codec.expansionCap(rest.len)) return Error.CorruptArrow;
     const out = try arena.alloc(u8, @intCast(ulen));
     switch (c.?) {
         .lz4_frame => try codec.lz4Frame(rest, out),
