@@ -293,13 +293,15 @@ const Checked = struct {
 
 /// One identity-encoded GET for the member's compressed extent, streamed, so a
 /// multi-gigabyte member costs a window of memory. A 200 (Range ignored) is skipped to `off`.
+/// The store's headers are privileged, so a redirect to another origin drops its
+/// credentials, and the Range with them, as `objstore.exchange` does.
 fn streamRange(arena: std.mem.Allocator, m: *Member, rm: *pqdecode.Remote, off: u64, len: u64) !*std.Io.Reader {
     const range = try msgfmt.allocPrint(arena, "bytes={d}-{d}", .{ off, off + len - 1 });
     const extra = try rm.headers(arena, .GET, range);
     const uri = scheme.parseUri(rm.url) catch return error.InvalidUrl;
     m.body = .{ .http = .{ .req = undefined, .response = undefined, .redirect_buf = undefined } };
     const h = &m.body.http;
-    h.req = try rm.client.request(.GET, uri, .{ .extra_headers = extra, .headers = .{ .accept_encoding = .omit } });
+    h.req = try rm.client.request(.GET, uri, .{ .privileged_headers = extra, .headers = .{ .accept_encoding = .omit } });
     errdefer h.req.deinit();
     try h.req.sendBodiless();
     h.response = try h.req.receiveHead(&h.redirect_buf);
@@ -401,4 +403,67 @@ test "openMember: an HTTP:// archive in capitals streams its member by range" {
     const m = try openMember(a, url, "a.csv");
     defer m.close();
     try std.testing.expectEqualStrings("id,v\n1,x\n2,y\n", try m.reader.allocRemaining(a, .limited(1 << 20)));
+}
+
+/// An object store whose every request carries a credential, so a test can see
+/// which hosts it reaches; only the calls a ranged read makes are implemented.
+const signed_store = struct {
+    const objstore = @import("../../store/objstore.zig");
+    const provider: objstore.Provider = .{ .scheme = .s3, .empty_prefix = error.Unsupported, .vtable = &.{
+        .parse = parse,
+        .list_prefix = listPrefix,
+        .request_headers = requestHeaders,
+        .status_to_error = statusToError,
+        .open_writer = openWriter,
+        .put_if_absent = putIfAbsent,
+    } };
+
+    fn requestHeaders(_: *const anyopaque, arena: std.mem.Allocator, _: []const u8, range: []const u8) anyerror![]const std.http.Header {
+        return arena.dupe(std.http.Header, &.{ .{ .name = "Authorization", .value = "secret" }, .{ .name = "Range", .value = range } });
+    }
+
+    fn statusToError(_: u16, _: []const u8) anyerror {
+        return error.Unsupported;
+    }
+
+    fn parse(_: std.mem.Allocator, _: []const u8) anyerror!objstore.Object {
+        return error.Unsupported;
+    }
+
+    fn listPrefix(_: std.mem.Allocator, _: *HttpClient, _: []const u8) anyerror![]const []const u8 {
+        return error.Unsupported;
+    }
+
+    fn openWriter(_: *const anyopaque, _: std.mem.Allocator, _: ?*HttpClient, _: []const u8) anyerror!objstore.Writer {
+        return error.Unsupported;
+    }
+
+    fn putIfAbsent(_: *const anyopaque, _: std.mem.Allocator, _: *HttpClient, _: []const u8, _: []const u8, _: *[]const u8) anyerror!bool {
+        return error.Unsupported;
+    }
+};
+
+test "streamRange: a member's ranged GET keeps its store's credentials off a redirect to another host" {
+    const http_fake = @import("../../testing/http_fake.zig");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var target: http_fake.FakeServer = undefined;
+    try target.start(&.{http_fake.FakeServer.reply("200 OK", "", "abcdef")});
+    defer target.stop();
+    const moved = try msgfmt.allocPrint(a, "HTTP/1.1 307 Temporary Redirect\r\nlocation: {s}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", .{try target.url(a, "/b.zip")});
+    var origin: http_fake.FakeServer = undefined;
+    try origin.start(&.{moved});
+    defer origin.stop();
+
+    var client = HttpClient{ .allocator = std.testing.allocator };
+    defer client.deinit();
+    const url = try origin.url(a, "/a.zip");
+    var rm: pqdecode.Remote = .{ .arena = a, .client = &client, .url = url, .total = 6, .object = .{ .provider = &signed_store.provider, .url = url, .ptr = &signed_store.provider } };
+    const m = try a.create(Member);
+    const r = try streamRange(a, m, &rm, 2, 3);
+    defer m.body.http.req.deinit();
+    try std.testing.expectEqualStrings("cde", try r.take(3));
+    try std.testing.expect(std.mem.indexOf(u8, origin.headOf(0), "secret") != null);
+    try std.testing.expect(std.mem.indexOf(u8, target.headOf(0), "secret") == null);
 }
