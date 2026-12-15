@@ -196,9 +196,10 @@ A deleted row is skipped by its position in the whole file, whichever row groups
 a filter skips, under lanes and `LIMIT` alike, and a row group it deletes whole
 is not fetched. `count(*)` counts the rows left. Each vector's size,
 CRC-32 and row count are checked against the log, and one that fails, one in
-the non-portable (native) bitmap format, or one stored in a way the protocol
-does not define (`r`) fails the read naming the file, rather than return the
-rows it deletes.
+the non-portable (native) bitmap format, one stored in a way the protocol
+does not define (`r`), or one under the table whose prefix is not one folder
+name (it holds `..`, `/` or `\`) fails the read naming the file, rather than
+return the rows it deletes.
 
 Under column mapping (`delta.columnMapping.mode` `name` or `id`, which counts
 where the protocol enables the feature: reader version 2, or 3 with
