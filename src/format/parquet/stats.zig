@@ -210,10 +210,11 @@ pub fn leafType(e: parquet.SchemaElement) Error!types.Type {
 /// value, a UINT64's as DECIMAL(20,0); one only the deprecated signed-order
 /// `min`/`max` gave is unknown. An INT96 bound is unknown:
 /// the format leaves its order undefined, and writers that kept one compared the
-/// 12 bytes, nanoseconds first, not the instants.
+/// 12 bytes, nanoseconds first, not the instants. A bound of a chunk stored as
+/// another physical type than its column's is unknown, and reading it is refused.
 fn statValue(elem: parquet.SchemaElement, meta: parquet.ColumnMetaData, raw: ?[]const u8) ?Value {
     const b = raw orelse return null;
-    if (meta.ty == .int96) return null;
+    if (meta.ty == .int96 or elem.ty != meta.ty) return null;
     const v = plainValue(elem, meta.ty, b) catch return null;
     if (v == .string or v == .bytes) return null;
     if (unsignedBits(elem)) |bits| {
@@ -343,6 +344,19 @@ test "a BYTE_ARRAY statistic is the value's bytes, not a length-prefixed PLAIN v
     try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "d", .op = .gt, .value = .{ .int = 100 } }}));
     try testing.expect(!groupMayMatch(&schema, &leaves, g, &.{.{ .column = "d", .op = .gt, .value = .{ .int = 4_294_967_301 } }}));
     try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "s", .op = .eq, .value = .{ .string = "zz" } }}));
+}
+
+test "a statistic of a chunk stored as another physical type than its column's never prunes" {
+    const schema = [_]parquet.SchemaElement{
+        .{ .name = "root", .num_children = 1 },
+        .{ .name = "d", .ty = .int32, .repetition = .optional, .converted_type = @import("logical.zig").conv_date },
+    };
+    const leaves = [_]Leaf{.{ .schema_idx = 1, .chunk_idx = 0, .name = "d", .max_def = 1, .max_rep = 0 }};
+    var far: [8]u8 = undefined;
+    std.mem.writeInt(i64, &far, 1 << 40, .little);
+    var chunks = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .int64, .stats = .{ .min = &far, .max = &far } } }};
+    const g = parquet.RowGroup{ .columns = &chunks, .num_rows = 2 };
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "d", .op = .lt, .value = .{ .date = 0 } }}));
 }
 
 test "INT96 statistics never prune: a byte-order max can sit below the group's latest instant" {
