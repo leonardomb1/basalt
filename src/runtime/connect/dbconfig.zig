@@ -45,13 +45,12 @@ pub fn tdsConnect(gpa: std.mem.Allocator, cfg_in: DbConfig) !*tds.Conn {
     }
     if (cfg.auth == .sql) return tds.Conn.connect(gpa, cfg.host, cfg.port, cfg.user, cfg.password, cfg.database, cfg.tls, cfg.timeouts());
     const mode: sql.TlsMode = if (cfg.tls == .off) .require else cfg.tls;
-    if (cfg.auth == .ntlm) return tds.Conn.connectNtlm(gpa, cfg.host, cfg.port, ntlmCredential(cfg), cfg.database, mode, cfg.timeouts());
+    var spn_buf: [300]u8 = undefined;
+    if (cfg.auth == .ntlm) return tds.Conn.connectNtlm(gpa, cfg.host, cfg.port, ntlmCredential(cfg), try tdsSpn(&spn_buf, cfg), cfg.database, mode, cfg.timeouts());
     if (cfg.auth == .kerberos) {
         var realm_buf: [256]u8 = undefined;
-        var spn_buf: [300]u8 = undefined;
         const cred = krb5.credential(cfg.user, cfg.password, cfg.realm, cfg.kdc, &realm_buf) orelse return error.LoginFailed;
-        const spn = if (cfg.spn.len > 0) cfg.spn else try std.fmt.bufPrint(&spn_buf, "MSSQLSvc/{s}:{d}", .{ cfg.host, cfg.port });
-        return tds.Conn.connectKerberos(gpa, cfg.host, cfg.port, cred, spn, cfg.database, mode, cfg.timeouts());
+        return tds.Conn.connectKerberos(gpa, cfg.host, cfg.port, cred, try tdsSpn(&spn_buf, cfg), cfg.database, mode, cfg.timeouts());
     }
     if (cfg.token.len > 0) return tds.Conn.connectAad(gpa, cfg.host, cfg.port, cfg.token, cfg.database, mode, cfg.timeouts());
     const client_id = if (cfg.client_id.len > 0) cfg.client_id else aad.ado_client_id;
@@ -64,6 +63,13 @@ pub fn tdsConnect(gpa: std.mem.Allocator, cfg_in: DbConfig) !*tds.Conn {
     const token = try aad.passwordToken(gpa, client_id, cfg.user, cfg.password, resource, .{});
     defer gpa.free(token);
     return tds.Conn.connectAad(gpa, cfg.host, cfg.port, token, cfg.database, mode, cfg.timeouts());
+}
+
+/// The SQL Server's SPN, `MSSQLSvc/<host>:<port>` unless `spn` names another: the
+/// Kerberos service and the NTLM target name.
+fn tdsSpn(buf: []u8, cfg: DbConfig) ![]const u8 {
+    if (cfg.spn.len > 0) return cfg.spn;
+    return std.fmt.bufPrint(buf, "MSSQLSvc/{s}:{d}", .{ cfg.host, cfg.port });
 }
 
 /// `user = 'DOMAIN\me'` carries the domain inline; an explicit `domain` wins,

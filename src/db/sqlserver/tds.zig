@@ -101,11 +101,12 @@ pub const Conn = struct {
         return open(gpa, host, port, to, aadLogin, .{ token, database, host, tls_mode });
     }
 
-    /// NTLMv2 with an explicit `DOMAIN\user` password, not OS single sign-on.
-    pub fn connectNtlm(gpa: std.mem.Allocator, host: []const u8, port: u16, cred: ntlm.Credential, database: []const u8, tls_mode: sql.TlsMode, to: netconn.Timeouts) !*Conn {
+    /// NTLMv2 with an explicit `DOMAIN\user` password, not OS single sign-on; `spn`
+    /// (`MSSQLSvc/<host>:<port>`) is the target name it binds the response to.
+    pub fn connectNtlm(gpa: std.mem.Allocator, host: []const u8, port: u16, cred: ntlm.Credential, spn: []const u8, database: []const u8, tls_mode: sql.TlsMode, to: netconn.Timeouts) !*Conn {
         netconn.clearNote();
         if (tls_mode == .off) return error.EncryptionRequired;
-        return open(gpa, host, port, to, ntlmLogin, .{ cred, database, host, tls_mode });
+        return open(gpa, host, port, to, ntlmLogin, .{ cred, spn, database, host, tls_mode });
     }
 
     /// A ticket for `spn` (`MSSQLSvc/<host>:<port>`) asked of the KDC with the password,
@@ -150,10 +151,10 @@ pub const Conn = struct {
         try self.afterLogin();
     }
 
-    fn ntlmLogin(self: *Conn, cred: ntlm.Credential, database: []const u8, host: []const u8, tls_mode: sql.TlsMode) !void {
+    fn ntlmLogin(self: *Conn, cred: ntlm.Credential, spn: []const u8, database: []const u8, host: []const u8, tls_mode: sql.TlsMode) !void {
         try self.prelogin(true);
         try self.startTls(host, tls_mode);
-        try self.loginNtlm(cred, database, host);
+        try self.loginNtlm(cred, spn, database, host);
         try self.afterLogin();
     }
 
@@ -400,8 +401,9 @@ pub const Conn = struct {
     }
 
     /// Three-leg NTLMv2 handshake (MS-TDS 2.2.6.8): Type 1 in the LOGIN7 SSPI field, Type 2
-    /// in the server's SSPI token, Type 3 back in an SSPI packet (0x11).
-    fn loginNtlm(self: *Conn, cred: ntlm.Credential, database: []const u8, host: []const u8) !void {
+    /// in the server's SSPI token, Type 3 back in an SSPI packet (0x11). The tokens are
+    /// raw NTLM, not SPNEGO, so the Type 3 carries a MIC with no mechListMIC owed.
+    fn loginNtlm(self: *Conn, cred: ntlm.Credential, spn: []const u8, database: []const u8, host: []const u8) !void {
         const neg = try ntlm.negotiate(self.wire.gpa, cred);
         defer self.wire.gpa.free(neg);
         const payload = try buildLogin7Sspi(self.wire.gpa, neg, database, host);
@@ -412,7 +414,7 @@ pub const Conn = struct {
         const challenge = try self.sspiToken();
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
-        const auth = try ntlm.authenticate(self.wire.gpa, cred, challenge, ntlm.filetimeNow(), nonce);
+        const auth = try ntlm.authenticate(self.wire.gpa, cred, .{ .negotiate = neg, .challenge = challenge, .spn = spn, .mic = true }, ntlm.filetimeNow(), nonce);
         defer self.wire.gpa.free(auth);
         try self.writePacket(PKT_SSPI, auth);
         try self.readMessage();

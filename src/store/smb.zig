@@ -486,6 +486,12 @@ pub const Session = struct {
         }
     }
 
+    /// The service's SPN: `cifs/<host>`, unless the `spn` option names another.
+    fn servicePrincipal(self: *const Session, buf: []u8) Error![]const u8 {
+        if (self.cfg.spn.len > 0) return self.cfg.spn;
+        return std.fmt.bufPrint(buf, "cifs/{s}", .{self.cfg.host}) catch error.SmbFailure;
+    }
+
     /// One round: AP-REQ in SPNEGO, the AP-REP checked so the server proves it holds
     /// the service key, and the reply's signature checked with the key it yields.
     fn loginKerberos(self: *Session) Error!void {
@@ -493,7 +499,7 @@ pub const Session = struct {
         const cred = krb5.credential(self.cfg.user, self.cfg.password, self.cfg.realm, self.cfg.kdc, &realm_buf) orelse
             return fail(error.SmbLogonFailure, "kerberos needs the realm — the `realm` option, or a user written me@CORP.LOCAL", .{});
         var spn_buf: [300]u8 = undefined;
-        const spn = if (self.cfg.spn.len > 0) self.cfg.spn else std.fmt.bufPrint(&spn_buf, "cifs/{s}", .{self.cfg.host}) catch return error.SmbFailure;
+        const spn = try self.servicePrincipal(&spn_buf);
         const t = krb5.serviceTicket(self.gpa, cred, spn) catch |e| return krbFailed(e);
         const ctx = krb5.initContext(self.gpa, cred, &t) catch |e| return krbFailed(e);
         defer self.gpa.free(ctx.token);
@@ -522,6 +528,10 @@ pub const Session = struct {
         try self.loggedIn(m);
     }
 
+    /// NTLMv2 in SPNEGO, naming the service's SPN as its target. No MIC: inside SPNEGO
+    /// a MIC obliges a mechListMIC (MS-SPNG), which needs NTLM signing this client does
+    /// not negotiate. On 3.1.1 the pre-authentication hash under the signed last reply
+    /// covers these messages instead.
     fn loginNtlm(self: *Session) Error!void {
         const cred = ntlm.Credential{ .domain = self.cfg.domain, .user = self.cfg.user, .password = self.cfg.password };
         const t1 = ntlm.negotiate(self.gpa, cred) catch return error.SmbFailure;
@@ -539,7 +549,9 @@ pub const Session = struct {
 
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
-        const auth = ntlm.authenticateKeyed(self.gpa, cred, chal, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
+        var spn_buf: [300]u8 = undefined;
+        const ex = ntlm.Exchange{ .negotiate = t1, .challenge = chal, .spn = try self.servicePrincipal(&spn_buf), .mic = false };
+        const auth = ntlm.authenticateKeyed(self.gpa, cred, ex, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
             error.OutOfMemory => return error.SmbFailure,
             else => return fail(error.SmbProtocol, "the server's NTLM challenge is malformed", .{}),
         };

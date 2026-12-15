@@ -52,7 +52,9 @@ until they expire. The user may be written `me@CORP.LOCAL` or `CORP\me`; it logs
 in as `me`, and with `auth = 'kerberos'` the part after `@` serves as the realm
 when no `realm` is given. `auth = 'ntlm'` keeps NTLM despite a realm;
 `SMB_REALM` and `SMB_KDC` fill in for a plain `smb://` URL. The machine's clock
-must be within five minutes of the KDC's.
+must be within five minutes of the KDC's. An NTLM login names the same service
+(`cifs/<host>` or `spn`) as its target, so a server that checks the name refuses
+the login relayed to another service.
 
 Every request is signed and every signed reply checked — SMB 2.1 to 3.1.1, the
 latter with pre-authentication integrity — which Windows 11 24H2 and Server
