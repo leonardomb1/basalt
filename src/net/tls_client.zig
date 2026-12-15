@@ -1,5 +1,5 @@
 //! Vendored from Zig 0.15.2 `std.crypto.tls.Client`, without upstream's inline
-//! comments; `net/http_std.zig` runs HTTPS through it. Three functional changes:
+//! comments; `net/http_std.zig` runs HTTPS through it. Four functional changes:
 //!
 //! - Every issuer in a presented chain must be a CA (`trust.verifyIssuer`); std
 //!   checks only names, dates and the signature, so a trusted leaf could sign a
@@ -14,6 +14,13 @@
 //!   read, and under `.ca = .no_verification` the whole chain is read instead of
 //!   only the first certificate, for http_client's `repairBundle`. With `chain`
 //!   null the behaviour is std's.
+//! - Lengths a server sends are checked where std's wrap or index past the
+//!   message, so a hostile peer gets an error instead of memory corruption in
+//!   ReleaseFast: the ServerHello session id, a record shorter than its
+//!   cipher's IV and tag, a TLS 1.3 inner plaintext with no content type
+//!   (refused as RFC 8446 §5.4 says), and a post-handshake message's header
+//!   and key_update body. A key_update is taken on TLS 1.3 only, since on 1.2
+//!   it would rewrite the 1.2 keys through the 1.3 field of the cipher union.
 //!
 //! The rest, options no caller sets included, stays as upstream has it: the record
 //! layer compiles to the same code as std's and the linker folds the two copies, so
@@ -410,7 +417,9 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                         };
                         P.AEAD.decrypt(cleartext, ciphertext, auth_tag, record_header, nonce, pv.server_handshake_key) catch
                             return error.TlsBadRecordMac;
-                        cleartext_fragment_end += mem.trimEnd(u8, cleartext, "\x00").len;
+                        const msg = mem.trimEnd(u8, cleartext, "\x00");
+                        if (msg.len == 0) return error.TlsUnexpectedMessage;
+                        cleartext_fragment_end += msg.len;
                     },
                 }
                 read_seq += 1;
@@ -486,7 +495,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             return error.TlsUnexpectedMessage;
                         }
                         const legacy_session_id_echo_len = hsd.decode(u8);
-                        try hsd.ensure(legacy_session_id_echo_len + 2 + 1);
+                        try hsd.ensure(@as(usize, legacy_session_id_echo_len) + 2 + 1);
                         const legacy_session_id_echo = hsd.slice(legacy_session_id_echo_len);
                         const cipher_suite_tag = hsd.decode(tls.CipherSuite);
                         hsd.skip(1);
@@ -1195,6 +1204,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
             .tls_1_3 => {
                 const pv = &p.tls_1_3;
                 const P = @TypeOf(p.*);
+                if (record_len < P.AEAD.tag_length) return failRead(c, error.TlsRecordOverflow);
                 const ad = input.take(tls.record_header_len) catch unreachable;
                 const ciphertext_len = record_len - P.AEAD.tag_length;
                 const ciphertext = input.take(ciphertext_len) catch unreachable;
@@ -1210,11 +1220,13 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 P.AEAD.decrypt(cleartext, ciphertext, auth_tag, ad, nonce, pv.server_key) catch
                     return failRead(c, error.TlsBadRecordMac);
                 const msg = mem.trimRight(u8, cleartext, "\x00");
+                if (msg.len == 0) return failRead(c, error.TlsUnexpectedMessage);
                 break :cleartext .{ msg.len - 1, @enumFromInt(msg[msg.len - 1]) };
             },
             .tls_1_2 => {
                 const pv = &p.tls_1_2;
                 const P = @TypeOf(p.*);
+                if (record_len < P.record_iv_length + P.mac_length) return failRead(c, error.TlsRecordOverflow);
                 const message_len: u16 = record_len - P.record_iv_length - P.mac_length;
                 const ad_header = input.take(tls.record_header_len) catch unreachable;
                 const ad = mem.toBytes(big(c.read_seq)) ++
@@ -1266,6 +1278,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
         .handshake => {
             var ct_i: usize = 0;
             while (true) {
+                if (ct_i + 4 > cleartext.len) return failRead(c, error.TlsBadLength);
                 const handshake_type: tls.HandshakeType = @enumFromInt(cleartext[ct_i]);
                 ct_i += 1;
                 const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
@@ -1276,6 +1289,8 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 switch (handshake_type) {
                     .new_session_ticket => {},
                     .key_update => {
+                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage);
+                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
                         switch (c.application_cipher) {
                             inline else => |*p| {
                                 const pv = &p.tls_1_3;
@@ -1656,3 +1671,222 @@ else
         .AES_256_GCM_SHA384,
         .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     });
+
+/// A server for handshake tests: it takes the ClientHello `init` writes and
+/// answers with the records `respond` builds from it, then ends the stream.
+const TestServer = struct {
+    respond: *const fn (client_hello: []const u8, flight: *Writer) anyerror!void,
+    out_buf: [min_buffer_len]u8 = undefined,
+    in_buf: [min_buffer_len]u8 = undefined,
+    read_buf: [min_buffer_len]u8 = undefined,
+    write_buf: [min_buffer_len]u8 = undefined,
+    output: Writer = undefined,
+    input: Reader = undefined,
+    answered: bool = false,
+
+    fn handshake(s: *TestServer) InitError!Client {
+        s.output = .fixed(&s.out_buf);
+        s.input = .{
+            .vtable = &.{ .stream = endStream, .readVec = answer },
+            .buffer = &s.in_buf,
+            .seek = 0,
+            .end = 0,
+        };
+        return init(&s.input, &s.output, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = &s.read_buf,
+            .write_buffer = &s.write_buf,
+        });
+    }
+
+    fn answer(r: *Reader, data: [][]u8) Reader.Error!usize {
+        _ = data;
+        const s: *TestServer = @alignCast(@fieldParentPtr("input", r));
+        if (s.answered) return error.EndOfStream;
+        s.answered = true;
+        var flight: Writer = .fixed(r.buffer[r.end..]);
+        s.respond(s.output.buffered(), &flight) catch return error.ReadFailed;
+        r.end += flight.end;
+        return 0;
+    }
+
+    fn endStream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        _ = r;
+        _ = w;
+        _ = limit;
+        return error.EndOfStream;
+    }
+};
+
+fn plainTestRecord(ct: tls.ContentType, fragment: anytype) [tls.record_header_len + fragment.len]u8 {
+    return [1]u8{@intFromEnum(ct)} ++ int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+        int(u16, fragment.len) ++ fragment;
+}
+
+/// A TLS 1.3 record of `inner`, its content type included, sealed under
+/// AES-128-GCM with `key` and `iv` as the first record under them.
+fn sealTestRecord(inner: anytype, key: [16]u8, iv: [12]u8) [tls.record_header_len + inner.len + 16]u8 {
+    const Aead = crypto.aead.aes_gcm.Aes128Gcm;
+    var record: [tls.record_header_len + inner.len + Aead.tag_length]u8 = undefined;
+    const header = record[0..tls.record_header_len];
+    header.* = [1]u8{@intFromEnum(tls.ContentType.application_data)} ++
+        int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ int(u16, inner.len + Aead.tag_length);
+    Aead.encrypt(record[header.len..][0..inner.len], record[header.len + inner.len ..][0..Aead.tag_length], &inner, header, iv, key);
+    return record;
+}
+
+/// A TLS 1.2 record of `fragment` sealed as `testClient` opens it: AES-128-GCM
+/// with all-zero keys and explicit IV, at sequence 0.
+fn sealTestRecordTls12(ct: tls.ContentType, fragment: anytype) [tls.record_header_len + 8 + fragment.len + 16]u8 {
+    const Aead = crypto.aead.aes_gcm.Aes128Gcm;
+    const explicit_iv_len = Aead.nonce_length - 4;
+    var record: [tls.record_header_len + explicit_iv_len + fragment.len + Aead.tag_length]u8 = undefined;
+    const header = record[0..tls.record_header_len];
+    header.* = [1]u8{@intFromEnum(ct)} ++ int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+        int(u16, explicit_iv_len + fragment.len + Aead.tag_length);
+    record[header.len..][0..explicit_iv_len].* = @splat(0);
+    const ad = int(u64, 0) ++ header[0 .. 1 + 2].* ++ int(u16, fragment.len);
+    const body = record[header.len + explicit_iv_len ..];
+    Aead.encrypt(body[0..fragment.len], body[fragment.len..][0..Aead.tag_length], &fragment, &ad, @splat(0), @splat(0));
+    return record;
+}
+
+fn serverHelloSessionIdPastEnd(client_hello: []const u8, flight: *Writer) anyerror!void {
+    _ = client_hello;
+    const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{255};
+    const handshake = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++ int(u24, body.len) ++ body;
+    try flight.writeAll(&plainTestRecord(.handshake, handshake));
+}
+
+test "a ServerHello whose session id runs past the message fails the handshake" {
+    var server: TestServer = .{ .respond = serverHelloSessionIdPastEnd };
+    try std.testing.expectError(error.TlsDecodeError, server.handshake());
+}
+
+/// Answers as a TLS 1.3 server on x25519 and AES-128-GCM whose first
+/// encrypted record holds only padding. Without SNI the ClientHello ends with
+/// the client's x25519 share, and its 32-byte session id sits at a fixed offset.
+fn serverPaddingOnlyHandshakeRecord(client_hello: []const u8, flight: *Writer) anyerror!void {
+    const A = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
+    const X25519 = crypto.dh.X25519;
+    const server_kp = try X25519.KeyPair.generateDeterministic(@splat(7));
+    const shared = try X25519.scalarmult(server_kp.secret_key, client_hello[client_hello.len - X25519.public_length ..][0..X25519.public_length].*);
+    const session_id = client_hello[tls.record_header_len + 4 + 2 + 32 + 1 ..][0..32];
+    const extensions = tls.extension(.supported_versions, int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_3))) ++
+        tls.extension(.key_share, int(u16, @intFromEnum(tls.NamedGroup.x25519)) ++ array(u16, u8, server_kp.public_key));
+    const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{32} ++ session_id.* ++
+        int(u16, @intFromEnum(tls.CipherSuite.AES_128_GCM_SHA256)) ++ [1]u8{0} ++ array(u16, u8, extensions);
+    const server_hello = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++ int(u24, body.len) ++ body;
+    try flight.writeAll(&plainTestRecord(.handshake, server_hello));
+    try flight.writeAll(&plainTestRecord(.change_cipher_spec, [1]u8{1}));
+
+    var transcript: A.Hash = .init(.{});
+    transcript.update(client_hello[tls.record_header_len..]);
+    transcript.update(&server_hello);
+    const hello_hash = transcript.peek();
+    const empty_hash = tls.emptyHash(A.Hash);
+    const early_secret = A.Hkdf.extract(&[1]u8{0}, &([1]u8{0} ** A.Hash.digest_length));
+    const derived_secret = hkdfExpandLabel(A.Hkdf, early_secret, "derived", &empty_hash, A.Hash.digest_length);
+    const handshake_secret = A.Hkdf.extract(&derived_secret, &shared);
+    const server_secret = hkdfExpandLabel(A.Hkdf, handshake_secret, "s hs traffic", &hello_hash, A.Hash.digest_length);
+    try flight.writeAll(&sealTestRecord(
+        [1]u8{0} ** 2,
+        hkdfExpandLabel(A.Hkdf, server_secret, "key", "", A.AEAD.key_length),
+        hkdfExpandLabel(A.Hkdf, server_secret, "iv", "", A.AEAD.nonce_length),
+    ));
+}
+
+test "a TLS 1.3 handshake record whose inner plaintext is only padding fails the handshake" {
+    var server: TestServer = .{ .respond = serverPaddingOnlyHandshakeRecord };
+    try std.testing.expectError(error.TlsUnexpectedMessage, server.handshake());
+}
+
+/// A client past its handshake on AES-128-GCM with all-zero keys and IVs,
+/// reading the records in `input`, for record layer tests.
+fn testClient(version: tls.ProtocolVersion, input: *Reader, read_buf: []u8) Client {
+    const A = @FieldType(tls.ApplicationCipher, "AES_128_GCM_SHA256");
+    return .{
+        .input = input,
+        .reader = .{
+            .buffer = read_buf,
+            .vtable = &.{ .stream = stream, .readVec = readVec },
+            .seek = 0,
+            .end = 0,
+        },
+        .output = undefined,
+        .writer = undefined,
+        .tls_version = version,
+        .read_seq = 0,
+        .write_seq = 0,
+        .received_close_notify = false,
+        .allow_truncation_attacks = false,
+        .application_cipher = .{ .AES_128_GCM_SHA256 = switch (version) {
+            .tls_1_3 => .{ .tls_1_3 = mem.zeroes(A.Tls_1_3) },
+            else => .{ .tls_1_2 = mem.zeroes(A.Tls_1_2) },
+        } },
+    };
+}
+
+test "a record shorter than its cipher's overhead fails the read" {
+    for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |version| {
+        const record = [_]u8{ @intFromEnum(tls.ContentType.application_data), 3, 3, 0, 5 } ++ [1]u8{0} ** 5;
+        var input: Reader = .fixed(&record);
+        var read_buf: [min_buffer_len]u8 = undefined;
+        var c = testClient(version, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, c.reader.peekByte());
+        try std.testing.expectEqual(error.TlsRecordOverflow, c.read_err.?);
+    }
+}
+
+test "a TLS 1.3 record whose inner plaintext is only padding fails the read" {
+    const record = sealTestRecord([1]u8{0} ** 2, @splat(0), @splat(0));
+    var input: Reader = .fixed(&record);
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var c = testClient(.tls_1_3, &input, &read_buf);
+    try std.testing.expectError(error.ReadFailed, c.reader.peekByte());
+    try std.testing.expectEqual(error.TlsUnexpectedMessage, c.read_err.?);
+}
+
+test "a post-handshake record too short for a handshake header fails the read" {
+    const hs: u8 = @intFromEnum(tls.ContentType.handshake);
+    const ticket: u8 = @intFromEnum(tls.HandshakeType.new_session_ticket);
+    const records = .{ sealTestRecord([1]u8{hs}, @splat(0), @splat(0)), sealTestRecord([_]u8{ ticket, 0, hs }, @splat(0), @splat(0)) };
+    inline for (records) |record| {
+        var input: Reader = .fixed(&record);
+        var read_buf: [min_buffer_len]u8 = undefined;
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsBadLength, c.read_err.?);
+    }
+}
+
+test "a key_update is taken on TLS 1.3 with a one-byte body and refused otherwise" {
+    const hs: u8 = @intFromEnum(tls.ContentType.handshake);
+    const key_update: u8 = @intFromEnum(tls.HandshakeType.key_update);
+    var read_buf: [min_buffer_len]u8 = undefined;
+    {
+        const record = sealTestRecord([_]u8{ key_update, 0, 0, 1, 0, hs }, @splat(0), @splat(0));
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectEqual(0, try readIndirect(&c));
+        try std.testing.expectEqual(0, c.read_seq);
+    }
+    const short_long = .{
+        sealTestRecord([_]u8{ key_update, 0, 0, 0, hs }, @splat(0), @splat(0)),
+        sealTestRecord([_]u8{ key_update, 0, 0, 2, 0, 0, hs }, @splat(0), @splat(0)),
+    };
+    inline for (short_long) |record| {
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsDecodeError, c.read_err.?);
+    }
+    {
+        const record = sealTestRecordTls12(.handshake, [_]u8{ key_update, 0, 0, 1, 0 });
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_2, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsUnexpectedMessage, c.read_err.?);
+    }
+}
