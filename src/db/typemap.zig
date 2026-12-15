@@ -47,12 +47,8 @@ pub fn clickhouseDdl(arena: std.mem.Allocator, ty: types.Type) error{OutOfMemory
             try out.appendSlice("Tuple(");
             for (fs, 0..) |f, i| {
                 if (i > 0) try out.appendSlice(", ");
-                try out.append('`');
-                for (f.name) |c| {
-                    if (c == '`' or c == '\\') try out.append('\\');
-                    try out.append(c);
-                }
-                try out.writer().print("` {s}", .{try clickhouseInner(arena, f.ty)});
+                try writeClickhouseName(&out, f.name);
+                try out.writer().print(" {s}", .{try clickhouseInner(arena, f.ty)});
             }
             try out.append(')');
             break :blk out.items;
@@ -74,6 +70,18 @@ pub fn clickhouseInner(arena: std.mem.Allocator, ty: types.Type) error{OutOfMemo
         .array, .@"struct", .map => t,
         else => try msgfmt.allocPrint(arena, "Nullable({s})", .{t}),
     };
+}
+
+/// `name` as a ClickHouse backtick identifier. ClickHouse's lexer reads `\` as an
+/// escape inside one, as inside a string, so a backtick and a `\` in the name are
+/// each written after a `\`: a name ending in `\` cannot end the quote early.
+pub fn writeClickhouseName(out: *std.array_list.Managed(u8), name: []const u8) !void {
+    try out.append('`');
+    for (name) |c| {
+        if (c == '`' or c == '\\') try out.append('\\');
+        try out.append(c);
+    }
+    try out.append('`');
 }
 
 /// The type a ClickHouse `CAST` names for an engine type, or null when the

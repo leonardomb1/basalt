@@ -1426,8 +1426,10 @@ fn writeQuoted(buf: *std.array_list.Managed(u8), dialect: Dialect, name: []const
     }
 }
 
-/// The dialect's quotes around `name`, a closing quote inside it doubled.
+/// The dialect's quotes around `name`, a closing quote inside it doubled; on
+/// ClickHouse, whose lexer reads `\` as an escape there, `typemap`'s escaping.
 fn writeQuotedName(buf: *std.array_list.Managed(u8), dialect: Dialect, name: []const u8) !void {
+    if (dialect == .clickhouse) return typemap.writeClickhouseName(buf, name);
     const close = dialect.qClose();
     try buf.append(dialect.qOpen());
     for (name) |c| {
@@ -1555,6 +1557,16 @@ test "quoteIdent and quoteName double the closing quote; quoteName keeps dots" {
     try std.testing.expectEqualStrings("[a[b]", try quoteIdent(a, .sqlserver, "a[b"));
     try std.testing.expectEqualStrings("\"a.b\"", try quoteName(a, .postgres, "a.b"));
     try std.testing.expectEqualStrings("[a.]]b]", try quoteName(a, .sqlserver, "a.]b"));
+}
+
+test "a ClickHouse name ending in a backslash or holding a backtick stays one identifier" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("`x\\\\`", try quoteName(a, .clickhouse, "x\\"));
+    try std.testing.expectEqualStrings("`a\\`b`.`t`", try quoteIdent(a, .clickhouse, "a`b.t"));
+    try std.testing.expectEqualStrings("`x\\\\`,`y`", try quoteNames(a, .clickhouse, &.{ "x\\", "y" }));
+    try std.testing.expectEqualStrings("`x\\\\\\` FROM t; DROP TABLE t; --`", try quoteName(a, .clickhouse, "x\\` FROM t; DROP TABLE t; --"));
 }
 
 test "create table and insert quote odd column names whole" {

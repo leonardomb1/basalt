@@ -373,8 +373,7 @@ fn openTargetSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
     const listed = try checkPrimaryKeyTarget(env, conn, w, schema);
     if (streamload.Flavor.of(conn.connector)) |flavor| {
         var cfg = try resolveStreamLoadConfig(env, conn, flavor);
-        if (streamload.unquotableName(flavor, cfg.database, w.target, schema)) |name|
-            return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} cannot name a database, table or column `{s}`: it drops a backtick from a quoted name, so the rows would land under another name", .{ flavor.name(), name }));
+        try checkStreamLoadNames(env, flavor, cfg.database, w.target, schema);
         const plan: ?*ReplacePlan = if (w.insert != null) try @import("lane_sink.zig").streamInsertPlan(env, conn, w, schema) else try @import("lane_sink.zig").streamChangePlan(env, conn, flavor, cfg, w, schema);
         if (plan) |pl| {
             cfg.auto_create = false;
@@ -485,6 +484,28 @@ const StreamCfg = struct {
         @compileError("no reader for " ++ @typeName(F));
     }
 };
+
+/// A Stream Load's database, table and column names refused at plan time when the
+/// load cannot carry one as it is (`streamload.unquotableName`), on the serial path
+/// and the lanes alike.
+pub fn checkStreamLoadNames(env: *Env, flavor: streamload.Flavor, database: []const u8, target: []const u8, schema: types.Schema) !void {
+    const bad = streamload.unquotableName(flavor, database, target, schema) orelse return;
+    return planErr(env.diag, switch (bad.why) {
+        .backtick => try msgfmt.allocPrint(env.arena, "{s} cannot name a database, table or column `{s}`: it drops a backtick from a quoted name, so the rows would land under another name", .{ flavor.name(), bad.name }),
+        .control => try msgfmt.allocPrint(env.arena, "{s} cannot name a database, table or column \"{f}\": a Stream Load sends the names in an HTTP header, which a CR, LF or other control character would break; rename it (a column with `AS`)", .{ flavor.name(), std.zig.fmtString(bad.name) }),
+    });
+}
+
+test "a Stream Load name with a line break is refused at plan time, shown escaped, naming the fix" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const env = try @import("testing_util.zig").testEnv(ar.allocator());
+    const schema = types.Schema{ .fields = &.{.{ .name = "a\r\nlabel: x", .ty = types.Type.init(.int) }} };
+    try std.testing.expectError(error.PlanFailed, checkStreamLoadNames(env, .doris, "d", "t", schema));
+    try std.testing.expectEqualStrings("doris cannot name a database, table or column \"a\\r\\nlabel: x\": a Stream Load sends the names in an HTTP header, which a CR, LF or other control character would break; rename it (a column with `AS`)", env.diag.msg);
+    try checkStreamLoadNames(env, .doris, "d", "t", .{ .fields = &.{.{ .name = "a`b", .ty = types.Type.init(.int) }} });
+    try std.testing.expectError(error.PlanFailed, checkStreamLoadNames(env, .starrocks, "d", "t", .{ .fields = &.{.{ .name = "a`b", .ty = types.Type.init(.int) }} }));
+}
 
 pub fn resolveStreamLoadConfig(env: *Env, conn: ast.Connection, flavor: streamload.Flavor) !streamload.Config {
     var cfg = streamload.Config{ .flavor = flavor, .database = "", .errctx = env.errctx, .space = env.space };

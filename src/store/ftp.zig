@@ -27,6 +27,7 @@ const netconn = @import("../net/conn.zig");
 const remotefs = @import("remotefs.zig");
 const scheme = @import("scheme.zig");
 const percentDecode = @import("../base/percent.zig").decode;
+const url_text = @import("../base/url.zig");
 
 pub const default_port = 21;
 const timeout_s = 60;
@@ -403,8 +404,9 @@ fn download(s: *Session, remote: []const u8, dest: []const u8) !void {
     };
 }
 
-/// `msg` with each local copy's path written back as the URL it came from, so an
-/// error names what the script read; into `buf`, cut at its end.
+/// `msg` with each local copy's path written back as the URL it came from, as
+/// `url.shown` shows it, so an error names what the script read and never the
+/// login in it; into `buf`, cut at its end.
 pub fn unlocalize(buf: []u8, msg: []const u8) []const u8 {
     local.mutex.lock();
     defer local.mutex.unlock();
@@ -415,10 +417,9 @@ pub fn unlocalize(buf: []u8, msg: []const u8) []const u8 {
         while (it.next()) |e| {
             const copy = e.value_ptr.*;
             if (!std.mem.startsWith(u8, msg[i..], copy)) continue;
-            const url = e.key_ptr.*;
-            const m = @min(url.len, buf.len - n);
-            @memcpy(buf[n..][0..m], url[0..m]);
-            n += m;
+            var w = std.Io.Writer.fixed(buf[n..]);
+            url_text.writeShown(&w, e.key_ptr.*) catch {};
+            n += w.end;
             i += copy.len;
             continue :outer;
         }
@@ -706,6 +707,24 @@ test "the downloads stay until the last of two overlapping runs ends" {
     try std.fs.cwd().access(p, .{});
     endRun();
     try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(p, .{}));
+}
+
+test "an error naming a download shows its URL without the login in it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const srv = try FakeServer.start(false);
+    const th = try std.Thread.spawn(.{}, FakeServer.run, .{srv});
+    defer srv.finish(th);
+    defer cleanup();
+
+    const port = srv.listener.listen_address.getPort();
+    const p = try localize(a, try msgfmt.allocPrint(a, "ftp://user:s3cret@127.0.0.1:{d}/d/a.csv", .{port}));
+    var mb: [256]u8 = undefined;
+    const want = try msgfmt.allocPrint(a, "column `z` is not in `ftp://127.0.0.1:{d}/d/a.csv`", .{port});
+    try std.testing.expectEqualStrings(want, unlocalize(&mb, try msgfmt.allocPrint(a, "column `z` is not in `{s}`", .{p})));
+    var small: [12]u8 = undefined;
+    try std.testing.expectEqualStrings("at ftp://127", unlocalize(&small, try msgfmt.allocPrint(a, "at {s}", .{p})));
 }
 
 test "cleanup removes the downloads" {

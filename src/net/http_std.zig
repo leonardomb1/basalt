@@ -1,5 +1,5 @@
 //! Vendored from Zig 0.15.2 `std.http.Client`, without upstream's inline comments.
-//! Two functional changes:
+//! Functional changes:
 //!
 //! - HTTPS runs through `tls_client.zig`, so an object store or REST source checks
 //!   that every issuer in a chain is a CA, which std's TLS client does not.
@@ -12,6 +12,8 @@
 //!   destination inside the `CONNECT` tunnel, which std left as plain text; the
 //!   `CONNECT` carries the proxy's credentials; HTTPS never falls back to sending its
 //!   request to the proxy in the clear; and `no_proxy` hosts are reached directly.
+//! - A header holding a CR or LF fails the request in every build; std only asserted
+//!   against a CRLF, and only in safe builds.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -1684,7 +1686,28 @@ pub const RequestError = ConnectTcpError || error{
     UriMissingHost,
     UriHostTooLong,
     CertificateBundleLoadFailure,
+    HttpRequestHeaderInvalid,
 };
+
+/// Whether a header can be sent as it is: a name with no colon, and no CR or LF in
+/// the name or the value, which would end the header and start one never set.
+fn headerOk(name: []const u8, value: []const u8) bool {
+    return name.len != 0 and mem.indexOfScalar(u8, name, ':') == null and
+        mem.indexOfAny(u8, name, "\r\n") == null and mem.indexOfAny(u8, value, "\r\n") == null;
+}
+
+/// `headerOk` of every header `options` would send, its overrides of the standard
+/// ones included.
+fn headersOk(options: RequestOptions) bool {
+    for ([_][]const http.Header{ options.extra_headers, options.privileged_headers }) |headers| for (headers) |h| {
+        if (!headerOk(h.name, h.value)) return false;
+    };
+    inline for (std.meta.fields(Request.Headers)) |f| switch (@field(options.headers, f.name)) {
+        .override => |v| if (!headerOk(f.name, v)) return false,
+        .default, .omit => {},
+    };
+    return true;
+}
 
 pub const RequestOptions = struct {
     version: http.Version = .@"HTTP/1.1",
@@ -1733,26 +1756,15 @@ fn uriPort(uri: Uri, protocol: Protocol) u16 {
 /// The caller is responsible for calling `deinit()` on the `Request`.
 /// This function is threadsafe.
 ///
-/// Asserts that "\r\n" does not occur in any header name or value.
+/// A header holding a CR or LF fails with `HttpRequestHeaderInvalid` (`headersOk`),
+/// in every build.
 pub fn request(
     client: *Client,
     method: http.Method,
     uri: Uri,
     options: RequestOptions,
 ) RequestError!Request {
-    if (std.debug.runtime_safety) {
-        for (options.extra_headers) |header| {
-            assert(header.name.len != 0);
-            assert(std.mem.indexOfScalar(u8, header.name, ':') == null);
-            assert(std.mem.indexOfPosLinear(u8, header.name, 0, "\r\n") == null);
-            assert(std.mem.indexOfPosLinear(u8, header.value, 0, "\r\n") == null);
-        }
-        for (options.privileged_headers) |header| {
-            assert(header.name.len != 0);
-            assert(std.mem.indexOfPosLinear(u8, header.name, 0, "\r\n") == null);
-            assert(std.mem.indexOfPosLinear(u8, header.value, 0, "\r\n") == null);
-        }
-    }
+    if (!headersOk(options)) return error.HttpRequestHeaderInvalid;
 
     const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
 
@@ -1984,6 +1996,23 @@ test "a redirect to another port drops the privileged headers, so a signing toke
     const seen = probe.seen[0..probe.seen_len];
     try testing.expect(std.mem.indexOf(u8, seen, "x-basalt-kept") != null);
     try testing.expect(std.mem.indexOf(u8, seen, "x-amz-security-token") == null);
+}
+
+test "a header holding a CR or LF fails the request in every build, before it connects" {
+    var client = Client{ .allocator = testing.allocator };
+    defer client.deinit();
+    const uri = try Uri.parse("http://127.0.0.1:1/x");
+    const bad = [_]RequestOptions{
+        .{ .extra_headers = &.{.{ .name = "columns", .value = "`a`\r\nlabel: x" }} },
+        .{ .extra_headers = &.{.{ .name = "columns", .value = "`a\nb`" }} },
+        .{ .extra_headers = &.{.{ .name = "col\rumns", .value = "a" }} },
+        .{ .extra_headers = &.{.{ .name = "", .value = "a" }} },
+        .{ .privileged_headers = &.{.{ .name = "x-token", .value = "a\rb" }} },
+        .{ .privileged_headers = &.{.{ .name = "x:token", .value = "a" }} },
+        .{ .headers = .{ .user_agent = .{ .override = "ua\r\nx: y" } } },
+    };
+    for (bad) |o| try testing.expectError(error.HttpRequestHeaderInvalid, client.request(.GET, uri, o));
+    try testing.expect(headersOk(.{ .extra_headers = &.{.{ .name = "columns", .value = "`a b`,`c`\t" }}, .headers = .{ .content_type = .{ .override = "text/plain" } } }));
 }
 
 test "a response head's aws-chunked content coding is dropped, as S3 drops it from a stored object" {

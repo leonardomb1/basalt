@@ -506,6 +506,7 @@ fn buildStreamLoadSpec(env: *Env, w: ast.Write, schema: types.Schema) !?*StreamL
     const conn = env.connections.get(w.connector) orelse return null;
     const flavor = streamload.Flavor.of(conn.connector) orelse return null;
     var cfg = try resolveStreamLoadConfig(env, conn, flavor);
+    try @import("sink.zig").checkStreamLoadNames(env, flavor, cfg.database, w.target, schema);
     cfg.run_id = if (cfg.run_id != 0) cfg.run_id else @intCast(std.time.milliTimestamp());
     const changed = try streamChangePlan(env, conn, flavor, cfg, w, schema);
     if (w.insert != null or changed != null) {

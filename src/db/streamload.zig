@@ -64,6 +64,9 @@ const MAX_AGE_NS = TIMEOUT_S / 2 * std.time.ns_per_s;
 const RETRY_BUDGET_NS = 60 * std.time.ns_per_s;
 const UNBEGUN_BUDGET_NS = 30 * std.time.ns_per_s;
 const REPLAY_CHUNK = 1 << 20;
+/// The most of a load's answer read, decoded: its JSON status runs to a few hundred
+/// bytes, so a longer one, gzip-inflated or not, is not a Stream Load's.
+const MAX_ANSWER = 1 << 20;
 
 pub const Flavor = enum {
     starrocks,
@@ -180,24 +183,49 @@ test "loadUrl percent-encodes the database and table" {
     try std.testing.expectEqualStrings("http://be:8040/api/my%20db/a%2Fb%3Fc%23d/_stream_load", u);
 }
 
-/// The first name the flavor cannot quote (`Dialect.quotable`), if any.
-pub fn unquotableName(flavor: Flavor, db: []const u8, table: []const u8, schema: types.Schema) ?[]const u8 {
+/// A database, table or column name a load cannot carry, and why: `control`, a CR,
+/// LF or other control character, which would end the `columns` header the names
+/// are sent in; `backtick`, one the flavor cannot quote (`Dialect.quotable`).
+pub const BadName = struct { name: []const u8, why: enum { control, backtick } };
+
+/// The first name the flavor cannot carry, if any.
+pub fn unquotableName(flavor: Flavor, db: []const u8, table: []const u8, schema: types.Schema) ?BadName {
     const d = flavor.dialect();
-    if (!d.quotable(db)) return db;
-    if (!d.quotable(table)) return table;
-    for (schema.fields) |f| if (!d.quotable(f.name)) return f.name;
+    for ([_][]const u8{ db, table }) |n| if (badName(d, n)) |b| return b;
+    for (schema.fields) |f| if (badName(d, f.name)) |b| return b;
+    return null;
+}
+
+fn badName(d: sql.Dialect, name: []const u8) ?BadName {
+    for (name) |c| if (std.ascii.isControl(c)) return .{ .name = name, .why = .control };
+    if (!d.quotable(name)) return .{ .name = name, .why = .backtick };
     return null;
 }
 
 test "unquotableName refuses a backtick on StarRocks only" {
     const fields = [_]types.Schema.Field{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = "a`b", .ty = types.Type.init(.string) } };
     const schema = types.Schema{ .fields = &fields };
-    try std.testing.expectEqualStrings("a`b", unquotableName(.starrocks, "db", "t", schema).?);
-    try std.testing.expectEqualStrings("t`x", unquotableName(.starrocks, "db", "t`x", .{ .fields = &.{} }).?);
+    try std.testing.expectEqualStrings("a`b", unquotableName(.starrocks, "db", "t", schema).?.name);
+    try std.testing.expectEqualStrings("t`x", unquotableName(.starrocks, "db", "t`x", .{ .fields = &.{} }).?.name);
     try std.testing.expect(unquotableName(.doris, "db", "t", schema) == null);
     try std.testing.expect(unquotableName(.starrocks, "db", "t", .{ .fields = fields[0..1] }) == null);
-    try std.testing.expectEqualStrings("w`h", unquotableName(.starrocks, "w`h", "t", schema).?);
+    try std.testing.expectEqualStrings("w`h", unquotableName(.starrocks, "w`h", "t", schema).?.name);
     try std.testing.expect(unquotableName(.doris, "w`h", "t`x", schema) == null);
+}
+
+test "unquotableName refuses a CR, LF or other control character in any name, on both flavors, before it reaches the columns header" {
+    for ([_][]const u8{ "a\r\nlabel: x", "a\nb", "a\rb", "t\x00", "x\x7f" }) |bad| for ([_]Flavor{ .starrocks, .doris }) |f| {
+        const fields = [_]types.Schema.Field{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = bad, .ty = types.Type.init(.string) } };
+        for ([_]?BadName{
+            unquotableName(f, "db", "t", .{ .fields = &fields }),
+            unquotableName(f, bad, "t", .{ .fields = fields[0..1] }),
+            unquotableName(f, "db", bad, .{ .fields = fields[0..1] }),
+        }) |got| {
+            try std.testing.expectEqualStrings(bad, got.?.name);
+            try std.testing.expect(got.?.why == .control);
+        }
+    };
+    try std.testing.expect(unquotableName(.doris, "db", "t", .{ .fields = &.{.{ .name = "naïve name", .ty = types.Type.init(.int) }} }) == null);
 }
 
 test "the FE catalog literal equals its pre-writeStrLit body" {
@@ -836,18 +864,20 @@ pub const StreamLoadSink = struct {
     fn answer(self: *StreamLoadSink) !Outcome {
         const req = &self.txn.?.req;
         var res = req.receiveHead(&.{}) catch |e| return if (e == error.ReadFailed) (req.connection.?.getReadError() orelse e) else e;
-        var body_aw = std.Io.Writer.Allocating.init(self.gpa);
-        defer body_aw.deinit();
         var transfer: [64]u8 = undefined;
         var body_arena = std.heap.ArenaAllocator.init(self.gpa);
         defer body_arena.deinit();
         const decoded = try http_client.decodedBody(body_arena.allocator(), &res, &transfer);
-        _ = decoded.streamRemaining(&body_aw.writer) catch |e| switch (e) {
+        const code: u16 = @intFromEnum(res.head.status);
+        const body = decoded.allocRemaining(body_arena.allocator(), .limited(MAX_ANSWER + 1)) catch |e| switch (e) {
             error.ReadFailed => return res.bodyErr() orelse error.CorruptCompressedBody,
+            error.StreamTooLong => {
+                obs.logOr(self.logger, .err, "stream load {s} #{d}: the answer (http {d}) runs past 1 MiB", .{ self.table, self.seq, code });
+                if (self.errctx) |ec| ec.set("the {s} Stream Load answer (http {d}) runs past 1 MiB, where a load's status is a few hundred bytes; point load_url at the cluster's FE or BE HTTP port", .{ self.cfg.flavor.name(), code });
+                return error.StreamLoadAnswerTooLarge;
+            },
             else => return e,
         };
-        const body = body_aw.writer.buffered();
-        const code: u16 = @intFromEnum(res.head.status);
         const out = settle(code, body);
         switch (out) {
             .ok => if (self.logger) |lg| lg.log(.debug, "stream load {s} #{d}: {d} rows, {d} bytes, total {d} ms, begin {d}, plan {d}, read {d}, write {d}, commit+publish {d} ms", .{
@@ -1393,6 +1423,50 @@ test "a gzip body is announced as each flavor spells it" {
     const x = Flavor.doris.formatExtra(.gzip).?;
     try std.testing.expectEqualStrings("compress_type", x.name);
     try std.testing.expectEqualStrings("gz", x.value);
+}
+
+/// A server that reads one chunked request to its last chunk and answers it with
+/// a body of `len` spaces.
+const LongAnswer = struct {
+    fn serve(srv: *std.net.Server, len: usize) void {
+        const conn = srv.accept() catch return;
+        defer conn.stream.close();
+        var req: [8192]u8 = undefined;
+        var got: usize = 0;
+        while (!std.mem.endsWith(u8, req[0..got], "0\r\n\r\n") and got < req.len) {
+            const n = conn.stream.read(req[got..]) catch return;
+            if (n == 0) return;
+            got += n;
+        }
+        var head: [128]u8 = undefined;
+        conn.stream.writeAll(std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{len}) catch return) catch return;
+        const pad: [4096]u8 = @splat(' ');
+        var left = len;
+        while (left > 0) {
+            const n = @min(left, pad.len);
+            conn.stream.writeAll(pad[0..n]) catch return;
+            left -= n;
+        }
+    }
+};
+
+test "a stream-load answer past 1 MiB fails the load naming the cause, never read whole" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+    const t = try std.Thread.spawn(.{}, LongAnswer.serve, .{ &server, MAX_ANSWER + 1 });
+    defer t.join();
+    var url: [64]u8 = undefined;
+    var ec = op.ErrCtx{};
+    const schema = types.Schema{ .fields = &.{.{ .name = "a", .ty = types.Type.init(.int) }} };
+    const s = try StreamLoadSink.open(std.testing.allocator, .{ .database = "d", .load_url = try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}", .{server.listen_address.getPort()}), .connect_timeout = 0, .auto_create = false }, "t", schema, .append);
+    defer s.abort();
+    s.errctx = &ec;
+    try s.begin();
+    try s.txn.?.body.end();
+    try std.testing.expectError(error.StreamLoadAnswerTooLarge, s.answer());
+    try std.testing.expectEqualStrings("the starrocks Stream Load answer (http 200) runs past 1 MiB, where a load's status is a few hundred bytes; point load_url at the cluster's FE or BE HTTP port", ec.msg);
 }
 
 test "a stream-load host that never completes the connect fails within connect_timeout" {

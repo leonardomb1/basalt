@@ -6,10 +6,12 @@
 //! carries the user and password as HTTP Basic credentials, as the servers'
 //! authentication middleware takes them on any call; the bearer token the reply's
 //! `authorization` header hands back, and any cookies it sets, go with every later
-//! call, to the frontend and to the backends alike. A query is `GetFlightInfo` on a
-//! `CommandStatementQuery`; the `FlightInfo` lists endpoints, each a ticket and the
-//! places that serve it (`grpc://host:port`, or none: the frontend itself). The rows
-//! are read endpoint after endpoint by `DoGet`, each stream's `FlightData` messages
+//! call, to the frontend and to the backends alike; a server that hands back no
+//! token leaves the Basic credentials, which go to the frontend alone. A query is
+//! `GetFlightInfo` on a `CommandStatementQuery`; the `FlightInfo` lists endpoints,
+//! each a ticket and the places that serve it (`grpc://host:port`, or none: the
+//! frontend itself). The rows are read endpoint after endpoint by `DoGet`, each
+//! stream's `FlightData` messages
 //! (an IPC message header and its body) handed to the Arrow IPC reader as they
 //! arrive; a later endpoint's leading schema is stepped past.
 //!
@@ -57,6 +59,9 @@ pub const Conn = struct {
     last_error: []const u8 = "",
     err_buf: std.array_list.Managed(u8),
     busy: bool = false,
+    /// `fe` was left mid-reply by a read that stopped early and could not be
+    /// replaced (`renewFrontend`): it is only closed.
+    broken: bool = false,
 
     /// Logged in to the frontend's Flight port, the session in `opts.database`; a
     /// failure leaves the server's words as the error's note (`netconn.explain`).
@@ -150,10 +155,13 @@ pub const Conn = struct {
         self.cookie = try out.toOwnedSlice();
     }
 
-    /// The headers every call after the handshake sends.
-    fn creds(self: *const Conn, buf: *[2]h2.Header) []const h2.Header {
+    /// The headers a call on `on` sends: the cookies, and the `authorization` on
+    /// the frontend's connection. A place the server named gets it only as a bearer
+    /// token, never as the Basic credentials, which would hand the password to
+    /// whatever host the reply put there.
+    fn creds(self: *const Conn, on: *const h2.Conn, buf: *[2]h2.Header) []const h2.Header {
         var n: usize = 0;
-        if (self.auth.len > 0) {
+        if (self.auth.len > 0 and (on == self.fe or std.ascii.startsWithIgnoreCase(self.auth, "Bearer "))) {
             buf[n] = .{ .name = "authorization", .value = self.auth };
             n += 1;
         }
@@ -164,11 +172,28 @@ pub const Conn = struct {
         return buf[0..n];
     }
 
+    /// A new connection to the frontend in place of `fe`, which a read that stopped
+    /// early left mid-reply; the login's token goes with every call, so it needs no
+    /// login of its own. When none opens, `fe` stays as it is, `broken`.
+    fn renewFrontend(self: *Conn) void {
+        const fresh = h2.Conn.open(self.gpa, self.opts.host, self.opts.port, self.opts.timeouts) catch {
+            self.broken = true;
+            return;
+        };
+        fresh.wire.sessionUp();
+        self.fe.close();
+        self.fe = fresh;
+    }
+
     /// `GetFlightInfo` for query `text`: the `FlightInfo` message, in `arena`.
     fn flightInfo(self: *Conn, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+        if (self.broken) {
+            self.setError(try msgfmt.allocPrint(arena, "the Flight connection to {s}:{d} was left mid-reply by a read that stopped early and could not be reopened; run the query again", .{ self.opts.host, self.opts.port }));
+            return error.ServerClosedConnection;
+        }
         const desc = try descriptor(arena, text);
         var hb: [2]h2.Header = undefined;
-        const call = try h2.Call.start(self.fe, svc ++ "GetFlightInfo", self.creds(&hb), desc);
+        const call = try h2.Call.start(self.fe, svc ++ "GetFlightInfo", self.creds(self.fe, &hb), desc);
         defer call.finish();
         var info: []const u8 = "";
         while (try call.next()) |m| info = try arena.dupe(u8, m);
@@ -186,7 +211,7 @@ pub const Conn = struct {
             const on = try self.dataConn(ep, null);
             defer if (on != self.fe) on.close();
             var hb: [2]h2.Header = undefined;
-            const call = h2.Call.start(on, svc ++ "DoGet", self.creds(&hb), ep.ticket) catch |e| return self.keep(e, on);
+            const call = h2.Call.start(on, svc ++ "DoGet", self.creds(on, &hb), ep.ticket) catch |e| return self.keep(e, on);
             defer call.finish();
             while (call.next() catch |e| return self.keep(e, on)) |_| {}
         }
@@ -226,7 +251,7 @@ pub const Conn = struct {
         const info = self.flightInfo(a, text) catch |e| return self.keep(e, self.fe);
         cur.eps = try endpoints(a, info);
         self.busy = true;
-        errdefer cur.drop();
+        errdefer cur.drop(true);
         cur.reader = try arrow.Reader.openFeed(a, .{ .ctx = cur, .next = Cursor.feedNext }, null);
         return .{ .ptr = cur, .vtable = &cursor_vtable };
     }
@@ -298,7 +323,7 @@ const Cursor = struct {
                 if (self.on) |old| if (old != on and old != self.conn.fe) old.close();
                 self.on = on;
                 var hb: [2]h2.Header = undefined;
-                self.call = h2.Call.start(on, svc ++ "DoGet", self.conn.creds(&hb), ep.ticket) catch |e| return self.conn.keep(e, on);
+                self.call = h2.Call.start(on, svc ++ "DoGet", self.conn.creds(on, &hb), ep.ticket) catch |e| return self.conn.keep(e, on);
                 self.ep += 1;
             }
             const call = self.call.?;
@@ -323,7 +348,7 @@ const Cursor = struct {
         const whole = self.done and self.call == null;
         const gpa = c.gpa;
         self.reader.close();
-        self.drop();
+        self.drop(whole);
         self.arena.deinit();
         gpa.destroy(self);
         if (!whole) c.close();
@@ -335,19 +360,19 @@ const Cursor = struct {
         return (fb.int(u8, 1, 0) catch 0) == 1;
     }
 
-    /// Ends the cursor: an unfinished stream leaves its connection mid-reply, so
-    /// that connection is closed; the frontend's, if it was the one, is reopened by
-    /// a later connect.
-    fn drop(self: *Cursor) void {
+    /// Ends the cursor: a backend's connection is closed, and an unfinished stream
+    /// on the frontend's leaves it mid-reply, so with `renew` (the connection kept
+    /// for another query) the frontend's is replaced (`Conn.renewFrontend`).
+    fn drop(self: *Cursor, renew: bool) void {
         const c = self.conn;
-        if (self.call) |call| {
-            call.finish();
-            if (self.on) |on| if (on == c.fe) {
-                c.fe.close();
-                c.fe = h2.Conn.open(c.gpa, c.opts.host, c.opts.port, c.opts.timeouts) catch c.fe;
-            };
+        const on = self.on;
+        const call = self.call;
+        self.on = null;
+        self.call = null;
+        if (call) |k| k.finish();
+        if (on) |o| {
+            if (o != c.fe) o.close() else if (call != null and renew) c.renewFrontend();
         }
-        if (self.on) |on| if (on != c.fe) on.close();
         c.busy = false;
     }
 };
@@ -374,7 +399,7 @@ const cursor_vtable = sql.Cursor.VTable{
             const self: *Cursor = @ptrCast(@alignCast(p));
             const gpa = self.conn.gpa;
             self.reader.close();
-            self.drop();
+            self.drop(true);
             self.arena.deinit();
             gpa.destroy(self);
         }
@@ -450,6 +475,53 @@ fn flightData(msg: []const u8) !arrow.Fed {
         if (f.number == 1000) out.body = f.bytes;
     }
     return out;
+}
+
+test "flight: a cursor stopped mid-reply on the frontend replaces it once, or marks it broken, never closing it twice" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |reachable| {
+        var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+        var listening = true;
+        defer if (listening) server.deinit();
+        const port = server.listen_address.getPort();
+        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{});
+        const c = try gpa.create(Conn);
+        c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = fe, .err_buf = .init(gpa) };
+        defer c.close();
+        const cur = try gpa.create(Cursor);
+        defer gpa.destroy(cur);
+        cur.* = .{ .conn = c, .arena = .init(gpa), .on = fe, .call = try h2.Call.start(fe, svc ++ "DoGet", &.{}, "t") };
+        defer cur.arena.deinit();
+        if (!reachable) {
+            server.deinit();
+            listening = false;
+        }
+        cur.drop(true);
+        try std.testing.expectEqual(reachable, c.fe != fe);
+        try std.testing.expectEqual(!reachable, c.broken);
+        if (!reachable) {
+            var ar = std.heap.ArenaAllocator.init(gpa);
+            defer ar.deinit();
+            try std.testing.expectError(error.ServerClosedConnection, c.flightInfo(ar.allocator(), "SELECT 1"));
+            try std.testing.expect(std.mem.indexOf(u8, c.last_error, "could not be reopened") != null);
+        }
+    }
+}
+
+test "flight: a place the server names gets a bearer token but never the Basic credentials; the frontend gets either" {
+    var fe: h2.Conn = undefined;
+    var be: h2.Conn = undefined;
+    var c: Conn = .{ .gpa = std.testing.allocator, .opts = .{ .host = "fe", .port = 9408, .user = "u", .password = "p" }, .fe = &fe, .err_buf = undefined, .cookie = "sid=1" };
+    var hb: [2]h2.Header = undefined;
+    c.auth = "Basic dTpw";
+    try std.testing.expectEqual(@as(usize, 2), c.creds(&fe, &hb).len);
+    const to_be = c.creds(&be, &hb);
+    try std.testing.expectEqual(@as(usize, 1), to_be.len);
+    try std.testing.expectEqualStrings("cookie", to_be[0].name);
+    c.auth = "Bearer tok";
+    try std.testing.expectEqualStrings("Bearer tok", c.creds(&be, &hb)[0].value);
+    try std.testing.expectEqualStrings("Bearer tok", c.creds(&fe, &hb)[0].value);
 }
 
 test "flight: a query's descriptor wraps CommandStatementQuery in an Any" {

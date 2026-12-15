@@ -62,12 +62,21 @@ fn specsOf(comptime fmt: []const u8, comptime n: usize) [n][]const u8 {
     return out;
 }
 
+/// `specsOf`, worked out once per format in a scope of its own: comptime branches
+/// add up over a whole function body, so one holding many messages would run out
+/// of them summing every message's.
+fn Specs(comptime fmt: []const u8, comptime n: usize) type {
+    return struct {
+        const of = specsOf(fmt, n);
+    };
+}
+
 /// `args.*` as `render` takes them, so a helper formats every message in one
 /// non-generic function: `{s}` over text and `{d}` over an integer render
 /// directly, any other placeholder through `std.fmt` from a pointer into `args`.
 pub inline fn list(comptime fmt: []const u8, args: anytype) [@typeInfo(@TypeOf(args.*)).@"struct".fields.len]Arg {
     const fields = @typeInfo(@TypeOf(args.*)).@"struct".fields;
-    const specs = comptime specsOf(fmt, fields.len);
+    const specs = Specs(fmt, fields.len).of;
     var out: [fields.len]Arg = undefined;
     inline for (fields, specs, 0..) |f, spec, k| {
         const v = if (f.is_comptime) &Static(f.type, @field(args, f.name)).c else &@field(args, f.name);
