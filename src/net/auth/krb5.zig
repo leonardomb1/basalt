@@ -720,30 +720,26 @@ const S2k = struct { etype: i32, salt: []const u8, iterations: u32 };
 
 /// The key recipe a PREAUTH_REQUIRED error's PA-ETYPE-INFO2 (RFC 4120 5.2.7.5) names:
 /// AES-256 over AES-128, with that entry's salt and rounds, else the realm-and-user
-/// salt and `min_iterations` rounds. The salt is kept in `salt_buf`.
+/// salt and `min_iterations` rounds, each entry's own defaults whatever an earlier
+/// entry named. The salt is kept in `salt_buf`.
 fn s2kParams(err: El, cred: Credential, salt_buf: []u8) Error!S2k {
-    var s = S2k{
-        .etype = etype_aes256,
-        .salt = std.fmt.bufPrint(salt_buf, "{s}{s}", .{ cred.realm, cred.user }) catch return error.KrbFailure,
-        .iterations = min_iterations,
-    };
+    var s = try s2kDefault(etype_aes256, cred, salt_buf);
     const edata = err.field(12) orelse return s;
     const methods = El.at(edata.body, 0) orelse return error.KrbProtocol;
     var i: usize = 0;
     var found = false;
-    var only_rc4 = false;
+    var listed = false;
     while (El.at(methods.body, i)) |pa| : (i = pa.end) {
         if ((pa.field(1) orelse continue).int() != pa_etype_info2) continue;
         const v = pa.field(2) orelse continue;
         const entries = El.at(v.body, 0) orelse continue;
         var j: usize = 0;
-        only_rc4 = true;
+        listed = true;
         while (El.at(entries.body, j)) |ent| : (j = ent.end) {
             const et = std.math.cast(i32, (ent.field(0) orelse continue).int()) orelse continue;
             if (et != etype_aes256 and et != etype_aes128) continue;
-            only_rc4 = false;
             if (found and et != etype_aes256) continue;
-            s.etype = et;
+            s = try s2kDefault(et, cred, salt_buf);
             found = true;
             if (ent.field(1)) |salt| {
                 const n = @min(salt.body.len, salt_buf.len);
@@ -757,8 +753,16 @@ fn s2kParams(err: El, cred: Credential, salt_buf: []u8) Error!S2k {
             };
         }
     }
-    if (only_rc4) return fail(error.KrbEtypeUnsupported, "the KDC offers {s} only RC4, which basalt does not use — enable AES on the account", .{cred.user});
+    if (listed and !found) return fail(error.KrbEtypeUnsupported, "the KDC offers {s} only RC4, which basalt does not use — enable AES on the account", .{cred.user});
     return s;
+}
+
+fn s2kDefault(etype: i32, cred: Credential, salt_buf: []u8) Error!S2k {
+    return .{
+        .etype = etype,
+        .salt = std.fmt.bufPrint(salt_buf, "{s}{s}", .{ cred.realm, cred.user }) catch return error.KrbFailure,
+        .iterations = min_iterations,
+    };
 }
 
 fn asRequest(gpa: std.mem.Allocator, cred: Credential, key: ?*const Key, nonce: u31) ![]u8 {
@@ -1425,6 +1429,26 @@ test "krb5: PA-ETYPE-INFO2 names the key's type, salt and rounds, and fewer roun
             try std.testing.expectEqual(c.rounds orelse 4096, s.iterations);
         } else try std.testing.expectError(error.KrbProtocol, got);
     }
+}
+
+test "krb5: the AES-256 entry of PA-ETYPE-INFO2 takes the default salt and rounds it omits, not an earlier entry's, and a later RC4-only list keeps it" {
+    const gpa = std.testing.allocator;
+    const cred = Credential{ .user = "me", .password = "p", .realm = "CORP.LOCAL" };
+    var salt_buf: [512]u8 = undefined;
+    var b = B.init(gpa);
+    defer b.deinit();
+    var params: [4]u8 = undefined;
+    std.mem.writeInt(u32, &params, 8192, .big);
+    const aes128 = try b.seq(&.{ try b.ctx(0, try b.int(etype_aes128)), try b.ctx(1, try b.str("CORP.LOCALother")), try b.ctx(2, try b.octets(&params)) });
+    const aes256 = try b.seq(&.{try b.ctx(0, try b.int(etype_aes256))});
+    const rc4 = try b.seq(&.{try b.ctx(0, try b.int(23))});
+    const first = try b.seq(&.{ try b.ctx(1, try b.int(pa_etype_info2)), try b.ctx(2, try b.octets(try b.seq(&.{ aes128, aes256 }))) });
+    const second = try b.seq(&.{ try b.ctx(1, try b.int(pa_etype_info2)), try b.ctx(2, try b.octets(try b.seq(&.{rc4}))) });
+    const err = try b.seq(&.{ try b.ctx(6, try b.int(err_preauth_required)), try b.ctx(12, try b.octets(try b.seq(&.{ first, second }))) });
+    const s = try s2kParams(El.at(err, 0).?, cred, &salt_buf);
+    try std.testing.expectEqual(etype_aes256, s.etype);
+    try std.testing.expectEqualStrings("CORP.LOCALme", s.salt);
+    try std.testing.expectEqual(@as(u32, 4096), s.iterations);
 }
 
 test "krb5: an AP-REP is taken only when it carries back the authenticator's time, and its subkey only as a whole AES key" {
