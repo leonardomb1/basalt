@@ -4,15 +4,27 @@
 //! from the static or dynamic table, literals that add to the dynamic table, table
 //! size updates, and strings in Huffman code. Header blocks come from the server
 //! and are checked as they are read: an index, a length or a Huffman code that does
-//! not fit is `CompressionError`.
+//! not fit is `CompressionError`, and a list decoding past `max_list` is
+//! `HeaderListTooLarge`.
 
 const std = @import("std");
 const base = @import("../../base/cursor.zig");
 const varint = @import("../../base/varint.zig");
 
-pub const Error = error{ OutOfMemory, CompressionError };
+pub const Error = error{ OutOfMemory, CompressionError, HeaderListTooLarge };
+
+/// The most a decoded header list may hold, in `fieldSize`s, as
+/// SETTINGS_MAX_HEADER_LIST_SIZE counts it, and the size the client announces: a
+/// small block can index one large table entry many times over.
+pub const max_list: usize = 256 << 10;
 
 pub const Header = struct { name: []const u8, value: []const u8 };
+
+/// A field's size as the RFC counts it in the dynamic table and in a header list:
+/// its name, its value and 32 bytes.
+pub fn fieldSize(h: Header) usize {
+    return h.name.len + h.value.len + 32;
+}
 
 const static_table = [_][2][]const u8{
     .{ ":authority", "" },
@@ -386,13 +398,13 @@ pub const Decoder = struct {
     fn evictTo(self: *Decoder, limit: usize) void {
         while (self.size > limit) {
             const h = self.table.pop().?;
-            self.size -= h.name.len + h.value.len + 32;
+            self.size -= fieldSize(h);
             self.free(h);
         }
     }
 
     fn add(self: *Decoder, h: Header) !void {
-        const n = h.name.len + h.value.len + 32;
+        const n = fieldSize(h);
         if (n > self.max) {
             self.evictTo(0);
             return;
@@ -412,17 +424,22 @@ pub const Decoder = struct {
         return self.table.items[d];
     }
 
-    /// The fields of header block `block`, their bytes in `arena`.
+    /// The fields of header block `block`, their bytes in `arena`; a list past
+    /// `max_list` is `HeaderListTooLarge`, refused at the field that crosses it, an
+    /// indexed one before it is copied.
     pub fn decode(self: *Decoder, arena: std.mem.Allocator, block: []const u8) Error![]Header {
         var out = std.array_list.Managed(Header).init(arena);
         var c = Cursor{ .r = .{ .p = block } };
+        var total: usize = 0;
         while (c.r.left() > 0) {
             const b = block[c.r.i];
             if (b & 0x80 != 0) {
                 const h = try self.at(try c.int(7));
+                try countField(&total, h);
                 try out.append(.{ .name = try arena.dupe(u8, h.name), .value = try arena.dupe(u8, h.value) });
             } else if (b & 0xc0 == 0x40) {
                 const h = try self.literal(arena, &c, 6);
+                try countField(&total, h);
                 try self.add(h);
                 try out.append(h);
             } else if (b & 0xe0 == 0x20) {
@@ -431,10 +448,17 @@ pub const Decoder = struct {
                 self.max = m;
                 self.evictTo(m);
             } else {
-                try out.append(try self.literal(arena, &c, 4));
+                const h = try self.literal(arena, &c, 4);
+                try countField(&total, h);
+                try out.append(h);
             }
         }
         return out.items;
+    }
+
+    fn countField(total: *usize, h: Header) Error!void {
+        total.* += fieldSize(h);
+        if (total.* > max_list) return Error.HeaderListTooLarge;
     }
 
     fn literal(self: *Decoder, arena: std.mem.Allocator, c: *Cursor, comptime prefix: u4) Error!Header {
@@ -528,4 +552,25 @@ test "hpack: what the encoder writes the decoder reads; a bad index or padding i
     try std.testing.expectEqualStrings(long, hs[1].value);
     try std.testing.expectError(Error.CompressionError, d.decode(ar.allocator(), &.{ 0xff, 0x7f }));
     try std.testing.expectError(Error.CompressionError, huffmanDecode(ar.allocator(), &.{ 0xf1, 0x00 }));
+}
+
+test "hpack: a block indexing one large table entry over and over stops at max_list, not at what it expands to" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    var block = std.array_list.Managed(u8).init(gpa);
+    defer block.deinit();
+    const big = "v" ** 4000;
+    try block.appendSlice(&.{ 0x40, 0x01, 'k', 0x7f });
+    try varint.write(&block, big.len - 0x7f);
+    try block.appendSlice(big);
+    const head = block.items.len;
+    try block.appendNTimes(0xbe, 100);
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    try std.testing.expectError(Error.HeaderListTooLarge, d.decode(ar.allocator(), block.items));
+    const most = max_list / fieldSize(.{ .name = "k", .value = big });
+    var e = Decoder.init(gpa);
+    defer e.deinit();
+    try std.testing.expectEqual(most, (try e.decode(ar.allocator(), block.items[0 .. head + most - 1])).len);
 }

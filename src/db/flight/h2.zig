@@ -19,7 +19,10 @@
 //! client sends; a PING is answered; GOAWAY or RST_STREAM end the call with an error.
 //! Everything received is checked before use: a frame larger than the client allows,
 //! a header block HPACK cannot decode, a message length past the end is
-//! `FlightProtocol`.
+//! `FlightProtocol`. A header block past `max_block`, headers past the
+//! `hpack.max_list` the client announces (SETTINGS_MAX_HEADER_LIST_SIZE), and a
+//! message claiming past `wire.max_message` fail the call before room is made for
+//! them.
 
 const std = @import("std");
 const wire = @import("../wire.zig");
@@ -35,8 +38,20 @@ const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const max_frame: u32 = 1 << 20;
 /// The window offered for a stream and the connection.
 const window: u32 = 16 << 20;
+/// The most a header block may run to over its HEADERS and CONTINUATION frames.
+const max_block: usize = 64 << 10;
 
 const FrameType = enum(u8) { data = 0, headers = 1, priority = 2, rst_stream = 3, settings = 4, push_promise = 5, ping = 6, goaway = 7, window_update = 8, continuation = 9, _ };
+
+/// A frame's 9-byte header: its payload's length, type, flags and stream.
+fn frameHead(t: FrameType, flags: u8, stream: u32, len: usize) [9]u8 {
+    var h: [9]u8 = undefined;
+    std.mem.writeInt(u24, h[0..3], @intCast(len), .big);
+    h[3] = @intFromEnum(t);
+    h[4] = flags;
+    std.mem.writeInt(u32, h[5..9], stream & 0x7fffffff, .big);
+    return h;
+}
 
 const flag_end_stream: u8 = 0x1;
 const flag_ack: u8 = 0x1;
@@ -67,10 +82,11 @@ pub const Conn = struct {
         const w = self.wire.wr();
         self.wire.phase = "HTTP/2 preface";
         try w.writeAll(preface);
-        var settings: [18]u8 = undefined;
+        var settings: [24]u8 = undefined;
         putSetting(settings[0..6], 0x2, 0);
         putSetting(settings[6..12], 0x4, window);
         putSetting(settings[12..18], 0x5, max_frame);
+        putSetting(settings[18..24], 0x6, hpack.max_list);
         try self.writeFrame(.settings, 0, 0, &settings);
         try self.windowUpdate(0, window - 65535);
         try self.wire.flush();
@@ -92,11 +108,7 @@ pub const Conn = struct {
     }
 
     fn writeFrame(self: *Conn, t: FrameType, flags: u8, stream: u32, payload: []const u8) !void {
-        var h: [9]u8 = undefined;
-        std.mem.writeInt(u24, h[0..3], @intCast(payload.len), .big);
-        h[3] = @intFromEnum(t);
-        h[4] = flags;
-        std.mem.writeInt(u32, h[5..9], stream & 0x7fffffff, .big);
+        const h = frameHead(t, flags, stream, payload.len);
         const w = self.wire.wr();
         try w.writeAll(&h);
         try w.writeAll(payload);
@@ -172,6 +184,8 @@ pub const Call = struct {
     at: usize = 0,
     /// The stream's bytes read and not yet handed back.
     unacked: u32 = 0,
+    /// The `hpack.fieldSize`s of every header and trailer received.
+    hdr_size: usize = 0,
     ended: bool = false,
     status: ?u32 = null,
 
@@ -261,6 +275,7 @@ pub const Call = struct {
                 const p = self.pending.items[self.at..];
                 if (p[0] != 0) return self.fail("the server sent a compressed gRPC message, which basalt did not ask for", .{});
                 const n = std.mem.readInt(u32, p[1..5], .big);
+                if (n > wire.max_message) return self.fail("the server sent a gRPC message of {d} bytes, past the 1 GiB one message may hold", .{n});
                 if (n <= have - 5) {
                     const msg = p[5..][0..n];
                     self.at += 5 + n;
@@ -309,16 +324,24 @@ pub const Call = struct {
                     if (p.len < 5) return Error.FlightProtocol;
                     p = p[5..];
                 }
-                try block.appendSlice(p);
                 const end_stream = f.flags & flag_end_stream != 0;
                 var end_headers = f.flags & flag_end_headers != 0;
-                while (!end_headers) {
+                var part = p;
+                while (true) {
+                    if (part.len > max_block - block.items.len) return self.fail("the server sent a header block past 64 KiB", .{});
+                    try block.appendSlice(part);
+                    if (end_headers) break;
                     const k = try c.readFrame();
                     if (k.t != .continuation or k.stream != self.id) return Error.FlightProtocol;
-                    try block.appendSlice(k.payload);
+                    part = k.payload;
                     end_headers = k.flags & flag_end_headers != 0;
                 }
-                const hs = c.hp.decode(self.hdr_arena.allocator(), block.items) catch return Error.FlightProtocol;
+                const hs = c.hp.decode(self.hdr_arena.allocator(), block.items) catch |e| return switch (e) {
+                    error.HeaderListTooLarge => self.fail("the server sent headers past the 256 KiB this client announced", .{}),
+                    else => Error.FlightProtocol,
+                };
+                for (hs) |h| self.hdr_size += hpack.fieldSize(h);
+                if (self.hdr_size > hpack.max_list) return self.fail("the server sent headers past the 256 KiB this client announced", .{});
                 try self.headers.appendSlice(hs);
                 if (end_stream) self.ended = true;
             },
@@ -375,4 +398,63 @@ pub const Call = struct {
 fn statusName(code: u32) []const u8 {
     const names = [_][]const u8{ "OK", "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND", "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION", "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS", "UNAUTHENTICATED" };
     return if (code < names.len) names[code] else "unknown";
+}
+
+/// A server for one connection: it reads the client's preface and SETTINGS into
+/// `seen`, sends `reply` as it is, then reads until the client closes.
+const ReplyServer = struct {
+    fn serve(srv: *std.net.Server, reply: []const u8, seen: *[preface.len + 9 + 24]u8) void {
+        const conn = srv.accept() catch return;
+        defer conn.stream.close();
+        _ = conn.stream.readAtLeast(seen, seen.len) catch return;
+        conn.stream.writeAll(reply) catch return;
+        var sink: [4096]u8 = undefined;
+        while ((conn.stream.read(&sink) catch 0) > 0) {}
+    }
+};
+
+test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call before room is made for them; the client announces its header list size" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var block = std.array_list.Managed(u8).init(a);
+    const pad = try a.alloc(u8, 80 << 10);
+    @memset(pad, 'a');
+    try hpack.encode(&block, &.{ .{ .name = "grpc-status", .value = "0" }, .{ .name = "x-pad", .value = pad } });
+    var wide = std.array_list.Managed(u8).init(a);
+    var rest = block.items;
+    var first = true;
+    while (rest.len > 0) {
+        const n = @min(rest.len, 16 << 10);
+        const flags: u8 = (if (first) flag_end_stream else 0) | (if (n == rest.len) flag_end_headers else 0);
+        try wide.appendSlice(&frameHead(if (first) .headers else .continuation, flags, 1, n));
+        try wide.appendSlice(rest[0..n]);
+        rest = rest[n..];
+        first = false;
+    }
+    var huge = std.array_list.Managed(u8).init(a);
+    const claim = [_]u8{ 0, 0x40, 0, 0, 1 };
+    try huge.appendSlice(&frameHead(.data, flag_end_stream, 1, claim.len));
+    try huge.appendSlice(&claim);
+    const cases = [_]struct { reply: []const u8, says: []const u8 }{
+        .{ .reply = wide.items, .says = "a header block past 64 KiB" },
+        .{ .reply = huge.items, .says = "a gRPC message of 1073741825 bytes, past the 1 GiB" },
+    };
+    for (cases) |cs| {
+        var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+        defer server.deinit();
+        var seen: [preface.len + 9 + 24]u8 = undefined;
+        const th = try std.Thread.spawn(.{}, ReplyServer.serve, .{ &server, cs.reply, &seen });
+        defer th.join();
+        const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+        defer c.close();
+        const call = try Call.start(c, "/x.Y/Z", &.{}, "m");
+        defer call.finish();
+        try std.testing.expectError(error.FlightQueryFailed, call.next());
+        try std.testing.expect(std.mem.indexOf(u8, c.wire.last_error, cs.says) != null);
+        const settings = seen[preface.len + 9 ..];
+        try std.testing.expectEqual(@as(u16, 0x6), std.mem.readInt(u16, settings[18..20], .big));
+        try std.testing.expectEqual(@as(u32, hpack.max_list), std.mem.readInt(u32, settings[20..24], .big));
+    }
 }
