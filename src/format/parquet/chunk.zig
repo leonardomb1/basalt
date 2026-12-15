@@ -231,13 +231,9 @@ fn readPageOf(arena: std.mem.Allocator, file_bytes: []const u8, offset: usize, m
 /// declares: every cast is chosen by the element, so its values would be read as
 /// another width, and the file is corrupt.
 fn physicalMismatch(elem: parquet.SchemaElement, phys: parquet.PhysicalType) Error {
-    const name = struct {
-        fn of(t: ?parquet.PhysicalType) []const u8 {
-            return std.enums.tagName(parquet.PhysicalType, t orelse return "no type") orelse "an unknown type";
-        }
-    }.of;
+    const declared = if (elem.ty) |t| t.label() else "no type";
     var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` has a chunk stored as {s} where its schema declares {s}; a chunk holds its column's physical type, so the file is corrupt", .{ elem.name, name(phys), name(elem.ty) }) catch "a parquet chunk stored as another physical type than its column's";
+    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` has a chunk stored as {s} where its schema declares {s}; a chunk holds its column's physical type, so the file is corrupt", .{ elem.name, phys.label(), declared }) catch "a parquet chunk stored as another physical type than its column's";
     return @errorCast(eval.explain(Error.CorruptParquetPage, msg));
 }
 

@@ -73,7 +73,7 @@ pub fn basaltType(e: parquet.SchemaElement) Error!types.Type {
 /// corrupt file, as DuckDB refuses it.
 fn unsignedOnWrongPhysical(e: parquet.SchemaElement, bits: u8, phys: parquet.PhysicalType, want: parquet.PhysicalType) Error {
     var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` is a {d}-bit unsigned integer stored as {s}; the format allows it only as {s}", .{ e.name, bits, @tagName(phys), @tagName(want) }) catch "a parquet unsigned integer on the wrong physical type";
+    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` is a {d}-bit unsigned integer stored as {s}; the format allows it only as {s}", .{ e.name, bits, phys.label(), want.label() }) catch "a parquet unsigned integer on the wrong physical type";
     return @errorCast(eval.explain(Error.CorruptParquetPage, msg));
 }
 
@@ -317,6 +317,13 @@ test "an unsigned annotation is refused on any physical type but its own: UINT64
         .{ .ty = .int32, .converted_type = conv_uint8 },
     };
     for (good) |e| _ = try basaltType(e);
+}
+
+test "an unsigned annotation on a physical type code the format does not define is refused, naming it unknown" {
+    const e: parquet.SchemaElement = .{ .name = "qty", .ty = @enumFromInt(42), .converted_type = conv_uint64 };
+    try testing.expectError(Error.CorruptParquetPage, basaltType(e));
+    const msg = eval.takeFailure(Error.CorruptParquetPage) orelse return error.TestExpectedFailNote;
+    try testing.expect(std.mem.indexOf(u8, msg, "stored as an unknown type") != null);
 }
 
 fn micros(t: civil.Tick, x: i64) !i64 {

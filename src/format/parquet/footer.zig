@@ -51,6 +51,12 @@ pub const PhysicalType = enum(i32) {
     byte_array = 6,
     fixed_len_byte_array = 7,
     _,
+
+    /// The type's name for a message; a code the format does not define is named
+    /// unknown, since a file may carry any i32 here.
+    pub fn label(self: PhysicalType) []const u8 {
+        return std.enums.tagName(PhysicalType, self) orelse "an unknown type";
+    }
 };
 
 pub const Repetition = enum(i32) { required = 0, optional = 1, repeated = 2, _ };
