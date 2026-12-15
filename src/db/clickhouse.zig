@@ -506,9 +506,11 @@ const cursor_vtable = sql.Cursor.VTable{
     .close = struct {
         fn f(p: *anyopaque) void {
             const self: *Cursor = @ptrCast(@alignCast(p));
+            const c = self.conn;
             self.reader.close();
             self.x.finish(false);
             self.free();
+            c.close();
         }
     }.f,
     .last_error = struct {
@@ -547,6 +549,26 @@ test "clickhouse: an Arrow message claiming past 1 GiB is refused before room is
         try std.testing.expectError(error.ClickHouseQueryFailed, Cursor.feedNext(cur));
         try std.testing.expectEqualStrings("an Arrow message in the ClickHouse reply claims more than the 1 GiB one message may hold: the reply is corrupt, or its blocks are too wide; read fewer or narrower columns at a time", conn.last_error);
     }
+}
+
+test "clickhouse: closing a cursor closes its connection, as every driver's close does" {
+    if (comptime !platform.net) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const fields = [_]types.Schema.Field{.{ .name = "x", .ty = types.Type.init(.int).asNullable() }};
+    var out = std.Io.Writer.Allocating.init(a);
+    var sw = try arrow_write.StreamWriter.init(a, &out.writer, .{ .fields = &fields }, &.{});
+    try sw.finish();
+    const stream = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ out.written().len, out.written() });
+    const Fake = @import("../testing/http_fake.zig").FakeServer;
+    var srv: Fake = undefined;
+    try srv.start(&.{ Fake.reply("200 OK", "", ""), stream });
+    defer srv.stop();
+    const conn = try Conn.connect(gpa, .{ .host = "127.0.0.1", .port = srv.listener.listen_address.getPort() });
+    const cur = try conn.queryCursor("SELECT x");
+    cur.close();
 }
 
 test "clickhouse: a mid-stream exception block yields its Code line" {
