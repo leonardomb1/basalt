@@ -28,6 +28,7 @@ const stream = @import("../stream.zig");
 const trace = @import("../../base/iotrace.zig");
 const types = @import("../../lang/types.zig");
 const objstore = @import("../../store/objstore.zig");
+const remotefs = @import("../../store/remotefs.zig");
 const http_client = @import("../../net/http_client.zig");
 const testing = std.testing;
 
@@ -358,15 +359,30 @@ fn sameStore(root: []const u8, path: []const u8) bool {
     var b = std.mem.splitScalar(u8, scheme.Scheme.rest(path), '/');
     const named = s == .s3 or s == .az;
     for (0..parts) |i| {
-        var x = a.next() orelse return false;
-        var y = b.next() orelse return false;
+        const x = a.next() orelse return false;
+        const y = b.next() orelse return false;
         if (i == 0 and !named) {
-            x = hostOf(x);
-            y = hostOf(y);
-        }
-        if (!(if (named) std.mem.eql(u8, x, y) else std.ascii.eqlIgnoreCase(x, y))) return false;
+            const p = endpoint(s, root) orelse return false;
+            const q = endpoint(s, path) orelse return false;
+            if (!std.ascii.eqlIgnoreCase(p.host, q.host) or p.port != q.port) return false;
+        } else if (!(if (named) std.mem.eql(u8, x, y) else std.ascii.eqlIgnoreCase(x, y))) return false;
     }
     return true;
+}
+
+/// The host and port a request for `url` (of scheme `s`) reaches, read by the
+/// parser that request is: std.Uri for http(s), whose authority ends at the first
+/// `/`, `?` or `#`, and `remotefs.authority` before the first `/` for sftp, ftp
+/// and smb. Null when that parser takes no host from it.
+fn endpoint(s: scheme.Scheme, url: []const u8) ?remotefs.Authority {
+    if (s.has(.http)) {
+        const u = scheme.parseUri(url) catch return null;
+        return .{ .host = switch (u.host orelse return null) {
+            .raw, .percent_encoded => |h| h,
+        }, .port = u.port };
+    }
+    const rest = scheme.Scheme.rest(url);
+    return remotefs.authority(rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len]);
 }
 
 /// Whether `path` is below the table folder `root` (ending in `/`) with no `..`
@@ -383,10 +399,7 @@ pub fn within(root: []const u8, path: []const u8) bool {
 /// address in 127.0.0.0/8, or `::1`. Only such a catalog may give a table a local
 /// location, so another machine's catalog cannot have this one's disk read and written.
 pub fn onLoopback(uri: []const u8) bool {
-    const u = std.Uri.parse(uri) catch return false;
-    const host = switch (u.host orelse return false) {
-        .raw, .percent_encoded => |h| h,
-    };
+    const host = (endpoint(.http, uri) orelse return false).host;
     if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1")) return true;
     var parts = std.mem.splitScalar(u8, host, '.');
     if (!std.mem.eql(u8, parts.first(), "127")) return false;
@@ -396,10 +409,6 @@ pub fn onLoopback(uri: []const u8) bool {
         _ = std.fmt.parseInt(u8, part, 10) catch return false;
     }
     return n == 4;
-}
-
-fn hostOf(authority: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
 }
 
 /// A pin on a folder that is no table: refused, as reading it plain would ignore
@@ -461,6 +470,7 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
     try testing.expectEqualStrings("az://acct/ctr/o/a.parquet", try readPath(a, "az://acct/ctr/t/", "", "abfss://ctr@acct.dfs.core.windows.net/o/a.parquet"));
     try testing.expectEqualStrings("sftp://h:2222/x/a.parquet", try readPath(a, "sftp://u@H:2222/t/", "", "sftp://h:2222/x/a.parquet"));
     try testing.expectEqualStrings("smb://H/Share/x/a.parquet", try readPath(a, "smb://d;u@h/share/t/", "", "smb://H/Share/x/a.parquet"));
+    try testing.expectEqualStrings("https://u@Good.com/o/a.parquet?v=1", try readPath(a, "https://good.com/t/", "", "https://u@Good.com/o/a.parquet?v=1"));
     const refused = [_][2][]const u8{
         .{ "s3://b/t/", "file:///home/u/x.parquet" },
         .{ "s3://b/t/", "/home/u/x.parquet" },
@@ -473,6 +483,9 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         .{ "smb://h/share/t/", "smb://h/other/t/a.parquet" },
         .{ "smb://h/share/t/", "smb://evil/share/t/a.parquet" },
         .{ "https://h/t/", "http://h/t/a.parquet" },
+        .{ "https://good.com/t/", "https://evil.com?@good.com/x" },
+        .{ "https://good.com/t/", "https://evil.com#@good.com/x" },
+        .{ "https://good.com/t/", "https://good.com:8443/t/a.parquet" },
         .{ "/t/", "smb://127.0.0.1/share/a.parquet" },
         .{ "t/", "s3://b/t/a.parquet" },
         .{ "/copy/t/", "s3://prod/elsewhere/a.parquet" },
