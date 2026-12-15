@@ -347,6 +347,8 @@ pub const Session = struct {
 
     /// A bare fingerprint pin names no key type: a key that does not match is followed
     /// by a connect asking for the next type, so any fingerprint `ssh-keyscan` prints pins the server.
+    /// The tries are counted on this frame, so the session handed out holds none: a
+    /// rekey holds its host key to the pin without asking for another type.
     pub fn connect(gpa: std.mem.Allocator, cfg: Config) !*Session {
         var pt = PinTry{};
         while (true) return connectOnce(gpa, cfg, &pt) catch |e| {
@@ -381,6 +383,7 @@ pub const Session = struct {
         self.orderHostKeys();
         self.handshake() catch |e| return self.loginFailed(e, "handshake");
         self.authenticate() catch |e| return self.loginFailed(e, "login");
+        self.pin_try = null;
         return self;
     }
 
@@ -1637,28 +1640,36 @@ test "fingerprint as OpenSSH prints it" {
     try std.testing.expectEqualStrings("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", fp);
 }
 
-test "channel data held during a send is bounded by the window" {
-    const a = std.testing.allocator;
+/// A session with no connection behind it, for tests of its own state.
+fn testSession(a: std.mem.Allocator, cfg: Config) !*Session {
     const s = try a.create(Session);
-    defer a.destroy(s);
     s.* = .{
         .gpa = a,
         .stream = undefined,
         .sr = undefined,
         .sw = undefined,
-        .cfg = .{ .host = "h", .user = "u" },
+        .cfg = cfg,
         .packet = .init(a),
         .out = .init(a),
         .why = .init(a),
         .held = .init(a),
-        .local_window = Session.local_window_size,
     };
-    defer {
-        s.packet.deinit();
-        s.out.deinit();
-        s.why.deinit();
-        s.held.deinit();
-    }
+    return s;
+}
+
+fn freeTestSession(a: std.mem.Allocator, s: *Session) void {
+    s.packet.deinit();
+    s.out.deinit();
+    s.why.deinit();
+    s.held.deinit();
+    a.destroy(s);
+}
+
+test "channel data held during a send is bounded by the window" {
+    const a = std.testing.allocator;
+    const s = try testSession(a, .{ .host = "h", .user = "u" });
+    defer freeTestSession(a, s);
+    s.local_window = Session.local_window_size;
     var b = Buf.init(a);
     defer b.deinit();
     try b.byte(msg.channel_data);
@@ -1671,6 +1682,16 @@ test "channel data held during a send is bounded by the window" {
     };
     try std.testing.expectEqual(@as(?anyerror, error.SshProtocol), err);
     try std.testing.expectEqual(@as(usize, Session.local_window_size), s.held.items.len);
+}
+
+test "a rekey holds the host key to a fingerprint pin with no other key type left to try" {
+    const a = std.testing.allocator;
+    var fp_buf: [64]u8 = undefined;
+    const s = try testSession(a, .{ .host = "h", .user = "u", .host_key = fingerprint("KEYBLOB", &fp_buf) });
+    defer freeTestSession(a, s);
+    s.hk_more = true;
+    try s.checkHostKey("KEYBLOB", "ssh-ed25519");
+    try std.testing.expectError(error.SshHostKeyChanged, s.checkHostKey("OTHERKEY", "ssh-ed25519"));
 }
 
 test "live: log in and open sftp (BASALT_SSH_TEST_PORT)" {
@@ -1691,6 +1712,7 @@ test "live: log in and open sftp (BASALT_SSH_TEST_PORT)" {
             return e;
         };
         defer s.close();
+        try std.testing.expect(s.pin_try == null);
         try s.openSubsystem("sftp");
         std.debug.print("ok: tx {s}/{s} strict={}\n", .{ s.tx.cipher.name(), s.tx.mac.name(), s.strict });
     }
