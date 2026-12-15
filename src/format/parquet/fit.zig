@@ -311,8 +311,9 @@ pub fn openMapped(arena: std.mem.Allocator, path: []const u8, size: ?u64, mappin
 }
 
 /// The rows a table deletes from one of its files, loaded when the file's first
-/// row group is read: `load` is given the file's row count, and refuses a
-/// deletion past it.
+/// row group is read: `load` is given the file's row count as its footer states
+/// it, before any column proves it, so it sizes nothing by that count unchecked,
+/// and refuses a deletion past it.
 pub const Deletes = struct {
     ctx: *const anyopaque,
     load: *const fn (ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap,

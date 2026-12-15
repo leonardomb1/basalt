@@ -101,6 +101,7 @@ fn readPages(
     codes_only: bool,
 ) ReadError!struct { vals: column.Column, levels: ?Levels } {
     var cast = try castOf(elem);
+    if (elem.ty != meta.ty) return physicalMismatch(elem, meta.ty);
     cast.ty = cast.ty.asNullable();
     const entries = rows orelse std.math.cast(usize, meta.num_values) orelse return Error.CorruptParquetPage;
     const reserve = reserveOf(meta, entries);
@@ -224,6 +225,20 @@ fn readPageOf(arena: std.mem.Allocator, file_bytes: []const u8, offset: usize, m
         const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` is compressed with {s}, which basalt does not read (it reads snappy, gzip, zstd and lz4)", .{ elem.name, @tagName(meta.compression) }) catch "a parquet codec basalt does not read";
         return @errorCast(eval.explain(e, msg));
     };
+}
+
+/// A chunk whose metadata stores another physical type than its schema element
+/// declares: every cast is chosen by the element, so its values would be read as
+/// another width, and the file is corrupt.
+fn physicalMismatch(elem: parquet.SchemaElement, phys: parquet.PhysicalType) Error {
+    const name = struct {
+        fn of(t: ?parquet.PhysicalType) []const u8 {
+            return std.enums.tagName(parquet.PhysicalType, t orelse return "no type") orelse "an unknown type";
+        }
+    }.of;
+    var buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` has a chunk stored as {s} where its schema declares {s}; a chunk holds its column's physical type, so the file is corrupt", .{ elem.name, name(phys), name(elem.ty) }) catch "a parquet chunk stored as another physical type than its column's";
+    return @errorCast(eval.explain(Error.CorruptParquetPage, msg));
 }
 
 /// Every decode path sign-extends a physical int, so an unsigned INT column, one
@@ -909,6 +924,31 @@ test "a data page claiming more values than its chunk has left fails before its 
     const body = [_]u8{ 6, 0, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x08, 1, 1, 0, 0, 0 };
     const pg: parquet.Page = .{ .header = .{ .ty = .data_page, .num_values = 1 << 30, .encoding = .plain }, .data = &body, .next_offset = 0 };
     try testing.expectError(Error.CorruptParquetPage, appendDataPage(a, &b, pg, .{ .ty = .int32 }, .{ .ty = .int32 }, cast, 1, null, 0, null, 4));
+}
+
+test "a chunk stored as another physical type than its column's is refused by name before a page decodes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const vals = [_]i64{ 1 << 40, 7 };
+    var file = std.array_list.Managed(u8).init(a);
+    var w = @import("thrift.zig").Writer.init(&file);
+    try w.structBegin();
+    try w.writeI32(1, @intFromEnum(parquet.PageType.data_page));
+    try w.writeI32(2, @sizeOf(@TypeOf(vals)));
+    try w.writeI32(3, @sizeOf(@TypeOf(vals)));
+    try w.fieldBegin(.@"struct", 5);
+    try w.structBegin();
+    try w.writeI32(1, vals.len);
+    try w.writeI32(2, @intFromEnum(parquet.Encoding.plain));
+    try w.writeI32(3, @intFromEnum(parquet.Encoding.rle));
+    try w.writeI32(4, @intFromEnum(parquet.Encoding.rle));
+    try w.structEnd();
+    try w.structEnd();
+    try file.appendSlice(std.mem.sliceAsBytes(&vals));
+    const day: parquet.SchemaElement = .{ .name = "d", .ty = .int32, .converted_type = @import("logical.zig").conv_date };
+    try testing.expectError(Error.CorruptParquetPage, readColumnChunk(a, file.items, .{ .ty = .int64, .num_values = vals.len }, day, vals.len, 0, 0));
+    try testing.expectEqualStrings("parquet column `d` has a chunk stored as int64 where its schema declares int32; a chunk holds its column's physical type, so the file is corrupt", eval.takeFailure(Error.CorruptParquetPage).?);
 }
 
 test "a chunk reserves its count up to 64 entries a compressed byte, never under the hint" {

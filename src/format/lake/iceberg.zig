@@ -178,15 +178,21 @@ pub fn metadataNumber(base: []const u8) ?u64 {
 
 fn parseMetadata(arena: std.mem.Allocator, path: []const u8, name: []const u8) !std.json.ObjectMap {
     var text = try table.readWhole(arena, path);
-    if (text.len >= 18 and text[0] == 0x1f and text[1] == 0x8b) text = try gunzip(arena, text);
+    if (text.len >= 18 and text[0] == 0x1f and text[1] == 0x8b) text = gunzip(arena, text) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return refuse("{s} has metadata file `{s}` that is no gzip basalt reads ({s})", .{ name, baseName(path), @errorName(e) });
+    };
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch
         return refuse("{s} has metadata file `{s}` that is not JSON", .{ name, baseName(path) });
     if (v != .object) return refuse("{s} has metadata file `{s}` that is not a JSON object", .{ name, baseName(path) });
     return v.object;
 }
 
+/// A gzip member whole, sized by its trailer, which is held to what DEFLATE can
+/// expand the member to before the output is allocated.
 fn gunzip(arena: std.mem.Allocator, comp: []const u8) ![]const u8 {
     const n = std.mem.readInt(u32, comp[comp.len - 4 ..][0..4], .little);
+    if (n > comp.len *| inflate.max_ratio) return error.WrongSize;
     const out = try arena.alloc(u8, n);
     const scratch = try arena.alloc(u8, inflate.buffer_len);
     try inflate.decompress(comp, out, .gzip, scratch);
@@ -553,7 +559,7 @@ const Table = struct {
         }
         if (mine.items.len == 0) return null;
         const ctx = try self.arena.create(FileDeletes);
-        ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items };
+        ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items, .records = d.rows };
         return .{ .ctx = ctx, .load = FileDeletes.load };
     }
 
@@ -747,9 +753,16 @@ const FileDeletes = struct {
     size: ?u64,
     mapping: *const fit.Mapping,
     from: []const Applied,
+    /// The rows its manifest records, -1 when it records none.
+    records: i64 = -1,
 
+    /// The deletes as a mask of the file's rows, its count the footer's, which no
+    /// column has proven yet: one past what the manifest records is refused before
+    /// the mask is sized by it.
     fn load(ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
         const self: *const FileDeletes = @ptrCast(@alignCast(ctx));
+        if (self.records >= 0 and rows > @as(u64, @intCast(self.records)))
+            return refuse("{s} has data file `{s}` whose footer counts {d} rows where its manifest records {d}; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", .{ self.name, baseName(self.file), rows, self.records });
         const n = std.math.cast(usize, rows) orelse return error.OutOfMemory;
         const gone = try arena.alloc(bool, n);
         @memset(gone, false);
@@ -832,15 +845,18 @@ fn intOr(v: Value, default: i64) i64 {
 }
 
 /// A manifest's `map<int, T>` (written as a list of key/value records) at row `i`.
+/// The spec's stats maps are optional, so one the manifest declares as another
+/// type reads as absent: no pruning, never a wrong row.
 fn pairs(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const Pair {
     const c = col orelse return &.{};
-    if (c.getValue(i) == .null) return &.{};
+    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
     const nd = c.data.nested;
     const l = switch (nd.body) {
         .list => |x| x,
         else => return &.{},
     };
     const kv = l.child;
+    if (kv.ty.kind != .@"struct") return &.{};
     const kf = switch (kv.data.nested.body) {
         .fields => |fs| fs,
         else => return &.{},
@@ -917,10 +933,11 @@ fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const 
     return out;
 }
 
-/// A manifest's `list<int>` at row `i`.
+/// A manifest's `list<int>` at row `i`, empty when the manifest declares another
+/// type: an equality delete file then names no columns, which `deletesFor` refuses.
 fn ints(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const i32 {
     const c = col orelse return &.{};
-    if (c.getValue(i) == .null) return &.{};
+    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
     const l = switch (c.data.nested.body) {
         .list => |x| x,
         else => return &.{},
@@ -1027,4 +1044,51 @@ test "iceberg: metadata file names give their version, others none" {
     try testing.expect(!isMetadataPath("metadata/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/metadata/orders.json"));
+}
+
+test "iceberg: a data file's deletes are never sized by a footer counting more rows than its manifest records" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const fd = FileDeletes{ .name = "t", .file = "f.parquet", .path = "", .size = null, .mapping = undefined, .from = &.{}, .records = 60 };
+    try testing.expectEqual(0, (try FileDeletes.load(&fd, ar.allocator(), 60)).cardinality);
+    try testing.expectError(error.LakeTableRefused, FileDeletes.load(&fd, ar.allocator(), 1 << 47));
+    try testing.expectEqualStrings("t has data file `f.parquet` whose footer counts 140737488355328 rows where its manifest records 60; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?);
+}
+
+test "iceberg: a gzipped metadata file whose size trailer claims more than DEFLATE expands to is refused by name before it is allocated" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const gz = try ar.allocator().dupe(u8, try @import("../compress/codecs.zig").compress(ar.allocator(), .gzip, "{}"));
+    std.mem.writeInt(u32, gz[gz.len - 4 ..][0..4], std.math.maxInt(u32), .little);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "v1.metadata.json.gz", .data = gz });
+    const path = try tmp.dir.realpathAlloc(ar.allocator(), "v1.metadata.json.gz");
+    const mem = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(mem);
+    var fba = std.heap.FixedBufferAllocator.init(mem);
+    try testing.expectError(error.LakeTableRefused, parseMetadata(fba.allocator(), path, "t"));
+    try testing.expectEqualStrings("t has metadata file `v1.metadata.json.gz` that is no gzip basalt reads (WrongSize)", @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?);
+}
+
+test "iceberg: a manifest declaring its stats or equality ids as another type reads them as absent, never as the wrong storage" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema =
+        \\{"type":"record","name":"manifest_entry","fields":[{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+        \\{"name":"null_value_counts","type":"long"},
+        \\{"name":"lower_bounds","type":{"type":"array","items":"long"}},
+        \\{"name":"upper_bounds","type":{"type":"array","items":{"type":"record","name":"k_v","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}},
+        \\{"name":"equality_ids","type":"long"}]}}]}
+    ;
+    const bytes = try @import("../avro/testing_util.zig").file(a, schema, .null, &.{.{ .count = 1, .bytes = "\x02\x02\x0a\x00\x02\x0e\x02z\x00\x06" }});
+    const b = (try readAvro(a, bytes, "t", "m.avro"))[0];
+    try testing.expectEqual(0, (try pairs(a, columnAt(b, "data_file.null_value_counts"), 0)).len);
+    try testing.expectEqual(0, (try pairs(a, columnAt(b, "data_file.lower_bounds"), 0)).len);
+    try testing.expectEqual(0, (try ints(a, columnAt(b, "data_file.equality_ids"), 0)).len);
+    const up = try pairs(a, columnAt(b, "data_file.upper_bounds"), 0);
+    try testing.expectEqual(1, up.len);
+    try testing.expectEqual(7, up[0].id);
+    try testing.expectEqualStrings("z", up[0].value.bytes);
 }

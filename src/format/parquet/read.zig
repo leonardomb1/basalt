@@ -286,8 +286,9 @@ pub const Reader = struct {
     }
 
     /// One row group per call. Empty groups are skipped, since a zero-row batch reads
-    /// as end-of-stream downstream. A deletion mask is sized only once the columns
-    /// have decoded, as only they prove the footer's row count.
+    /// as end-of-stream downstream. A deletion mask and the row positions are sized
+    /// only once the columns have decoded, as only they prove the footer's row count;
+    /// the deletes load before, given that count unproven (`Deletes`).
     pub fn next(self: *Reader, arena: std.mem.Allocator) !?Batch {
         const last = self.rg_end orelse self.md.row_groups.len;
         while (self.rg < last) {
@@ -322,11 +323,6 @@ pub const Reader = struct {
             }
             if (self.src.coalesces()) self.held = try self.fetchGroup(arena, g, self.leaves);
             const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
-            if (self.positions) {
-                const ps = try arena.alloc(i64, rows);
-                for (ps, 0..) |*x, r| x.* = @intCast(self.firsts[gi] + r);
-                cols[self.outputs.len] = column.Column.derived(types.Type.init(.int), rows, try column.Bitmap.initFull(arena, rows), .{ .i64 = ps });
-            }
             for (self.outputs, 0..) |o, ci| switch (o) {
                 .leaf => |li| {
                     const lf = self.leaves[li];
@@ -352,6 +348,11 @@ pub const Reader = struct {
                     cols[ci] = try assembleNested(arena, self.md.schema, &n.root, entries, rows);
                 },
             };
+            if (self.positions) {
+                const ps = try arena.alloc(i64, rows);
+                for (ps, 0..) |*x, r| x.* = @intCast(self.firsts[gi] + r);
+                cols[self.outputs.len] = column.Column.derived(types.Type.init(.int), rows, try column.Bitmap.initFull(arena, rows), .{ .i64 = ps });
+            }
             if (gone) |bm| if (cols.len > 0) {
                 const k = try arena.alloc(bool, rows);
                 @memset(k, true);
@@ -586,7 +587,7 @@ fn deleteRow5(_: *const anyopaque, _: std.mem.Allocator, _: u64) anyerror!roarin
     return .{ .containers = &row5, .cardinality = 1, .end = 6 };
 }
 
-test "deleted rows drop out, and a footer's row count is trusted for their mask only once the columns hold it" {
+test "deleted rows drop out, and a footer's row count is trusted for their mask and row positions only once the columns hold it" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -600,14 +601,17 @@ test "deleted rows drop out, and a footer's row count is trusted for their mask 
 
     const r = try Reader.open(a, path);
     r.deletes = deletes;
+    const pos = try r.wantPositions();
     const b = (try r.next(a)).?;
     try testing.expectEqual(@as(usize, 59), b.len);
     try testing.expectEqual(@as(i64, 4), b.columns[0].getValue(4).int);
     try testing.expectEqual(@as(i64, 6), b.columns[0].getValue(5).int);
+    try testing.expectEqual(@as(i64, 6), b.columns[pos].getValue(5).int);
 
     const lying = try Reader.open(a, path);
     lying.deletes = deletes;
     @constCast(lying.md.row_groups)[0].num_rows = 1 << 47;
+    _ = try lying.wantPositions();
     try testing.expectError(Error.CorruptParquetPage, lying.next(a));
 }
 

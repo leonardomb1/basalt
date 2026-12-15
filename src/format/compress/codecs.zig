@@ -112,7 +112,8 @@ fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8
 }
 
 /// A declared size the bytes cannot produce is refused before it is allocated:
-/// Snappy states its length up front, and LZ4 expands at most 255:1.
+/// Snappy states its length up front, LZ4 expands at most 255:1 and DEFLATE
+/// 1032:1; ZSTD, which can expand further, is held to `expansionCap`.
 fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void {
     switch (codec) {
         .snappy => {
@@ -121,8 +122,18 @@ fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void 
             if (declared != uncompressed_len) return Error.CorruptCompressedData;
         },
         .lz4, .lz4_raw => if (uncompressed_len > (src.len *| 255) +| 16) return Error.CorruptCompressedData,
+        .gzip => if (uncompressed_len > src.len *| inflate_mod.max_ratio) return Error.CorruptCompressedData,
+        .zstd => if (uncompressed_len > expansionCap(src.len)) return Error.CorruptCompressedData,
         else => {},
     }
+}
+
+/// The most a frame of `len` bytes is taken to decompress to when its codec bounds
+/// it no tighter: 1024 times its length, and 1 MiB besides so a small frame of one
+/// run still fits. A size declared past it is refused before it is allocated, as a
+/// hostile header may declare any size.
+pub fn expansionCap(len: usize) usize {
+    return len *| 1024 +| (1 << 20);
 }
 
 fn inflate(
@@ -707,6 +718,23 @@ test "a size the bytes cannot produce is refused before it is allocated" {
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .snappy, &.{ 0x05, 0x10, 'a', 'b', 'c', 'd', 'e' }, huge));
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .lz4_raw, &.{ 0x50, 'a', 'b', 'c', 'd', 'e' }, huge));
     try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .lz4, &.{ 0x50, 'a', 'b', 'c', 'd', 'e' }, huge));
+}
+
+test "a gzip or zstd page declaring more than its bytes expand to is refused before it is allocated" {
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const huge: usize = (1 << 31) - 1;
+    try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .gzip, ref_gzip, huge));
+    try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .zstd, ref_zstd, huge));
+    try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .gzip, ref_gzip, ref_gzip.len * inflate_mod.max_ratio + 1));
+    try t.expectError(Error.CorruptCompressedData, decompress(fba.allocator(), .zstd, ref_zstd, expansionCap(ref_zstd.len) + 1));
+
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const zeros = try a.alloc(u8, 4 << 20);
+    @memset(zeros, 0);
+    try t.expectEqualSlices(u8, zeros, try decompress(a, .gzip, try compress(a, .gzip, zeros), zeros.len));
 }
 
 test "snappyHead: a block's first literal, short or long-tagged; null when it opens with a copy" {

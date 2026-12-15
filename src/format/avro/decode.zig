@@ -100,10 +100,8 @@ pub const Cursor = struct {
         return @bitCast(std.mem.readInt(u64, (try c.take(8))[0..8], .little));
     }
 
-    /// The item count of an array or map block, its byte size skipped when negative.
-    /// Each item of a type that takes bytes takes at least one, so a count past the
-    /// bytes left is corrupt; one of a type that may take none is capped.
-    /// Moves past one value of schema `n` without building it.
+    /// Moves past one value of schema `n` without building it, its containers'
+    /// counts held as decoding holds them (`blockCount`).
     pub fn skip(c: *Cursor, n: *const Node, depth: usize) Error!void {
         if (depth > 64) return corrupt("a value nests deeper than 64 levels", .{});
         switch (n.kind) {
@@ -120,21 +118,23 @@ pub const Cursor = struct {
                 if (i < 0 or i >= n.branches.len) return corrupt("a union's branch {d} is past its {d} branches", .{ i, n.branches.len });
                 try c.skip(n.branches[@intCast(i)], depth + 1);
             },
-            .array, .map => while (true) {
-                var count = try c.long();
-                if (count == 0) break;
-                if (count < 0) {
-                    count = -count;
-                    _ = try c.long();
-                }
-                for (0..@intCast(count)) |_| {
-                    if (n.kind == .map) _ = try c.bytes();
-                    try c.skip(n.items orelse return corrupt("a container has no item type", .{}), depth + 1);
+            .array, .map => {
+                const items = n.items orelse return corrupt("a container has no item type", .{});
+                while (true) {
+                    const k = try c.blockCount(items);
+                    if (k == 0) break;
+                    for (0..k) |_| {
+                        if (n.kind == .map) _ = try c.bytes();
+                        try c.skip(items, depth + 1);
+                    }
                 }
             },
         }
     }
 
+    /// The item count of an array or map block, its byte size skipped when negative.
+    /// Each item of a type that takes bytes takes at least one, so a count past the
+    /// bytes left is corrupt; one of a type that may take none is capped.
     pub fn blockCount(c: *Cursor, items: *const Node) Error!usize {
         var n = try c.long();
         if (n < 0) {
@@ -693,6 +693,24 @@ test "the cursor reads a varint alike by its fast and careful paths, at every le
     try testing.expectError(error.CorruptAvro, long_run.long());
     var cut = Cursor{ .buf = &[_]u8{ 0x80, 0x80 } };
     try testing.expectError(error.CorruptAvro, cut.long());
+}
+
+test "skipping an array caps a block of zero-width items as decoding does; a count of minInt(i64) is corrupt, never negated" {
+    var buf = std.array_list.Managed(u8).init(testing.allocator);
+    defer buf.deinit();
+    const nul = Node{ .kind = .null };
+    const arr = Node{ .kind = .array, .items = &nul };
+    for ([_]i64{ max_empty, max_empty + 1, -(max_empty + 1), std.math.minInt(i64) }) |count| {
+        buf.clearRetainingCapacity();
+        try varint.write(&buf, varint.zigzag(count));
+        if (count < 0) try buf.append(0);
+        try buf.append(0);
+        var cur = Cursor{ .buf = buf.items };
+        if (count == max_empty) {
+            try cur.skip(&arr, 0);
+            try testing.expectEqual(buf.items.len, cur.pos);
+        } else try testing.expectError(error.CorruptAvro, cur.skip(&arr, 0));
+    }
 }
 
 test "a nullable leaf compiles to one op marked nullable, and so does a nullable record, as one nested op" {

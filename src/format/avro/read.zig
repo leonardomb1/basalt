@@ -103,10 +103,11 @@ pub fn readHeader(arena: std.mem.Allocator, in: *std.Io.Reader) Error!Header {
         var count = (try takeLong(in, "the header", false)).?;
         if (count == 0) break;
         if (count < 0) {
-            count = -count;
+            count = -%count;
             _ = try takeLong(in, "the header", false);
         }
-        for (0..@intCast(count)) |_| {
+        const k = std.math.cast(usize, count) orelse return corrupt("a count of {d} in the header", .{count});
+        for (0..k) |_| {
             const key = try takeBytes(in, arena, "the header");
             const val = try takeBytes(in, arena, "the header");
             if (std.mem.eql(u8, key, "avro.schema")) schema_text = val;
@@ -412,6 +413,18 @@ test "not Avro, a bad sync marker, a short block, stray bytes and an unknown cod
     try testing.expectError(error.UnsupportedAvro, readAll(a, try file(a, s, "bzip2", 1, &.{0x02})));
     try testing.expectError(error.CorruptAvro, readAll(a, try file(a, "[\"null\",\"long\"]", "null", 1, &.{ 0x04, 0x02 })));
     try testing.expectError(error.CorruptAvro, readAll(a, try file(a, "{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":2}", "null", 1, &.{ 0x04, 0x01, 0x00 })));
+}
+
+test "a header metadata count of minInt(i64) is corrupt, never negated" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out = std.array_list.Managed(u8).init(a);
+    try out.appendSlice(magic);
+    try varint.write(&out, varint.zigzag(std.math.minInt(i64)));
+    try out.appendSlice(&.{ 0, 0 });
+    var in = std.Io.Reader.fixed(out.items);
+    try testing.expectError(error.CorruptAvro, readHeader(a, &in));
 }
 
 test "a later file reads into the first one's columns by name, widening an INT to FLOAT" {
