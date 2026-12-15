@@ -24,6 +24,7 @@ const platform = @import("../../base/platform.zig");
 const http_client = @import("../../net/http_client.zig");
 const remotefs = @import("../../store/remotefs.zig");
 const objstore = @import("../../store/objstore.zig");
+const stores = @import("../../store/scheme.zig");
 const dlog = @import("delta_log.zig");
 const table = @import("table.zig");
 
@@ -266,7 +267,7 @@ pub const Session = struct {
     /// machine's disk read and written.
     pub fn rootFor(self: *const Session, loc: []const u8) ![]const u8 {
         const p = try table.mapPath(self.arena, "", loc);
-        if (std.mem.indexOf(u8, p, "://") == null) {
+        if (stores.of(p) == .local) {
             if (!std.fs.path.isAbsolute(p))
                 return refuse("Unity Catalog `{s}` gives table `{s}` the location `{s}`, which is relative; a table's storage location is absolute (s3://…, abfss://…, az://…, file:///…)", .{ self.ref.conn, try self.shownName(), loc });
             const uri = (Names.get(self.ref.conn) orelse return unknown(self.ref.conn)).uri;
@@ -505,6 +506,10 @@ test "unity_catalog: a table's location is its root only when absolute, a local 
     for ([_][]const u8{ "file:///data/t", "file:/data/t", "/data/t" }) |loc| {
         try std.testing.expectError(table.Error.LakeTableRefused, far.rootFor(loc));
         try refusedFor("not on a loopback host");
+    }
+    for ([_][]const u8{ "file:///data/x://y/t", "file:http://evil.example/t" }) |loc| {
+        try std.testing.expectError(table.Error.LakeTableRefused, far.rootFor(loc));
+        try refusedFor("a file: URI names a local file by its absolute path");
     }
     try std.testing.expectEqualStrings("s3://b/t/", try far.rootFor("s3://b/t"));
     try std.testing.expectEqualStrings("az://acct/ctr/t/", try far.rootFor("abfss://ctr@acct.dfs.core.windows.net/t/"));

@@ -18,6 +18,7 @@ const percent = @import("../../base/percent.zig");
 const platform = @import("../../base/platform.zig");
 const http_client = @import("../../net/http_client.zig");
 const remotefs = @import("../../store/remotefs.zig");
+const stores = @import("../../store/scheme.zig");
 const table = @import("table.zig");
 const testing = std.testing;
 
@@ -199,7 +200,7 @@ pub const Session = struct {
     /// loopback host, as Unity Catalog's are refused.
     fn notLocal(self: *const Session, location: []const u8) !void {
         if (location.len == 0) return;
-        if (std.mem.indexOf(u8, try table.mapPath(self.arena, "", location), "://") != null) return;
+        if (stores.of(try table.mapPath(self.arena, "", location)) != .local) return;
         const uri = (Names.get(self.ref.conn) orelse return).uri;
         if (table.onLoopback(uri)) return;
         return refuse("Iceberg catalog `{s}` gives table `{s}` the local location `{s}`, but the catalog at `{s}` is not on a loopback host (localhost, 127.0.0.1, ::1): basalt takes a local location only from a catalog on this machine, so another machine's catalog cannot have this one's disk read and written; give the table a location in object storage", .{ self.ref.conn, self.shown, location, uri });
@@ -290,4 +291,12 @@ test "iceberg_catalog: a local metadata file or table location is taken only fro
         _ = try near.loaded(body, "loading");
     }
     _ = try far.loaded("{\"metadata-location\":\"s3://b/t/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"s3://b/t\"}}", "loading");
+    for ([_][]const u8{
+        "{\"metadata-location\":\"file:///data/t://x/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"s3://b/t\"}}",
+        "{\"metadata-location\":\"s3://b/t/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"file:///data/t://x\"}}",
+    }) |body| {
+        try testing.expectError(table.Error.LakeTableRefused, far.loaded(body, "loading"));
+        const why = @import("../../exec/eval.zig").takeFailure(table.Error.LakeTableRefused).?;
+        try testing.expect(std.mem.indexOf(u8, why, "a file: URI names a local file by its absolute path") != null);
+    }
 }

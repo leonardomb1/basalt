@@ -301,6 +301,8 @@ pub const percentDecode = @import("../../base/percent.zig").decode;
 /// A path a log names as one basalt reads: relative ones under `root`, `file:` URIs
 /// as local paths, Hadoop's `s3a://` and `s3n://` as `s3://`, and an ADLS
 /// `abfs[s]://container@account.dfs.core.windows.net/p` as `az://account/container/p`.
+/// A `file:` URI whose path is not absolute, or would read as a URL (holds `://`),
+/// is refused, so what it maps to is always a local path.
 pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, p, "file:")) {
         var rest = p["file:".len..];
@@ -311,6 +313,8 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
             if (host.len > 0 and !std.mem.eql(u8, host, "localhost")) return badScheme(p);
             rest = rest[slash..];
         }
+        if (!std.mem.startsWith(u8, rest, "/") or scheme.of(rest) != .local)
+            return refuse("path `{s}` is a file: URI whose path is not absolute or holds `://`; a file: URI names a local file by its absolute path (file:///data/t/a.parquet), and a URL is named as itself (s3://b/t/a.parquet)", .{p});
         return rest;
     }
     for ([_][]const u8{ "s3a://", "s3n://" }) |pre| if (std.mem.startsWith(u8, p, pre))
@@ -454,6 +458,10 @@ test "mapPath: relative, file:, s3a and abfss paths, and a scheme basalt does no
     try testing.expectEqualStrings("az://acct/ctr/t/a.parquet", try mapPath(a, "/t/", "abfss://ctr@acct.dfs.core.windows.net/t/a.parquet"));
     try testing.expectError(Error.LakeTableRefused, mapPath(a, "/t/", "hdfs://nn/t/a.parquet"));
     try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "`hdfs://nn/t/a.parquet`") != null);
+    for ([_][]const u8{ "file:///tmp/x://y/a.parquet", "file:http://evil.com/x", "file:s3://b/t/a.parquet", "file:t/a.parquet", "file://localhost/a://b/c" }) |p| {
+        try testing.expectError(Error.LakeTableRefused, mapPath(a, "/t/", p));
+        try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "a file: URI names a local file by its absolute path") != null);
+    }
     try testing.expectEqualStrings("ts=2026-01-01 00:00:00/a b.parquet", try percentDecode(a, "ts=2026-01-01%2000%3A00%3A00/a%20b.parquet"));
     try testing.expectEqualStrings("100%", try percentDecode(a, "100%"));
     try testing.expectEqualStrings("%zz", try percentDecode(a, "%zz"));
