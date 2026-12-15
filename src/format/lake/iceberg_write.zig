@@ -2485,8 +2485,10 @@ fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obj
             var cs: [6]i64 = undefined;
             for (names, &cs) |n, *x| x.* = intOf(cell(at(b, n), i), 0);
             const fr = cell(at(b, "first_row_id"), i);
+            const mp = cell(c_path, i);
+            if (mp != .string) return refuse("{s} has manifest list `{s}` whose entries are not the spec's: one has no manifest_path text, so basalt cannot carry its manifest into the commit", .{ p.name, baseName(ml) });
             try out.append(.{
-                .path = try arena.dupe(u8, cell(c_path, i).string),
+                .path = try arena.dupe(u8, mp.string),
                 .length = intOf(cell(at(b, "manifest_length"), i), 0),
                 .spec = intOf(cell(at(b, "partition_spec_id"), i), 0),
                 .content = intOf(cell(at(b, "content"), i), 0),
@@ -2515,7 +2517,7 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
     const r = try avro.Reader.open(arena, platform.gpa, &in, .{});
     defer r.close();
     const root = r.root;
-    if (root.kind != .record or root.fields.len < 5) return refuse("{s} has manifest `{s}` whose entries are not the spec's", .{ p.name, baseName(c.path) });
+    if (!entryShaped(root)) return refuse("{s} has manifest `{s}` whose entries are not the spec's", .{ p.name, baseName(c.path) });
     const df = root.fields[4].node;
     var body = std.array_list.Managed(u8).init(arena);
     const e = Enc{ .out = &body };
@@ -2615,6 +2617,15 @@ fn rewriteManifest(arena: std.mem.Allocator, p: *const Plan, meta: std.json.Obje
 
 const Cursor = @import("../avro/decode.zig").Cursor;
 
+/// Whether manifest entry schema `root` is the spec's as `rewriteManifest` decodes
+/// it: a status, three optional numbers, then the data file's record.
+fn entryShaped(root: *const avro.Node) bool {
+    if (root.kind != .record or root.fields.len < 5) return false;
+    if (root.fields[0].node.kind != .int and root.fields[0].node.kind != .long) return false;
+    for (root.fields[1..4]) |f| if (f.node.kind != .@"union") return false;
+    return root.fields[4].node.kind == .record;
+}
+
 /// A `["null", long]` union's value.
 fn optional(c: *Cursor) !?i64 {
     const branch = try c.long();
@@ -2625,17 +2636,11 @@ fn intOf(v: Value, default: i64) i64 {
     return if (v == .int) v.int else default;
 }
 
+/// A manifest list's `partitions` at row `i`, null when absent or declared as
+/// another type than the spec's list of field summaries.
 fn summaries(arena: std.mem.Allocator, col: ?column.Column, i: usize) !?[]const Summary {
-    const c = col orelse return null;
-    if (c.getValue(i) == .null) return null;
-    const l = switch (c.data.nested.body) {
-        .list => |x| x,
-        else => return null,
-    };
-    const kids = switch (l.child.data.nested.body) {
-        .fields => |fs| fs,
-        else => return null,
-    };
+    const l = iceberg.listAt(col, i) orelse return null;
+    const kids = iceberg.structFields(l.child) orelse return null;
     if (kids.len < 4) return null;
     const lo: usize = @intCast(l.offsets[i]);
     const hi: usize = @intCast(l.offsets[i + 1]);
@@ -2956,6 +2961,66 @@ test "iceberg_write: a column's field ids in its Parquet schema's element order"
     try elementIds(&out, 1, t);
     const want = [_]?i32{ 1, 2, 3, null, 4, 5, null, 6, 7 };
     try testing.expectEqualSlices(?i32, &want, out.items);
+}
+
+test "iceberg_write: a manifest list or manifest declaring its fields as another type is refused, or its partitions read as absent, never as the wrong storage" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const util = @import("../avro/testing_util.zig");
+    const Avro = struct {
+        fn batch(arena: std.mem.Allocator, schema: []const u8, body: []const u8) !Batch {
+            var in = std.Io.Reader.fixed(try util.file(arena, schema, .null, &.{.{ .count = 1, .bytes = body }}));
+            const r = try avro.Reader.open(arena, platform.gpa, &in, .{});
+            defer r.close();
+            return (try r.next(arena)).?;
+        }
+    };
+    const parts = "{\"type\":\"record\",\"name\":\"manifest_file\",\"fields\":[{\"name\":\"partitions\",\"type\":";
+    try testing.expect(try summaries(a, delta.columnAt(try Avro.batch(a, parts ++ "\"long\"}]}", "\x0a"), "partitions"), 0) == null);
+    try testing.expect(try summaries(a, delta.columnAt(try Avro.batch(a, parts ++ "{\"type\":\"array\",\"items\":\"long\"}}]}", "\x02\x0a\x00"), "partitions"), 0) == null);
+    const summary = "{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"r508\",\"fields\":[{\"name\":\"contains_null\",\"type\":\"boolean\"},{\"name\":\"contains_nan\",\"type\":[\"null\",\"boolean\"]},{\"name\":\"lower_bound\",\"type\":[\"null\",\"bytes\"]},{\"name\":\"upper_bound\",\"type\":[\"null\",\"bytes\"]}]}}";
+    const got = (try summaries(a, delta.columnAt(try Avro.batch(a, parts ++ summary ++ "}]}", "\x02\x01\x00\x02\x02a\x02\x02z\x00"), "partitions"), 0)).?;
+    try testing.expectEqual(1, got.len);
+    try testing.expect(got[0].contains_null and got[0].contains_nan == null);
+    try testing.expectEqualStrings("a", got[0].lower.?);
+    try testing.expectEqualStrings("z", got[0].upper.?);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const root = try std.mem.concat(a, u8, &.{ dir, "/" });
+    var p: Plan = undefined;
+    p.name = "Iceberg table `t`";
+    p.target = root;
+    p.location = dir;
+    p.files_root = root;
+    p.record_root = dir;
+    p.meta = null;
+    p.schema_json = .{ .object = std.json.ObjectMap.init(a) };
+    p.schema_id = 0;
+    p.spec_id = 0;
+    p.format_version = 2;
+    p.parts = &.{};
+    p.cols = &.{};
+    const meta = std.json.ObjectMap.init(a);
+    try tmp.dir.writeFile(.{ .sub_path = "list.avro", .data = try util.file(a, "{\"type\":\"record\",\"name\":\"manifest_file\",\"fields\":[{\"name\":\"manifest_path\",\"type\":\"long\"}]}", .null, &.{.{ .count = 1, .bytes = "\x0a" }}) });
+    var cur = std.json.ObjectMap.init(a);
+    try cur.put("manifest-list", .{ .string = try std.mem.concat(a, u8, &.{ root, "list.avro" }) });
+    try testing.expectError(table.Error.LakeTableRefused, carriedManifests(a, &p, meta, cur));
+    try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "has manifest list `list.avro` whose entries are not the spec's") != null);
+
+    const entry = "{\"type\":\"record\",\"name\":\"manifest_entry\",\"fields\":[{\"name\":\"status\",\"type\":\"int\"},{\"name\":\"snapshot_id\",\"type\":";
+    const seqs = "},{\"name\":\"sequence_number\",\"type\":[\"null\",\"long\"]},{\"name\":\"file_sequence_number\",\"type\":[\"null\",\"long\"]},{\"name\":\"data_file\",\"type\":";
+    for ([_][]const u8{
+        entry ++ "[\"null\",\"long\"]" ++ seqs ++ "\"long\"}]}",
+        entry ++ "\"long\"" ++ seqs ++ "{\"type\":\"record\",\"name\":\"r2\",\"fields\":[{\"name\":\"file_path\",\"type\":\"string\"}]}}]}",
+    }) |schema| {
+        try tmp.dir.writeFile(.{ .sub_path = "m.avro", .data = try util.file(a, schema, .null, &.{.{ .count = 1, .bytes = "\x02\x02\x0a\x02\x02\x02\x02\x0a" }}) });
+        const c = Carried{ .path = try std.mem.concat(a, u8, &.{ root, "m.avro" }), .length = 0, .spec = 0, .content = 0, .seq = 1, .min_seq = 1, .added_id = 5, .counts = .{ 0, 0, 0, 0, 0, 0 }, .partitions = null, .first_row_id = null };
+        try testing.expectError(table.Error.LakeTableRefused, rewriteManifest(a, &p, meta, c, &.{}, 9, 2, root, dir));
+        try testing.expect(std.mem.indexOf(u8, eval.takeFailure(table.Error.LakeTableRefused).?, "has manifest `m.avro` whose entries are not the spec's") != null);
+    }
 }
 
 /// A data file of a table another format keeps, as its Iceberg mirror lists it:

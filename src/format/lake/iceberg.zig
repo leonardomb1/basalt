@@ -841,23 +841,33 @@ fn intOr(v: Value, default: i64) i64 {
     return if (v == .int) v.int else default;
 }
 
+/// A manifest's list column `col` at row `i`: null when the column is absent, NULL
+/// there, or declared as another type, whose storage is no list.
+pub fn listAt(col: ?column.Column, i: usize) ?column.Nested.List {
+    const c = col orelse return null;
+    if (c.ty.kind != .array or c.getValue(i) == .null) return null;
+    return switch (c.data.nested.body) {
+        .list => |x| x,
+        else => null,
+    };
+}
+
+/// A manifest's struct column `c`'s fields, null when it is declared as another
+/// type, whose storage holds none.
+pub fn structFields(c: column.Column) ?[]const column.Column {
+    if (c.ty.kind != .@"struct") return null;
+    return switch (c.data.nested.body) {
+        .fields => |fs| fs,
+        else => null,
+    };
+}
+
 /// A manifest's `map<int, T>` (written as a list of key/value records) at row `i`.
 /// The spec's stats maps are optional, so one the manifest declares as another
 /// type reads as absent: no pruning, never a wrong row.
 fn pairs(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const Pair {
-    const c = col orelse return &.{};
-    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
-    const nd = c.data.nested;
-    const l = switch (nd.body) {
-        .list => |x| x,
-        else => return &.{},
-    };
-    const kv = l.child;
-    if (kv.ty.kind != .@"struct") return &.{};
-    const kf = switch (kv.data.nested.body) {
-        .fields => |fs| fs,
-        else => return &.{},
-    };
+    const l = listAt(col, i) orelse return &.{};
+    const kf = structFields(l.child) orelse return &.{};
     if (kf.len < 2) return &.{};
     const lo: usize = @intCast(l.offsets[i]);
     const hi: usize = @intCast(l.offsets[i + 1]);
@@ -911,9 +921,10 @@ pub fn valueKey(buf: *std.array_list.Managed(u8), v: Value) !void {
 /// out as `valueKey` does, so two entries of a spec in one partition match.
 fn partKey(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const u8 {
     const c = col orelse return "";
-    if (c.ty.kind != .@"struct" or c.getValue(i) == .null) return "";
+    if (c.getValue(i) == .null) return "";
+    const kids = structFields(c) orelse return "";
     var buf = std.array_list.Managed(u8).init(arena);
-    for (c.data.nested.body.fields) |f| try valueKey(&buf, try f.getValue(i).own(arena));
+    for (kids) |f| try valueKey(&buf, try f.getValue(i).own(arena));
     return buf.items;
 }
 
@@ -922,9 +933,9 @@ pub const PartValue = struct { name: []const u8, value: Value };
 /// A manifest entry's partition values at row `i`, by partition field name.
 fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const PartValue {
     const c = col orelse return &.{};
-    if (c.ty.kind != .@"struct" or c.getValue(i) == .null) return &.{};
+    if (c.getValue(i) == .null) return &.{};
+    const kids = structFields(c) orelse return &.{};
     const names = c.ty.fields orelse return &.{};
-    const kids = c.data.nested.body.fields;
     const out = try arena.alloc(PartValue, names.len);
     for (names, kids, out) |n, k, *o| o.* = .{ .name = try arena.dupe(u8, n.name), .value = try k.getValue(i).own(arena) };
     return out;
@@ -933,12 +944,7 @@ fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const 
 /// A manifest's `list<int>` at row `i`, empty when the manifest declares another
 /// type: an equality delete file then names no columns, which `deletesFor` refuses.
 fn ints(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const i32 {
-    const c = col orelse return &.{};
-    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
-    const l = switch (c.data.nested.body) {
-        .list => |x| x,
-        else => return &.{},
-    };
+    const l = listAt(col, i) orelse return &.{};
     const lo: usize = @intCast(l.offsets[i]);
     const hi: usize = @intCast(l.offsets[i + 1]);
     const out = try arena.alloc(i32, hi - lo);
