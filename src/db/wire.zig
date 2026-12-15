@@ -25,6 +25,10 @@ const msgfmt = @import("../base/msgfmt.zig");
 
 const SOCK_BUF = 64 * 1024;
 
+/// The most one message a driver buffers whole may claim, 1 GiB: a longer length
+/// is taken for a corrupt reply and refused before any room is made for it.
+pub const max_message: usize = 1 << 30;
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     stream: std.net.Stream,

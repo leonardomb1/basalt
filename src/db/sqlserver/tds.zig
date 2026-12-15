@@ -667,7 +667,7 @@ fn endCursor(self: *TdsCursor, need_idle: bool) bool {
 /// SQL Server's largest (max) or text value, 2^31 - 1 bytes.
 const max_lob: usize = (1 << 31) - 1;
 /// A non-rowset reply (login, a batch's messages, a bulk load's DONE) buffered whole.
-const max_message: usize = 1 << 30;
+const max_message = wire.max_message;
 
 const PacketReader = struct {
     r: *std.Io.Reader,

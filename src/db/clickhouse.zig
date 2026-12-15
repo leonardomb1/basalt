@@ -24,6 +24,7 @@ const HttpClient = @import("../net/http_std.zig");
 const scheme = @import("../store/scheme.zig");
 const arrow = @import("../format/arrow/read.zig");
 const flatbuf = @import("../format/arrow/flatbuf.zig");
+const wire = @import("wire.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const platform = @import("../base/platform.zig");
 const trust = @import("../net/trust.zig");
@@ -302,9 +303,11 @@ const Cursor = struct {
             _ = r.discardRemaining() catch 0;
             return null;
         }
+        if (len > wire.max_message) return self.tooLarge();
         try self.buf.resize(len);
         r.readSliceAll(self.buf.items) catch |e| return self.cut(e);
         const body_len = std.math.cast(usize, try (try flatbuf.Table.root(self.buf.items)).int(i64, 3, 0)) orelse return error.CorruptArrow;
+        if (body_len > wire.max_message - len) return self.tooLarge();
         try self.buf.resize(len + body_len);
         r.readSliceAll(self.buf.items[len..]) catch |e| return self.cut(e);
         return .{ .meta = self.buf.items[0..len], .body = self.buf.items[len..] };
@@ -317,6 +320,13 @@ const Cursor = struct {
             return error.ClickHouseQueryFailed;
         }
         return self.conn.ioFailed(&self.x, e);
+    }
+
+    /// A message claiming more than `wire.max_message`, refused before room is made
+    /// for it.
+    fn tooLarge(self: *Cursor) anyerror {
+        self.conn.setError("an Arrow message in the ClickHouse reply claims more than the 1 GiB one message may hold: the reply is corrupt, or its blocks are too wide; read fewer or narrower columns at a time");
+        return error.ClickHouseQueryFailed;
     }
 
     /// What stands where an IPC message should start: the `__exception__` block of a
@@ -509,6 +519,35 @@ const cursor_vtable = sql.Cursor.VTable{
     .detach = Cursor.detach,
     .release = Cursor.detach,
 };
+
+test "clickhouse: an Arrow message claiming past 1 GiB is refused before room is made for it" {
+    const gpa = std.testing.allocator;
+    var fb = try flatbuf.Builder.init(gpa, 64);
+    defer fb.deinit();
+    try fb.startTable(5);
+    try fb.addInt(i64, 3, 1 << 40);
+    const meta = try fb.finish(try fb.endTable());
+    var wide = std.array_list.Managed(u8).init(gpa);
+    defer wide.deinit();
+    try wide.appendSlice(&.{ 0xFF, 0xFF, 0xFF, 0xFF });
+    var lb: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lb, @intCast(meta.len), .little);
+    try wide.appendSlice(&lb);
+    try wide.appendSlice(meta);
+    const long_meta = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x40 };
+    for ([_][]const u8{ wide.items, &long_meta }) |stream| {
+        var conn: Conn = .{ .gpa = gpa, .opts = .{ .host = "" }, .client = undefined, .base = "", .err_buf = .init(gpa) };
+        defer conn.err_buf.deinit();
+        var body = std.Io.Reader.fixed(stream);
+        const cur = try gpa.create(Cursor);
+        defer gpa.destroy(cur);
+        cur.* = .{ .conn = &conn, .x = .init(gpa), .buf = .init(gpa) };
+        defer cur.buf.deinit();
+        cur.x.body = &body;
+        try std.testing.expectError(error.ClickHouseQueryFailed, Cursor.feedNext(cur));
+        try std.testing.expectEqualStrings("an Arrow message in the ClickHouse reply claims more than the 1 GiB one message may hold: the reply is corrupt, or its blocks are too wide; read fewer or narrower columns at a time", conn.last_error);
+    }
+}
 
 test "clickhouse: a mid-stream exception block yields its Code line" {
     const body = "\r\n__exception__\r\nahbrjjiagjvueuff\r\nCode: 395. DB::Exception: Value passed to 'throwIf' function is non-zero. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)\r\n294 ahbrjjiagjvueuff\r\n__exception__\r\n";
