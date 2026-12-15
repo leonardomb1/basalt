@@ -17,8 +17,10 @@
 //! - Lengths a server sends are checked where std's wrap or index past the
 //!   message, so a hostile peer gets an error instead of memory corruption in
 //!   ReleaseFast: the ServerHello session id, a record shorter than its
-//!   cipher's IV and tag, and a TLS 1.3 inner plaintext with no content type
-//!   (refused as RFC 8446 §5.4 says).
+//!   cipher's IV and tag, a TLS 1.3 inner plaintext with no content type
+//!   (refused as RFC 8446 §5.4 says), and a post-handshake message's header
+//!   and key_update body. A key_update is taken on TLS 1.3 only, since on 1.2
+//!   it would rewrite the 1.2 keys through the 1.3 field of the cipher union.
 //!
 //! The rest, options no caller sets included, stays as upstream has it: the record
 //! layer compiles to the same code as std's and the linker folds the two copies, so
@@ -1276,6 +1278,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
         .handshake => {
             var ct_i: usize = 0;
             while (true) {
+                if (ct_i + 4 > cleartext.len) return failRead(c, error.TlsBadLength);
                 const handshake_type: tls.HandshakeType = @enumFromInt(cleartext[ct_i]);
                 ct_i += 1;
                 const handshake_len = mem.readInt(u24, cleartext[ct_i..][0..3], .big);
@@ -1286,6 +1289,8 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                 switch (handshake_type) {
                     .new_session_ticket => {},
                     .key_update => {
+                        if (c.tls_version != .tls_1_3) return failRead(c, error.TlsUnexpectedMessage);
+                        if (handshake.len != 1) return failRead(c, error.TlsDecodeError);
                         switch (c.application_cipher) {
                             inline else => |*p| {
                                 const pv = &p.tls_1_3;
@@ -1731,6 +1736,22 @@ fn sealTestRecord(inner: anytype, key: [16]u8, iv: [12]u8) [tls.record_header_le
     return record;
 }
 
+/// A TLS 1.2 record of `fragment` sealed as `testClient` opens it: AES-128-GCM
+/// with all-zero keys and explicit IV, at sequence 0.
+fn sealTestRecordTls12(ct: tls.ContentType, fragment: anytype) [tls.record_header_len + 8 + fragment.len + 16]u8 {
+    const Aead = crypto.aead.aes_gcm.Aes128Gcm;
+    const explicit_iv_len = Aead.nonce_length - 4;
+    var record: [tls.record_header_len + explicit_iv_len + fragment.len + Aead.tag_length]u8 = undefined;
+    const header = record[0..tls.record_header_len];
+    header.* = [1]u8{@intFromEnum(ct)} ++ int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+        int(u16, explicit_iv_len + fragment.len + Aead.tag_length);
+    record[header.len..][0..explicit_iv_len].* = @splat(0);
+    const ad = int(u64, 0) ++ header[0 .. 1 + 2].* ++ int(u16, fragment.len);
+    const body = record[header.len + explicit_iv_len ..];
+    Aead.encrypt(body[0..fragment.len], body[fragment.len..][0..Aead.tag_length], &fragment, &ad, @splat(0), @splat(0));
+    return record;
+}
+
 fn serverHelloSessionIdPastEnd(client_hello: []const u8, flight: *Writer) anyerror!void {
     _ = client_hello;
     const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{255};
@@ -1825,4 +1846,47 @@ test "a TLS 1.3 record whose inner plaintext is only padding fails the read" {
     var c = testClient(.tls_1_3, &input, &read_buf);
     try std.testing.expectError(error.ReadFailed, c.reader.peekByte());
     try std.testing.expectEqual(error.TlsUnexpectedMessage, c.read_err.?);
+}
+
+test "a post-handshake record too short for a handshake header fails the read" {
+    const hs: u8 = @intFromEnum(tls.ContentType.handshake);
+    const ticket: u8 = @intFromEnum(tls.HandshakeType.new_session_ticket);
+    const records = .{ sealTestRecord([1]u8{hs}, @splat(0), @splat(0)), sealTestRecord([_]u8{ ticket, 0, hs }, @splat(0), @splat(0)) };
+    inline for (records) |record| {
+        var input: Reader = .fixed(&record);
+        var read_buf: [min_buffer_len]u8 = undefined;
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsBadLength, c.read_err.?);
+    }
+}
+
+test "a key_update is taken on TLS 1.3 with a one-byte body and refused otherwise" {
+    const hs: u8 = @intFromEnum(tls.ContentType.handshake);
+    const key_update: u8 = @intFromEnum(tls.HandshakeType.key_update);
+    var read_buf: [min_buffer_len]u8 = undefined;
+    {
+        const record = sealTestRecord([_]u8{ key_update, 0, 0, 1, 0, hs }, @splat(0), @splat(0));
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectEqual(0, try readIndirect(&c));
+        try std.testing.expectEqual(0, c.read_seq);
+    }
+    const short_long = .{
+        sealTestRecord([_]u8{ key_update, 0, 0, 0, hs }, @splat(0), @splat(0)),
+        sealTestRecord([_]u8{ key_update, 0, 0, 2, 0, 0, hs }, @splat(0), @splat(0)),
+    };
+    inline for (short_long) |record| {
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_3, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsDecodeError, c.read_err.?);
+    }
+    {
+        const record = sealTestRecordTls12(.handshake, [_]u8{ key_update, 0, 0, 1, 0 });
+        var input: Reader = .fixed(&record);
+        var c = testClient(.tls_1_2, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, readIndirect(&c));
+        try std.testing.expectEqual(error.TlsUnexpectedMessage, c.read_err.?);
+    }
 }
