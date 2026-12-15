@@ -40,6 +40,9 @@ const max_frame: u32 = 1 << 20;
 const window: u32 = 16 << 20;
 /// The most a header block may run to over its HEADERS and CONTINUATION frames.
 const max_block: usize = 64 << 10;
+/// The most frames a header block may span: 64 KiB is 4 frames of the default
+/// 16 KiB, so a server sending empty CONTINUATIONs cannot hold the call forever.
+const max_block_frames = 64;
 
 const FrameType = enum(u8) { data = 0, headers = 1, priority = 2, rst_stream = 3, settings = 4, push_promise = 5, ping = 6, goaway = 7, window_update = 8, continuation = 9, _ };
 
@@ -327,10 +330,12 @@ pub const Call = struct {
                 const end_stream = f.flags & flag_end_stream != 0;
                 var end_headers = f.flags & flag_end_headers != 0;
                 var part = p;
-                while (true) {
+                var frames: usize = 1;
+                while (true) : (frames += 1) {
                     if (part.len > max_block - block.items.len) return self.fail("the server sent a header block past 64 KiB", .{});
                     try block.appendSlice(part);
                     if (end_headers) break;
+                    if (frames == max_block_frames) return self.fail("the server sent a header block in more than {d} frames", .{max_block_frames});
                     const k = try c.readFrame();
                     if (k.t != .continuation or k.stream != self.id) return Error.FlightProtocol;
                     part = k.payload;
@@ -437,9 +442,16 @@ test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call
     const claim = [_]u8{ 0, 0x40, 0, 0, 1 };
     try huge.appendSlice(&frameHead(.data, flag_end_stream, 1, claim.len));
     try huge.appendSlice(&claim);
+    var status = std.array_list.Managed(u8).init(a);
+    try hpack.encode(&status, &.{.{ .name = "grpc-status", .value = "0" }});
+    var many = std.array_list.Managed(u8).init(a);
+    try many.appendSlice(&frameHead(.headers, flag_end_stream, 1, status.items.len));
+    try many.appendSlice(status.items);
+    for (0..2000) |i| try many.appendSlice(&frameHead(.continuation, if (i == 1999) flag_end_headers else 0, 1, 0));
     const cases = [_]struct { reply: []const u8, says: []const u8 }{
         .{ .reply = wide.items, .says = "a header block past 64 KiB" },
         .{ .reply = huge.items, .says = "a gRPC message of 1073741825 bytes, past the 1 GiB" },
+        .{ .reply = many.items, .says = "a header block in more than 64 frames" },
     };
     for (cases) |cs| {
         var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
