@@ -36,7 +36,8 @@
 //! an all-null `string`. A union is refused by name in `Reader.why` only when a
 //! column the query reads holds one; otherwise its buffers are stepped past (a
 //! dense union has offsets, and before IPC V5 a union has a validity buffer).
-//! Run-end and list-view encodings are refused by name whatever is read.
+//! Run-end and list-view encodings, a dictionary-encoded nested column, and one
+//! dictionary id declared as two types are refused by name whatever is read.
 //!
 //! A projection is a hint, as for parquet: an unknown name is ignored, and one
 //! that names none of the columns still reads rows. Only the first stream of a
@@ -117,6 +118,12 @@ const Field = struct {
 
     const Dict = struct { id: i64, index_bits: u16, index_signed: bool };
 
+    /// Whether `o` holds values laid out as `self` does, as a dictionary's batch is read.
+    fn sameLayout(self: Field, o: Field) bool {
+        return self.kind == o.kind and self.bit_width == o.bit_width and self.signed == o.signed and self.unit == o.unit and
+            self.precision == o.precision and self.scale == o.scale and self.fixed_size == o.fixed_size;
+    }
+
     fn basaltType(self: Field) types.Type {
         const t: types.Type = switch (self.kind) {
             .int => if (self.signed) types.Type.init(.int) else types.unsignedType(@intCast(self.bit_width)),
@@ -196,7 +203,7 @@ fn parseFieldAt(arena: std.mem.Allocator, f: Fb, why: *[]const u8, depth: usize)
         .int => {
             const tt = t orelse return Error.CorruptArrow;
             out.kind = .int;
-            out.bit_width = @intCast(try tt.int(i32, 0, 0));
+            out.bit_width = std.math.cast(u16, try tt.int(i32, 0, 0)) orelse return Error.CorruptArrow;
             out.signed = (try tt.int(u8, 1, 0)) != 0;
             switch (out.bit_width) {
                 8, 16, 32, 64 => {},
@@ -237,7 +244,7 @@ fn parseFieldAt(arena: std.mem.Allocator, f: Fb, why: *[]const u8, depth: usize)
             const tt = t orelse return Error.CorruptArrow;
             out.kind = .time;
             out.unit = try unitOf(try tt.int(i16, 0, 1));
-            out.bit_width = @intCast(try tt.int(i32, 1, 32));
+            out.bit_width = std.math.cast(u16, try tt.int(i32, 1, 32)) orelse return Error.CorruptArrow;
             if (out.bit_width != 32 and out.bit_width != 64) return Error.CorruptArrow;
         },
         .timestamp => {
@@ -284,14 +291,22 @@ fn parseFieldAt(arena: std.mem.Allocator, f: Fb, why: *[]const u8, depth: usize)
     }
     if (try f.table(4)) |d| {
         const idx = try d.table(1);
+        const bits = if (idx) |it| try it.int(i32, 0, 32) else 32;
         out.dict = .{
             .id = try d.int(i64, 0, 0),
-            .index_bits = if (idx) |it| @intCast(try it.int(i32, 0, 32)) else 32,
+            .index_bits = std.math.cast(u16, bits) orelse return Error.CorruptArrow,
             .index_signed = if (idx) |it| (try it.int(u8, 1, 0)) != 0 else true,
         };
         switch (out.dict.?.index_bits) {
             8, 16, 32, 64 => {},
             else => return Error.CorruptArrow,
+        }
+        switch (out.kind) {
+            .list, .large_list, .fixed_list, .struct_, .map, .union_ => {
+                why.* = try msgfmt.allocPrint(arena, "column `{s}`: a dictionary-encoded list, struct, map or union is not supported; write it without dictionary encoding", .{out.name});
+                return Error.UnsupportedArrow;
+            },
+            else => {},
         }
     }
     if (try f.vector(5, 4)) |kids| {
@@ -596,6 +611,8 @@ pub const Reader = struct {
         self.fields = try self.arena.alloc(Field, fv.len);
         for (self.fields, 0..) |*f, i| f.* = parseField(self.arena, try sch.tableAt(fv, i), &self.why) catch |e|
             return if (e == Error.UnsupportedArrow) self.refuse(self.why) else e;
+        var owners = std.AutoHashMap(i64, DictOwner).init(self.arena);
+        for (self.fields) |top| try self.noteDicts(&owners, top.name, top);
 
         var keep = std.array_list.Managed(usize).init(self.arena);
         for (self.fields, 0..) |f, i| {
@@ -624,6 +641,22 @@ pub const Reader = struct {
             if (m.header != 2) return Error.CorruptArrow;
             try self.readDictionary(m);
         }
+    }
+
+    const DictOwner = struct { col: []const u8, f: Field };
+
+    /// Refuses a dictionary id that fields declare with different value types: its
+    /// batch is laid out as the first one's type, so another would read those values as its own.
+    fn noteDicts(self: *Reader, owners: *std.AutoHashMap(i64, DictOwner), col: []const u8, f: Field) !void {
+        if (f.dict) |d| {
+            const got = try owners.getOrPut(d.id);
+            if (!got.found_existing) {
+                got.value_ptr.* = .{ .col = col, .f = f };
+            } else if (!got.value_ptr.f.sameLayout(f)) {
+                return self.refuse(try msgfmt.allocPrint(self.arena, "column `{s}`: dictionary {d} is also column `{s}`'s, as another type; an Arrow dictionary holds one type, so the writer must give each type its own dictionary id", .{ col, d.id, got.value_ptr.col }));
+            }
+        }
+        for (f.children) |c| try self.noteDicts(owners, col, c);
     }
 
     const Block = struct { offset: usize, meta_len: usize, body_len: usize };
@@ -866,8 +899,9 @@ pub const Reader = struct {
             };
             return .{ .ty = ty, .len = n, .validity = valid, .data = data };
         }
-        if (cur.dict) |d| if (d.len > 0) return dictColumn(arena, cur, d, ty, off, n);
-        if (try widened(arena, cur, off, n)) |data| return .{ .ty = ty, .len = n, .validity = try windowValidity(arena, cur, off, n), .data = data };
+        if (cur.dict) |d| {
+            if (d.len > 0) return dictColumn(arena, cur, d, ty, off, n);
+        } else if (try widened(arena, cur, off, n)) |data| return .{ .ty = ty, .len = n, .validity = try windowValidity(arena, cur, off, n), .data = data };
         var b = try column.Builder.initCapacity(arena, ty, n);
         for (off..off + n) |i| try b.append(try cur.value(arena, i));
         return b.finish();
@@ -1340,9 +1374,12 @@ fn unpackBools(arena: std.mem.Allocator, cur: *const Cursor, off: usize, n: usiz
 }
 
 /// A dictionary-encoded window as its values, gathered from the dictionary by index;
-/// a null index row is null whatever the dictionary holds at index 0.
+/// a null index row is null whatever the dictionary holds at index 0. The dictionary
+/// must be of the field's type and storage, since the window keeps its data as it is.
 fn dictColumn(arena: std.mem.Allocator, cur: *const Cursor, d: *const column.Column, ty: types.Type, off: usize, n: usize) !column.Column {
     const db = cur.f.dict.?;
+    const tag = std.meta.activeTag(d.data);
+    if (!d.ty.eql(ty) or (tag != column.storageOf(ty.kind) and !(tag == .d64 and ty.kind == .decimal))) return Error.CorruptArrow;
     const ix = Index{ .len = d.len };
     const idx = switch (db.index_bits) {
         inline 8, 16, 32, 64 => |w| if (db.index_signed)
@@ -1792,4 +1829,156 @@ test "a stream fed message by message (Arrow Flight) reads as the whole stream d
         }
     }
     try std.testing.expectEqualStrings(pyarrow_want, out.written());
+}
+
+/// A field of a crafted test stream: an Int's or Time's bit width, an optional
+/// dictionary encoding (its id and index width), and children.
+const TestCol = struct {
+    name: []const u8,
+    tag: TypeTag,
+    width: i32 = 64,
+    dict: ?struct { id: i64 = 0, bits: i32 = 32 } = null,
+    kids: []const TestCol = &.{},
+};
+
+/// A crafted record batch, or with `dict` a dictionary batch of that id.
+const TestMsg = struct { dict: ?i64 = null, rows: i64, nodes: []const i64, bufs: []const []const u8 };
+
+fn testField(fb: *flatbuf.Builder, a: std.mem.Allocator, c: TestCol) !u32 {
+    const kids = try a.alloc(u32, c.kids.len);
+    for (kids, c.kids) |*k, kc| k.* = try testField(fb, a, kc);
+    const children = try fb.createOffsetVector(kids);
+    const name = try fb.createString(c.name);
+    try fb.startTable(2);
+    switch (c.tag) {
+        .int => {
+            try fb.addInt(i32, 0, c.width);
+            try fb.addBool(1, true);
+        },
+        .time => try fb.addInt(i32, 1, c.width),
+        else => {},
+    }
+    const ty = try fb.endTable();
+    var dict: ?u32 = null;
+    if (c.dict) |d| {
+        try fb.startTable(2);
+        try fb.addInt(i32, 0, d.bits);
+        try fb.addBool(1, true);
+        const ix = try fb.endTable();
+        try fb.startTable(2);
+        try fb.addInt(i64, 0, d.id);
+        try fb.addOffset(1, ix);
+        dict = try fb.endTable();
+    }
+    try fb.startTable(6);
+    try fb.addOffset(0, name);
+    try fb.addBool(1, true);
+    try fb.addUnion(2, @intFromEnum(c.tag), ty);
+    if (dict) |o| try fb.addOffset(4, o);
+    try fb.addOffset(5, children);
+    return fb.endTable();
+}
+
+fn testFrame(w: *std.Io.Writer, fb: *flatbuf.Builder, header: u8, off: u32, bufs: []const []const u8) !void {
+    var body: usize = 0;
+    for (bufs) |b| body += std.mem.alignForward(usize, b.len, 8);
+    try fb.startTable(4);
+    try fb.addInt(i16, 0, 4);
+    try fb.addUnion(1, header, off);
+    try fb.addInt(i64, 3, @intCast(body));
+    const meta = try fb.finish(try fb.endTable());
+    const padded = std.mem.alignForward(usize, meta.len, 8);
+    try w.writeInt(u32, 0xFFFFFFFF, .little);
+    try w.writeInt(u32, @intCast(padded), .little);
+    try w.writeAll(meta);
+    try w.splatByteAll(0, padded - meta.len);
+    for (bufs) |b| {
+        try w.writeAll(b);
+        try w.splatByteAll(0, std.mem.alignForward(usize, b.len, 8) - b.len);
+    }
+}
+
+/// An IPC stream of `cols`' schema, then `msgs`, then the end-of-stream marker.
+fn testStream(a: std.mem.Allocator, cols: []const TestCol, msgs: []const TestMsg) ![]const u8 {
+    var out = std.Io.Writer.Allocating.init(a);
+    var fb = try flatbuf.Builder.init(a, 256);
+    const fields = try a.alloc(u32, cols.len);
+    for (fields, cols) |*f, c| f.* = try testField(&fb, a, c);
+    const fv = try fb.createOffsetVector(fields);
+    try fb.startTable(2);
+    try fb.addOffset(1, fv);
+    try testFrame(&out.writer, &fb, 1, try fb.endTable(), &.{});
+    for (msgs) |m| {
+        fb.reset();
+        var pairs = std.array_list.Managed(i64).init(a);
+        var at: usize = 0;
+        for (m.bufs) |b| {
+            try pairs.appendSlice(&.{ @intCast(at), @intCast(b.len) });
+            at += std.mem.alignForward(usize, b.len, 8);
+        }
+        const nodes = try fb.createI64PairVector(m.nodes);
+        const bufs = try fb.createI64PairVector(pairs.items);
+        try fb.startTable(3);
+        try fb.addInt(i64, 0, m.rows);
+        try fb.addOffset(1, nodes);
+        try fb.addOffset(2, bufs);
+        var hdr = try fb.endTable();
+        if (m.dict) |id| {
+            try fb.startTable(2);
+            try fb.addInt(i64, 0, id);
+            try fb.addOffset(1, hdr);
+            hdr = try fb.endTable();
+        }
+        try testFrame(&out.writer, &fb, if (m.dict == null) 3 else 2, hdr, m.bufs);
+    }
+    try out.writer.writeInt(u32, 0xFFFFFFFF, .little);
+    try out.writer.writeInt(u32, 0, .little);
+    return out.written();
+}
+
+test "a dictionary two columns share as different types, or a dictionary-encoded list, is refused by name" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const shared = try testStream(a, &.{
+        .{ .name = "a", .tag = .utf8, .dict = .{} },
+        .{ .name = "b", .tag = .int, .dict = .{} },
+    }, &.{
+        .{ .dict = 0, .rows = 2, .nodes = &.{ 2, 0 }, .bufs = &.{ "", std.mem.sliceAsBytes(&[_]i32{ 0, 1, 2 }), "xy" } },
+        .{ .rows = 2, .nodes = &.{ 2, 0, 2, 0 }, .bufs = &.{ "", std.mem.sliceAsBytes(&[_]i32{ 0, 1 }), "", std.mem.sliceAsBytes(&[_]i32{ 1, 0 }) } },
+    });
+    try std.testing.expectError(Error.UnsupportedArrow, dump(a, shared, null));
+    try std.testing.expectEqualStrings("column `b`: dictionary 0 is also column `a`'s, as another type; an Arrow dictionary holds one type, so the writer must give each type its own dictionary id", eval.takeFailure(Error.UnsupportedArrow).?);
+
+    const list = try testStream(a, &.{
+        .{ .name = "l", .tag = .list, .dict = .{}, .kids = &.{.{ .name = "item", .tag = .int }} },
+    }, &.{
+        .{ .dict = 0, .rows = 1, .nodes = &.{ 1, 0, 2, 0 }, .bufs = &.{ "", std.mem.sliceAsBytes(&[_]i32{ 0, 2 }), "", std.mem.sliceAsBytes(&[_]i64{ 1, 2 }) } },
+        .{ .rows = 1, .nodes = &.{ 1, 0 }, .bufs = &.{ "", std.mem.sliceAsBytes(&[_]i32{0}) } },
+    });
+    try std.testing.expectError(Error.UnsupportedArrow, dump(a, list, null));
+    try std.testing.expectEqualStrings("column `l`: a dictionary-encoded list, struct, map or union is not supported; write it without dictionary encoding", eval.takeFailure(Error.UnsupportedArrow).?);
+}
+
+test "an empty dictionary reads null rows as null and refuses a present one, never reading its indices as values" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cols = [_]TestCol{.{ .name = "i", .tag = .int, .width = 32, .dict = .{} }};
+    const empty = TestMsg{ .dict = 0, .rows = 0, .nodes = &.{ 0, 0 }, .bufs = &.{ "", "" } };
+    const present = try testStream(a, &cols, &.{ empty, .{ .rows = 2, .nodes = &.{ 2, 0 }, .bufs = &.{ "", std.mem.sliceAsBytes(&[_]i32{ 5, 7 }) } } });
+    try std.testing.expectError(Error.CorruptArrow, dump(a, present, null));
+    const nulls = try testStream(a, &cols, &.{ empty, .{ .rows = 2, .nodes = &.{ 2, 2 }, .bufs = &.{ "\x00", std.mem.sliceAsBytes(&[_]i32{ 5, 7 }) } } });
+    try std.testing.expectEqualStrings("i=null\ni=null\n", try dump(a, nulls, null));
+}
+
+test "an Int, Time or dictionary index width past u16 is a corrupt file, not a trap" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]TestCol{
+        .{ .name = "i", .tag = .int, .width = -1 },
+        .{ .name = "t", .tag = .time, .width = 1 << 20 },
+        .{ .name = "d", .tag = .utf8, .dict = .{ .bits = -8 } },
+    }) |c| try std.testing.expectError(Error.CorruptArrow, Reader.openBytes(a, try testStream(a, &.{c}, &.{}), null));
 }
