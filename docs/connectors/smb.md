@@ -54,12 +54,21 @@ when no `realm` is given. `auth = 'ntlm'` keeps NTLM despite a realm;
 `SMB_REALM` and `SMB_KDC` fill in for a plain `smb://` URL. The machine's clock
 must be within five minutes of the KDC's. An NTLM login names the same service
 (`cifs/<host>` or `spn`) as its target, so a server that checks the name refuses
-the login relayed to another service.
+the login relayed to another service. It negotiates NTLM signing and, when the
+server's challenge carries a timestamp (Windows since Vista, Samba), sends a MIC
+over the NTLM messages and the SPNEGO `mechListMIC` over the mechanisms offered,
+and requires the server's `mechListMIC` back, so a negotiation altered on the
+way fails the login; a missing or wrong one is `SmbSignature`.
 
 Every request is signed and every signed reply checked — SMB 2.1 to 3.1.1, the
 latter with pre-authentication integrity — which Windows 11 24H2 and Server
-2025 require by default and older servers accept. A guest login is refused
-rather than taken as success. A share or session that requires encryption gets
+2025 require by default and older servers accept. On a server that settles below
+3.1.1, each share opened has the server confirm, signed, the dialect and
+security mode it negotiated (`VALIDATE_NEGOTIATE_INFO`); an answer that differs,
+an unsigned one, a refusal or a dropped connection means the negotiation was
+rewritten on the way, and the run fails with `SmbDowngrade` rather than go on at
+the lower level. A guest
+login is refused rather than taken as success. A share or session that requires encryption gets
 it: AES-128-GCM on SMB 3.1.1, AES-128-CCM on 3.0.
 
 Reads are by offset, as on SFTP: a Parquet file or an Excel workbook is read

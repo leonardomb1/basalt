@@ -5,20 +5,22 @@
 //! deterministic function of its inputs and is checked against the spec's worked
 //! example (section 4.2.4).
 //!
-//! Deliberately omitted: NTLMv1 and LMv1, key exchange (NTLMSSP_NEGOTIATE_KEY_EXCH),
-//! signing and sealing. A client that negotiates none of them never needs RC4, the
-//! other primitive std does not ship, and promising them would strand the
-//! connection after login. NTLMSSP_NEGOTIATE_ALWAYS_SIGN is still set because
-//! 2.2.2.5 requires it; it only asks that a session key be derived. The spec draws
-//! the flag word MSB-first, so bit "A" is the u32's least significant bit.
+//! Deliberately omitted: NTLMv1 and LMv1, key exchange (NTLMSSP_NEGOTIATE_KEY_EXCH)
+//! and sealing. Signing is here only as far as SPNEGO's mechListMIC needs it
+//! (`Signer`): without key exchange a signature's checksum is not RC4-encrypted
+//! (3.4.4.2), so RC4, the other primitive std does not ship, is never needed.
+//! NTLMSSP_NEGOTIATE_ALWAYS_SIGN is set because 2.2.2.5 requires it; it only asks
+//! that a session key be derived. The spec draws the flag word MSB-first, so bit
+//! "A" is the u32's least significant bit.
 //!
 //! The Type 3 returns the server's target info with MsvAvTargetName added: the
 //! service's SPN, so a server that checks it refuses a response relayed to another
 //! service. The MIC (3.1.5.1.2), an HMAC-MD5 over all three messages under the
 //! exported session key, is added with MsvAvFlags 0x2 when the caller asks and the
-//! challenge carries a MsvAvTimestamp. Raw NTLM (SQL Server's TDS) asks. NTLM in
-//! SPNEGO (SMB) does not: there a MIC obliges a mechListMIC (MS-SPNG), which needs
-//! NTLM signing. Without a MIC the negotiated flags are not integrity-protected
+//! challenge carries a MsvAvTimestamp (`Mic`). Raw NTLM (SQL Server's TDS) asks.
+//! NTLM in SPNEGO (SMB) asks too, but there a MIC obliges a mechListMIC (MS-SPNG
+//! 3.1.5.1), so its Type 1 also negotiates signing and the MIC goes only when the
+//! challenge grants it. Without a MIC the negotiated flags are not integrity-protected
 //! against a downgrade, a server that requires one refuses the login, and the Type 3
 //! has the layout of the spec's example (4.2.4.3). No MsvAvChannelBindings: SMB over
 //! TCP has no channel to bind, and TDS's binding to its TLS channel is not done.
@@ -45,13 +47,26 @@ const signature = "NTLMSSP\x00";
 
 const negotiate_unicode: u32 = 0x0000_0001;
 const request_target: u32 = 0x0000_0004;
+const negotiate_sign: u32 = 0x0000_0010;
 const negotiate_ntlm: u32 = 0x0000_0200;
 const negotiate_always_sign: u32 = 0x0000_8000;
 const negotiate_extended_session_security: u32 = 0x0008_0000;
 const negotiate_target_info: u32 = 0x0080_0000;
+const negotiate_128: u32 = 0x2000_0000;
 
 const client_flags = negotiate_unicode | request_target | negotiate_ntlm |
     negotiate_always_sign | negotiate_extended_session_security | negotiate_target_info;
+
+/// What SPNEGO adds: signing, for the mechListMIC, and 128-bit keys, which 2.2.2.5
+/// grants only beside SIGN or SEAL and a server requiring them refuses a login without
+/// (3.2.5.1.1).
+const spnego_flags = negotiate_sign | negotiate_128;
+
+/// Whether a login carries a MIC, which needs the challenge's MsvAvTimestamp. `raw`:
+/// NTLM on its own (SQL Server's TDS). `spnego`: NTLM inside SPNEGO (SMB), where the
+/// MIC obliges a mechListMIC: the Type 1 also asks for signing, and the MIC goes only
+/// when the challenge grants it with extended session security, which `Signer` needs.
+pub const Mic = enum { none, raw, spnego };
 
 const av_eol: u16 = 0;
 const av_flags: u16 = 6;
@@ -64,16 +79,15 @@ const av_flag_mic: u32 = 0x2;
 /// Where the AUTHENTICATE_MESSAGE's MIC sits, after its fixed fields and Version.
 const mic_at = 72;
 
-/// Type 1 NEGOTIATE_MESSAGE. Caller owns the returned slice. Carries neither
-/// DomainName nor Workstation: 2.2.1.1 wants them OEM-encoded and servers ignore
-/// them; the Unicode copies travel in the Type 3.
-pub fn negotiate(gpa: std.mem.Allocator, cred: Credential) Error![]u8 {
-    _ = cred;
+/// Type 1 NEGOTIATE_MESSAGE for a login whose Type 3 carries `mic`. Caller owns the
+/// returned slice. Carries neither DomainName nor Workstation: 2.2.1.1 wants them
+/// OEM-encoded and servers ignore them; the Unicode copies travel in the Type 3.
+pub fn negotiate(gpa: std.mem.Allocator, mic: Mic) Error![]u8 {
     const msg = try gpa.alloc(u8, 32);
     @memset(msg, 0);
     @memcpy(msg[0..8], signature);
     std.mem.writeInt(u32, msg[8..12], 1, .little);
-    std.mem.writeInt(u32, msg[12..16], client_flags, .little);
+    std.mem.writeInt(u32, msg[12..16], if (mic == .spnego) client_flags | spnego_flags else client_flags, .little);
     putFields(msg, 16, 0, msg.len);
     putFields(msg, 24, 0, msg.len);
     return msg;
@@ -81,12 +95,12 @@ pub fn negotiate(gpa: std.mem.Allocator, cred: Credential) Error![]u8 {
 
 /// What a Type 3 answers: the Type 1 sent and the Type 2 received, and the SPN of
 /// the service (`cifs/<host>`, `MSSQLSvc/<host>:<port>`), sent as MsvAvTargetName.
-/// `mic` asks for the MIC when the challenge carries a MsvAvTimestamp.
+/// `mic` is the one the Type 1 was built for.
 pub const Exchange = struct {
     negotiate: []const u8,
     challenge: []const u8,
     spn: []const u8,
-    mic: bool,
+    mic: Mic,
 };
 
 /// Parse a Type 2 CHALLENGE_MESSAGE and build the Type 3. `time` is a FILETIME,
@@ -102,14 +116,18 @@ pub fn authenticate(
     return (try authenticateKeyed(gpa, cred, ex, time, nonce)).msg;
 }
 
+/// `signer` is set when the Type 3 went with a MIC inside SPNEGO: the mechListMIC must
+/// then go with it and the server's be checked.
 pub const Authenticated = struct {
     msg: []u8,
     session_key: [16]u8,
+    signer: ?Signer,
 };
 
 /// `authenticate`, also handing back the session key. The LMv2 response is always
 /// computed: 3.1.5.1.2 allows Z(24) once a timestamp is present, but a correct one is accepted.
-/// With a MIC the header grows by its 16 bytes, at `mic_at`.
+/// With a MIC the header grows by its 16 bytes, at `mic_at`. The Type 3's flags are the
+/// Type 1's, with SPNEGO's additions only as far as the challenge grants them.
 pub fn authenticateKeyed(
     gpa: std.mem.Allocator,
     cred: Credential,
@@ -119,7 +137,12 @@ pub fn authenticateKeyed(
 ) Error!Authenticated {
     const chal = try parseChallenge(ex.challenge);
     const key = try ntowfv2(gpa, cred);
-    const mic = ex.mic and chal.timestamp != null;
+    const granted = if (ex.mic == .spnego and chal.flags & negotiate_extended_session_security != 0) chal.flags & spnego_flags else 0;
+    const mic = chal.timestamp != null and switch (ex.mic) {
+        .none => false,
+        .raw => true,
+        .spnego => granted & negotiate_sign != 0,
+    };
     const spn = try utf16le(gpa, ex.spn);
     defer gpa.free(spn);
     const info = try clientTargetInfo(gpa, chal.target_info, spn, mic);
@@ -179,7 +202,7 @@ pub fn authenticateKeyed(
     putFields(msg, 36, usr.len, usr_at);
     putFields(msg, 44, wks.len, wks_at);
     putFields(msg, 52, 0, total);
-    std.mem.writeInt(u32, msg[60..64], client_flags, .little);
+    std.mem.writeInt(u32, msg[60..64], client_flags | granted, .little);
 
     @memcpy(msg[dom_at..][0..dom.len], dom);
     @memcpy(msg[usr_at..][0..usr.len], usr);
@@ -195,7 +218,57 @@ pub fn authenticateKeyed(
         mic_mac.update(msg);
         mic_mac.final(msg[mic_at..][0..16]);
     }
-    return .{ .msg = msg, .session_key = session_key };
+    return .{ .msg = msg, .session_key = session_key, .signer = if (mic and ex.mic == .spnego) Signer.init(session_key) else null };
+}
+
+/// NTLM signing with extended session security and no key exchange (3.4.4.2): a
+/// signature (2.2.2.9.1) is version 1, the first 8 bytes of HMAC_MD5(key, seq ++
+/// message), left unencrypted as only key exchange RC4-encrypts them, and seq. Each
+/// direction signs with its own SIGNKEY (3.4.5.2) of the exported session key, which
+/// without key exchange is the session key, and numbers its messages from 0 (3.4.4).
+pub const Signer = struct {
+    client: [16]u8,
+    server: [16]u8,
+
+    pub fn init(exported: [16]u8) Signer {
+        return .{
+            .client = signKey(exported, "session key to client-to-server signing key magic constant\x00"),
+            .server = signKey(exported, "session key to server-to-client signing key magic constant\x00"),
+        };
+    }
+
+    /// The client's signature of `msg`, its message `seq`.
+    pub fn sign(self: *const Signer, seq: u32, msg: []const u8) [16]u8 {
+        return messageSignature(&self.client, seq, msg);
+    }
+
+    /// Whether `sig` is the server's signature of `msg`, its message `seq`.
+    pub fn verify(self: *const Signer, seq: u32, msg: []const u8, sig: []const u8) bool {
+        if (sig.len != 16) return false;
+        return std.crypto.timing_safe.eql([16]u8, sig[0..16].*, messageSignature(&self.server, seq, msg));
+    }
+};
+
+fn signKey(exported: [16]u8, magic: []const u8) [16]u8 {
+    var h = std.crypto.hash.Md5.init(.{});
+    h.update(&exported);
+    h.update(magic);
+    var out: [16]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn messageSignature(key: *const [16]u8, seq: u32, msg: []const u8) [16]u8 {
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], 1, .little);
+    std.mem.writeInt(u32, out[12..16], seq, .little);
+    var full: [16]u8 = undefined;
+    var mac = std.crypto.auth.hmac.HmacMd5.init(key);
+    mac.update(out[12..16]);
+    mac.update(msg);
+    mac.final(&full);
+    @memcpy(out[4..12], full[0..8]);
+    return out;
 }
 
 /// The AV_PAIR list the client answers with (3.1.5.1.2): the server's pairs with the
@@ -270,6 +343,7 @@ pub fn filetimeNow() u64 {
 }
 
 const Challenge = struct {
+    flags: u32,
     server_challenge: [8]u8,
     target_info: []const u8,
     timestamp: ?u64,
@@ -283,6 +357,7 @@ fn parseChallenge(msg: []const u8) Error!Challenge {
     if (std.mem.readInt(u32, msg[8..12], .little) != 2) return error.NtlmBadMessage;
 
     var chal: Challenge = .{
+        .flags = std.mem.readInt(u32, msg[20..24], .little),
         .server_challenge = msg[24..32].*,
         .target_info = &.{},
         .timestamp = null,
@@ -547,7 +622,7 @@ test "authenticate: MsvAvTargetName names the SPN, and a timestamped challenge g
     const gpa = std.testing.allocator;
     const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
     const nonce = [_]u8{0xaa} ** 8;
-    const neg = try negotiate(gpa, cred);
+    const neg = try negotiate(gpa, .raw);
     defer gpa.free(neg);
     var chal: [116]u8 = undefined;
     _ = try std.fmt.hexToBytes(&chal, stamped_challenge);
@@ -556,7 +631,7 @@ test "authenticate: MsvAvTargetName names the SPN, and a timestamped challenge g
     const stamp_pair = "070008000102030405060708";
     const spn_pair = "09001600" ++ "63006900660073002f00530065007200760065007200";
 
-    const a = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = true }, 0xdead, nonce);
+    const a = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = .raw }, 0xdead, nonce);
     defer gpa.free(a.msg);
     try expectHex("4e544c4d53535000" ++ "03000000" ++ "180018007c000000" ++ "8200820094000000" ++
         "0c000c0058000000" ++ "0800080064000000" ++ "100010006c000000" ++ "0000000016010000" ++ "05828800" ++
@@ -567,7 +642,7 @@ test "authenticate: MsvAvTargetName names the SPN, and a timestamped challenge g
         domain_pair ++ server_pair ++ stamp_pair ++ "0600040002000000" ++ spn_pair ++ "00000000" ++ "00000000", a.msg);
     try expectHex("3830f21dba81dd24b5a11fada254b9cb", &a.session_key);
 
-    const no_mic = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = false }, 0, nonce);
+    const no_mic = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = .none }, 0, nonce);
     defer gpa.free(no_mic);
     try std.testing.expectEqual(@as(u32, 72), std.mem.readInt(u32, no_mic[32..36], .little));
     try expectHex(domain_pair ++ server_pair ++ stamp_pair ++ spn_pair ++ "00000000" ++ "00000000", field(no_mic, 20)[16 + 28 ..]);
@@ -577,19 +652,90 @@ test "authenticate: MsvAvTargetName names the SPN, and a timestamped challenge g
         "0c000c0038000000" ++ "33828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
         "2800280044000000" ++ "0000000000000000" ++ "530065007200760065007200" ++
         domain_pair ++ "0600040001000000" ++ stamp_pair ++ "00000000");
-    const c = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &constrained, .spn = "cifs/Server", .mic = true }, 0, nonce);
+    const c = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &constrained, .spn = "cifs/Server", .mic = .raw }, 0, nonce);
     defer gpa.free(c);
     try expectHex("6266418b57158c5df14f5809d8bbdf7d", c[72..88]);
     try expectHex(domain_pair ++ "0600040003000000" ++ stamp_pair ++ spn_pair ++ "00000000" ++ "00000000", field(c, 20)[16 + 28 ..]);
 
     var torn = chal;
     torn[0x56] = 0x40;
-    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &torn, .spn = "cifs/Server", .mic = true }, 0, nonce));
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &torn, .spn = "cifs/Server", .mic = .raw }, 0, nonce));
+}
+
+test "Signer: SIGNKEY and a signature without key exchange match MS-NLMP 4.2.4.4, and a server signature as Python's hashlib makes it verifies" {
+    const gpa = std.testing.allocator;
+    const s = Signer.init([_]u8{0x55} ** 16);
+    try expectHex("4788dc861b4782f35d43fd98fe1a2d39", &s.client);
+    try expectHex("d04d6f10741041d1d246d64188d7a8ad", &s.server);
+    const msg = try utf16le(gpa, "Plaintext");
+    defer gpa.free(msg);
+    try expectHex("01000000" ++ "70352851f2564309" ++ "00000000", &s.sign(0, msg));
+
+    var theirs: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&theirs, "01000000" ++ "a6139944aa644dd5" ++ "00000000");
+    try std.testing.expect(s.verify(0, msg, &theirs));
+    try std.testing.expect(!s.verify(0, msg, &s.sign(0, msg)));
+    try std.testing.expect(!s.verify(1, msg, &theirs));
+    try std.testing.expect(!s.verify(0, msg, theirs[0..15]));
+    var bent = theirs;
+    bent[6] ^= 1;
+    try std.testing.expect(!s.verify(0, msg, &bent));
+}
+
+test "authenticate under SPNEGO asks for signing, sends the MIC only when the challenge grants it with extended session security, and hands back the signer" {
+    const gpa = std.testing.allocator;
+    const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
+    const nonce = [_]u8{0xaa} ** 8;
+    const neg = try negotiate(gpa, .spnego);
+    defer gpa.free(neg);
+    try std.testing.expectEqual(@as(u32, 0x20888215), std.mem.readInt(u32, neg[12..16], .little));
+    var chal: [116]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&chal, stamped_challenge);
+
+    const a = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = .spnego }, 0, nonce);
+    defer gpa.free(a.msg);
+    try std.testing.expectEqual(@as(u32, 0x20888215), std.mem.readInt(u32, a.msg[60..64], .little));
+    try std.testing.expectEqual(@as(u32, mic_at + 16), std.mem.readInt(u32, a.msg[32..36], .little));
+    const zeroed = try gpa.dupe(u8, a.msg);
+    defer gpa.free(zeroed);
+    @memset(zeroed[mic_at..][0..16], 0);
+    var want: [16]u8 = undefined;
+    var mac = std.crypto.auth.hmac.HmacMd5.init(&a.session_key);
+    mac.update(neg);
+    mac.update(&chal);
+    mac.update(zeroed);
+    mac.final(&want);
+    try std.testing.expectEqualSlices(u8, &want, a.msg[mic_at..][0..16]);
+    try std.testing.expectEqualSlices(u8, &Signer.init(a.session_key).client, &a.signer.?.client);
+
+    var unsigned = chal;
+    unsigned[20] &= ~@as(u8, 0x10);
+    var no_ess = chal;
+    no_ess[22] &= ~@as(u8, 0x08);
+    for ([_][]const u8{ &unsigned, &no_ess }) |c| {
+        const b = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = c, .spn = "cifs/Server", .mic = .spnego }, 0, nonce);
+        defer gpa.free(b.msg);
+        try std.testing.expectEqual(@as(u32, mic_at), std.mem.readInt(u32, b.msg[32..36], .little));
+        try std.testing.expect(b.signer == null);
+    }
+
+    var unstamped: [104]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&unstamped, example_challenge);
+    const u = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &unstamped, .spn = "", .mic = .spnego }, 0, nonce);
+    defer gpa.free(u.msg);
+    try std.testing.expectEqual(@as(u32, mic_at), std.mem.readInt(u32, u.msg[32..36], .little));
+    try std.testing.expect(u.signer == null);
+
+    const raw = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = .raw }, 0, nonce);
+    defer gpa.free(raw.msg);
+    try std.testing.expectEqual(client_flags, std.mem.readInt(u32, raw.msg[60..64], .little));
+    try std.testing.expectEqual(@as(u32, mic_at + 16), std.mem.readInt(u32, raw.msg[32..36], .little));
+    try std.testing.expect(raw.signer == null);
 }
 
 test "negotiate is a 32-byte Type 1 with empty name fields" {
     const gpa = std.testing.allocator;
-    const msg = try negotiate(gpa, .{ .domain = "Domain", .user = "User", .password = "Password" });
+    const msg = try negotiate(gpa, .none);
     defer gpa.free(msg);
 
     try std.testing.expectEqual(@as(usize, 32), msg.len);
@@ -638,7 +784,7 @@ fn field(msg: []const u8, at: usize) []const u8 {
 
 /// An exchange with no Type 1, SPN or MIC, so the Type 3 is the spec example's.
 fn plain(challenge: []const u8) Exchange {
-    return .{ .negotiate = &.{}, .challenge = challenge, .spn = "", .mic = false };
+    return .{ .negotiate = &.{}, .challenge = challenge, .spn = "", .mic = .none };
 }
 
 test "utf16le on format/utf16 equals std's encoding, and invalid UTF-8 is still NtlmUnsupported" {

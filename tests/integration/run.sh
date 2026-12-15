@@ -2047,6 +2047,15 @@ if runs smb; then
   if grep -q "SmbLogonFailure" "$out/smb_pw.txt"; then report "smb-wrong-password-named" ok; else report "smb-wrong-password-named" bad; cat "$out/smb_pw.txt"; fi
   $B run -q -c "$SMB SELECT * FROM 'smb://box/nosuch/seed.csv';" >"$out/smb_share.txt" 2>&1 || true
   if grep -q "SmbBadShare" "$out/smb_share.txt"; then report "smb-unknown-share-named" ok; else report "smb-unknown-share-named" bad; cat "$out/smb_share.txt"; fi
+
+  # SMB 2.1, 3.0 and 3.0.2, which a run never picks against this server, through the
+  # session: logins, encrypted shares, and VALIDATE_NEGOTIATE_INFO confirmed on 3.0.x
+  if BASALT_SMB_TEST_PORT=44445 zig build test-unit -Dtest-filter="smb: a live login" --summary all >"$out/smb_live.log" 2>&1 &&
+     ! grep -q skipped "$out/smb_live.log"; then
+    report smb-dialects-below-3.1.1 ok
+  else
+    report smb-dialects-below-3.1.1 bad; tail -30 "$out/smb_live.log"
+  fi
 fi
 
 # Doris: the same arrangement as StarRocks, which forked from it — stream load in,

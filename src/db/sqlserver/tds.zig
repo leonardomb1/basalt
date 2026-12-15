@@ -404,7 +404,7 @@ pub const Conn = struct {
     /// in the server's SSPI token, Type 3 back in an SSPI packet (0x11). The tokens are
     /// raw NTLM, not SPNEGO, so the Type 3 carries a MIC with no mechListMIC owed.
     fn loginNtlm(self: *Conn, cred: ntlm.Credential, spn: []const u8, database: []const u8, host: []const u8) !void {
-        const neg = try ntlm.negotiate(self.wire.gpa, cred);
+        const neg = try ntlm.negotiate(self.wire.gpa, .raw);
         defer self.wire.gpa.free(neg);
         const payload = try buildLogin7Sspi(self.wire.gpa, neg, database, host);
         defer self.wire.gpa.free(payload);
@@ -414,7 +414,7 @@ pub const Conn = struct {
         const challenge = try self.sspiToken();
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
-        const auth = try ntlm.authenticate(self.wire.gpa, cred, .{ .negotiate = neg, .challenge = challenge, .spn = spn, .mic = true }, ntlm.filetimeNow(), nonce);
+        const auth = try ntlm.authenticate(self.wire.gpa, cred, .{ .negotiate = neg, .challenge = challenge, .spn = spn, .mic = .raw }, ntlm.filetimeNow(), nonce);
         defer self.wire.gpa.free(auth);
         try self.writePacket(PKT_SSPI, auth);
         try self.readMessage();
