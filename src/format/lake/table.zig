@@ -482,7 +482,7 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         const why = eval.takeFailure(Error.LakeTableRefused).?;
         try testing.expect(std.mem.indexOf(u8, why, "outside the table's own store") != null);
         var shown_buf: [256]u8 = undefined;
-        try testing.expect(std.mem.indexOf(u8, why, @import("../../base/url.zig").withoutLogins(&shown_buf, c[1])) != null);
+        try testing.expect(std.mem.indexOf(u8, why, @import("../../base/url.zig").shownIn(&shown_buf, c[1])) != null);
     }
 }
 

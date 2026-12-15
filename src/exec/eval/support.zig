@@ -122,12 +122,17 @@ threadlocal var regex_cache: RegexCache = .{};
 
 threadlocal var fail_note: struct { err: ?anyerror = null, buf: [1024]u8 = undefined, len: usize = 0 } = .{};
 
-/// Keeps `msg` as the thread's note for `e`, any URL in it without its login.
 pub fn explain(e: anyerror, msg: []const u8) anyerror {
-    const n = &fail_note;
-    n.len = url_text.withoutLogins(&n.buf, msg).len;
-    n.err = e;
+    keepNote(e, msg);
     return e;
+}
+
+/// Keeps `msg` as the thread's note for `e`, any URL in it without its login or
+/// query values.
+fn keepNote(e: anyerror, msg: []const u8) void {
+    const n = &fail_note;
+    n.len = url_text.shownIn(&n.buf, msg).len;
+    n.err = e;
 }
 
 pub inline fn failWith(e: EvalError, comptime fmt: []const u8, args: anytype) EvalError {
@@ -136,9 +141,8 @@ pub inline fn failWith(e: EvalError, comptime fmt: []const u8, args: anytype) Ev
 
 fn failArgs(e: EvalError, fmt: []const u8, args: msgfmt.Args) EvalError {
     @branchHint(.cold);
-    const n = &fail_note;
-    n.len = msgfmt.clipRender(&n.buf, fmt, args).len;
-    n.err = e;
+    var text: [4096]u8 = undefined;
+    keepNote(e, msgfmt.clipRender(&text, fmt, args));
     return e;
 }
 
@@ -521,6 +525,8 @@ test "toI64 trims text as a CAST to INT does" {
 test "a failure note naming a URL with a login keeps it without the user and password" {
     try std.testing.expect(explain(error.FileNotFound, "could not open `ftp://bob:hunter2@files.example.com/a.csv`") == error.FileNotFound);
     try std.testing.expectEqualStrings("could not open `ftp://files.example.com/a.csv`", takeFailure(error.FileNotFound).?);
+    try std.testing.expect(failWith(error.CastFailed, "CAST: '{s}' is not an INT", .{"sftp://u:pw@h/x?k=v"}) == error.CastFailed);
+    try std.testing.expectEqualStrings("CAST: 'sftp://h/x?k=...' is not an INT", takeFailure(error.CastFailed).?);
 }
 
 test "clip never cuts a UTF-8 sequence, so the message stays valid text" {

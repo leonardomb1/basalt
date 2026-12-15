@@ -713,9 +713,9 @@ pub fn eqlAny(k: []const u8, opts: []const []const u8) bool {
     return false;
 }
 
-/// Keeps `msg` as the plan's failure, any URL in it without its login.
+/// Keeps `msg` as the plan's failure, any URL in it without its login or query values.
 pub fn setMsg(diag: *Diag, msg: []const u8) void {
-    diag.msg = url_text.withoutLogins(&diag.buf, msg);
+    diag.msg = url_text.shownIn(&diag.buf, msg);
     diag.pos = null;
     diag.end = null;
 }

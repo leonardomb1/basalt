@@ -17,10 +17,13 @@ pub fn shown(buf: []u8, url: []const u8) []const u8 {
 pub fn writeShown(w: *std.Io.Writer, url: []const u8) std.Io.Writer.Error!void {
     var tail = url;
     if (std.mem.indexOf(u8, tail, "://")) |at| {
+        const login = !namesContainer(tail[0..at]);
         try w.writeAll(tail[0 .. at + 3]);
         tail = tail[at + 3 ..];
         const host_end = std.mem.indexOfAny(u8, tail, "/?#") orelse tail.len;
-        if (std.mem.lastIndexOfScalar(u8, tail[0..host_end], '@')) |amp| tail = tail[amp + 1 ..];
+        if (login) if (std.mem.lastIndexOfScalar(u8, tail[0..host_end], '@')) |amp| {
+            tail = tail[amp + 1 ..];
+        };
     }
     const q = std.mem.indexOfScalar(u8, tail, '?') orelse return w.writeAll(tail);
     try w.writeAll(tail[0 .. q + 1]);
@@ -55,29 +58,36 @@ fn writeOrigin(w: *std.Io.Writer, url: []const u8) std.Io.Writer.Error!void {
     try w.writeAll(host);
 }
 
-/// `msg` copied into `buf` with the `user:pass@` of every URL in it dropped, as
-/// `shown` drops it. A login is skipped before anything after it is copied, so a
-/// message clipped at the end of `buf` never keeps part of one.
-pub fn withoutLogins(buf: []u8, msg: []const u8) []const u8 {
+/// `msg` copied into `buf` with every URL in it as `shown` shows it. A URL is made
+/// whole before it is copied, so a message clipped at the end of `buf` never keeps
+/// part of a login or a query value.
+pub fn shownIn(buf: []u8, msg: []const u8) []const u8 {
     var n: usize = 0;
     var rest = msg;
     while (std.mem.indexOf(u8, rest, "://")) |at| {
-        const host = rest[at + 3 ..];
-        const end = std.mem.indexOfAny(u8, host, authority_end) orelse host.len;
-        n += copyClipped(buf[n..], rest[0 .. at + 3]);
-        const login = !namesContainer(rest[0..at]);
-        rest = host;
-        if (login) if (std.mem.lastIndexOfScalar(u8, host[0..end], '@')) |amp| {
-            rest = host[amp + 1 ..];
+        var start = at;
+        while (start > 0 and isSchemeChar(rest[start - 1])) start -= 1;
+        var end = at + 3 + (std.mem.indexOfAny(u8, rest[at + 3 ..], url_end) orelse rest.len - at - 3);
+        if (start > 0 and rest[start - 1] == '\'') if (std.mem.lastIndexOfScalar(u8, rest[start..end], '\'')) |q| {
+            end = start + q;
         };
+        n += copyClipped(buf[n..], rest[0..start]);
+        var one: [2048]u8 = undefined;
+        n += copyClipped(buf[n..], shown(&one, rest[start..end]));
+        rest = rest[end..];
     }
     n += copyClipped(buf[n..], rest);
     return buf[0..n];
 }
 
-/// What ends a URL's authority inside a message: its path, query or fragment, or the
-/// space, quote or backtick the message closes the URL with.
-const authority_end = "/?#` \t\r\n'\"";
+/// What ends a URL inside a message: the space, backtick or double quote the
+/// message closes it with, none of which a URL holds unencoded. A `'` may sit in a
+/// login, so it ends only a URL a `'` opened, at its last one.
+const url_end = " \t\r\n`\"";
+
+fn isSchemeChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.';
+}
 
 /// Whether the scheme ending `before` is Azure's `abfs[s]` or `wasb[s]`, whose
 /// `container@account` holds no login.
@@ -123,6 +133,7 @@ test "shown drops userinfo and every query value" {
         .{ "http://u@h#f@g", "http://h#f@g" },
         .{ "http://u:pw@h", "http://h" },
         .{ "/local/a@b?c=d", "/local/a@b?c=..." },
+        .{ "abfss://ctr@acct.dfs.core.windows.net/t?sig=x", "abfss://ctr@acct.dfs.core.windows.net/t?sig=..." },
         .{ "", "" },
     };
     for (cases) |c| try testing.expectEqualStrings(c[1], shown(&buf, c[0]));
@@ -134,11 +145,14 @@ test "shown drops userinfo and every query value" {
     try testing.expectEqualStrings("(url)", shown(&empty, "x"));
 }
 
-test "withoutLogins drops the login of every URL in a message and leaves the rest as written" {
+test "shownIn shows every URL in a message as shown does and leaves the rest as written" {
     var buf: [256]u8 = undefined;
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "`sftp://u:pw@h/x` and `ftp://a:b@c:21/y`", "`sftp://h/x` and `ftp://c:21/y`" },
-        .{ "could not read `s3://b/k@v?x=1`", "could not read `s3://b/k@v?x=1`" },
+        .{ "could not read `s3://b/k@v?x=1`", "could not read `s3://b/k@v?x=...`" },
+        .{ "could not read `ftp://user:pa'ss@host/a.csv`", "could not read `ftp://host/a.csv`" },
+        .{ "value 'sftp://u:pa'ss@h/x?k=v' is not an INT", "value 'sftp://h/x?k=...' is not an INT" },
+        .{ "`az://acct/ctr/x.csv?sv=2024&sig=abc` (403)", "`az://acct/ctr/x.csv?sv=...&sig=...` (403)" },
         .{ "`smb://d;u:p@w@srv/s/a b.csv`", "`smb://srv/s/a b.csv`" },
         .{ "http://u:pw@h", "http://h" },
         .{ "a :// b @c", "a :// b @c" },
@@ -146,9 +160,9 @@ test "withoutLogins drops the login of every URL in a message and leaves the res
         .{ "no url here", "no url here" },
         .{ "", "" },
     };
-    for (cases) |c| try testing.expectEqualStrings(c[1], withoutLogins(&buf, c[0]));
+    for (cases) |c| try testing.expectEqualStrings(c[1], shownIn(&buf, c[0]));
     var small: [12]u8 = undefined;
-    try testing.expectEqualStrings("see sftp://h", withoutLogins(&small, "see sftp://ana:s3cret@h/x"));
+    try testing.expectEqualStrings("see sftp://h", shownIn(&small, "see sftp://ana:s3cret@h/x"));
 }
 
 test "origin keeps only the scheme, host and port: no login, path, query or fragment" {
