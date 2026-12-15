@@ -773,6 +773,50 @@ test "Iceberg remove orphan files: files nothing of the table names deleted past
     try testing.expectEqualStrings("id\n0\n2\n3\n9\n", try lanesAgree(a, &tmp, "SELECT id FROM '$B/o/' ORDER BY id"));
 }
 
+test "Iceberg maintenance deletes only the table's own files: a dropped metadata-log entry or an expired snapshot's file outside its folder is left" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{
+        "LOAD INTO '$B/m/' WITH (format = 'iceberg', table_properties = 'write.metadata.previous-versions-max=1, write.metadata.delete-after-commit.enabled=true') AS SELECT 1 AS id;",
+        "LOAD INTO '$B/m/' AS SELECT 2 AS id;",
+        "LOAD INTO '$B/ex/' WITH (format = 'iceberg') AS SELECT 1 AS id;",
+        "LOAD INTO '$B/ex/' REPLACE AS SELECT 2 AS id;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try put(&tmp, "victim.json", "keep");
+    const log_key = "\"metadata-log\":[";
+    const mt = try tmp.dir.readFileAlloc(a, "m/metadata/v2.metadata.json", 1 << 20);
+    const li = std.mem.indexOf(u8, mt, log_key).? + log_key.len;
+    try put(&tmp, "m/metadata/v2.metadata.json", try std.mem.concat(a, u8, &.{ mt[0..li], "{\"timestamp-ms\":0,\"metadata-file\":\"file:", base, "/victim.json\"},", mt[li..] }));
+    const r = try runIn(a, &tmp, "LOAD INTO '$B/m/' AS SELECT 3 AS id;", 1);
+    if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+    try testing.expect(r.err == null);
+    try testing.expect(!exists(&tmp, "m/metadata/v1.metadata.json"));
+    try testing.expect(exists(&tmp, "victim.json"));
+
+    const list_key = "\"manifest-list\":\"";
+    const et = try tmp.dir.readFileAlloc(a, "ex/metadata/v2.metadata.json", 1 << 20);
+    const at = std.mem.indexOf(u8, et, list_key).? + list_key.len;
+    const end = std.mem.indexOfScalarPos(u8, et, at, '"').?;
+    const old = et[at..end];
+    try testing.expect(std.mem.startsWith(u8, old, "file:"));
+    try tmp.dir.makePath("outside");
+    try std.fs.cwd().copyFile(old["file:".len..], tmp.dir, "outside/snap.avro", .{});
+    try put(&tmp, "ex/metadata/v2.metadata.json", try std.mem.concat(a, u8, &.{ et[0..at], "file:", base, "/outside/snap.avro", et[end..] }));
+    const ex = try runIn(a, &tmp, "CALL iceberg_expire_snapshots('$B/ex/', 0, 1);", 1);
+    if (ex.err != null) std.debug.print("expire failed: {s}\n", .{ex.msg});
+    try testing.expect(ex.err == null);
+    try testing.expect(exists(&tmp, "outside/snap.avro"));
+    try testing.expectEqualStrings("id\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/ex/'", 1));
+}
+
 fn exists(tmp: *std.testing.TmpDir, sub: []const u8) bool {
     tmp.dir.access(sub, .{}) catch return false;
     return true;

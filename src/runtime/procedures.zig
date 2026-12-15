@@ -140,7 +140,9 @@ fn expireSnapshots(env: *Env, p: *const Proc, args: []const Value, dry: bool) !v
         else => return planErr(env.diag, "`iceberg_expire_snapshots`'s snapshots to keep is a whole number"),
     } else null;
     const got = ice_maint.expireSnapshots(env.arena, target, if (hours) |h| h * 3_600_000 else null, keep, std.time.milliTimestamp(), dry) catch |e| return explain(env, e);
-    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target), if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
+    const shown = try @import("../format/lake/iceberg_catalog.zig").shown(env.arena, target);
+    env.log.script(try msgfmt.allocPrint(env.arena, "iceberg_expire_snapshots {s}: {s} {d} snapshot{s} and {d} file{s} only {s} read", .{ shown, if (dry) "would expire" else "expired", got.snapshots, if (got.snapshots == 1) "" else "s", got.files, if (got.files == 1) "" else "s", if (got.snapshots == 1) "it" else "they" }));
+    if (got.left.len > 0) env.log.log(.warn, "iceberg_expire_snapshots {s}: {s} {d} file{s} only the expired snapshots read, not in the table's folder `{s}`, as a table's maintenance deletes only its own files: `{s}`{s}", .{ shown, if (dry) "would leave" else "left", got.left.len, plural(got.left.len), got.root, got.left[0], if (got.left.len > 1) try msgfmt.allocPrint(env.arena, " and {d} more", .{got.left.len - 1}) else "" });
 }
 
 /// `iceberg_optimize(table[, predicate])`, as `iceberg_maint` does it.

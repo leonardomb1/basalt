@@ -369,6 +369,16 @@ fn sameStore(root: []const u8, path: []const u8) bool {
     return true;
 }
 
+/// Whether `path` is below the table folder `root` (ending in `/`) with no `..`
+/// part to climb out of it: the only files a table's maintenance or commit may
+/// delete, whatever its metadata names.
+pub fn within(root: []const u8, path: []const u8) bool {
+    if (!std.mem.endsWith(u8, root, "/") or !std.mem.startsWith(u8, path, root)) return false;
+    var it = std.mem.splitAny(u8, path[root.len..], "/\\");
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
 fn hostOf(authority: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
 }
@@ -454,6 +464,18 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         try testing.expect(std.mem.indexOf(u8, why, "outside the table's own store") != null);
         try testing.expect(std.mem.indexOf(u8, why, c[1]) != null);
     }
+}
+
+test "within: a table deletes only paths below its folder, none climbing out by `..`" {
+    try testing.expect(within("/t/", "/t/metadata/v1.metadata.json"));
+    try testing.expect(within("s3://b/t/", "s3://b/t/data/x=1/a.parquet"));
+    try testing.expect(within("t/", "t/data/a..b.parquet"));
+    try testing.expect(!within("/t/", "/tx/a.parquet"));
+    try testing.expect(!within("/t", "/t/a.parquet"));
+    try testing.expect(!within("/t/", "/t/../etc/passwd"));
+    try testing.expect(!within("/t/", "/t/data/..\\..\\x"));
+    try testing.expect(!within("s3://b/t/", "s3://b/other/a.parquet"));
+    try testing.expect(!within("s3://b/t/", "/home/u/victim.json"));
 }
 
 test "partitionValue: every type, empty and null text as NULL, both timestamp forms" {

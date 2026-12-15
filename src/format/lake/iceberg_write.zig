@@ -2827,7 +2827,8 @@ pub fn logPrevious(arena: std.mem.Allocator, p: *const Plan, m: *std.json.Object
 
 /// Deletes the metadata files `dropped` (from the log of `meta`, just committed by
 /// folder) when the table's `write.metadata.delete-after-commit.enabled` is true.
-/// Best effort: the commit is made, and a file left behind is an orphan.
+/// Best effort: the commit is made, and a file left behind is an orphan. One not
+/// in the table's folder is left, and said so.
 pub fn deleteOldMetadata(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, dropped: []const []const u8) void {
     if (dropped.len == 0 or p.by_catalog) return;
     const on = property(meta, "write.metadata.delete-after-commit.enabled") orelse return;
@@ -2835,18 +2836,27 @@ pub fn deleteOldMetadata(arena: std.mem.Allocator, p: *const Plan, meta: std.jso
     var client: ?@import("../../net/http_std.zig") = null;
     defer if (client) |*c| c.deinit();
     for (dropped) |f| {
-        const path = localPath(arena, p, meta, f) catch continue;
-        removeFile(arena, path, &client) catch {};
+        const path = localPath(arena, p, meta, f) catch |e| blk: {
+            if (e == table.Error.LakeTableRefused) _ = eval.takeFailure(e);
+            break :blk null;
+        };
+        const gone = if (path) |at| removeFile(arena, p.files_root, at, &client) catch true else false;
+        if (!gone) @import("../../exec/obs.zig").logOr(null, .warn, "{s}: left metadata file `{s}`, which its metadata-log dropped, as it is not in the table's folder `{s}`; a commit deletes only the table's own files", .{ p.name, f, p.files_root });
     }
 }
 
-/// Deletes file `path`, local or in an object store; one already gone is no error.
-pub fn removeFile(arena: std.mem.Allocator, path: []const u8, client: *?@import("../../net/http_std.zig")) !void {
+/// Deletes file `path`, local or in an object store, when it is in the table
+/// folder `root` (`table.within`); one already gone is no error. False, deleting
+/// nothing, for a path outside the folder.
+pub fn removeFile(arena: std.mem.Allocator, root: []const u8, path: []const u8, client: *?@import("../../net/http_std.zig")) !bool {
+    if (!table.within(root, path)) return false;
     if (objstore.isUrl(path)) {
         if (client.* == null) client.* = @import("../../net/http_client.zig").initClient(arena);
-        return (try objstore.parse(arena, path)).delete(arena, &client.*.?);
+        try (try objstore.parse(arena, path)).delete(arena, &client.*.?);
+        return true;
     }
     std.fs.cwd().deleteFile(path) catch |e| if (e != error.FileNotFound) return e;
+    return true;
 }
 
 fn appendTo(arena: std.mem.Allocator, m: *std.json.ObjectMap, key: []const u8, v: std.json.Value) !void {

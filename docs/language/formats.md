@@ -820,14 +820,19 @@ created table starting with them, as Spark's `TBLPROPERTIES` does. Each commit
 keeps the newest `write.metadata.previous-versions-max` (100) earlier metadata
 files in the table's `metadata-log`, and when `write.metadata.delete-after-commit.enabled`
 is `true` a commit by folder deletes the ones it drops from the log, as Iceberg
-does; a catalog's table has its metadata files kept by the catalog.
+does; a catalog's table has its metadata files kept by the catalog. Only a file
+in the table's folder is deleted: one the log names elsewhere is left, and a
+warning names it.
 
 `CALL iceberg_expire_snapshots(table[, hours[, keep]])` removes the snapshots older
 than `hours` (else the table's `history.expire.max-snapshot-age-ms`, five days),
 keeping the current one, every branch's and tag's, and the main branch's newest
 `keep` (else `history.expire.min-snapshots-to-keep`, 1), in one commit; then it
 deletes the manifest lists, manifests, and data and delete files only the removed
-snapshots read. The table is a folder or `'conn.namespace.table'`. Under `EXPLAIN
+snapshots read. Only files in the table's folder (its location) are deleted, as a
+table's maintenance deletes only its own: one elsewhere, in another folder of the
+same bucket say, is left, and a warning names it. The table is a folder or
+`'conn.namespace.table'`. Under `EXPLAIN
 ANALYZE` it counts what it would remove and removes nothing.
 
 `CALL iceberg_optimize(table[, predicate])` compacts the table, as
