@@ -91,8 +91,13 @@ pub fn descriptor(name: []const u8, file: []const u8, v: std.json.Value) !Descri
     switch (kind) {
         'i' => if (d.where.len % 5 != 0 or d.where.len / 5 * 4 < d.size or !isZ85(d.where))
             return malformed(name, file, "its inline bytes are not Z85 text of its size"),
-        'u' => if (d.where.len < uuid_len or !isZ85(d.where[d.where.len - uuid_len ..]))
-            return malformed(name, file, "its path does not end in a Z85 UUID"),
+        'u' => {
+            if (d.where.len < uuid_len or !isZ85(d.where[d.where.len - uuid_len ..]))
+                return malformed(name, file, "its path does not end in a Z85 UUID");
+            const prefix = d.where[0 .. d.where.len - uuid_len];
+            if (std.mem.indexOfAny(u8, prefix, "/\\") != null or std.mem.indexOf(u8, prefix, "..") != null)
+                return malformed(name, file, "its path's prefix holds `..`, `/` or `\\`, where the protocol puts one folder name below the table");
+        },
         else => {},
     }
     return d;
@@ -202,7 +207,7 @@ pub const Out = struct {
 /// Where a stored deletion vector is: `<root><prefix>/deletion_vector_<uuid>.bin`
 /// for `u`, the path itself for `p`.
 pub fn location(arena: std.mem.Allocator, root: []const u8, d: Descriptor) ![]const u8 {
-    if (d.storage == 'p') return table.mapPath(arena, root, try table.percentDecode(arena, d.where));
+    if (d.storage == 'p') return table.readPath(arena, root, "", try table.percentDecode(arena, d.where));
     const prefix = d.where[0 .. d.where.len - uuid_len];
     const u = (try z85(arena, d.where[d.where.len - uuid_len ..])) orelse
         return refuse("deletion vector path `{s}` does not end in a Z85 UUID", .{d.where});
@@ -272,7 +277,9 @@ test "Z85: the protocol's UUID example and its path, the kernel-rs inline vector
     try testing.expectEqualStrings("/t/ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin", try location(a, "/t/", d));
     const plain = Descriptor{ .storage = 'u', .where = "vBn[lx{q8@P<9BNH/isA", .offset = 1, .size = 36, .cardinality = 2 };
     try testing.expectEqualStrings("/t/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin", try location(a, "/t/", plain));
-    try testing.expectEqualStrings("s3://b/dv/x.bin", try location(a, "/t/", .{ .storage = 'p', .where = "s3a://b/dv/x.bin", .size = 4, .cardinality = 1 }));
+    try testing.expectEqualStrings("s3://b/dv/x.bin", try location(a, "s3://b/t/", .{ .storage = 'p', .where = "s3a://b/dv/x.bin", .size = 4, .cardinality = 1 }));
+    try testing.expectError(table.Error.LakeTableRefused, location(a, "/t/", .{ .storage = 'p', .where = "s3a://b/dv/x.bin", .size = 4, .cardinality = 1 }));
+    _ = @import("../../exec/eval.zig").takeFailure(table.Error.LakeTableRefused);
     try testing.expect(try z85(a, "abcd") == null);
     try testing.expect(try z85(a, "abc\"d") == null);
     try testing.expect(try z85(a, "#####") == null);
@@ -399,6 +406,24 @@ test "descriptors: storage types, offsets and sizes are checked before any read"
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "a stored deletion vector's prefix is one folder below the table: one holding `..`, `/` or `\\` is refused" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const id = "vBn[lx{q8@P<9BNH/isA";
+    for ([_][]const u8{ "..", "../..", "../../home/u", "ab/cd", "ab\\\\cd", "a..b" }) |prefix| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, try std.mem.concat(a, u8, &.{ "{\"storageType\":\"u\",\"pathOrInlineDv\":\"", prefix, id, "\",\"offset\":1,\"sizeInBytes\":36,\"cardinality\":2}" }), .{});
+        try testing.expectError(table.Error.LakeTableRefused, descriptor("T", "f.parquet", v));
+        const msg = @import("../../exec/eval.zig").takeFailure(table.Error.LakeTableRefused).?;
+        if (std.mem.indexOf(u8, msg, "its path's prefix") == null) {
+            std.debug.print("prefix `{s}`: {s}\n", .{ prefix, msg });
+            return error.TestUnexpectedResult;
+        }
+    }
+    const ok = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"storageType\":\"u\",\"pathOrInlineDv\":\"ab" ++ id ++ "\",\"offset\":1,\"sizeInBytes\":36,\"cardinality\":2}", .{});
+    try testing.expectEqualStrings("/t/ab/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin", try location(a, "/t/", try descriptor("T", "f.parquet", ok)));
 }
 
 test "deletion vectors written to one file read back through their descriptors, rows and CRCs checked" {

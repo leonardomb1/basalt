@@ -437,6 +437,7 @@ pub const plan = [_]Rule{
         "format/lake/delta_write.zig",
         "format/output.zig",
     } },
+    .{ .home = "table.readPath", .pattern = read_path_pattern, .under = "format/lake/", .exact = true, .allow = &.{"format/lake/table.zig"} },
 };
 
 pub const civil_pattern = "719_?468|146_?097|719_?16[23]|25_?56[789]|24_?107|2_?440_?588|86_400_000_000|std\\.time\\.epoch\\.";
@@ -523,6 +524,9 @@ pub const format_arm_pattern = "\\.(xlsx|avro|records)( =>|, \\.\\w+.* =>)";
 /// A format writer choosing its own destination, a `.part` file or an upload:
 /// `format/output.zig`'s `Output` is the one backend.
 pub const output_pattern = "openRemote\\(|[pP]art\\.create\\(|Part\\{\\}";
+/// A lake path below a table's recorded location taken below the folder read: the
+/// one `table.readPath` takes it, and then holds it to the table's own store.
+pub const read_path_pattern = "&\\.\\{ [a-z_.]+, [a-z_]+\\[[a-z_.]+\\.len\\.\\.\\] \\}";
 
 fn startsOf(pattern: []const u8, text: []const u8, span: Span) ![]usize {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

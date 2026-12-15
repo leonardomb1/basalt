@@ -329,6 +329,60 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
     return std.mem.concat(arena, u8, &.{ root, p });
 }
 
+/// Where basalt reads a path the log or catalog of the table at `root` names:
+/// `mapPath`'s path, taken below `root` when it is below `home` (the location the
+/// table's metadata records, mapped and ending in `/`; "" for none), and refused
+/// when it is outside the table's own store (`sameStore`), so a log cannot point a
+/// read at another bucket or host, or at the local disk.
+pub fn readPath(arena: std.mem.Allocator, root: []const u8, home: []const u8, p: []const u8) ![]const u8 {
+    const m = try mapPath(arena, root, p);
+    const at = if (home.len > 0 and std.mem.startsWith(u8, m, home)) try std.mem.concat(arena, u8, &.{ root, m[home.len..] }) else m;
+    if (sameStore(root, at)) return at;
+    return refuse("table `{s}` names `{s}`, which is outside the table's own store: a lake table's data, manifest, metadata and deletion vector files are read only from the store its root is in (the same s3 bucket, azure account and container, sftp, ftp or http host, smb host and share, or the local disk for a local table); copy the file into that store", .{ root, p });
+}
+
+/// Whether `path` is in the store `root` is in: the same scheme and, remotely, the
+/// same s3 bucket, azure account and container, smb host and share, or sftp, ftp
+/// or http(s) host and port, whatever user either URL carries; any local path for
+/// a local root.
+fn sameStore(root: []const u8, path: []const u8) bool {
+    const s = scheme.of(root);
+    if (scheme.of(path) != s) return false;
+    const parts: usize = switch (s) {
+        .local => return true,
+        .other => return false,
+        .s3, .sftp, .ftp, .http, .https => 1,
+        .az, .smb => 2,
+    };
+    var a = std.mem.splitScalar(u8, scheme.Scheme.rest(root), '/');
+    var b = std.mem.splitScalar(u8, scheme.Scheme.rest(path), '/');
+    const named = s == .s3 or s == .az;
+    for (0..parts) |i| {
+        var x = a.next() orelse return false;
+        var y = b.next() orelse return false;
+        if (i == 0 and !named) {
+            x = hostOf(x);
+            y = hostOf(y);
+        }
+        if (!(if (named) std.mem.eql(u8, x, y) else std.ascii.eqlIgnoreCase(x, y))) return false;
+    }
+    return true;
+}
+
+/// Whether `path` is below the table folder `root` (ending in `/`) with no `..`
+/// part to climb out of it: the only files a table's maintenance or commit may
+/// delete, whatever its metadata names.
+pub fn within(root: []const u8, path: []const u8) bool {
+    if (!std.mem.endsWith(u8, root, "/") or !std.mem.startsWith(u8, path, root)) return false;
+    var it = std.mem.splitAny(u8, path[root.len..], "/\\");
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+    return true;
+}
+
+fn hostOf(authority: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+}
+
 /// A pin on a folder that is no table: refused, as reading it plain would ignore
 /// the version asked for.
 pub fn notPinnable(root: []const u8) anyerror {
@@ -375,6 +429,53 @@ test "mapPath: relative, file:, s3a and abfss paths, and a scheme basalt does no
     try testing.expectEqualStrings("ts=2026-01-01 00:00:00/a b.parquet", try percentDecode(a, "ts=2026-01-01%2000%3A00%3A00/a%20b.parquet"));
     try testing.expectEqualStrings("100%", try percentDecode(a, "100%"));
     try testing.expectEqualStrings("%zz", try percentDecode(a, "%zz"));
+}
+
+test "readPath: a path a log names is read only in the table's own store, anywhere in it" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try testing.expectEqualStrings("s3://b/t/x=1/a.parquet", try readPath(a, "s3://b/t/", "", "x=1/a.parquet"));
+    try testing.expectEqualStrings("s3://b/other/a.parquet", try readPath(a, "s3://b/t/", "", "s3a://b/other/a.parquet"));
+    try testing.expectEqualStrings("/data/clone/a.parquet", try readPath(a, "t/", "", "file:///data/clone/a.parquet"));
+    try testing.expectEqualStrings("/copy/t/data/a.parquet", try readPath(a, "/copy/t/", "s3://prod/t/", "s3://prod/t/data/a.parquet"));
+    try testing.expectEqualStrings("az://acct/ctr/o/a.parquet", try readPath(a, "az://acct/ctr/t/", "", "abfss://ctr@acct.dfs.core.windows.net/o/a.parquet"));
+    try testing.expectEqualStrings("sftp://h:2222/x/a.parquet", try readPath(a, "sftp://u@H:2222/t/", "", "sftp://h:2222/x/a.parquet"));
+    try testing.expectEqualStrings("smb://H/Share/x/a.parquet", try readPath(a, "smb://d;u@h/share/t/", "", "smb://H/Share/x/a.parquet"));
+    const refused = [_][2][]const u8{
+        .{ "s3://b/t/", "file:///home/u/x.parquet" },
+        .{ "s3://b/t/", "/home/u/x.parquet" },
+        .{ "s3://b/t/", "s3://other/t/a.parquet" },
+        .{ "s3://b/t/", "az://b/t/a.parquet" },
+        .{ "az://acct/ctr/t/", "az://acct/other/t/a.parquet" },
+        .{ "az://acct/ctr/t/", "abfss://ctr@evil.dfs.core.windows.net/t/a.parquet" },
+        .{ "sftp://h/t/", "sftp://h:2222/t/a.parquet" },
+        .{ "sftp://h/t/", "sftp://u@evil/t/a.parquet" },
+        .{ "smb://h/share/t/", "smb://h/other/t/a.parquet" },
+        .{ "smb://h/share/t/", "smb://evil/share/t/a.parquet" },
+        .{ "https://h/t/", "http://h/t/a.parquet" },
+        .{ "/t/", "smb://127.0.0.1/share/a.parquet" },
+        .{ "t/", "s3://b/t/a.parquet" },
+        .{ "/copy/t/", "s3://prod/elsewhere/a.parquet" },
+    };
+    for (refused) |c| {
+        try testing.expectError(Error.LakeTableRefused, readPath(a, c[0], if (std.mem.startsWith(u8, c[0], "/copy")) "s3://prod/t/" else "", c[1]));
+        const why = eval.takeFailure(Error.LakeTableRefused).?;
+        try testing.expect(std.mem.indexOf(u8, why, "outside the table's own store") != null);
+        try testing.expect(std.mem.indexOf(u8, why, c[1]) != null);
+    }
+}
+
+test "within: a table deletes only paths below its folder, none climbing out by `..`" {
+    try testing.expect(within("/t/", "/t/metadata/v1.metadata.json"));
+    try testing.expect(within("s3://b/t/", "s3://b/t/data/x=1/a.parquet"));
+    try testing.expect(within("t/", "t/data/a..b.parquet"));
+    try testing.expect(!within("/t/", "/tx/a.parquet"));
+    try testing.expect(!within("/t", "/t/a.parquet"));
+    try testing.expect(!within("/t/", "/t/../etc/passwd"));
+    try testing.expect(!within("/t/", "/t/data/..\\..\\x"));
+    try testing.expect(!within("s3://b/t/", "s3://b/other/a.parquet"));
+    try testing.expect(!within("s3://b/t/", "/home/u/victim.json"));
 }
 
 test "partitionValue: every type, empty and null text as NULL, both timestamp forms" {

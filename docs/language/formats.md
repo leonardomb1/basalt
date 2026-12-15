@@ -196,9 +196,10 @@ A deleted row is skipped by its position in the whole file, whichever row groups
 a filter skips, under lanes and `LIMIT` alike, and a row group it deletes whole
 is not fetched. `count(*)` counts the rows left. Each vector's size,
 CRC-32 and row count are checked against the log, and one that fails, one in
-the non-portable (native) bitmap format, or one stored in a way the protocol
-does not define (`r`) fails the read naming the file, rather than return the
-rows it deletes.
+the non-portable (native) bitmap format, one stored in a way the protocol
+does not define (`r`), or one under the table whose prefix is not one folder
+name (it holds `..`, `/` or `\`) fails the read naming the file, rather than
+return the rows it deletes.
 
 Under column mapping (`delta.columnMapping.mode` `name` or `id`, which counts
 where the protocol enables the feature: reader version 2, or 3 with
@@ -240,6 +241,14 @@ as JSON or Parquet, is read like a classic one, its `add`s and `remove`s
 inline or in the sidecar files under `_delta_log/_sidecars/` it names, of
 which only those two kinds of action are taken. A live file missing from storage (a
 `version` older than a `VACUUM` kept, say) fails the read naming it.
+
+Every file a table's log names (data files, deletion vectors, checkpoint
+sidecars) is read only from the table's own store: the same bucket (`s3://`),
+account and container (`az://`, `abfss://`), host and port (`sftp://`), host and
+share (`smb://`), or the local disk for a local table. A path elsewhere in that
+store, outside the table's folder (a shallow clone's absolute paths), is read; a
+path in another store fails the read, naming it, so a log cannot send a read to
+another bucket or host, or to the local disk, with the credentials the run holds.
 
 A Delta table is found by listing its log, which an `https://` URL cannot do; it
 is read from a local path, object storage, SFTP or SMB. `format = 'parquet'`
@@ -658,7 +667,11 @@ Delta file is by its statistics.
 Paths in an Iceberg table's metadata are absolute. A table read from another
 place than the one it was written to (copied, downloaded, or mounted elsewhere)
 finds its files below the folder read: every path below the location its
-metadata records is taken below the folder instead.
+metadata records is taken below the folder instead. Every path is then read only
+from the store the folder (or the location a catalog gives) is in, as a Delta
+table's files are: a manifest list, manifest, data, delete or Puffin file in
+another bucket, container or host, or on the local disk for a remote table,
+fails the read, naming it.
 
 A table's data files are Parquet; one in Avro or ORC fails the read naming it.
 A table of a format version past 3 is refused. `format = 'parquet'` reads the
@@ -808,14 +821,19 @@ created table starting with them, as Spark's `TBLPROPERTIES` does. Each commit
 keeps the newest `write.metadata.previous-versions-max` (100) earlier metadata
 files in the table's `metadata-log`, and when `write.metadata.delete-after-commit.enabled`
 is `true` a commit by folder deletes the ones it drops from the log, as Iceberg
-does; a catalog's table has its metadata files kept by the catalog.
+does; a catalog's table has its metadata files kept by the catalog. Only a file
+in the table's folder is deleted: one the log names elsewhere is left, and a
+warning names it.
 
 `CALL iceberg_expire_snapshots(table[, hours[, keep]])` removes the snapshots older
 than `hours` (else the table's `history.expire.max-snapshot-age-ms`, five days),
 keeping the current one, every branch's and tag's, and the main branch's newest
 `keep` (else `history.expire.min-snapshots-to-keep`, 1), in one commit; then it
 deletes the manifest lists, manifests, and data and delete files only the removed
-snapshots read. The table is a folder or `'conn.namespace.table'`. Under `EXPLAIN
+snapshots read. Only files in the table's folder (its location) are deleted, as a
+table's maintenance deletes only its own: one elsewhere, in another folder of the
+same bucket say, is left, and a warning names it. The table is a folder or
+`'conn.namespace.table'`. Under `EXPLAIN
 ANALYZE` it counts what it would remove and removes nothing.
 
 `CALL iceberg_optimize(table[, predicate])` compacts the table, as

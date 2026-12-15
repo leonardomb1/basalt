@@ -223,10 +223,7 @@ const Table = struct {
 
     /// A path the metadata names as basalt reads it, below `root`.
     fn path(self: *const Table, p: []const u8) ![]const u8 {
-        const m = try table.mapPath(self.arena, self.root, p);
-        if (self.location.len > 0 and std.mem.startsWith(u8, m, self.location))
-            return std.mem.concat(self.arena, u8, &.{ self.root, m[self.location.len..] });
-        return m;
+        return table.readPath(self.arena, self.root, self.location, p);
     }
 
     fn snapshots(self: *const Table) []const std.json.Value {

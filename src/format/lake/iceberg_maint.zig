@@ -44,7 +44,9 @@ const str = itypes.str;
 const default_age_ms: i64 = 5 * 24 * 3_600_000;
 const default_keep: i64 = 1;
 
-pub const Expired = struct { snapshots: usize, files: usize };
+/// What an expiry removed: `files` the files deleted, `left` the ones only the
+/// expired snapshots read that are not in the table's folder `root`, not deleted.
+pub const Expired = struct { snapshots: usize, files: usize, left: []const []const u8 = &.{}, root: []const u8 = "" };
 
 /// Expires the snapshots of table `target` older than `older_than_ms` (else the
 /// table's age), keeping at least `retain_last` of the main branch's newest (else
@@ -70,14 +72,19 @@ pub fn expireSnapshots(arena: std.mem.Allocator, target: []const u8, older_than_
         }
         if (gone.items.len == 0) return .{ .snapshots = 0, .files = 0 };
         var files = std.array_list.Managed([]const u8).init(arena);
+        var left = std.array_list.Managed([]const u8).init(arena);
         var it = dead.keyIterator();
-        while (it.next()) |k| if (!live.contains(k.*)) try files.append(k.*);
-        if (dry) return .{ .snapshots = gone.items.len, .files = files.items.len };
+        while (it.next()) |k| if (!live.contains(k.*)) {
+            const local = try iceberg.localPath(arena, p.name, p.files_root, meta, k.*);
+            try (if (table.within(p.files_root, local)) &files else &left).append(local);
+        };
+        const out = Expired{ .snapshots = gone.items.len, .files = files.items.len, .left = left.items, .root = p.files_root };
+        if (dry) return out;
         if (!try commit(arena, p, meta, gone.items, keep, now_ms)) continue;
         var client: ?HttpClient = null;
         defer if (client) |*c| c.deinit();
-        for (files.items) |f| try iw.removeFile(arena, try iceberg.localPath(arena, p.name, p.files_root, meta, f), &client);
-        return .{ .snapshots = gone.items.len, .files = files.items.len };
+        for (files.items) |f| _ = try iw.removeFile(arena, p.files_root, f, &client);
+        return out;
     }
     return refuse("{s}: another writer committed first {d} times in a row; no snapshot was expired", .{ target, dlog.max_attempts });
 }
@@ -127,7 +134,7 @@ pub fn removeOrphans(arena: std.mem.Allocator, target: []const u8, older_than_ms
     var out = Orphans{ .files = 0, .kept = 0 };
     for (listed) |u| {
         const rel = folder.below(u, root);
-        if (hidden(rel) or needed.contains(rel)) {
+        if (hidden(rel) or needed.contains(rel) or !table.within(root, u)) {
             out.kept += 1;
             continue;
         }
@@ -136,7 +143,7 @@ pub fn removeOrphans(arena: std.mem.Allocator, target: []const u8, older_than_ms
             out.kept += 1;
             continue;
         }
-        if (!dry) try iw.removeFile(arena, u, &client);
+        if (!dry) _ = try iw.removeFile(arena, root, u, &client);
         out.files += 1;
     }
     return out;

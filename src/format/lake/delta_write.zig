@@ -764,7 +764,7 @@ fn planUnity(arena: std.mem.Allocator, url: []const u8, mode: Mode, partition_by
     const loc = if (staged.get("location")) |l| (if (l == .string) l.string else "") else "";
     const id = if (staged.get("table-id")) |l| (if (l == .string) l.string else "") else "";
     if (loc.len == 0 or id.len == 0) return refuse("Unity Catalog `{s}` answered a staging table with no location or id", .{s.ref.conn});
-    const root = try unity.rootFor(arena, loc);
+    const root = try s.rootFor(loc);
     const p = try planAt(arena, root, mode, true, partition_by, codec, schema_in, evolve);
     p.name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{try unity.shown(arena, url)});
     var props = std.array_list.Managed(Property).init(arena);
