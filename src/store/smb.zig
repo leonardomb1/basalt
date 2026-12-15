@@ -486,6 +486,12 @@ pub const Session = struct {
         }
     }
 
+    /// The service's SPN: `cifs/<host>`, unless the `spn` option names another.
+    fn servicePrincipal(self: *const Session, buf: []u8) Error![]const u8 {
+        if (self.cfg.spn.len > 0) return self.cfg.spn;
+        return std.fmt.bufPrint(buf, "cifs/{s}", .{self.cfg.host}) catch error.SmbFailure;
+    }
+
     /// One round: AP-REQ in SPNEGO, the AP-REP checked so the server proves it holds
     /// the service key, and the reply's signature checked with the key it yields.
     fn loginKerberos(self: *Session) Error!void {
@@ -493,7 +499,7 @@ pub const Session = struct {
         const cred = krb5.credential(self.cfg.user, self.cfg.password, self.cfg.realm, self.cfg.kdc, &realm_buf) orelse
             return fail(error.SmbLogonFailure, "kerberos needs the realm — the `realm` option, or a user written me@CORP.LOCAL", .{});
         var spn_buf: [300]u8 = undefined;
-        const spn = if (self.cfg.spn.len > 0) self.cfg.spn else std.fmt.bufPrint(&spn_buf, "cifs/{s}", .{self.cfg.host}) catch return error.SmbFailure;
+        const spn = try self.servicePrincipal(&spn_buf);
         const t = krb5.serviceTicket(self.gpa, cred, spn) catch |e| return krbFailed(e);
         const ctx = krb5.initContext(self.gpa, cred, &t) catch |e| return krbFailed(e);
         defer self.gpa.free(ctx.token);
@@ -509,10 +515,7 @@ pub const Session = struct {
         const reply = spnego.token(sessionBlob(m)) orelse
             return fail(error.SmbLogonFailure, "the server accepted the ticket without proving itself (no AP-REP)", .{});
         const key = krb5.acceptReply(self.gpa, &ctx, reply) catch |e| return krbFailed(e);
-        var session_key: [16]u8 = [_]u8{0} ** 16;
-        const kl = @min(16, key.len);
-        @memcpy(session_key[0..kl], key.bytes[0..kl]);
-        self.deriveSigningKey(session_key);
+        self.deriveSigningKey(key.bytes[0..16].*);
         self.signing = true;
         if (m.flags & flag_signed != 0) {
             var sig: [16]u8 = undefined;
@@ -525,6 +528,10 @@ pub const Session = struct {
         try self.loggedIn(m);
     }
 
+    /// NTLMv2 in SPNEGO, naming the service's SPN as its target. No MIC: inside SPNEGO
+    /// a MIC obliges a mechListMIC (MS-SPNG), which needs NTLM signing this client does
+    /// not negotiate. On 3.1.1 the pre-authentication hash under the signed last reply
+    /// covers these messages instead.
     fn loginNtlm(self: *Session) Error!void {
         const cred = ntlm.Credential{ .domain = self.cfg.domain, .user = self.cfg.user, .password = self.cfg.password };
         const t1 = ntlm.negotiate(self.gpa, cred) catch return error.SmbFailure;
@@ -542,7 +549,9 @@ pub const Session = struct {
 
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
-        const auth = ntlm.authenticateKeyed(self.gpa, cred, chal, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
+        var spn_buf: [300]u8 = undefined;
+        const ex = ntlm.Exchange{ .negotiate = t1, .challenge = chal, .spn = try self.servicePrincipal(&spn_buf), .mic = false };
+        const auth = ntlm.authenticateKeyed(self.gpa, cred, ex, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
             error.OutOfMemory => return error.SmbFailure,
             else => return fail(error.SmbProtocol, "the server's NTLM challenge is malformed", .{}),
         };
@@ -556,11 +565,18 @@ pub const Session = struct {
         try self.loggedIn(m2);
     }
 
+    /// The successful last SESSION_SETUP reply ([MS-SMB2] 3.2.5.3.1), its signature
+    /// already checked when it carries one. A guest or anonymous session has no key
+    /// and is refused. Any other reply must come signed on 3.1.1, and on an older
+    /// dialect when the server requires signing, as such a server signs it: the
+    /// session flags, ENCRYPT_DATA among them, are the server's word only once signed.
     fn loggedIn(self: *Session, m: Msg) Error!void {
         if (m.body().len < 4) return fail(error.SmbProtocol, "short SESSION_SETUP response", .{});
         const flags = std.mem.readInt(u16, m.body()[2..4], .little);
         if (flags & 0x3 != 0)
             return fail(error.SmbLogonFailure, "the server logged {s} in as a guest — check the user name and password", .{self.cfg.user});
+        if (m.flags & flag_signed == 0 and (self.dialect == dialect_311 or self.server_signing_required))
+            return fail(error.SmbSignature, "the server's login reply came unsigned on SMB {s}, where the server signs it — the message may have been altered", .{dialectName(self.dialect)});
         if (flags & 0x4 != 0) {
             if (!self.have_keys) return fail(error.SmbEncryptionRequired, "the server requires an encrypted session, which needs SMB 3 with a cipher it shares with basalt", .{});
             self.seal_all = true;
@@ -1556,4 +1572,64 @@ test "smb: a response claiming to be NEGOTIATE does not skip the signature check
     s.signing = true;
     s.signing_key = [_]u8{7} ** 16;
     try std.testing.expectError(error.SmbSignature, s.wait(5));
+}
+
+test "smb: an unsigned login reply is refused on 3.1.1 and where the server requires signing, so its ENCRYPT_DATA cannot be stripped" {
+    const gpa = std.testing.allocator;
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+    const stream = try std.net.tcpConnectToAddress(server.listen_address);
+    const peer = try server.accept();
+    defer peer.stream.close();
+    var frame = [_]u8{0} ** (4 + header_len + 8);
+    std.mem.writeInt(u32, frame[0..4], header_len + 8, .big);
+    @memcpy(frame[4..8], "\xfeSMB");
+    std.mem.writeInt(u16, frame[8..10], 64, .little);
+    std.mem.writeInt(u16, frame[16..18], @intFromEnum(Command.session_setup), .little);
+    std.mem.writeInt(u64, frame[28..36], 3, .little);
+    std.mem.writeInt(u16, frame[4 + header_len ..][0..2], 9, .little);
+    try peer.stream.writeAll(&frame);
+
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    s.* = .{ .gpa = gpa, .stream = stream, .sr = undefined, .sw = undefined, .cfg = .{ .host = "h", .port = 445, .user = "u", .password = "p" }, .held = .init(gpa), .trees = .init(gpa) };
+    defer s.held.deinit();
+    defer s.trees.deinit();
+    defer stream.close();
+    s.sr = stream.reader(&s.rbuf);
+    s.sw = stream.writer(&s.wbuf);
+    s.dialect = dialect_311;
+    s.signing = true;
+    s.signing_key = [_]u8{7} ** 16;
+    s.have_keys = true;
+    s.preauth_mid = 3;
+    const m = try s.wait(3);
+    defer gpa.free(m.bytes);
+    try std.testing.expectError(error.SmbSignature, s.loggedIn(m));
+    try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "unsigned") != null);
+
+    const cases = [_]struct { dialect: u16, required: bool, signed: bool, session_flags: u16, want: ?Error }{
+        .{ .dialect = dialect_311, .required = false, .signed = false, .session_flags = 0x4, .want = error.SmbSignature },
+        .{ .dialect = dialect_311, .required = false, .signed = true, .session_flags = 0x4, .want = null },
+        .{ .dialect = dialect_302, .required = true, .signed = false, .session_flags = 0x4, .want = error.SmbSignature },
+        .{ .dialect = dialect_302, .required = false, .signed = false, .session_flags = 0x4, .want = null },
+        .{ .dialect = dialect_210, .required = true, .signed = false, .session_flags = 0, .want = error.SmbSignature },
+        .{ .dialect = dialect_311, .required = true, .signed = false, .session_flags = 0x1, .want = error.SmbLogonFailure },
+    };
+    for (cases) |c| {
+        var bytes = [_]u8{0} ** (header_len + 8);
+        std.mem.writeInt(u16, bytes[header_len + 2 ..][0..2], c.session_flags, .little);
+        const reply = Msg{ .status = 0, .command = 1, .flags = if (c.signed) flag_signed else 0, .session_id = 1, .tree_id = 0, .bytes = &bytes };
+        s.dialect = c.dialect;
+        s.server_signing_required = c.required;
+        s.seal_all = false;
+        if (c.want) |e| {
+            try std.testing.expectError(e, s.loggedIn(reply));
+            try std.testing.expect(!s.seal_all);
+        } else {
+            try s.loggedIn(reply);
+            try std.testing.expectEqual(c.session_flags & 0x4 != 0, s.seal_all);
+        }
+    }
 }

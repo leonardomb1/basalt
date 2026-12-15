@@ -12,11 +12,16 @@
 //! 2.2.2.5 requires it; it only asks that a session key be derived. The spec draws
 //! the flag word MSB-first, so bit "A" is the u32's least significant bit.
 //!
-//! Also omitted: the MIC (3.1.5.1.2), an HMAC-MD5 over all three messages. The
-//! MsvAvFlags 0x2 bit is left clear, which is how a client says there is no MIC.
-//! The cost: the negotiated flags are not integrity-protected against a downgrade,
-//! and a server that requires a MIC refuses the login. The Type 3 otherwise has
-//! the layout of the spec's example (4.2.4.3), which carries no MIC either.
+//! The Type 3 returns the server's target info with MsvAvTargetName added: the
+//! service's SPN, so a server that checks it refuses a response relayed to another
+//! service. The MIC (3.1.5.1.2), an HMAC-MD5 over all three messages under the
+//! exported session key, is added with MsvAvFlags 0x2 when the caller asks and the
+//! challenge carries a MsvAvTimestamp. Raw NTLM (SQL Server's TDS) asks. NTLM in
+//! SPNEGO (SMB) does not: there a MIC obliges a mechListMIC (MS-SPNG), which needs
+//! NTLM signing. Without a MIC the negotiated flags are not integrity-protected
+//! against a downgrade, a server that requires one refuses the login, and the Type 3
+//! has the layout of the spec's example (4.2.4.3). No MsvAvChannelBindings: SMB over
+//! TCP has no channel to bind, and TDS's binding to its TLS channel is not done.
 //!
 //! With key exchange off, the NTLMv2 SessionBaseKey (3.3.2) is also the exported
 //! session key (3.4.5.1), which SMB2 signs with and derives SMB 3 keys from.
@@ -49,7 +54,15 @@ const client_flags = negotiate_unicode | request_target | negotiate_ntlm |
     negotiate_always_sign | negotiate_extended_session_security | negotiate_target_info;
 
 const av_eol: u16 = 0;
+const av_flags: u16 = 6;
 const av_timestamp: u16 = 7;
+const av_target_name: u16 = 9;
+
+/// MsvAvFlags bit 0x2: the AUTHENTICATE_MESSAGE carries a MIC.
+const av_flag_mic: u32 = 0x2;
+
+/// Where the AUTHENTICATE_MESSAGE's MIC sits, after its fixed fields and Version.
+const mic_at = 72;
 
 /// Type 1 NEGOTIATE_MESSAGE. Caller owns the returned slice. Carries neither
 /// DomainName nor Workstation: 2.2.1.1 wants them OEM-encoded and servers ignore
@@ -66,17 +79,27 @@ pub fn negotiate(gpa: std.mem.Allocator, cred: Credential) Error![]u8 {
     return msg;
 }
 
+/// What a Type 3 answers: the Type 1 sent and the Type 2 received, and the SPN of
+/// the service (`cifs/<host>`, `MSSQLSvc/<host>:<port>`), sent as MsvAvTargetName.
+/// `mic` asks for the MIC when the challenge carries a MsvAvTimestamp.
+pub const Exchange = struct {
+    negotiate: []const u8,
+    challenge: []const u8,
+    spn: []const u8,
+    mic: bool,
+};
+
 /// Parse a Type 2 CHALLENGE_MESSAGE and build the Type 3. `time` is a FILETIME,
 /// used only when the challenge has no MsvAvTimestamp (else the server's is echoed,
 /// 3.1.5.1.2); `nonce` is the client challenge. Caller owns the returned slice.
 pub fn authenticate(
     gpa: std.mem.Allocator,
     cred: Credential,
-    challenge: []const u8,
+    ex: Exchange,
     time: u64,
     nonce: [8]u8,
 ) Error![]u8 {
-    return (try authenticateKeyed(gpa, cred, challenge, time, nonce)).msg;
+    return (try authenticateKeyed(gpa, cred, ex, time, nonce)).msg;
 }
 
 pub const Authenticated = struct {
@@ -86,30 +109,38 @@ pub const Authenticated = struct {
 
 /// `authenticate`, also handing back the session key. The LMv2 response is always
 /// computed: 3.1.5.1.2 allows Z(24) once a timestamp is present, but a correct one is accepted.
+/// With a MIC the header grows by its 16 bytes, at `mic_at`.
 pub fn authenticateKeyed(
     gpa: std.mem.Allocator,
     cred: Credential,
-    challenge: []const u8,
+    ex: Exchange,
     time: u64,
     nonce: [8]u8,
 ) Error!Authenticated {
-    const chal = try parseChallenge(challenge);
+    const chal = try parseChallenge(ex.challenge);
     const key = try ntowfv2(gpa, cred);
+    const mic = ex.mic and chal.timestamp != null;
+    const spn = try utf16le(gpa, ex.spn);
+    defer gpa.free(spn);
+    const info = try clientTargetInfo(gpa, chal.target_info, spn, mic);
+    defer gpa.free(info);
 
-    const temp = try gpa.alloc(u8, 28 + chal.target_info.len + 4);
+    const temp = try gpa.alloc(u8, 28 + info.len + 4);
     defer gpa.free(temp);
     @memset(temp, 0);
     temp[0] = 1;
     temp[1] = 1;
     std.mem.writeInt(u64, temp[8..16], chal.timestamp orelse time, .little);
     @memcpy(temp[16..24], &nonce);
-    @memcpy(temp[28..][0..chal.target_info.len], chal.target_info);
+    @memcpy(temp[28..][0..info.len], info);
 
     var proof: [16]u8 = undefined;
     var nt_mac = std.crypto.auth.hmac.HmacMd5.init(&key);
     nt_mac.update(&chal.server_challenge);
     nt_mac.update(temp);
     nt_mac.final(&proof);
+    var session_key: [16]u8 = undefined;
+    std.crypto.auth.hmac.HmacMd5.create(&session_key, &proof, &key);
 
     var lm: [24]u8 = undefined;
     var lm_mac = std.crypto.auth.hmac.HmacMd5.init(&key);
@@ -125,7 +156,7 @@ pub fn authenticateKeyed(
     const wks = try utf16le(gpa, cred.workstation);
     defer gpa.free(wks);
 
-    const header = 72;
+    const header: usize = if (mic) mic_at + 16 else mic_at;
     const nt_len = proof.len + temp.len;
     if (nt_len > 0xffff or dom.len > 0xffff or usr.len > 0xffff or wks.len > 0xffff) {
         return error.NtlmUnsupported;
@@ -157,9 +188,79 @@ pub fn authenticateKeyed(
     @memcpy(msg[nt_at..][0..proof.len], &proof);
     @memcpy(msg[nt_at + proof.len ..][0..temp.len], temp);
 
-    var session_key: [16]u8 = undefined;
-    std.crypto.auth.hmac.HmacMd5.create(&session_key, &proof, &key);
+    if (mic) {
+        var mic_mac = std.crypto.auth.hmac.HmacMd5.init(&session_key);
+        mic_mac.update(ex.negotiate);
+        mic_mac.update(ex.challenge);
+        mic_mac.update(msg);
+        mic_mac.final(msg[mic_at..][0..16]);
+    }
     return .{ .msg = msg, .session_key = session_key };
+}
+
+/// The AV_PAIR list the client answers with (3.1.5.1.2): the server's pairs with the
+/// MIC bit set in MsvAvFlags when `mic` (the pair added when the server sent none),
+/// then MsvAvTargetName holding `spn` (UTF-16LE) in place of any the server sent, and
+/// MsvAvEOL. With nothing to add, the server's bytes as they came. Caller owns the slice.
+fn clientTargetInfo(gpa: std.mem.Allocator, server: []const u8, spn: []const u8, mic: bool) Error![]u8 {
+    if (spn.len == 0 and !mic) return gpa.dupe(u8, server);
+    if (spn.len > 0xffff) return error.NtlmUnsupported;
+    var out = std.array_list.Managed(u8).init(gpa);
+    errdefer out.deinit();
+    var flagged = false;
+    var it = AvPairs{ .info = server };
+    while (try it.next()) |p| switch (p.id) {
+        av_target_name => {},
+        av_flags => {
+            if (p.value.len != 4) return error.NtlmBadMessage;
+            const v = std.mem.readInt(u32, p.value[0..4], .little);
+            try putFlags(&out, if (mic) v | av_flag_mic else v);
+            flagged = true;
+        },
+        else => try putPair(&out, p.id, p.value),
+    };
+    if (mic and !flagged) try putFlags(&out, av_flag_mic);
+    if (spn.len > 0) try putPair(&out, av_target_name, spn);
+    try putPair(&out, av_eol, &.{});
+    return out.toOwnedSlice();
+}
+
+const AvPair = struct { id: u16, value: []const u8 };
+
+/// The pairs of an AV_PAIR list (2.2.2.1) before its MsvAvEOL, or to its end when it
+/// has none; a pair running past the end is a bad message.
+const AvPairs = struct {
+    info: []const u8,
+    at: usize = 0,
+
+    fn next(self: *AvPairs) Error!?AvPair {
+        const rest = self.info[self.at..];
+        if (rest.len == 0) return null;
+        if (rest.len < 4) return error.NtlmBadMessage;
+        const id = std.mem.readInt(u16, rest[0..2], .little);
+        const len = std.mem.readInt(u16, rest[2..4], .little);
+        if (id == av_eol) {
+            self.at = self.info.len;
+            return null;
+        }
+        if (len > rest.len - 4) return error.NtlmBadMessage;
+        self.at += 4 + len;
+        return .{ .id = id, .value = rest[4..][0..len] };
+    }
+};
+
+fn putPair(out: *std.array_list.Managed(u8), id: u16, value: []const u8) Error!void {
+    var head: [4]u8 = undefined;
+    std.mem.writeInt(u16, head[0..2], id, .little);
+    std.mem.writeInt(u16, head[2..4], @intCast(value.len), .little);
+    try out.appendSlice(&head);
+    try out.appendSlice(value);
+}
+
+fn putFlags(out: *std.array_list.Managed(u8), flags: u32) Error!void {
+    var v: [4]u8 = undefined;
+    std.mem.writeInt(u32, &v, flags, .little);
+    try putPair(out, av_flags, &v);
 }
 
 /// The current time as a Windows FILETIME (100ns ticks since 1601-01-01 UTC).
@@ -198,18 +299,12 @@ fn parseChallenge(msg: []const u8) Error!Challenge {
     return chal;
 }
 
-/// Walks the AV_PAIR list (2.2.2.1) for MsvAvTimestamp. A truncated list is not
-/// an error: the bytes are copied verbatim either way.
+/// The MsvAvTimestamp of an AV_PAIR list, if one comes before any malformed pair; a
+/// malformed list is refused only where it must be rewritten (`clientTargetInfo`).
 fn avTimestamp(info: []const u8) ?u64 {
-    var i: usize = 0;
-    while (i + 4 <= info.len) {
-        const id = std.mem.readInt(u16, info[i..][0..2], .little);
-        const len = std.mem.readInt(u16, info[i + 2 ..][0..2], .little);
-        i += 4;
-        if (id == av_eol) return null;
-        if (len > info.len - i) return null;
-        if (id == av_timestamp and len == 8) return std.mem.readInt(u64, info[i..][0..8], .little);
-        i += len;
+    var it = AvPairs{ .info = info };
+    while (it.next() catch return null) |p| {
+        if (p.id == av_timestamp and p.value.len == 8) return std.mem.readInt(u64, p.value[0..8], .little);
     }
     return null;
 }
@@ -385,7 +480,7 @@ test "authenticate reproduces the MS-NLMP 4.2.4 NTLMv2 and LMv2 responses" {
         .password = "Password",
         .workstation = "COMPUTER",
     };
-    const msg = try authenticate(gpa, cred, &chal, 0, [_]u8{0xaa} ** 8);
+    const msg = try authenticate(gpa, cred, plain(&chal), 0, [_]u8{0xaa} ** 8);
     defer gpa.free(msg);
 
     try std.testing.expectEqualStrings("NTLMSSP\x00", msg[0..8]);
@@ -422,27 +517,74 @@ test "authenticateKeyed: the session key is MS-NLMP 4.2.4.1.3's SessionBaseKey" 
     var chal: [104]u8 = undefined;
     _ = try std.fmt.hexToBytes(&chal, example_challenge);
     const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
-    const a = try authenticateKeyed(gpa, cred, &chal, 0, [_]u8{0xaa} ** 8);
+    const a = try authenticateKeyed(gpa, cred, plain(&chal), 0, [_]u8{0xaa} ** 8);
     defer gpa.free(a.msg);
     try expectHex("8de40ccadbc14a82f15cb0ad0de95ca3", &a.session_key);
 }
 
+/// The 4.2.4 challenge with a MsvAvTimestamp added to its target info.
+const stamped_challenge = "4e544c4d53535000" ++ "02000000" ++
+    "0c000c0038000000" ++ "33828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
+    "3000300044000000" ++
+    "0000000000000000" ++ "530065007200760065007200" ++
+    "02000c0044006f006d00610069006e00" ++
+    "01000c00530065007200760065007200" ++
+    "070008000102030405060708" ++
+    "00000000";
+
 test "authenticate: MsvAvTimestamp overrides the caller's clock" {
     const gpa = std.testing.allocator;
     var chal: [116]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&chal, "4e544c4d53535000" ++ "02000000" ++
-        "0c000c0038000000" ++ "33828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
-        "3000300044000000" ++
-        "0000000000000000" ++ "530065007200760065007200" ++
-        "02000c0044006f006d00610069006e00" ++
-        "01000c00530065007200760065007200" ++
-        "070008000102030405060708" ++
-        "00000000");
+    _ = try std.fmt.hexToBytes(&chal, stamped_challenge);
 
     const cred = Credential{ .domain = "D", .user = "U", .password = "P" };
-    const msg = try authenticate(gpa, cred, &chal, 0xdead, [_]u8{0xaa} ** 8);
+    const msg = try authenticate(gpa, cred, plain(&chal), 0xdead, [_]u8{0xaa} ** 8);
     defer gpa.free(msg);
     try expectHex("0102030405060708", field(msg, 20)[24..32]);
+}
+
+test "authenticate: MsvAvTargetName names the SPN, and a timestamped challenge gets MsvAvFlags 0x2 and a MIC over all three messages" {
+    const gpa = std.testing.allocator;
+    const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
+    const nonce = [_]u8{0xaa} ** 8;
+    const neg = try negotiate(gpa, cred);
+    defer gpa.free(neg);
+    var chal: [116]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&chal, stamped_challenge);
+    const domain_pair = "02000c0044006f006d00610069006e00";
+    const server_pair = "01000c00530065007200760065007200";
+    const stamp_pair = "070008000102030405060708";
+    const spn_pair = "09001600" ++ "63006900660073002f00530065007200760065007200";
+
+    const a = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = true }, 0xdead, nonce);
+    defer gpa.free(a.msg);
+    try expectHex("4e544c4d53535000" ++ "03000000" ++ "180018007c000000" ++ "8200820094000000" ++
+        "0c000c0058000000" ++ "0800080064000000" ++ "100010006c000000" ++ "0000000016010000" ++ "05828800" ++
+        "0000000000000000" ++ "2917e33c6111bc28cbd5378cf7de3a31" ++
+        "44006f006d00610069006e00" ++ "5500730065007200" ++ "43004f004d0050005500540045005200" ++
+        "86c35097ac9cec102554764a57cccc19aaaaaaaaaaaaaaaa" ++
+        "5cf13e4d9ac44bac5ef14e09e19c896b" ++ "0101000000000000" ++ "0102030405060708" ++ "aaaaaaaaaaaaaaaa" ++ "00000000" ++
+        domain_pair ++ server_pair ++ stamp_pair ++ "0600040002000000" ++ spn_pair ++ "00000000" ++ "00000000", a.msg);
+    try expectHex("3830f21dba81dd24b5a11fada254b9cb", &a.session_key);
+
+    const no_mic = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = false }, 0, nonce);
+    defer gpa.free(no_mic);
+    try std.testing.expectEqual(@as(u32, 72), std.mem.readInt(u32, no_mic[32..36], .little));
+    try expectHex(domain_pair ++ server_pair ++ stamp_pair ++ spn_pair ++ "00000000" ++ "00000000", field(no_mic, 20)[16 + 28 ..]);
+
+    var constrained: [108]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&constrained, "4e544c4d53535000" ++ "02000000" ++
+        "0c000c0038000000" ++ "33828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
+        "2800280044000000" ++ "0000000000000000" ++ "530065007200760065007200" ++
+        domain_pair ++ "0600040001000000" ++ stamp_pair ++ "00000000");
+    const c = try authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &constrained, .spn = "cifs/Server", .mic = true }, 0, nonce);
+    defer gpa.free(c);
+    try expectHex("6266418b57158c5df14f5809d8bbdf7d", c[72..88]);
+    try expectHex(domain_pair ++ "0600040003000000" ++ stamp_pair ++ spn_pair ++ "00000000" ++ "00000000", field(c, 20)[16 + 28 ..]);
+
+    var torn = chal;
+    torn[0x56] = 0x40;
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, .{ .negotiate = neg, .challenge = &torn, .spn = "cifs/Server", .mic = true }, 0, nonce));
 }
 
 test "negotiate is a 32-byte Type 1 with empty name fields" {
@@ -469,20 +611,20 @@ test "a challenge that is not one is rejected, not misread" {
     var chal: [104]u8 = undefined;
     _ = try std.fmt.hexToBytes(&chal, example_challenge);
 
-    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, chal[0..31], 0, nonce));
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, plain(chal[0..31]), 0, nonce));
     var bad_sig = chal;
     bad_sig[0] = 'X';
-    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, &bad_sig, 0, nonce));
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, plain(&bad_sig), 0, nonce));
     var bad_type = chal;
     bad_type[8] = 3;
-    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, &bad_type, 0, nonce));
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, plain(&bad_type), 0, nonce));
     var past_end = chal;
     std.mem.writeInt(u32, past_end[44..48], 100, .little);
-    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, &past_end, 0, nonce));
+    try std.testing.expectError(Error.NtlmBadMessage, authenticate(gpa, cred, plain(&past_end), 0, nonce));
 
     var no_info = chal;
     std.mem.writeInt(u16, no_info[40..42], 0, .little);
-    const msg = try authenticate(gpa, cred, &no_info, 0, nonce);
+    const msg = try authenticate(gpa, cred, plain(&no_info), 0, nonce);
     defer gpa.free(msg);
     try std.testing.expectEqual(@as(usize, 16 + 32), field(msg, 20).len);
 }
@@ -492,6 +634,11 @@ fn field(msg: []const u8, at: usize) []const u8 {
     const len = std.mem.readInt(u16, msg[at..][0..2], .little);
     const off = std.mem.readInt(u32, msg[at + 4 ..][0..4], .little);
     return msg[off..][0..len];
+}
+
+/// An exchange with no Type 1, SPN or MIC, so the Type 3 is the spec example's.
+fn plain(challenge: []const u8) Exchange {
+    return .{ .negotiate = &.{}, .challenge = challenge, .spn = "", .mic = false };
 }
 
 test "utf16le on format/utf16 equals std's encoding, and invalid UTF-8 is still NtlmUnsupported" {

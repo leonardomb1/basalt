@@ -322,7 +322,12 @@ hands the challenge/response to any passive observer for offline cracking.
 instances usually present a self-signed certificate — but an unverified channel
 still leaves an active man-in-the-middle able to relay the handshake. Point
 `BASALT_CA_BUNDLE` at the PEM of your internal CA and use `tls = 'require'` to
-close that gap. Note that NTLMv2 never puts the password on the wire — only a
+close that gap. The NTLM response names `MSSQLSvc/<host>:<port>` (or `spn`) as
+its target and, when the server's challenge carries a timestamp as Windows'
+does, a MIC over the three handshake messages, so a server that checks them
+refuses it relayed to another service or altered in flight. It is not bound to
+the TLS channel, so Extended Protection set to *Required* refuses it. Note that
+NTLMv2 never puts the password on the wire — only a
 challenge-response derived from it — whereas a SQL login sends it under
 LOGIN7's trivially reversible scrambling, so on an unverified channel NTLM is
 the stronger of the two, not the weaker.
