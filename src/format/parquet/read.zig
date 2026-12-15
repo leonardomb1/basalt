@@ -382,20 +382,26 @@ pub const Reader = struct {
     }
 
     /// Each row group's first row in the whole file (`firsts`), computed once;
-    /// returns the file's row count.
+    /// returns the file's row count. Counts that are negative or sum past u64 make
+    /// the file corrupt.
     fn rowFirsts(self: *Reader) !u64 {
         var total: u64 = 0;
         if (self.firsts.len == self.md.row_groups.len and self.firsts.len > 0) {
             const last = self.md.row_groups[self.md.row_groups.len - 1];
-            return self.firsts[self.firsts.len - 1] + (std.math.cast(u64, last.num_rows) orelse return Error.CorruptParquetPage);
+            return addRows(self.firsts[self.firsts.len - 1], last.num_rows);
         }
         const firsts = try self.arena.alloc(u64, self.md.row_groups.len);
         for (self.md.row_groups, firsts) |g, *f| {
             f.* = total;
-            total += std.math.cast(u64, g.num_rows) orelse return Error.CorruptParquetPage;
+            total = try addRows(total, g.num_rows);
         }
         self.firsts = firsts;
         return total;
+    }
+
+    fn addRows(total: u64, rows: i64) Error!u64 {
+        const n = std.math.cast(u64, rows) orelse return Error.CorruptParquetPage;
+        return std.math.add(u64, total, n) catch Error.CorruptParquetPage;
     }
 
     /// Makes each batch end in a column `pos_name` of every row's position in the
@@ -628,6 +634,25 @@ test "deleted rows drop out, and a footer's row count is trusted for their mask 
     @constCast(lying.md.row_groups)[0].num_rows = 1 << 47;
     _ = try lying.wantPositions();
     try testing.expectError(Error.CorruptParquetPage, lying.next(a));
+}
+
+test "a footer whose row groups' rows sum past u64 is a corrupt file, not an overflow" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const path = try std.fs.path.join(a, &.{ dir, "v2.parquet" });
+    try tmp.dir.writeFile(.{ .sub_path = "v2.parquet", .data = fx_v2 });
+    const r = try Reader.open(a, path);
+    const groups = try a.alloc(@TypeOf(r.md.row_groups[0]), 3);
+    for (groups) |*g| {
+        g.* = r.md.row_groups[0];
+        g.num_rows = std.math.maxInt(i64);
+    }
+    r.md.row_groups = groups;
+    try testing.expectError(Error.CorruptParquetPage, r.rowFirsts());
 }
 
 test "projection keeps only the named columns and never drops all of them" {
