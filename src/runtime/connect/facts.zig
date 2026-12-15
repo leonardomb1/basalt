@@ -100,6 +100,7 @@ pub fn askTable(env: *Env, tk: catalog.TableKey, parts: []const []const u8, fact
 
 /// A batch of `batchQuery`'s rows into `answers`, by the table index leading each.
 pub fn takeRows(answers: []TableAnswer, b: anytype) !void {
+    try hasColumns(b, 2 + fact_cols);
     var r: usize = 0;
     while (r < b.len) : (r += 1) {
         const k = index(b.columns[0].getValue(r)) orelse continue;
@@ -149,14 +150,30 @@ fn probeFacts(env: *Env, ca: std.mem.Allocator, conn: ast.Connection, info: SqlC
     const Ctx = struct { ca: std.mem.Allocator, out: *pushdown.Facts };
     try catalogQuery(env, conn, info, try factsQuery(env.arena, info.dialect, parts), Ctx{ .ca = ca, .out = out }, struct {
         fn rows(cx: Ctx, b: anytype) !void {
-            var r: usize = 0;
-            while (r < b.len) : (r += 1) {
-                const name = b.columns[0].getValue(r);
-                if (name.isNull()) continue;
-                try cx.out.put(try cx.ca.dupe(u8, name.string), try colFacts(cx.ca, b, r, 0));
-            }
+            return takeFacts(cx.ca, cx.out, b);
         }
     }.rows);
+}
+
+/// A batch of `factsQuery`'s rows into `out`, each column's facts by its name.
+fn takeFacts(ca: std.mem.Allocator, out: *pushdown.Facts, b: anytype) !void {
+    try hasColumns(b, fact_cols);
+    var r: usize = 0;
+    while (r < b.len) : (r += 1) {
+        const name = switch (b.columns[0].getValue(r)) {
+            .null => continue,
+            .string => |s| s,
+            else => return error.CatalogAnswerShape,
+        };
+        try out.put(try ca.dupe(u8, name), try colFacts(ca, b, r, 0));
+    }
+}
+
+/// A catalog answer with fewer than `want` columns is of another shape than its query
+/// asked, so it is refused before any column past its end is read; the caller then
+/// keeps text comparisons in the engine.
+fn hasColumns(b: anytype, want: usize) !void {
+    if (b.columns.len < want) return error.CatalogAnswerShape;
 }
 
 fn flag(v: Value) bool {
@@ -406,6 +423,29 @@ test "facts: one catalog query asks the facts and row statistic of several table
 
     try std.testing.expect((try batchQuery(a, .starrocks, &tables)) == null);
     try std.testing.expect((try batchQuery(a, .doris, &tables)) == null);
+}
+
+test "facts: a catalog answer of fewer columns than asked, or a name that is no text, is refused instead of read past" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const column = @import("../../exec/column.zig");
+    const Batch = @import("../../exec/batch.zig").Batch;
+    const int = types.Type.init(.int).asNullable();
+    var fields: [fact_cols]types.Schema.Field = undefined;
+    var cols: [fact_cols]column.Column = undefined;
+    for (&fields, &cols) |*f, *c| {
+        f.* = .{ .name = "x", .ty = int };
+        var b = column.Builder.init(a, int);
+        try b.append(.{ .int = 1 });
+        c.* = try b.finish();
+    }
+    const schema = types.Schema{ .fields = &fields };
+    var f0 = pushdown.Facts.init(a);
+    var answers = [_]TableAnswer{.{ .facts = &f0 }};
+    try std.testing.expectError(error.CatalogAnswerShape, takeRows(&answers, Batch{ .schema = &schema, .columns = cols[0..3], .len = 1 }));
+    try std.testing.expectError(error.CatalogAnswerShape, takeFacts(a, &f0, Batch{ .schema = &schema, .columns = cols[0..4], .len = 1 }));
+    try std.testing.expectError(error.CatalogAnswerShape, takeFacts(a, &f0, Batch{ .schema = &schema, .columns = &cols, .len = 1 }));
 }
 
 test "facts: a batch's rows land on their tables, a column's facts by its name and a table's statistic on its own row" {
