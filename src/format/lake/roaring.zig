@@ -171,6 +171,99 @@ pub fn rowsIn(arena: std.mem.Allocator, b: Bitmap) Error![]u64 {
     return out;
 }
 
+/// The rows `xs` names, in any order and repeated or not, as a bitmap: memory
+/// follows the distinct rows, never the span they lie in. Sorts `xs` in place.
+pub fn ofPositions(arena: std.mem.Allocator, xs: []u64) Error!Bitmap {
+    std.mem.sort(u64, xs, {}, std.sort.asc(u64));
+    var n: usize = 0;
+    for (xs, 0..) |x, i| if (i == 0 or x != xs[n - 1]) {
+        xs[n] = x;
+        n += 1;
+    };
+    return parse(arena, try serialize(arena, xs[0..n]));
+}
+
+/// What `combine` keeps of two bitmaps: the rows either holds, or the rows only
+/// the first holds.
+pub const Op = enum { either, first_only };
+
+/// The rows of `a` and `b` that `op` keeps, merged container by container. A
+/// container only one side holds is taken as it is where `op` keeps that side's
+/// rows, so memory follows the containers the bitmaps hold, never the rows they
+/// span; one both hold is rebuilt from its rows, an array of up to 4096 rows and a
+/// bitset past that.
+pub fn combine(arena: std.mem.Allocator, a: Bitmap, b: Bitmap, op: Op) Error!Bitmap {
+    if (b.containers.len == 0) return a;
+    if (a.containers.len == 0) return if (op == .either) b else .{};
+    var out = std.ArrayList(Container).empty;
+    var in_a: []bool = &.{};
+    var in_b: []bool = &.{};
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.containers.len or j < b.containers.len) {
+        const ha = if (i < a.containers.len) a.containers[i].high else std.math.maxInt(u64);
+        const hb = if (j < b.containers.len) b.containers[j].high else std.math.maxInt(u64);
+        if (ha < hb) {
+            try out.append(arena, a.containers[i]);
+            i += 1;
+            continue;
+        }
+        if (hb < ha) {
+            if (op == .either) try out.append(arena, b.containers[j]);
+            j += 1;
+            continue;
+        }
+        if (in_a.len == 0) {
+            in_a = try arena.alloc(bool, 1 << 16);
+            in_b = try arena.alloc(bool, 1 << 16);
+        }
+        @memset(in_a, true);
+        @memset(in_b, true);
+        _ = single(&a.containers[i]).clear(ha << 16, in_a);
+        _ = single(&b.containers[j]).clear(ha << 16, in_b);
+        for (in_a, in_b) |*x, y| x.* = switch (op) {
+            .either => !x.* or !y,
+            .first_only => !x.* and y,
+        };
+        if (try rebuilt(arena, ha, in_a)) |c| try out.append(arena, c);
+        i += 1;
+        j += 1;
+    }
+    var card: u64 = 0;
+    for (out.items) |*c| card += single(c).count(c.high << 16, 1 << 16);
+    if (out.items.len == 0) return .{};
+    const last = &out.items[out.items.len - 1];
+    const marks = if (in_a.len > 0) in_a else try arena.alloc(bool, 1 << 16);
+    @memset(marks, true);
+    _ = single(last).clear(last.high << 16, marks);
+    const top = std.mem.lastIndexOfScalar(bool, marks, false) orelse 0;
+    return .{ .containers = out.items, .cardinality = card, .end = (last.high << 16) + top + 1 };
+}
+
+/// The bitmap of container `c` alone, so `walk` reads only it.
+fn single(c: *const Container) Bitmap {
+    return .{ .containers = @as(*const [1]Container, c), .end = (c.high + 1) << 16 };
+}
+
+/// The container of bucket `high` holding the rows `held` marks, null for none: an
+/// array of up to 4096 rows, past that the bitset `ofRows` makes.
+fn rebuilt(arena: std.mem.Allocator, high: u64, held: []const bool) Error!?Container {
+    const n = std.mem.count(bool, held, &.{true});
+    if (n == 0) return null;
+    if (n > max_array) {
+        var c = (try ofRows(arena, held)).containers[0];
+        c.high = high;
+        return c;
+    }
+    const data = try arena.alloc(u8, n * 2);
+    var k: usize = 0;
+    for (held, 0..) |on, v| if (on) {
+        std.mem.writeInt(u16, data[k..][0..2], @intCast(v), .little);
+        k += 2;
+    };
+    return .{ .high = high, .kind = .array, .data = data };
+}
+
 /// Ascending distinct rows `xs` in the portable format `parse` reads (no magic):
 /// a bucket per high 32 bits, each a run-less roaring bitmap whose containers are
 /// arrays up to 4096 rows and bitsets past that, with the offsets the format gives.
@@ -523,4 +616,55 @@ test "rows written in the portable format parse back as the same rows, across bu
     try std.testing.expectEqual(@as(u64, xs.items.len), bm.cardinality);
     try std.testing.expectEqualSlices(u64, xs.items, try rowsIn(a, bm));
     try std.testing.expectEqual(@as(u64, 0), (try parse(a, try serialize(a, &.{}))).cardinality);
+}
+
+test "combine: the rows either bitmap holds or only the first does, a container one side holds taken as it is" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var w = Buf{ .a = a };
+    try w.int(u64, 1);
+    try w.int(u32, 0);
+    try w.int(u32, with_runs | (2 - 1) << 16);
+    try w.b.append(a, 0b10);
+    for ([_]u16{ 0, 1, 1, 65535, 3, 9, 1, 0, 65535 }) |x| try w.int(u16, x);
+    const runs = try parse(a, w.b.items);
+    var xs = [_]u64{ 9, 300_000, 4, 4 };
+    const few = try ofPositions(a, &xs);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 9, 300_000 }, try rowsIn(a, few));
+
+    const both = try combine(a, runs, few, .either);
+    try std.testing.expectEqual(Container.Kind.run, both.containers[1].kind);
+    try std.testing.expectEqual(@as(u64, 3 + 65_536 + 1), both.cardinality);
+    try std.testing.expectEqual(@as(u64, 300_001), both.end);
+    const got = try rowsIn(a, both);
+    try std.testing.expectEqualSlices(u64, &.{ 3, 4, 9, 65_536 }, got[0..4]);
+    try std.testing.expectEqual(@as(u64, 131_071), got[got.len - 2]);
+    try std.testing.expectEqual(@as(u64, 300_000), got[got.len - 1]);
+
+    const ran = try combine(a, runs, few, .first_only);
+    try std.testing.expectEqual(@as(u64, 1 + 65_536), ran.cardinality);
+    try std.testing.expectEqual(@as(u64, 131_072), ran.end);
+    try std.testing.expectEqual(@as(u64, 3), (try rowsIn(a, ran))[0]);
+    const left = try combine(a, few, runs, .first_only);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 300_000 }, try rowsIn(a, left));
+    try std.testing.expectEqual(@as(u64, 300_001), left.end);
+
+    var lo: [5000]u64 = undefined;
+    var hi: [4500]u64 = undefined;
+    for (&lo, 0..) |*x, k| x.* = k;
+    for (&hi, 0..) |*x, k| x.* = 2500 + k;
+    const p = try ofPositions(a, &lo);
+    const q = try ofPositions(a, &hi);
+    const wide = try combine(a, p, q, .either);
+    try std.testing.expectEqual(Container.Kind.bitset, wide.containers[0].kind);
+    try std.testing.expectEqual(@as(u64, 7000), wide.cardinality);
+    try std.testing.expectEqual(@as(u64, 7000), wide.end);
+    const head = try combine(a, p, q, .first_only);
+    try std.testing.expectEqual(Container.Kind.array, head.containers[0].kind);
+    try std.testing.expectEqual(@as(u64, 2500), head.cardinality);
+    try std.testing.expectEqual(@as(u64, 2500), head.end);
+    try std.testing.expectEqual(@as(u64, 0), (try combine(a, q, q, .first_only)).cardinality);
+    try std.testing.expectEqual(@as(u64, 4500), (try combine(a, .{}, q, .either)).cardinality);
+    try std.testing.expectEqual(@as(u64, 0), (try combine(a, .{}, q, .first_only)).cardinality);
 }

@@ -753,27 +753,29 @@ const FileDeletes = struct {
     /// The rows its manifest records, -1 when it records none.
     records: i64 = -1,
 
-    /// The deletes as a mask of the file's rows, its count the footer's, which no
-    /// column has proven yet: one past what the manifest records is refused before
-    /// the mask is sized by it.
+    /// The rows the deletes remove, held as the roaring containers of those rows:
+    /// memory follows what the delete files delete, never `rows`, the footer's count,
+    /// which no column has proven yet and which only bounds the rows they may name.
+    /// A count past what the manifest records is refused first.
     fn load(ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
         const self: *const FileDeletes = @ptrCast(@alignCast(ctx));
         if (self.records >= 0 and rows > @as(u64, @intCast(self.records)))
             return refuse("{s} has data file `{s}` whose footer counts {d} rows where its manifest records {d}; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", .{ self.name, baseName(self.file), rows, self.records });
-        const n = std.math.cast(usize, rows) orelse return error.OutOfMemory;
-        const gone = try arena.alloc(bool, n);
-        @memset(gone, false);
+        var out = roaring.Bitmap{};
+        var named = std.ArrayList(u64).empty;
         for (self.from) |x| switch (x.file.kind) {
-            .vector => try self.vector(arena, x.file, gone),
-            .position => try self.positions(arena, x.file, gone),
-            .equality => try self.equal(arena, x, gone),
+            .vector => out = try roaring.combine(arena, out, try self.vector(arena, x.file, rows), .either),
+            .position => try self.positions(arena, x.file, rows, &named),
+            .equality => try self.equal(arena, x, rows, &named),
         };
-        return roaring.ofRows(arena, gone);
+        if (named.items.len == 0) return out;
+        return roaring.combine(arena, out, try roaring.ofPositions(arena, named.items), .either);
     }
 
-    /// An equality delete file: every row of the data file whose values in the
-    /// file's columns are one of its rows, NULL matching NULL.
-    fn equal(self: *const FileDeletes, arena: std.mem.Allocator, x: Applied, gone: []bool) !void {
+    /// An equality delete file: every row of the data file, of its first `rows`,
+    /// whose values in the file's columns are one of its rows, NULL matching NULL,
+    /// added to `named`.
+    fn equal(self: *const FileDeletes, arena: std.mem.Allocator, x: Applied, rows: u64, named: *std.ArrayList(u64)) !void {
         var keys = std.StringHashMapUnmanaged(void).empty;
         var buf = std.array_list.Managed(u8).init(arena);
         {
@@ -796,23 +798,25 @@ const FileDeletes = struct {
         };
         defer r.close();
         const at = try indexes(arena, r.schema, x.names);
-        var row: usize = 0;
+        var row: u64 = 0;
         while (try r.next(arena)) |b| for (0..b.len) |i| {
             defer row += 1;
             buf.clearRetainingCapacity();
             try rowKey(&buf, b, at, i);
-            if (row < gone.len and keys.contains(buf.items)) gone[row] = true;
+            if (row < rows and keys.contains(buf.items)) try named.append(arena, row);
         };
     }
 
-    fn vector(self: *const FileDeletes, arena: std.mem.Allocator, x: *const DeleteFile, gone: []bool) !void {
+    /// A deletion vector of a file of `rows` rows, refused when it deletes past them.
+    fn vector(self: *const FileDeletes, arena: std.mem.Allocator, x: *const DeleteFile, rows: u64) !roaring.Bitmap {
         const bm = try readVector(arena, self.name, self.file, x);
-        if (bm.end > gone.len) return self.bad("has a deletion vector deleting row {d} of a file of {d} rows", .{ bm.end - 1, gone.len });
-        for (try roaring.rowsIn(arena, bm)) |r| gone[@intCast(r)] = true;
+        if (bm.end > rows) return self.bad("has a deletion vector deleting row {d} of a file of {d} rows", .{ bm.end - 1, rows });
+        return bm;
     }
 
-    /// A position delete file's rows naming this data file.
-    fn positions(self: *const FileDeletes, arena: std.mem.Allocator, x: *const DeleteFile, gone: []bool) !void {
+    /// A position delete file's rows naming this data file, added to `named`; one
+    /// past the file's `rows` is refused.
+    fn positions(self: *const FileDeletes, arena: std.mem.Allocator, x: *const DeleteFile, rows: u64, named: *std.ArrayList(u64)) !void {
         const r = pqread.Reader.openProjected(arena, x.path, &.{ "file_path", "pos" }) catch |e| {
             if (e == error.OutOfMemory) return e;
             return self.bad("could not read position delete file `{s}` ({s})", .{ baseName(x.path), @errorName(e) });
@@ -826,8 +830,8 @@ const FileDeletes = struct {
                 if (p != .string or !std.mem.eql(u8, p.string, self.file)) continue;
                 const q = b.columns[kq].getValue(i);
                 if (q != .int) continue;
-                if (q.int < 0 or q.int >= gone.len) return self.bad("has position delete file `{s}` deleting row {d} of a file of {d} rows", .{ baseName(x.path), q.int, gone.len });
-                gone[@intCast(q.int)] = true;
+                if (q.int < 0 or q.int >= rows) return self.bad("has position delete file `{s}` deleting row {d} of a file of {d} rows", .{ baseName(x.path), q.int, rows });
+                try named.append(arena, @intCast(q.int));
             }
         }
     }
@@ -1056,6 +1060,40 @@ test "iceberg: a data file's deletes are never sized by a footer counting more r
     try testing.expectEqual(0, (try FileDeletes.load(&fd, ar.allocator(), 60)).cardinality);
     try testing.expectError(error.LakeTableRefused, FileDeletes.load(&fd, ar.allocator(), 1 << 47));
     try testing.expectEqualStrings("t has data file `f.parquet` whose footer counts 140737488355328 rows where its manifest records 60; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?);
+}
+
+test "iceberg: a data file's deletes take memory by the rows they delete, not by a footer's count no column has proven" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const Puffin = struct {
+        fn blob(arena: std.mem.Allocator, rows: []const u64) ![]const u8 {
+            var b = std.array_list.Managed(u8).init(arena);
+            const bitmap = try roaring.serialize(arena, rows);
+            try b.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(4 + bitmap.len))));
+            try b.appendSlice(&std.mem.toBytes(std.mem.nativeToLittle(u32, @import("delta_dv.zig").portable_magic)));
+            try b.appendSlice(bitmap);
+            try b.appendSlice(&std.mem.toBytes(std.mem.nativeToBig(u32, std.hash.Crc32.hash(b.items[4..]))));
+            return b.items;
+        }
+    };
+    const one = try Puffin.blob(a, &.{ 1, 5, 70_000 });
+    const two = try Puffin.blob(a, &.{ 5, 9 });
+    try tmp.dir.writeFile(.{ .sub_path = "d.puffin", .data = try std.mem.concat(a, u8, &.{ one, two }) });
+    const path = try std.fs.path.join(a, &.{ dir, "d.puffin" });
+    const dv = DeleteFile{ .manifest = "", .recorded = path, .path = path, .kind = .vector, .seq = 1, .spec = 0, .part = "", .eq_ids = &.{}, .referenced = null, .offset = 0, .length = @intCast(one.len), .rows = 3, .lower_path = null, .upper_path = null };
+    var dv2 = dv;
+    dv2.offset = @intCast(one.len);
+    dv2.length = @intCast(two.len);
+    const lone = FileDeletes{ .name = "t", .file = "f.parquet", .path = "", .size = null, .mapping = undefined, .from = &.{.{ .file = &dv }} };
+    try testing.expectEqualSlices(u64, &.{ 1, 5, 70_000 }, try roaring.rowsIn(a, try FileDeletes.load(&lone, a, 1 << 46)));
+    const pair = FileDeletes{ .name = "t", .file = "f.parquet", .path = "", .size = null, .mapping = undefined, .from = &.{ .{ .file = &dv }, .{ .file = &dv2 } } };
+    try testing.expectEqualSlices(u64, &.{ 1, 5, 9, 70_000 }, try roaring.rowsIn(a, try FileDeletes.load(&pair, a, 1 << 46)));
+    try testing.expectError(error.LakeTableRefused, FileDeletes.load(&pair, a, 70_000));
+    try testing.expect(std.mem.indexOf(u8, @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?, "deleting row 70000 of a file of 70000 rows") != null);
 }
 
 test "iceberg: a gzipped metadata file whose size trailer claims more than DEFLATE expands to is refused by name before it is allocated" {
