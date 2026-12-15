@@ -559,7 +559,7 @@ const Table = struct {
         }
         if (mine.items.len == 0) return null;
         const ctx = try self.arena.create(FileDeletes);
-        ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items };
+        ctx.* = .{ .name = self.name, .file = d.recorded, .path = d.path, .size = d.size, .mapping = mapping, .from = mine.items, .records = d.rows };
         return .{ .ctx = ctx, .load = FileDeletes.load };
     }
 
@@ -753,9 +753,16 @@ const FileDeletes = struct {
     size: ?u64,
     mapping: *const fit.Mapping,
     from: []const Applied,
+    /// The rows its manifest records, -1 when it records none.
+    records: i64 = -1,
 
+    /// The deletes as a mask of the file's rows, its count the footer's, which no
+    /// column has proven yet: one past what the manifest records is refused before
+    /// the mask is sized by it.
     fn load(ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
         const self: *const FileDeletes = @ptrCast(@alignCast(ctx));
+        if (self.records >= 0 and rows > @as(u64, @intCast(self.records)))
+            return refuse("{s} has data file `{s}` whose footer counts {d} rows where its manifest records {d}; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", .{ self.name, baseName(self.file), rows, self.records });
         const n = std.math.cast(usize, rows) orelse return error.OutOfMemory;
         const gone = try arena.alloc(bool, n);
         @memset(gone, false);
@@ -1037,6 +1044,15 @@ test "iceberg: metadata file names give their version, others none" {
     try testing.expect(!isMetadataPath("metadata/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/metadata/orders.json"));
+}
+
+test "iceberg: a data file's deletes are never sized by a footer counting more rows than its manifest records" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const fd = FileDeletes{ .name = "t", .file = "f.parquet", .path = "", .size = null, .mapping = undefined, .from = &.{}, .records = 60 };
+    try testing.expectEqual(0, (try FileDeletes.load(&fd, ar.allocator(), 60)).cardinality);
+    try testing.expectError(error.LakeTableRefused, FileDeletes.load(&fd, ar.allocator(), 1 << 47));
+    try testing.expectEqualStrings("t has data file `f.parquet` whose footer counts 140737488355328 rows where its manifest records 60; basalt does not read the file, as its deletes are placed by row and the footer is corrupt", @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?);
 }
 
 test "iceberg: a gzipped metadata file whose size trailer claims more than DEFLATE expands to is refused by name before it is allocated" {
