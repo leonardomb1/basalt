@@ -1294,18 +1294,40 @@ const BulkProto = struct {
         @memset(flags, false);
         const max = flags[0..schema.fields.len];
         const not_null = flags[schema.fields.len..];
+        const found = try catalogFlags(conn, try conn.rowsOf(a, q.items), qtable, schema, max, not_null);
+        return .{ .max = max, .not_null = not_null, .keep_identity = found.keep_identity, .qtable = try gpa.dupe(u8, qtable), .tablock = lock and found.bare_heap };
+    }
+
+    /// The `(max)` and NOT NULL flags of `schema`'s columns, set in `max` and
+    /// `not_null`, from the rows `inspect` asks `sys.columns` for: a name and four
+    /// ints each. A row holding a NULL says nothing and is skipped; a reply of any
+    /// other shape fails the load, since a guess would declare the columns wrong.
+    fn catalogFlags(conn: *Conn, rows: []const Batch, qtable: []const u8, schema: types.Schema, max: []bool, not_null: []bool) !struct { keep_identity: bool, bare_heap: bool } {
         var keep_identity = false;
         var bare_heap = false;
-        for (try conn.rowsOf(a, q.items)) |b| for (0..b.len) |r| {
-            if (b.columns[4].getValue(r).int != 0) bare_heap = true;
-            const name = b.columns[0].getValue(r).string;
-            for (schema.fields, max, not_null) |f, *m, *nn| if (std.ascii.eqlIgnoreCase(f.name, name)) {
-                m.* = b.columns[1].getValue(r).int == -1;
-                nn.* = b.columns[3].getValue(r).int == 0;
-                if (b.columns[2].getValue(r).int != 0) keep_identity = true;
-            };
-        };
-        return .{ .max = max, .not_null = not_null, .keep_identity = keep_identity, .qtable = try gpa.dupe(u8, qtable), .tablock = lock and bare_heap };
+        for (rows) |b| {
+            const shaped = b.columns.len == 5 and b.columns[0].ty.kind == .string and for (b.columns[1..]) |c| {
+                if (c.ty.kind != .int) break false;
+            } else true;
+            if (!shaped) {
+                try conn.wire.printError("INSERT BULK into {s}: the server's sys.columns reply is not a name and four ints a row, so which columns are (max), NOT NULL or IDENTITY is unknown; point the connection at SQL Server or Azure SQL", .{qtable});
+                return error.QueryFailed;
+            }
+            row: for (0..b.len) |r| {
+                var v: [5]Value = undefined;
+                for (&v, b.columns) |*cv, c| {
+                    cv.* = c.getValue(r);
+                    if (cv.* == .null) continue :row;
+                }
+                if (v[4].int != 0) bare_heap = true;
+                for (schema.fields, max, not_null) |f, *m, *nn| if (std.ascii.eqlIgnoreCase(f.name, v[0].string)) {
+                    m.* = v[1].int == -1;
+                    nn.* = v[3].int == 0;
+                    if (v[2].int != 0) keep_identity = true;
+                };
+            }
+        }
+        return .{ .keep_identity = keep_identity, .bare_heap = bare_heap };
     }
 
     pub fn freeLayout(gpa: std.mem.Allocator, layout: Layout) void {
@@ -1472,6 +1494,49 @@ test "INSERT BULK rows of every kind" {
         "\xd1\x18\x00" ++ wide("[\"a b\",null]") ++ "\xd1\xff\xff",
         "\xd1\x02\x00" ++ wide("1") ++ "\x06\x00" ++ wide("a b") ++ "\x08\x00" ++ wide("2.50") ++ "\xd1\xff\xff\xff\xff\xff\xff\xd1\x04\x00" ++ wide("-2") ++ "\x00\x00\x08\x00" ++ wide("-0.1"),
     }, got);
+}
+
+/// A batch of `rows`, its columns of `kinds`, nullable, as a catalog reply holds them.
+fn rowsBatch(a: std.mem.Allocator, kinds: []const types.TypeKind, rows: []const []const Value) !Batch {
+    const cols = try a.alloc(column.Column, kinds.len);
+    const fields = try a.alloc(types.Schema.Field, kinds.len);
+    for (kinds, cols, fields, 0..) |k, *c, *f, i| {
+        f.* = .{ .name = "c", .ty = types.Type.init(k).asNullable() };
+        var b = column.Builder.init(a, f.ty);
+        for (rows) |row| try b.append(row[i]);
+        c.* = try b.finish();
+    }
+    const schema = try a.create(types.Schema);
+    schema.* = .{ .fields = fields };
+    return .{ .schema = schema, .columns = cols, .len = rows.len };
+}
+
+test "INSERT BULK reads the target's sys.columns reply only in its asked shape: a NULL row is skipped, another shape fails naming the fix" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var conn: Conn = .{ .wire = .{ .gpa = gpa, .stream = undefined, .msg = .init(gpa) } };
+    defer conn.wire.msg.deinit();
+    defer if (conn.wire.last_error.len > 0) gpa.free(conn.wire.last_error);
+    const schema: types.Schema = .{ .fields = &.{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = "note", .ty = types.Type.init(.string) } } };
+    var flags: [4]bool = @splat(false);
+    const catalog = [_]types.TypeKind{ .string, .int, .int, .int, .int };
+    const good = try rowsBatch(a, &catalog, &.{
+        &.{ .{ .string = "id" }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 0 }, .{ .int = 1 } },
+        &.{ .null, .{ .int = -1 }, .{ .int = 1 }, .null, .{ .int = 1 } },
+        &.{ .{ .string = "note" }, .{ .int = -1 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 } },
+    });
+    const found = try BulkProto.catalogFlags(&conn, &.{good}, "[t]", schema, flags[0..2], flags[2..]);
+    try std.testing.expect(found.keep_identity and found.bare_heap);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false }, &flags);
+
+    const short = try rowsBatch(a, &.{ .string, .int }, &.{&.{ .{ .string = "id" }, .{ .int = 4 } }});
+    const wrong = try rowsBatch(a, &.{ .string, .string, .int, .int, .int }, &.{&.{ .{ .string = "id" }, .{ .string = "4" }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 } }});
+    for ([_]Batch{ short, wrong }) |b| {
+        try std.testing.expectError(error.QueryFailed, BulkProto.catalogFlags(&conn, &.{b}, "[t]", schema, flags[0..2], flags[2..]));
+        try std.testing.expectEqualStrings("INSERT BULK into [t]: the server's sys.columns reply is not a name and four ints a row, so which columns are (max), NOT NULL or IDENTITY is unknown; point the connection at SQL Server or Azure SQL", conn.wire.last_error);
+    }
 }
 
 test "INSERT BULK cuts a long cell before a split surrogate pair and refuses invalid UTF-8, never repairs it (D7)" {
