@@ -156,11 +156,16 @@ fn inflate(
     }, win) catch return Error.CorruptCompressedData;
 }
 
+/// A frame's window is at most the size it decodes to, as no match reaches past the
+/// output's start, so the window is the larger of the default and `out`: a
+/// single-segment frame of a large buffer, whose window is its content size, reads.
+/// The buffer holds the window and a block besides, as the decoder requires.
 fn zstdDecode(arena: std.mem.Allocator, src: []const u8, out: []u8) Error!void {
-    const win = try arena.alloc(u8, std.compress.zstd.default_window_len);
+    const window = std.math.cast(u32, @max(std.compress.zstd.default_window_len, out.len)) orelse return Error.CorruptCompressedData;
+    const win = try arena.alloc(u8, @as(usize, window) + std.compress.zstd.block_size_max);
     defer arena.free(win);
     var in: std.Io.Reader = .fixed(src);
-    var d = std.compress.zstd.Decompress.init(&in, win, .{});
+    var d = std.compress.zstd.Decompress.init(&in, win, .{ .window_len = window });
     d.reader.readSliceAll(out) catch return Error.CorruptCompressedData;
     try expectExhausted(&d.reader);
 }
@@ -771,6 +776,17 @@ test "a zstd page of RLE blocks expanding past 1024:1 is read, as the format all
     try t.expectEqual(@as(usize, n), out.len);
     try t.expect(std.mem.allEqual(u8, out, 'x'));
     try t.expectError(Error.CorruptCompressedData, decompress(a, .zstd, frame, frame.len * zstd_max_ratio + 1));
+}
+
+test "a zstd frame whose window is past 8 MiB, as a single-segment frame of a large buffer has, is read" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const n = 128 * (128 << 10);
+    const frame = try rleZstdFrame(a, 128, 'y');
+    const out = try decompress(a, .zstd, frame, n);
+    try t.expectEqual(@as(usize, n), out.len);
+    try t.expect(std.mem.allEqual(u8, out, 'y'));
 }
 
 test "snappyHead: a block's first literal, short or long-tagged; null when it opens with a copy" {
