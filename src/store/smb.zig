@@ -548,13 +548,14 @@ pub const Session = struct {
         try self.loggedIn(m);
     }
 
-    /// NTLMv2 in SPNEGO, naming the service's SPN as its target. No MIC: inside SPNEGO
-    /// a MIC obliges a mechListMIC (MS-SPNG), which needs NTLM signing this client does
-    /// not negotiate. On 3.1.1 the pre-authentication hash under the signed last reply
-    /// covers these messages instead.
+    /// NTLMv2 in SPNEGO, naming the service's SPN as its target. When the challenge has a
+    /// timestamp and grants NTLM signing, the Type 3 carries a MIC over the three NTLM
+    /// messages and, as MS-SPNG 3.1.5.1 then requires, the mechListMIC over the
+    /// mechanisms offered; the server's must come back with its last reply (RFC 4178 §5 c).
+    /// On 3.1.1 the pre-authentication hash under the signed last reply also covers them.
     fn loginNtlm(self: *Session) Error!void {
         const cred = ntlm.Credential{ .domain = self.cfg.domain, .user = self.cfg.user, .password = self.cfg.password };
-        const t1 = ntlm.negotiate(self.gpa, cred) catch return error.SmbFailure;
+        const t1 = ntlm.negotiate(self.gpa, .spnego) catch return error.SmbFailure;
         defer self.gpa.free(t1);
         const init_tok = spnego.init(self.gpa, t1) catch return error.SmbFailure;
         defer self.gpa.free(init_tok);
@@ -570,18 +571,21 @@ pub const Session = struct {
         var nonce: [8]u8 = undefined;
         std.crypto.random.bytes(&nonce);
         var spn_buf: [300]u8 = undefined;
-        const ex = ntlm.Exchange{ .negotiate = t1, .challenge = chal, .spn = try self.servicePrincipal(&spn_buf), .mic = false };
+        const ex = ntlm.Exchange{ .negotiate = t1, .challenge = chal, .spn = try self.servicePrincipal(&spn_buf), .mic = .spnego };
         const auth = ntlm.authenticateKeyed(self.gpa, cred, ex, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
             error.OutOfMemory => return error.SmbFailure,
             else => return fail(error.SmbProtocol, "the server's NTLM challenge is malformed", .{}),
         };
         defer self.gpa.free(auth.msg);
-        const resp_tok = spnego.response(self.gpa, auth.msg) catch return error.SmbFailure;
+        var list_mic: [16]u8 = undefined;
+        if (auth.signer) |s| list_mic = s.sign(0, &spnego.ntlm_mech_list);
+        const resp_tok = spnego.response(self.gpa, auth.msg, if (auth.signer != null) &list_mic else null) catch return error.SmbFailure;
         defer self.gpa.free(resp_tok);
 
         const m2 = try self.sessionSetup(resp_tok, auth.session_key);
         defer self.gpa.free(m2.bytes);
         if (m2.status != Status.success) return self.logonFailed(m2.status);
+        try checkMechListMic(auth.signer, sessionBlob(m2));
         try self.loggedIn(m2);
     }
 
@@ -1365,6 +1369,17 @@ pub fn ccmDecrypt(msg: []u8, ct: []const u8, tag: [16]u8, aad: []const u8, nonce
     }
 }
 
+/// The mechListMIC of the server's last SPNEGO reply, which RFC 4178 §5 c) has it send
+/// once basalt sent one (`signer` set): made with its NTLM signing key, message 0, over
+/// the mechanisms offered.
+fn checkMechListMic(signer: ?ntlm.Signer, blob: []const u8) Error!void {
+    const s = signer orelse return;
+    const theirs = spnego.mechListMic(blob) orelse
+        return fail(error.SmbSignature, "the server accepted the NTLM login without the SPNEGO mechListMIC that RFC 4178 §5 has it return for basalt's — the negotiation may have been altered in transit", .{});
+    if (!s.verify(0, &spnego.ntlm_mech_list, theirs))
+        return fail(error.SmbSignature, "the server's SPNEGO mechListMIC does not match the mechanisms basalt offered — the negotiation was altered in transit, or the server signs with other NTLM keys", .{});
+}
+
 fn krbFailed(e: anyerror) Error {
     const why = netconn.lastNote();
     return switch (e) {
@@ -1661,6 +1676,26 @@ test "smb: a response claiming to be NEGOTIATE does not skip the signature check
     s.signing = true;
     s.signing_key = [_]u8{7} ** 16;
     try std.testing.expectError(error.SmbSignature, s.wait(5));
+}
+
+test "smb: an NTLM login that sent a mechListMIC requires the server's, made with its NTLM signing key over the mechanisms offered" {
+    const signer = ntlm.Signer.init([_]u8{0x55} ** 16);
+    const head = [_]u8{ 0xa1, 0x1b, 0x30, 0x19, 0xa0, 0x03, 0x0a, 0x01, 0x00, 0xa3, 0x12, 0x04, 0x10 };
+    var done: [head.len + 16]u8 = undefined;
+    @memcpy(done[0..head.len], &head);
+    _ = try std.fmt.hexToBytes(done[head.len..], "01000000" ++ "3bdec7b235306e47" ++ "00000000");
+    try checkMechListMic(signer, &done);
+    try checkMechListMic(null, &done);
+
+    var bent = done;
+    bent[head.len + 5] ^= 1;
+    try std.testing.expectError(error.SmbSignature, checkMechListMic(signer, &bent));
+    try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "does not match") != null);
+
+    const bare = [_]u8{ 0xa1, 0x07, 0x30, 0x05, 0xa0, 0x03, 0x0a, 0x01, 0x00 };
+    try std.testing.expectError(error.SmbSignature, checkMechListMic(signer, &bare));
+    try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "without") != null);
+    try checkMechListMic(null, &bare);
 }
 
 /// A session on `stream` as after a signed 3.0.2 login whose NEGOTIATE offered 2.1 to
