@@ -1017,6 +1017,7 @@ const TdsCursor = struct {
                 _ = try self.reader.readByte();
                 const prec = try self.reader.readByte();
                 const scale = try self.reader.readByte();
+                if (prec < 1 or prec > decimal.max_digits or scale > prec) return error.InvalidTdsScale;
                 d.scale = scale;
                 d.engine_type = types.Type.decimal(prec, scale).asNullable();
             },
@@ -2072,6 +2073,33 @@ test "decodeDecimal: sign byte + little-endian magnitude at the column scale" {
     try std.testing.expectEqual(@as(u8, 2), pos.scale);
     const neg = try decodeDecimal(d, &.{ 0, 0x39, 0x30, 0, 0 });
     try std.testing.expectEqual(@as(i128, -12345), neg.unscaled);
+}
+
+test "a decimal column of a precision or scale SQL Server cannot send is refused at its metadata, never written past 38 digits" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cases = [_]struct { prec: u8, scale: u8, ok: bool }{
+        .{ .prec = 38, .scale = 38, .ok = true },
+        .{ .prec = 1, .scale = 0, .ok = true },
+        .{ .prec = 18, .scale = 60, .ok = false },
+        .{ .prec = 60, .scale = 50, .ok = false },
+        .{ .prec = 0, .scale = 0, .ok = false },
+        .{ .prec = 10, .scale = 11, .ok = false },
+    };
+    for (cases) |c| {
+        var src = std.Io.Reader.fixed(try framePackets(a, &.{ 0x6C, 17, c.prec, c.scale }, 64));
+        const cur = try gpa.create(TdsCursor);
+        defer gpa.destroy(cur);
+        cur.* = .{ .gpa = gpa, .conn = undefined, .reader = PacketReader.init(gpa, &src), .meta_arena = undefined, .cols = &.{}, .schema = undefined, .done = false };
+        defer cur.reader.deinit();
+        if (c.ok) {
+            try std.testing.expectEqual(c.scale, (try cur.parseTypeInfo()).scale);
+        } else {
+            try std.testing.expectError(error.InvalidTdsScale, cur.parseTypeInfo());
+        }
+    }
 }
 
 test "a body of a length its type cannot have is an error, never a cut-off value or a 1970 date" {
