@@ -65,7 +65,11 @@ pub fn withoutLogins(buf: []u8, msg: []const u8) []const u8 {
         const host = rest[at + 3 ..];
         const end = std.mem.indexOfAny(u8, host, authority_end) orelse host.len;
         n += copyClipped(buf[n..], rest[0 .. at + 3]);
-        rest = if (std.mem.lastIndexOfScalar(u8, host[0..end], '@')) |amp| host[amp + 1 ..] else host;
+        const login = !namesContainer(rest[0..at]);
+        rest = host;
+        if (login) if (std.mem.lastIndexOfScalar(u8, host[0..end], '@')) |amp| {
+            rest = host[amp + 1 ..];
+        };
     }
     n += copyClipped(buf[n..], rest);
     return buf[0..n];
@@ -74,6 +78,16 @@ pub fn withoutLogins(buf: []u8, msg: []const u8) []const u8 {
 /// What ends a URL's authority inside a message: its path, query or fragment, or the
 /// space, quote or backtick the message closes the URL with.
 const authority_end = "/?#` \t\r\n'\"";
+
+/// Whether the scheme ending `before` is Azure's `abfs[s]` or `wasb[s]`, whose
+/// `container@account` holds no login.
+fn namesContainer(before: []const u8) bool {
+    var i = before.len;
+    while (i > 0 and std.ascii.isAlphanumeric(before[i - 1])) i -= 1;
+    const s = before[i..];
+    for ([_][]const u8{ "abfs", "abfss", "wasb", "wasbs" }) |x| if (std.ascii.eqlIgnoreCase(s, x)) return true;
+    return false;
+}
 
 fn copyClipped(dst: []u8, src: []const u8) usize {
     const k = @min(dst.len, src.len);
@@ -128,6 +142,7 @@ test "withoutLogins drops the login of every URL in a message and leaves the res
         .{ "`smb://d;u:p@w@srv/s/a b.csv`", "`smb://srv/s/a b.csv`" },
         .{ "http://u:pw@h", "http://h" },
         .{ "a :// b @c", "a :// b @c" },
+        .{ "`abfss://ctr@acct.dfs.core.windows.net/t` or WASBS://c@a.blob.core.windows.net/x", "`abfss://ctr@acct.dfs.core.windows.net/t` or WASBS://c@a.blob.core.windows.net/x" },
         .{ "no url here", "no url here" },
         .{ "", "" },
     };
