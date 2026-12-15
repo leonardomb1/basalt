@@ -57,6 +57,20 @@ pub const Options = struct {
     tls: sql.TlsMode = .off,
 };
 
+/// `given` with its host, user, password and database copied into one buffer, `text`,
+/// which the options then point into.
+fn ownedOptions(gpa: std.mem.Allocator, given: Options) !struct { opts: Options, text: []u8 } {
+    const text = try std.mem.concat(gpa, u8, &.{ given.host, given.user, given.password, given.database });
+    var opts = given;
+    var at: usize = 0;
+    inline for (.{ "host", "user", "password", "database" }) |f| {
+        const n = @field(given, f).len;
+        @field(opts, f) = text[at..][0..n];
+        at += n;
+    }
+    return .{ .opts = opts, .text = text };
+}
+
 pub const Conn = struct {
     gpa: std.mem.Allocator,
     opts: Options,
@@ -72,17 +86,27 @@ pub const Conn = struct {
     /// `fe` was left mid-reply by a read that stopped early, or spent by a reply
     /// that failed partway, and could not be replaced (`renewFrontend`): it is only closed.
     broken: bool = false,
+    /// The text `opts` points into, copied at connect (`ownedOptions`), as a pooled
+    /// connection outlives the configuration that opened it; empty when `opts` is
+    /// borrowed.
+    opts_text: []u8 = &.{},
 
     /// Logged in to the frontend's Flight port, the session in `opts.database`; a
     /// failure leaves the server's words as the error's note (`netconn.explain`).
-    pub fn connect(gpa: std.mem.Allocator, opts: Options) !*Conn {
+    pub fn connect(gpa: std.mem.Allocator, given: Options) !*Conn {
         netconn.clearNote();
-        const fe = try h2.Conn.open(gpa, opts.host, opts.port, opts.timeouts, opts.tls);
-        const self = gpa.create(Conn) catch |e| {
-            fe.close();
+        const own = try ownedOptions(gpa, given);
+        const opts = own.opts;
+        const fe = h2.Conn.open(gpa, opts.host, opts.port, opts.timeouts, opts.tls) catch |e| {
+            gpa.free(own.text);
             return e;
         };
-        self.* = .{ .gpa = gpa, .opts = opts, .fe = fe, .err_buf = .init(gpa) };
+        const self = gpa.create(Conn) catch |e| {
+            fe.close();
+            gpa.free(own.text);
+            return e;
+        };
+        self.* = .{ .gpa = gpa, .opts = opts, .opts_text = own.text, .fe = fe, .err_buf = .init(gpa) };
         errdefer self.close();
         self.login() catch |e| {
             const said = if (self.last_error.len > 0) self.last_error else self.fe.wire.last_error;
@@ -128,6 +152,7 @@ pub const Conn = struct {
         self.fe.close();
         if (self.auth.len > 0) gpa.free(self.auth);
         if (self.cookie.len > 0) gpa.free(self.cookie);
+        if (self.opts_text.len > 0) gpa.free(self.opts_text);
         self.err_buf.deinit();
         gpa.destroy(self);
     }
@@ -527,6 +552,26 @@ fn flightData(msg: []const u8) !arrow.Fed {
         if (f.number == 1000) out.body = f.bytes;
     }
     return out;
+}
+
+test "flight: a connection's options are its own copy, so freeing the configuration that opened it leaves them whole" {
+    const gpa = std.testing.allocator;
+    const host = try gpa.dupe(u8, "fe.example");
+    const user = try gpa.dupe(u8, "ana");
+    const password = try gpa.dupe(u8, "s3cret");
+    const database = try gpa.dupe(u8, "sales");
+    const own = try ownedOptions(gpa, .{ .host = host, .port = 9408, .user = user, .password = password, .database = database, .tls = .require });
+    defer gpa.free(own.text);
+    for ([_][]u8{ host, user, password, database }) |s| {
+        @memset(s, 'x');
+        gpa.free(s);
+    }
+    try std.testing.expectEqualStrings("fe.example", own.opts.host);
+    try std.testing.expectEqualStrings("ana", own.opts.user);
+    try std.testing.expectEqualStrings("s3cret", own.opts.password);
+    try std.testing.expectEqualStrings("sales", own.opts.database);
+    try std.testing.expectEqual(@as(u16, 9408), own.opts.port);
+    try std.testing.expectEqual(sql.TlsMode.require, own.opts.tls);
 }
 
 test "flight: a cursor stopped mid-reply on the frontend replaces it once, or marks it broken, never closing it twice" {
