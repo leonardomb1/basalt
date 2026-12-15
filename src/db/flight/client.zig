@@ -346,12 +346,12 @@ const Cursor = struct {
         }
     }
 
-    /// Ends the cursor; true when it read its rows to the end, so its connection
-    /// serves another query, else the connection is closed too.
-    fn detach(p: *anyopaque) bool {
-        const self: *Cursor = @ptrCast(@alignCast(p));
+    /// Ends the cursor. With `keep`, one that read its rows to the end leaves its
+    /// connection to serve another query and says true; any other closes the
+    /// connection too, as `sql.Cursor.close` does.
+    fn end(self: *Cursor, keep: bool) bool {
         const c = self.conn;
-        const whole = self.done and self.call == null;
+        const whole = keep and self.done and self.call == null;
         const gpa = c.gpa;
         self.reader.close();
         self.drop(whole);
@@ -359,6 +359,10 @@ const Cursor = struct {
         gpa.destroy(self);
         if (!whole) c.close();
         return whole;
+    }
+
+    fn detach(p: *anyopaque) bool {
+        return @as(*Cursor, @ptrCast(@alignCast(p))).end(true);
     }
 
     fn isSchema(meta: []const u8) bool {
@@ -402,12 +406,7 @@ const cursor_vtable = sql.Cursor.VTable{
     }.f,
     .close = struct {
         fn f(p: *anyopaque) void {
-            const self: *Cursor = @ptrCast(@alignCast(p));
-            const gpa = self.conn.gpa;
-            self.reader.close();
-            self.drop(true);
-            self.arena.deinit();
-            gpa.destroy(self);
+            _ = @as(*Cursor, @ptrCast(@alignCast(p))).end(false);
         }
     }.f,
     .last_error = struct {
@@ -512,6 +511,26 @@ test "flight: a cursor stopped mid-reply on the frontend replaces it once, or ma
             try std.testing.expectError(error.ServerClosedConnection, c.flightInfo(ar.allocator(), "SELECT 1"));
             try std.testing.expect(std.mem.indexOf(u8, c.last_error, "could not be reopened") != null);
         }
+    }
+}
+
+test "flight: closing a cursor closes its connection, as every driver's does; detaching one read whole keeps it" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+    defer server.deinit();
+    const port = server.listen_address.getPort();
+    for ([_]bool{ false, true }) |detached| {
+        const c = try gpa.create(Conn);
+        c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{}), .err_buf = .init(gpa) };
+        const cur = try gpa.create(Cursor);
+        cur.* = .{ .conn = c, .arena = .init(gpa), .done = detached };
+        cur.reader = try arrow.Reader.openBytes(cur.arena.allocator(), @embedFile("../../format/testdata/pyarrow_stream.arrows"), null);
+        const q: sql.Cursor = .{ .ptr = cur, .vtable = &cursor_vtable };
+        if (detached) {
+            try std.testing.expect(q.detach());
+            c.close();
+        } else q.close();
     }
 }
 
