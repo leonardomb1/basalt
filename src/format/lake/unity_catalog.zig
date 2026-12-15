@@ -178,7 +178,8 @@ pub const Session = struct {
         if (reply.code == 404) return null;
         if (reply.code != 200) return status(self.ref.conn, "loading the table", reply);
         const v = try self.json(reply.body, "loading");
-        const md = v.object.get("metadata") orelse return refuse("Unity Catalog `{s}` answered loading `{s}` without its metadata", .{ self.ref.conn, try self.shownName() });
+        const md = v.object.get("metadata") orelse std.json.Value.null;
+        if (md != .object) return refuse("Unity Catalog `{s}` answered loading `{s}` without its metadata", .{ self.ref.conn, try self.shownName() });
         const loc = text(md.object.get("location")) orelse return refuse("Unity Catalog `{s}` gives table `{s}` no location", .{ self.ref.conn, try self.shownName() });
         var commits = std.array_list.Managed(Commit).init(self.arena);
         if (v.object.get("commits")) |cs| if (cs == .array) for (cs.array.items) |c| {
@@ -501,6 +502,7 @@ test "unity_catalog: a table's location is its root only when absolute, a local 
     defer ar.deinit();
     const a = ar.allocator();
     try loadRefused(a, "uc_relative", "{\"metadata\":{\"location\":\"tables/t\"}}", "`tables/t`, which is relative");
+    try loadRefused(a, "uc_md_text", "{\"metadata\":\"s3://b/t\"}", "without its metadata");
     try register("uc_far", .{ .uri = "https://uc.example.com:8443" });
     const far = try Session.open(a, "unity://uc_far/main/s/t/");
     for ([_][]const u8{ "file:///data/t", "file:/data/t", "/data/t" }) |loc| {
