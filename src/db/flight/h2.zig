@@ -71,9 +71,9 @@ pub const Conn = struct {
     frame: []u8 = &.{},
     /// Bytes read on the connection not yet handed back in a WINDOW_UPDATE.
     unacked: u32 = 0,
-    /// A frame read failed partway or a header block went undecoded, so the byte
-    /// stream or the HPACK table no longer matches the server's (RFC 7540 4.3):
-    /// no further call starts on it.
+    /// A frame read or a request write failed partway, a header block went
+    /// undecoded, or the server sent GOAWAY, so the byte stream or the HPACK table no
+    /// longer matches the server's (RFC 7540 4.3, 6.8): no further call starts on it.
     spent: bool = false,
 
     /// An HTTP/2 connection to `host:port`, its preface and settings sent.
@@ -166,6 +166,7 @@ pub const Conn = struct {
                 try self.wire.flush();
             },
             .goaway => {
+                self.spent = true;
                 const code = if (f.payload.len >= 8) std.mem.readInt(u32, f.payload[4..8], .big) else 0;
                 const debug = if (f.payload.len > 8) f.payload[8..] else "";
                 try self.wire.printError("{s}: the server ended the HTTP/2 connection (GOAWAY, code {d}){s}{s}", .{ self.authority, code, if (debug.len > 0) ": " else "", debug });
@@ -173,6 +174,42 @@ pub const Conn = struct {
             },
             else => {},
         }
+    }
+
+    /// The fields of the header block HEADERS frame `f` opens, with its CONTINUATIONs,
+    /// decoded into `arena`. A block on a stream no call reads is decoded too, since
+    /// the HPACK table follows every block in order (RFC 7541 2.2); one that cannot be
+    /// leaves the connection spent.
+    fn headerBlock(self: *Conn, f: Frame, arena: std.mem.Allocator) ![]Header {
+        errdefer self.spent = true;
+        var block = std.array_list.Managed(u8).init(self.wire.gpa);
+        defer block.deinit();
+        var part = try Call.unpad(f);
+        if (f.flags & flag_priority != 0) {
+            if (part.len < 5) return Error.FlightProtocol;
+            part = part[5..];
+        }
+        var end_headers = f.flags & flag_end_headers != 0;
+        var frames: usize = 1;
+        while (true) : (frames += 1) {
+            if (part.len > max_block - block.items.len) return self.fail("the server sent a header block past 64 KiB", .{});
+            try block.appendSlice(part);
+            if (end_headers) break;
+            if (frames == max_block_frames) return self.fail("the server sent a header block in more than {d} frames", .{max_block_frames});
+            const k = try self.readFrame();
+            if (k.t != .continuation or k.stream != f.stream) return Error.FlightProtocol;
+            part = k.payload;
+            end_headers = k.flags & flag_end_headers != 0;
+        }
+        return self.hp.decode(arena, block.items) catch |e| switch (e) {
+            error.HeaderListTooLarge => self.fail("the server sent headers past the 256 KiB this client announced", .{}),
+            else => Error.FlightProtocol,
+        };
+    }
+
+    fn fail(self: *Conn, comptime fmt: []const u8, args: anytype) anyerror {
+        try self.wire.printError("{s}: " ++ fmt, .{self.authority} ++ args);
+        return error.FlightQueryFailed;
     }
 };
 
@@ -221,6 +258,7 @@ pub const Call = struct {
             .{ .name = "user-agent", .value = "basalt" },
         });
         try hpack.encode(&block, extra);
+        errdefer conn.spent = true;
         var rest = block.items;
         var first = true;
         while (true) {
@@ -318,7 +356,15 @@ pub const Call = struct {
         const f = try c.readFrame();
         if (f.stream == 0) return c.control(f);
         if (f.stream != self.id) {
-            if (f.t == .data) try self.credit(@intCast(f.payload.len), false);
+            switch (f.t) {
+                .data => try self.credit(@intCast(f.payload.len), false),
+                .headers => {
+                    var scratch = std.heap.ArenaAllocator.init(self.gpa);
+                    defer scratch.deinit();
+                    _ = try c.headerBlock(f, scratch.allocator());
+                },
+                else => {},
+            }
             return;
         }
         switch (f.t) {
@@ -329,36 +375,11 @@ pub const Call = struct {
                 try self.credit(@intCast(f.payload.len), !self.ended);
             },
             .headers => {
-                errdefer c.spent = true;
-                var block = std.array_list.Managed(u8).init(self.gpa);
-                defer block.deinit();
-                var p = try unpad(f);
-                if (f.flags & flag_priority != 0) {
-                    if (p.len < 5) return Error.FlightProtocol;
-                    p = p[5..];
-                }
-                const end_stream = f.flags & flag_end_stream != 0;
-                var end_headers = f.flags & flag_end_headers != 0;
-                var part = p;
-                var frames: usize = 1;
-                while (true) : (frames += 1) {
-                    if (part.len > max_block - block.items.len) return self.fail("the server sent a header block past 64 KiB", .{});
-                    try block.appendSlice(part);
-                    if (end_headers) break;
-                    if (frames == max_block_frames) return self.fail("the server sent a header block in more than {d} frames", .{max_block_frames});
-                    const k = try c.readFrame();
-                    if (k.t != .continuation or k.stream != self.id) return Error.FlightProtocol;
-                    part = k.payload;
-                    end_headers = k.flags & flag_end_headers != 0;
-                }
-                const hs = c.hp.decode(self.hdr_arena.allocator(), block.items) catch |e| return switch (e) {
-                    error.HeaderListTooLarge => self.fail("the server sent headers past the 256 KiB this client announced", .{}),
-                    else => Error.FlightProtocol,
-                };
+                const hs = try c.headerBlock(f, self.hdr_arena.allocator());
                 for (hs) |h| self.hdr_size += hpack.fieldSize(h);
                 if (self.hdr_size > hpack.max_list) return self.fail("the server sent headers past the 256 KiB this client announced", .{});
                 try self.headers.appendSlice(hs);
-                if (end_stream) self.ended = true;
+                if (f.flags & flag_end_stream != 0) self.ended = true;
             },
             .rst_stream => {
                 const code = if (f.payload.len >= 4) std.mem.readInt(u32, f.payload[0..4], .big) else 0;
@@ -405,8 +426,7 @@ pub const Call = struct {
     }
 
     fn fail(self: *Call, comptime fmt: []const u8, args: anytype) anyerror {
-        try self.conn.wire.printError("{s}: " ++ fmt, .{self.conn.authority} ++ args);
-        return error.FlightQueryFailed;
+        return self.conn.fail(fmt, args);
     }
 };
 
@@ -427,6 +447,34 @@ const ReplyServer = struct {
         while ((conn.stream.read(&sink) catch 0) > 0) {}
     }
 };
+
+test "h2: another stream's header block is decoded too, so a later block naming its table entry reads right; a GOAWAY spends the connection" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const indexed = [_]u8{ 0x40, 11 } ++ "grpc-status".* ++ [_]u8{ 1, '0' };
+    var reply = std.array_list.Managed(u8).init(a);
+    try reply.appendSlice(&frameHead(.headers, flag_end_headers, 3, indexed.len));
+    try reply.appendSlice(&indexed);
+    try reply.appendSlice(&frameHead(.headers, flag_end_headers | flag_end_stream, 1, 1));
+    try reply.append(0xBE);
+    var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+    defer server.deinit();
+    var seen: [preface.len + 9 + 24]u8 = undefined;
+    const th = try std.Thread.spawn(.{}, ReplyServer.serve, .{ &server, reply.items, &seen });
+    defer th.join();
+    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+    defer c.close();
+    const call = try Call.start(c, "/x.Y/Z", &.{}, "m");
+    defer call.finish();
+    try std.testing.expect((try call.next()) == null);
+    try std.testing.expectEqual(@as(?u32, 0), call.status);
+    try std.testing.expect(!c.spent);
+    const goaway = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0 };
+    try std.testing.expectError(error.ServerClosedConnection, c.control(.{ .t = .goaway, .flags = 0, .stream = 0, .payload = &goaway }));
+    try std.testing.expect(c.spent);
+}
 
 test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call before room is made for them; the client announces its header list size" {
     const gpa = std.testing.allocator;
