@@ -6,10 +6,12 @@
 //! carries the user and password as HTTP Basic credentials, as the servers'
 //! authentication middleware takes them on any call; the bearer token the reply's
 //! `authorization` header hands back, and any cookies it sets, go with every later
-//! call, to the frontend and to the backends alike. A query is `GetFlightInfo` on a
-//! `CommandStatementQuery`; the `FlightInfo` lists endpoints, each a ticket and the
-//! places that serve it (`grpc://host:port`, or none: the frontend itself). The rows
-//! are read endpoint after endpoint by `DoGet`, each stream's `FlightData` messages
+//! call, to the frontend and to the backends alike; a server that hands back no
+//! token leaves the Basic credentials, which go to the frontend alone. A query is
+//! `GetFlightInfo` on a `CommandStatementQuery`; the `FlightInfo` lists endpoints,
+//! each a ticket and the places that serve it (`grpc://host:port`, or none: the
+//! frontend itself). The rows are read endpoint after endpoint by `DoGet`, each
+//! stream's `FlightData` messages
 //! (an IPC message header and its body) handed to the Arrow IPC reader as they
 //! arrive; a later endpoint's leading schema is stepped past.
 //!
@@ -153,10 +155,13 @@ pub const Conn = struct {
         self.cookie = try out.toOwnedSlice();
     }
 
-    /// The headers every call after the handshake sends.
-    fn creds(self: *const Conn, buf: *[2]h2.Header) []const h2.Header {
+    /// The headers a call on `on` sends: the cookies, and the `authorization` on
+    /// the frontend's connection. A place the server named gets it only as a bearer
+    /// token, never as the Basic credentials, which would hand the password to
+    /// whatever host the reply put there.
+    fn creds(self: *const Conn, on: *const h2.Conn, buf: *[2]h2.Header) []const h2.Header {
         var n: usize = 0;
-        if (self.auth.len > 0) {
+        if (self.auth.len > 0 and (on == self.fe or std.ascii.startsWithIgnoreCase(self.auth, "Bearer "))) {
             buf[n] = .{ .name = "authorization", .value = self.auth };
             n += 1;
         }
@@ -188,7 +193,7 @@ pub const Conn = struct {
         }
         const desc = try descriptor(arena, text);
         var hb: [2]h2.Header = undefined;
-        const call = try h2.Call.start(self.fe, svc ++ "GetFlightInfo", self.creds(&hb), desc);
+        const call = try h2.Call.start(self.fe, svc ++ "GetFlightInfo", self.creds(self.fe, &hb), desc);
         defer call.finish();
         var info: []const u8 = "";
         while (try call.next()) |m| info = try arena.dupe(u8, m);
@@ -206,7 +211,7 @@ pub const Conn = struct {
             const on = try self.dataConn(ep, null);
             defer if (on != self.fe) on.close();
             var hb: [2]h2.Header = undefined;
-            const call = h2.Call.start(on, svc ++ "DoGet", self.creds(&hb), ep.ticket) catch |e| return self.keep(e, on);
+            const call = h2.Call.start(on, svc ++ "DoGet", self.creds(on, &hb), ep.ticket) catch |e| return self.keep(e, on);
             defer call.finish();
             while (call.next() catch |e| return self.keep(e, on)) |_| {}
         }
@@ -318,7 +323,7 @@ const Cursor = struct {
                 if (self.on) |old| if (old != on and old != self.conn.fe) old.close();
                 self.on = on;
                 var hb: [2]h2.Header = undefined;
-                self.call = h2.Call.start(on, svc ++ "DoGet", self.conn.creds(&hb), ep.ticket) catch |e| return self.conn.keep(e, on);
+                self.call = h2.Call.start(on, svc ++ "DoGet", self.conn.creds(on, &hb), ep.ticket) catch |e| return self.conn.keep(e, on);
                 self.ep += 1;
             }
             const call = self.call.?;
@@ -502,6 +507,21 @@ test "flight: a cursor stopped mid-reply on the frontend replaces it once, or ma
             try std.testing.expect(std.mem.indexOf(u8, c.last_error, "could not be reopened") != null);
         }
     }
+}
+
+test "flight: a place the server names gets a bearer token but never the Basic credentials; the frontend gets either" {
+    var fe: h2.Conn = undefined;
+    var be: h2.Conn = undefined;
+    var c: Conn = .{ .gpa = std.testing.allocator, .opts = .{ .host = "fe", .port = 9408, .user = "u", .password = "p" }, .fe = &fe, .err_buf = undefined, .cookie = "sid=1" };
+    var hb: [2]h2.Header = undefined;
+    c.auth = "Basic dTpw";
+    try std.testing.expectEqual(@as(usize, 2), c.creds(&fe, &hb).len);
+    const to_be = c.creds(&be, &hb);
+    try std.testing.expectEqual(@as(usize, 1), to_be.len);
+    try std.testing.expectEqualStrings("cookie", to_be[0].name);
+    c.auth = "Bearer tok";
+    try std.testing.expectEqualStrings("Bearer tok", c.creds(&be, &hb)[0].value);
+    try std.testing.expectEqualStrings("Bearer tok", c.creds(&fe, &hb)[0].value);
 }
 
 test "flight: a query's descriptor wraps CommandStatementQuery in an Any" {
