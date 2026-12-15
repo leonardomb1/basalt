@@ -832,15 +832,18 @@ fn intOr(v: Value, default: i64) i64 {
 }
 
 /// A manifest's `map<int, T>` (written as a list of key/value records) at row `i`.
+/// The spec's stats maps are optional, so one the manifest declares as another
+/// type reads as absent: no pruning, never a wrong row.
 fn pairs(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const Pair {
     const c = col orelse return &.{};
-    if (c.getValue(i) == .null) return &.{};
+    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
     const nd = c.data.nested;
     const l = switch (nd.body) {
         .list => |x| x,
         else => return &.{},
     };
     const kv = l.child;
+    if (kv.ty.kind != .@"struct") return &.{};
     const kf = switch (kv.data.nested.body) {
         .fields => |fs| fs,
         else => return &.{},
@@ -917,10 +920,11 @@ fn partValues(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const 
     return out;
 }
 
-/// A manifest's `list<int>` at row `i`.
+/// A manifest's `list<int>` at row `i`, empty when the manifest declares another
+/// type: an equality delete file then names no columns, which `deletesFor` refuses.
 fn ints(arena: std.mem.Allocator, col: ?column.Column, i: usize) ![]const i32 {
     const c = col orelse return &.{};
-    if (c.getValue(i) == .null) return &.{};
+    if (c.ty.kind != .array or c.getValue(i) == .null) return &.{};
     const l = switch (c.data.nested.body) {
         .list => |x| x,
         else => return &.{},
@@ -1027,4 +1031,26 @@ test "iceberg: metadata file names give their version, others none" {
     try testing.expect(!isMetadataPath("metadata/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/metadata/orders.json"));
+}
+
+test "iceberg: a manifest declaring its stats or equality ids as another type reads them as absent, never as the wrong storage" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const schema =
+        \\{"type":"record","name":"manifest_entry","fields":[{"name":"data_file","type":{"type":"record","name":"r2","fields":[
+        \\{"name":"null_value_counts","type":"long"},
+        \\{"name":"lower_bounds","type":{"type":"array","items":"long"}},
+        \\{"name":"upper_bounds","type":{"type":"array","items":{"type":"record","name":"k_v","fields":[{"name":"key","type":"int"},{"name":"value","type":"bytes"}]}}},
+        \\{"name":"equality_ids","type":"long"}]}}]}
+    ;
+    const bytes = try @import("../avro/testing_util.zig").file(a, schema, .null, &.{.{ .count = 1, .bytes = "\x02\x02\x0a\x00\x02\x0e\x02z\x00\x06" }});
+    const b = (try readAvro(a, bytes, "t", "m.avro"))[0];
+    try testing.expectEqual(0, (try pairs(a, columnAt(b, "data_file.null_value_counts"), 0)).len);
+    try testing.expectEqual(0, (try pairs(a, columnAt(b, "data_file.lower_bounds"), 0)).len);
+    try testing.expectEqual(0, (try ints(a, columnAt(b, "data_file.equality_ids"), 0)).len);
+    const up = try pairs(a, columnAt(b, "data_file.upper_bounds"), 0);
+    try testing.expectEqual(1, up.len);
+    try testing.expectEqual(7, up[0].id);
+    try testing.expectEqualStrings("z", up[0].value.bytes);
 }
