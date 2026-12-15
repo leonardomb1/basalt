@@ -64,7 +64,10 @@ pub const TlsState = struct {
     write_buf: [TlsClient.min_buffer_len]u8,
     bundle: std.crypto.Certificate.Bundle,
 
-    pub fn start(self: *TlsState, gpa: std.mem.Allocator, input: *std.Io.Reader, output: *std.Io.Writer, host: []const u8, mode: TlsMode) !void {
+    /// The handshake, offering the `alpn` protocols (`TlsClient.Options.alpn`), which
+    /// must outlive the session. A server's alert fails it as std names that alert
+    /// (`TlsAlertNoApplicationProtocol`, ...), not as a bare `TlsAlert`.
+    pub fn start(self: *TlsState, gpa: std.mem.Allocator, input: *std.Io.Reader, output: *std.Io.Writer, host: []const u8, mode: TlsMode, alpn: []const u8) !void {
         self.bundle = .{};
         errdefer self.bundle.deinit(gpa);
         if (mode == .require) {
@@ -77,12 +80,18 @@ pub const TlsState = struct {
                 return eval.explain(error.CaBundleUnreadable, msgfmt.clipPrint(&buf, "{s} `{s}` holds no readable PEM certificates ({s})", .{ x.from, x.path, @errorName(e) }));
             };
         }
-        self.client = try TlsClient.init(input, output, .{
+        var alert: std.crypto.tls.Alert = undefined;
+        self.client = TlsClient.init(input, output, .{
             .host = if (mode == .require) .{ .explicit = host } else .no_verification,
             .ca = if (mode == .require) .{ .bundle = self.bundle } else .no_verification,
             .read_buffer = &self.read_buf,
             .write_buffer = &self.write_buf,
-        });
+            .alpn = alpn,
+            .alert = &alert,
+        }) catch |e| {
+            if (e == error.TlsAlert) try alert.description.toError();
+            return e;
+        };
     }
 
     pub fn deinit(self: *TlsState, gpa: std.mem.Allocator) void {

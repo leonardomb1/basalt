@@ -1,8 +1,9 @@
 //! gRPC over HTTP/2 (RFC 9113), as a client calling one method at a time on a
 //! connection: Arrow Flight's `Handshake`, `GetFlightInfo` and `DoGet`. The
-//! connection is cleartext HTTP/2 begun with prior knowledge (`h2c`, what a
-//! `grpc://` location names): the preface and SETTINGS are sent at once, without
-//! an HTTP/1.1 upgrade.
+//! connection is HTTP/2 begun with prior knowledge: the preface and SETTINGS are
+//! sent at once, without an HTTP/1.1 upgrade, over the socket (`h2c`, what a
+//! `grpc://` location names) or over TLS (`grpc+tls://`), whose server must choose
+//! HTTP/2 by ALPN (RFC 9113 3.2), as gRPC servers and the TLS fronts before them do.
 //!
 //! A call is one stream: HEADERS with the request headers (`:path` the method,
 //! `content-type: application/grpc`, `te: trailers`), then the request message as
@@ -26,6 +27,7 @@
 
 const std = @import("std");
 const wire = @import("../wire.zig");
+const sql = @import("../sql.zig");
 const netconn = @import("../../net/conn.zig");
 const hpack = @import("hpack.zig");
 const percent = @import("../../base/percent.zig");
@@ -76,10 +78,13 @@ pub const Conn = struct {
     /// longer matches the server's (RFC 7540 4.3, 6.8): no further call starts on it.
     spent: bool = false,
 
-    /// An HTTP/2 connection to `host:port`, its preface and settings sent.
-    pub fn open(gpa: std.mem.Allocator, host: []const u8, port: u16, to: netconn.Timeouts) !*Conn {
+    /// An HTTP/2 connection to `host:port`, its preface and settings sent; over TLS
+    /// verified as `tls` says unless it is `off`, a handshake past the login
+    /// deadline failing as `wire.Conn.loginFailed` names it.
+    pub fn open(gpa: std.mem.Allocator, host: []const u8, port: u16, to: netconn.Timeouts, tls: sql.TlsMode) !*Conn {
         const self = try wire.Conn.dial(Conn, gpa, host, port, to);
         errdefer self.wire.close(self);
+        if (tls != .off) self.startTls(host, port, tls) catch |e| return self.wire.loginFailed(e, host, port);
         self.hp = hpack.Decoder.init(gpa);
         errdefer self.hp.deinit();
         self.frame = try gpa.alloc(u8, max_frame);
@@ -99,6 +104,23 @@ pub const Conn = struct {
         try self.wire.flush();
         self.wire.phase = "login";
         return self;
+    }
+
+    /// TLS offering only HTTP/2 by ALPN. A server that chooses no protocol, or
+    /// refuses the offer with the `no_application_protocol` alert, is refused: gRPC
+    /// needs HTTP/2, and a server without ALPN would read the preface as HTTP/1.1.
+    fn startTls(self: *Conn, host: []const u8, port: u16, mode: sql.TlsMode) !void {
+        self.wire.startTls(host, mode, "\x02h2") catch |e| {
+            if (e == error.TlsAlertNoApplicationProtocol) return noHttp2(host, port);
+            return e;
+        };
+        if (!std.mem.eql(u8, self.wire.tls.?.client.alpn, "h2")) return noHttp2(host, port);
+    }
+
+    /// `FlightProtocol`, its note naming a TLS server that does not serve HTTP/2.
+    fn noHttp2(host: []const u8, port: u16) Error {
+        netconn.explainf(Error.FlightProtocol, "{s}:{d} took TLS but did not choose HTTP/2 by ALPN (`h2`), which gRPC over TLS needs: point `arrow_flight_port` at a Flight server, or at a TLS front that serves gRPC over HTTP/2 (nginx: `listen ... ssl` with `http2 on`)", .{ host, port });
+        return Error.FlightProtocol;
     }
 
     pub fn close(self: *Conn) void {
@@ -250,7 +272,7 @@ pub const Call = struct {
         defer block.deinit();
         try hpack.encode(&block, &.{
             .{ .name = ":method", .value = "POST" },
-            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":scheme", .value = if (conn.wire.tls != null) "https" else "http" },
             .{ .name = ":path", .value = method },
             .{ .name = ":authority", .value = conn.authority },
             .{ .name = "content-type", .value = "application/grpc" },
@@ -464,7 +486,7 @@ test "h2: another stream's header block is decoded too, so a later block naming 
     var seen: [preface.len + 9 + 24]u8 = undefined;
     const th = try std.Thread.spawn(.{}, ReplyServer.serve, .{ &server, reply.items, &seen });
     defer th.join();
-    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{}, .off);
     defer c.close();
     const call = try Call.start(c, "/x.Y/Z", &.{}, "m");
     defer call.finish();
@@ -480,7 +502,7 @@ test "h2: bytes another stream sends are credited to the connection only, never 
     const gpa = std.testing.allocator;
     var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
     defer server.deinit();
-    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{}, .off);
     defer c.close();
     var call: Call = .{ .conn = c, .id = 1, .gpa = gpa, .headers = .init(gpa), .hdr_arena = .init(gpa), .pending = .init(gpa) };
     defer call.free();
@@ -532,7 +554,7 @@ test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call
         var seen: [preface.len + 9 + 24]u8 = undefined;
         const th = try std.Thread.spawn(.{}, ReplyServer.serve, .{ &server, cs.reply, &seen });
         defer th.join();
-        const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+        const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{}, .off);
         defer c.close();
         const call = try Call.start(c, "/x.Y/Z", &.{}, "m");
         defer call.finish();

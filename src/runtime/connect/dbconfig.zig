@@ -107,7 +107,6 @@ pub fn resolveDbConfig(env: *Env, conn: ast.Connection, default_port: u16) !DbCo
     if (cfg.auth == .kerberos and cfg.realm.len == 0 and std.mem.indexOfScalar(u8, cfg.user, '@') == null)
         return planErr(env.diag, try options.sqlRealmMsg(env.arena, conn.name));
     if (cfg.auth == .ntlm and cfg.tls == .off) return planErr(env.diag, env_mod.ntlm_needs_tls_msg);
-    if (cfg.arrow_flight_port != 0 and cfg.tls != .off) return planErr(env.diag, env_mod.flight_cleartext_msg);
     return cfg;
 }
 

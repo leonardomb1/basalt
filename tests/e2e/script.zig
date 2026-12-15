@@ -2641,8 +2641,6 @@ test "check and run refuse alike: declarations out of place, bad connection opti
         .{ "LET a = 1;\nLET a = 2;\nLOAD INTO '$B/o.csv' AS SELECT $a AS a;", "duplicate LET `a`" },
         .{ "PARAM n INT DEFAULT 5;\nCASE $n WHEN 5 THEN LOAD INTO '$B/o.csv' AS SELECT 1 AS a; WHEN 'x' THEN LOAD INTO '$B/o.csv' AS SELECT 2 AS a; END CASE;", "CASE pattern 'x' is not int" },
         .{ "CREATE CONNECTION db TYPE sqlserver OPTIONS (host = 'h', auth = 'ntlm', tls = 'off');\nLOAD INTO '$B/o.csv' AS SELECT 1 AS a;", "requires an encrypted channel" },
-        .{ "CREATE CONNECTION sr TYPE starrocks OPTIONS (host = '127.0.0.1', user = 'u', password = 'p', database = 'd', arrow_flight_port = 9408, tls = 'require');\nLOAD INTO '$B/o.csv' AS SELECT * FROM sr.t;", "reads over cleartext gRPC, which `tls` forbids" },
-        .{ "CREATE CONNECTION sr TYPE doris OPTIONS (host = '127.0.0.1', user = 'u', password = 'p', database = 'd', arrow_flight_port = '9408', tls = 'insecure');\nLOAD INTO '$B/o.csv' AS SELECT * FROM sr.t;", "reads over cleartext gRPC, which `tls` forbids" },
         .{ "CREATE CONNECTION sr TYPE starrocks OPTIONS (host = '127.0.0.1', user = 'u', password = 'p', database = 'd', load_size = 'abc');\nLOAD INTO sr.t AS SELECT 1 AS a;", "`load_size` must be a positive size like '128MB', not 'abc'" },
         .{ "CREATE CONNECTION sr TYPE starrocks OPTIONS (host = '127.0.0.1', user = 'u', password = 'p', database = 'd', compression = 'lz4');\nLOAD INTO sr.t AS SELECT 1 AS a;", "`compression` must be 'none' or 'gzip', not 'lz4'" },
         .{ "CREATE CONNECTION sr TYPE doris OPTIONS (host = '127.0.0.1', user = 'u', password = 'p');\nLOAD INTO sr.t AS SELECT 1 AS a;", "doris connection needs a `database`" },
@@ -2757,6 +2755,75 @@ test "check and run refuse alike: declarations out of place, bad connection opti
         .{ "CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', database = 'd');\nDELETE FROM pg.t d WHERE EXISTS (SELECT 1 FROM '$B/a.csv' k WHERE k.x > d.x);", "`DELETE FROM` takes IN / EXISTS subqueries correlated by equalities between their columns and the table's" },
     };
     for (cases) |c| try expectRefusedAlike(alloc, &tmp, c[0], c[1]);
+}
+
+/// A TLS server that ends every handshake with the `no_application_protocol`
+/// alert, as one serving no HTTP/2 answers a client offering only `h2`, keeping
+/// the first thing a client sent it (a whole TLS record when it begins one).
+const NoH2Server = struct {
+    server: std.net.Server,
+    done: std.atomic.Value(bool) = .init(false),
+    first: [8192]u8 = undefined,
+    len: usize = 0,
+
+    fn loop(self: *NoH2Server) void {
+        while (true) {
+            const c = self.server.accept() catch return;
+            defer c.stream.close();
+            if (self.done.load(.acquire)) return;
+            var buf: [8192]u8 = undefined;
+            var n: usize = 0;
+            while (n < buf.len) {
+                const k = c.stream.read(buf[n..]) catch break;
+                if (k == 0) break;
+                n += k;
+                if (n >= 5 and (buf[0] != 0x16 or n >= 5 + std.mem.readInt(u16, buf[3..5], .big))) break;
+            }
+            if (self.len == 0) {
+                @memcpy(self.first[0..n], buf[0..n]);
+                self.len = n;
+            }
+            c.stream.writeAll(&.{ 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 120 }) catch {};
+        }
+    }
+};
+
+test "a StarRocks or Doris connection with arrow_flight_port under tls passes check, and its run opens TLS offering HTTP/2 by ALPN, never its login in cleartext, naming a server that serves no HTTP/2" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    for ([_][2][]const u8{ .{ "starrocks", "require" }, .{ "doris", "insecure" } }) |kind| {
+        var srv = NoH2Server{ .server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{ .reuse_address = true }) };
+        defer srv.server.deinit();
+        const th = try std.Thread.spawn(.{}, NoH2Server.loop, .{&srv});
+        var parena = std.heap.ArenaAllocator.init(alloc);
+        defer parena.deinit();
+        const script = try std.fmt.allocPrint(parena.allocator(),
+            \\CREATE CONNECTION sr TYPE {s} OPTIONS (host = '127.0.0.1', user = 'u', password = 'pw-not-on-the-wire', database = 'd', arrow_flight_port = {d}, tls = '{s}');
+            \\LOAD INTO '{s}/o.csv' AS SELECT * FROM sr.t;
+        , .{ kind[0], srv.server.listen_address.getPort(), kind[1], base });
+        var pdiag: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        const prog = try parser.parseSource(parena.allocator(), script, &pdiag);
+        var adiag = analyze.Diag{};
+        _ = try analyze.analyze(parena.allocator(), prog, &adiag);
+        var rdiag: Diag = .{};
+        const failed = if (run(alloc, prog, .{ .log = .{ .quiet = true } }, &rdiag)) |_| false else |_| true;
+        srv.done.store(true, .release);
+        if (std.net.tcpConnectToAddress(srv.server.listen_address)) |s| s.close() else |_| {}
+        th.join();
+        try std.testing.expect(failed);
+        const sent = srv.first[0..srv.len];
+        try std.testing.expect(sent.len > 5 and sent[0] == 0x16);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\x00\x10\x00\x05\x00\x03\x02h2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "pw-not-on-the-wire") == null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "PRI * HTTP/2.0") == null);
+        if (std.mem.indexOf(u8, rdiag.msg, "did not choose HTTP/2 by ALPN") == null) {
+            std.debug.print("got: {s}\n", .{rdiag.msg});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "check and run refuse alike a LET bound on the command line" {

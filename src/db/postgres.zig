@@ -78,7 +78,7 @@ pub const Conn = struct {
             try self.wire.setError("the server does not accept TLS (it declined the SSLRequest); its connections are plain text, which `tls = 'off'` asks for");
             return error.PgTlsRefused;
         }
-        try self.wire.startTls(host, mode);
+        try self.wire.startTls(host, mode, "");
     }
 
     pub fn close(self: *Conn) void {

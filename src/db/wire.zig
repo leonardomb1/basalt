@@ -96,17 +96,17 @@ pub const Conn = struct {
         gpa.destroy(owner);
     }
 
-    /// TLS straight over the socket.
-    pub fn startTls(self: *Conn, host: []const u8, mode: sql.TlsMode) !void {
-        return self.startTlsOver(host, mode, self.sr.interface(), &self.sw.interface);
+    /// TLS straight over the socket, offering the `alpn` protocols (`sql.TlsState.start`).
+    pub fn startTls(self: *Conn, host: []const u8, mode: sql.TlsMode, alpn: []const u8) !void {
+        return self.startTlsOver(host, mode, alpn, self.sr.interface(), &self.sw.interface);
     }
 
     /// TLS over a carrier that itself writes to the socket.
-    pub fn startTlsOver(self: *Conn, host: []const u8, mode: sql.TlsMode, r: *std.Io.Reader, w: *std.Io.Writer) !void {
+    pub fn startTlsOver(self: *Conn, host: []const u8, mode: sql.TlsMode, alpn: []const u8, r: *std.Io.Reader, w: *std.Io.Writer) !void {
         const ts = try self.gpa.create(sql.TlsState);
         errdefer self.gpa.destroy(ts);
         self.phase = "TLS handshake";
-        try ts.start(self.gpa, r, w, host, mode);
+        try ts.start(self.gpa, r, w, host, mode, alpn);
         self.phase = "login";
         self.carrier = w;
         self.tls = ts;

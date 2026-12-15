@@ -9,11 +9,20 @@
 //! call, to the frontend and to the backends alike; a server that hands back no
 //! token leaves the Basic credentials, which go to the frontend alone. A query is
 //! `GetFlightInfo` on a `CommandStatementQuery`; the `FlightInfo` lists endpoints,
-//! each a ticket and the places that serve it (`grpc://host:port`, or none: the
-//! frontend itself). The rows are read endpoint after endpoint by `DoGet`, each
-//! stream's `FlightData` messages
+//! each a ticket and the places that serve it (`grpc://host:port`,
+//! `grpc+tls://host:port`, or none: the frontend itself). The rows are read endpoint
+//! after endpoint by `DoGet`, each stream's `FlightData` messages
 //! (an IPC message header and its body) handed to the Arrow IPC reader as they
 //! arrive; a later endpoint's leading schema is stepped past.
+//!
+//! TLS follows the connection's `tls` as the MySQL path takes it: `require`
+//! verifies the server's certificate and name (`sql.TlsState`), `insecure` only
+//! encrypts. Under either the frontend is reached over TLS, and an endpoint naming
+//! no place, the reused connection or the frontend's own address is read over that
+//! connection; a `grpc+tls://` place gets a TLS connection of its own, and a
+//! cleartext place elsewhere is refused, naming it, since the token and the rows
+//! would cross it unencrypted. Under `off` a `grpc+tls://` place is still reached
+//! over TLS, verified as `require` verifies.
 //!
 //! It is a `sql.Conn` like the MySQL driver's: reads go over Flight; a statement
 //! that is no query (`exec`) goes to a MySQL connection to the same server, opened
@@ -42,8 +51,9 @@ pub const Options = struct {
     password: []const u8,
     database: []const u8 = "",
     timeouts: netconn.Timeouts = .{},
-    /// The frontend's MySQL port and TLS mode, for the connection `exec` runs on.
+    /// The frontend's MySQL port, for the connection `exec` runs on.
     mysql_port: u16 = 0,
+    /// TLS for the Flight connections and the MySQL one alike.
     tls: sql.TlsMode = .off,
 };
 
@@ -67,7 +77,7 @@ pub const Conn = struct {
     /// failure leaves the server's words as the error's note (`netconn.explain`).
     pub fn connect(gpa: std.mem.Allocator, opts: Options) !*Conn {
         netconn.clearNote();
-        const fe = try h2.Conn.open(gpa, opts.host, opts.port, opts.timeouts);
+        const fe = try h2.Conn.open(gpa, opts.host, opts.port, opts.timeouts, opts.tls);
         const self = gpa.create(Conn) catch |e| {
             fe.close();
             return e;
@@ -103,6 +113,13 @@ pub const Conn = struct {
         self.err_buf.clearRetainingCapacity();
         self.err_buf.appendSlice(msg) catch {};
         self.last_error = self.err_buf.items;
+    }
+
+    /// Keeps a formatted message as the connection's error, then returns `e`.
+    fn refuse(self: *Conn, e: anyerror, comptime fmt: []const u8, args: anytype) anyerror {
+        var buf: [1024]u8 = undefined;
+        self.setError(msgfmt.clipPrint(&buf, fmt, args));
+        return e;
     }
 
     pub fn close(self: *Conn) void {
@@ -176,7 +193,7 @@ pub const Conn = struct {
     /// early left mid-reply; the login's token goes with every call, so it needs no
     /// login of its own. When none opens, `fe` stays as it is, `broken`.
     fn renewFrontend(self: *Conn) void {
-        const fresh = h2.Conn.open(self.gpa, self.opts.host, self.opts.port, self.opts.timeouts) catch {
+        const fresh = h2.Conn.open(self.gpa, self.opts.host, self.opts.port, self.opts.timeouts, self.opts.tls) catch {
             self.broken = true;
             return;
         };
@@ -223,25 +240,23 @@ pub const Conn = struct {
         }
     }
 
-    /// The connection that serves endpoint `ep`: the frontend when it names no place
-    /// (or asks to reuse this connection), `reuse` when that is already open to the
-    /// place, else a new one.
+    /// The connection that serves endpoint `ep`: the frontend when it names no place,
+    /// asks to reuse this connection, or names the frontend's own address; `reuse`
+    /// when that is already open to the place; else a new one, as `Place.mode` says.
+    /// A place asking for TLS is never served by a cleartext connection, and one in
+    /// cleartext is refused under `tls`, naming it: the token and the rows would
+    /// cross it unencrypted.
     fn dataConn(self: *Conn, ep: Endpoint, reuse: ?*h2.Conn) !*h2.Conn {
         const loc = ep.location orelse return self.fe;
         if (std.mem.startsWith(u8, loc, "arrow-flight-reuse-connection:")) return self.fe;
-        const hp = for ([_][]const u8{ "grpc://", "grpc+tcp://" }) |s| {
-            if (std.mem.startsWith(u8, loc, s)) break loc[s.len..];
-        } else {
-            self.setError(try msgfmt.allocPrint(self.gpa, "the server serves rows at `{s}`, which basalt cannot reach: it reads `grpc://` places (TLS is not supported for Flight yet)", .{loc}));
-            return error.FlightQueryFailed;
+        const p = try Place.parse(loc) orelse return self.refuse(error.FlightQueryFailed, "the server serves rows at `{s}`, which basalt cannot reach: it reads `grpc://`, `grpc+tcp://` and `grpc+tls://` places", .{loc});
+        if (reuse) |r| if (std.mem.eql(u8, r.authority, p.authority) and (r.wire.tls != null or !p.tls)) return r;
+        if (std.mem.eql(u8, p.host, self.opts.host) and p.port == self.opts.port and (self.opts.tls != .off or !p.tls)) return self.fe;
+        const mode = p.mode(self.opts.tls) orelse return self.refuse(error.FlightQueryFailed, "the server serves rows at `{s}`, in cleartext, and `tls = '{s}'` sends the login's token and the rows over TLS only: have the server name a `grpc+tls://` place (StarRocks behind a TLS front: SET GLOBAL arrow_flight_proxy = 'grpcs://<front host>:<port>'), or drop `arrow_flight_port` to read over MySQL under TLS", .{ loc, @tagName(self.opts.tls) });
+        const c = h2.Conn.open(self.gpa, p.host, p.port, self.opts.timeouts, mode) catch |e| {
+            const why = netconn.noteFor(e);
+            return self.refuse(e, "the server serves rows at `{s}`, which could not be reached: {s}", .{ loc, if (why.len > 0) why else @errorName(e) });
         };
-        const end = std.mem.indexOfScalar(u8, hp, '/') orelse hp.len;
-        const colon = std.mem.lastIndexOfScalar(u8, hp[0..end], ':') orelse return error.FlightProtocol;
-        const host = std.mem.trim(u8, hp[0..colon], "[]");
-        const port = std.fmt.parseInt(u16, hp[colon + 1 .. end], 10) catch return error.FlightProtocol;
-        if (reuse) |r| if (std.mem.eql(u8, r.authority, hp[0..end])) return r;
-        if (std.mem.eql(u8, host, self.opts.host) and port == self.opts.port) return self.fe;
-        const c = try h2.Conn.open(self.gpa, host, port, self.opts.timeouts);
         c.wire.sessionUp();
         return c;
     }
@@ -446,6 +461,38 @@ pub const Endpoint = struct {
     location: ?[]const u8,
 };
 
+/// Where a location serves an endpoint's rows: in cleartext (`grpc://`,
+/// `grpc+tcp://`) or over TLS (`grpc+tls://`), at `host:port`.
+const Place = struct {
+    tls: bool,
+    /// `host:port` as the location writes it.
+    authority: []const u8,
+    host: []const u8,
+    port: u16,
+
+    /// Null for a scheme basalt does not read; a location without a port is
+    /// `FlightProtocol`.
+    fn parse(loc: []const u8) error{FlightProtocol}!?Place {
+        const schemes = [_]struct { []const u8, bool }{ .{ "grpc://", false }, .{ "grpc+tcp://", false }, .{ "grpc+tls://", true } };
+        const s = for (schemes) |s| {
+            if (std.mem.startsWith(u8, loc, s[0])) break s;
+        } else return null;
+        const hp = loc[s[0].len..];
+        const end = std.mem.indexOfScalar(u8, hp, '/') orelse hp.len;
+        const colon = std.mem.lastIndexOfScalar(u8, hp[0..end], ':') orelse return error.FlightProtocol;
+        const port = std.fmt.parseInt(u16, hp[colon + 1 .. end], 10) catch return error.FlightProtocol;
+        return .{ .tls = s[1], .authority = hp[0..end], .host = std.mem.trim(u8, hp[0..colon], "[]"), .port = port };
+    }
+
+    /// The TLS mode a connection to this place opens with under the connection's
+    /// `tls`: a TLS place is verified as `require` verifies unless `tls` is
+    /// `insecure`; a cleartext place is reached only under `off`, else null.
+    fn mode(self: Place, tls: sql.TlsMode) ?sql.TlsMode {
+        if (self.tls) return if (tls == .insecure) .insecure else .require;
+        return if (tls == .off) .off else null;
+    }
+};
+
 /// A `FlightInfo`'s endpoints (field 3), each its ticket (1) and first location's
 /// URI (2 → 1).
 fn endpoints(arena: std.mem.Allocator, info: []const u8) ![]const Endpoint {
@@ -490,7 +537,7 @@ test "flight: a cursor stopped mid-reply on the frontend replaces it once, or ma
         var listening = true;
         defer if (listening) server.deinit();
         const port = server.listen_address.getPort();
-        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{});
+        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{}, .off);
         const c = try gpa.create(Conn);
         c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = fe, .err_buf = .init(gpa) };
         defer c.close();
@@ -522,7 +569,7 @@ test "flight: closing a cursor closes its connection, as every driver's does; de
     const port = server.listen_address.getPort();
     for ([_]bool{ false, true }) |detached| {
         const c = try gpa.create(Conn);
-        c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{}), .err_buf = .init(gpa) };
+        c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{}, .off), .err_buf = .init(gpa) };
         const cur = try gpa.create(Cursor);
         cur.* = .{ .conn = c, .arena = .init(gpa), .done = detached };
         cur.reader = try arrow.Reader.openBytes(cur.arena.allocator(), @embedFile("../../format/testdata/pyarrow_stream.arrows"), null);
@@ -542,7 +589,7 @@ test "flight: a frontend connection a failed reply left spent is replaced before
         var listening = true;
         defer if (listening) server.deinit();
         const port = server.listen_address.getPort();
-        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{});
+        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{}, .off);
         fe.spent = true;
         const c = try gpa.create(Conn);
         c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = fe, .err_buf = .init(gpa) };
@@ -571,6 +618,107 @@ test "flight: a place the server names gets a bearer token but never the Basic c
     c.auth = "Bearer tok";
     try std.testing.expectEqualStrings("Bearer tok", c.creds(&be, &hb)[0].value);
     try std.testing.expectEqualStrings("Bearer tok", c.creds(&fe, &hb)[0].value);
+}
+
+test "flight: a place's scheme says whether it is read over TLS, verified unless the connection is insecure, and a cleartext place is read only under tls = 'off'" {
+    const cases = [_]struct { loc: []const u8, tls: bool, host: []const u8, port: u16 }{
+        .{ .loc = "grpc://be1:9419", .tls = false, .host = "be1", .port = 9419 },
+        .{ .loc = "grpc+tcp://[::1]:9419/x", .tls = false, .host = "::1", .port = 9419 },
+        .{ .loc = "grpc+tls://fe.example:443", .tls = true, .host = "fe.example", .port = 443 },
+    };
+    for (cases) |c| {
+        const p = (try Place.parse(c.loc)).?;
+        try std.testing.expectEqual(c.tls, p.tls);
+        try std.testing.expectEqualStrings(c.host, p.host);
+        try std.testing.expectEqual(c.port, p.port);
+    }
+    try std.testing.expect(try Place.parse("grpcs://fe:443") == null);
+    try std.testing.expectError(error.FlightProtocol, Place.parse("grpc+tls://fe"));
+    const tls_place = (try Place.parse("grpc+tls://be:1")).?;
+    const clear_place = (try Place.parse("grpc://be:1")).?;
+    try std.testing.expectEqual(@as(?sql.TlsMode, .require), tls_place.mode(.off));
+    try std.testing.expectEqual(@as(?sql.TlsMode, .require), tls_place.mode(.require));
+    try std.testing.expectEqual(@as(?sql.TlsMode, .insecure), tls_place.mode(.insecure));
+    try std.testing.expectEqual(@as(?sql.TlsMode, .off), clear_place.mode(.off));
+    try std.testing.expectEqual(@as(?sql.TlsMode, null), clear_place.mode(.require));
+    try std.testing.expectEqual(@as(?sql.TlsMode, null), clear_place.mode(.insecure));
+}
+
+test "flight: under tls, an endpoint naming no place, the reused connection or the frontend's address reads over the frontend's TLS connection, and a cleartext place elsewhere is refused naming it" {
+    const gpa = std.testing.allocator;
+    var ts: sql.TlsState = undefined;
+    var fe: h2.Conn = undefined;
+    fe.authority = "fe:9408";
+    fe.wire.tls = &ts;
+    var be: h2.Conn = undefined;
+    be.authority = "be1:9419";
+    be.wire.tls = &ts;
+    for ([_]sql.TlsMode{ .require, .insecure }) |mode| {
+        var c: Conn = .{ .gpa = gpa, .opts = .{ .host = "fe", .port = 9408, .user = "u", .password = "p", .tls = mode }, .fe = &fe, .err_buf = .init(gpa) };
+        defer c.err_buf.deinit();
+        for ([_]?[]const u8{ null, "arrow-flight-reuse-connection://?", "grpc://fe:9408", "grpc+tls://fe:9408" }) |loc|
+            try std.testing.expectEqual(&fe, try c.dataConn(.{ .ticket = "t", .location = loc }, null));
+        try std.testing.expectEqual(&be, try c.dataConn(.{ .ticket = "t", .location = "grpc://be1:9419" }, &be));
+        for ([_][]const u8{ "grpc://be1:9419", "grpc+tcp://fe:9419" }) |loc| {
+            try std.testing.expectError(error.FlightQueryFailed, c.dataConn(.{ .ticket = "t", .location = loc }, null));
+            try std.testing.expect(std.mem.indexOf(u8, c.last_error, loc) != null);
+            try std.testing.expect(std.mem.indexOf(u8, c.last_error, "in cleartext") != null);
+        }
+        try std.testing.expectError(error.FlightQueryFailed, c.dataConn(.{ .ticket = "t", .location = "s3://b/k" }, null));
+        try std.testing.expect(std.mem.indexOf(u8, c.last_error, "cannot reach") != null);
+    }
+}
+
+/// A server for one connection that keeps what the client sends first (a whole
+/// TLS record when it begins one), then closes it.
+const FirstBytes = struct {
+    buf: [8192]u8 = undefined,
+    len: usize = 0,
+
+    fn serve(self: *FirstBytes, srv: *std.net.Server) void {
+        const conn = srv.accept() catch return;
+        defer conn.stream.close();
+        while (self.len < self.buf.len) {
+            const n = conn.stream.read(self.buf[self.len..]) catch return;
+            if (n == 0) return;
+            self.len += n;
+            if (self.len >= 5 and (self.buf[0] != 0x16 or self.len >= 5 + std.mem.readInt(u16, self.buf[3..5], .big))) return;
+        }
+    }
+};
+
+test "flight: under tls = 'off' a grpc+tls place gets a TLS connection of its own offering HTTP/2 by ALPN, never a cleartext one open to the same address; a grpc place gets h2c" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var fe: h2.Conn = undefined;
+    fe.authority = "fe:9408";
+    fe.wire.tls = null;
+    var c: Conn = .{ .gpa = gpa, .opts = .{ .host = "fe", .port = 9408, .user = "u", .password = "p" }, .fe = &fe, .err_buf = .init(gpa) };
+    defer c.err_buf.deinit();
+    for ([_]bool{ true, false }) |tls| {
+        var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+        defer server.deinit();
+        const port = server.listen_address.getPort();
+        var seen: FirstBytes = .{};
+        const th = try std.Thread.spawn(.{}, FirstBytes.serve, .{ &seen, &server });
+        var loc_buf: [64]u8 = undefined;
+        const loc = try std.fmt.bufPrint(&loc_buf, "{s}://127.0.0.1:{d}", .{ if (tls) "grpc+tls" else "grpc", port });
+        var open: h2.Conn = undefined;
+        open.authority = loc[std.mem.indexOf(u8, loc, "//").? + 2 ..];
+        open.wire.tls = null;
+        if (tls) {
+            if (c.dataConn(.{ .ticket = "t", .location = loc }, &open)) |_| return error.TestUnexpectedResult else |e| try std.testing.expect(e != error.FlightQueryFailed);
+            th.join();
+            try std.testing.expect(seen.len > 5 and seen.buf[0] == 0x16);
+            try std.testing.expect(std.mem.indexOf(u8, seen.buf[0..seen.len], "\x00\x10\x00\x05\x00\x03\x02h2") != null);
+            try std.testing.expect(std.mem.indexOf(u8, c.last_error, "could not be reached") != null);
+        } else {
+            const got = try c.dataConn(.{ .ticket = "t", .location = loc }, null);
+            th.join();
+            got.close();
+            try std.testing.expect(std.mem.startsWith(u8, seen.buf[0..seen.len], "PRI * HTTP/2.0"));
+        }
+    }
 }
 
 test "flight: a query's descriptor wraps CommandStatementQuery in an Any" {

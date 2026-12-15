@@ -298,22 +298,14 @@ pub fn sqlOptionProblem(c: ast.Connection) ?[]const u8 {
     if (conn.sqlRead() == null) return null;
     var tls: ?[]const u8 = null;
     var auth: ?[]const u8 = null;
-    var flight = false;
-    for (c.config) |a| {
-        if (std.mem.eql(u8, a.key, "arrow_flight_port")) flight = switch (a.value.*) {
-            .int_lit => |n| n != 0,
-            .str_lit => |s| !schema.scriptBound(a.value) and !std.mem.eql(u8, s, "0"),
-            else => false,
-        };
-        if (a.value.* != .str_lit or schema.scriptBound(a.value)) continue;
+    for (c.config) |a| if (a.value.* == .str_lit and !schema.scriptBound(a.value)) {
         if (std.mem.eql(u8, a.key, "tls")) tls = a.value.str_lit;
         if (std.mem.eql(u8, a.key, "auth")) auth = a.value.str_lit;
-    }
+    };
     if (tls) |v| if (std.meta.stringToEnum(sql.TlsMode, v) == null) return env_mod.tls_values_msg;
     if (auth) |v| if (std.meta.stringToEnum(env_mod.DbAuth, v) == null) return env_mod.auth_values_msg;
     if (auth != null and tls != null and std.mem.eql(u8, auth.?, "ntlm") and std.mem.eql(u8, tls.?, "off"))
         return env_mod.ntlm_needs_tls_msg;
-    if (flight and tls != null and !std.mem.eql(u8, tls.?, "off")) return env_mod.flight_cleartext_msg;
     return null;
 }
 

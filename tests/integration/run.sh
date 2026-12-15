@@ -37,7 +37,7 @@ for s in $SUITES; do
     mysql)     services="$services mysql" ;;
     postgres)  services="$services postgres" ;;
     sqlserver) services="$services mssql" ;;
-    starrocks) services="$services starrocks" ;;
+    starrocks) services="$services starrocks flighttls" ;;
     doris)     services="$services doris" ;;
     clickhouse) services="$services clickhouse" ;;
     sftp)      services="$services sftp" ;;
@@ -1749,6 +1749,37 @@ LOAD INTO '$out/starrocks.csv' AS SELECT * FROM fe.basalt_it ORDER BY id;"; then
   flightread starrocks "$SRF" "$SRM"
   flightread starrocks-be "$SRF" "$SRM" "SET GLOBAL arrow_flight_proxy_enabled = false"
   brun run -c "$SRM CALL execute_on('sr', \$\$SET GLOBAL arrow_flight_proxy_enabled = true\$\$);" >/dev/null 2>&1 || true
+
+  # Flight under TLS through the nginx front (`flighttls`). The FE names its own
+  # cleartext port for the rows, which `tls` refuses, naming it, until
+  # arrow_flight_proxy points at the front; then `require` (the front's CA given)
+  # and `insecure` read the seed table, and a cleartext connection to the FE
+  # reaches the front's grpc+tls:// place over verified TLS.
+  docker cp it-flighttls-1:/pki/ca.pem "$out/flight_ca.pem" >/dev/null
+  if BASALT_CA_BUNDLE="$out/flight_ca.pem" $B run -q -c "CREATE CONNECTION st TYPE starrocks OPTIONS (fe_host = 'localhost', fe_port = 39030, arrow_flight_port = 39443, tls = 'require', database = 'it', user = 'root', password = '');
+LOAD INTO '$out/flight_tls_clear.csv' AS SELECT * FROM st.basalt_it;" >"$out/flight_tls_clear.log" 2>&1; then
+    report "starrocks-flight-tls-cleartext-place (expected refusal, got success)" bad
+  elif grep -q "in cleartext" "$out/flight_tls_clear.log"; then
+    report starrocks-flight-tls-cleartext-place ok
+  else
+    report "starrocks-flight-tls-cleartext-place (wrong error)" bad
+    tail -3 "$out/flight_tls_clear.log"
+  fi
+  brun run -c "$SRM CALL execute_on('sr', \$\$SET GLOBAL arrow_flight_proxy = 'grpcs://localhost:39443'\$\$);" >/dev/null 2>&1 || true
+  for mode in require insecure; do
+    if BASALT_CA_BUNDLE="$out/flight_ca.pem" brun run -c "CREATE CONNECTION st TYPE starrocks OPTIONS (fe_host = 'localhost', fe_port = 39030, arrow_flight_port = 39443, tls = '$mode', database = 'it', user = 'root', password = '');
+LOAD INTO '$out/flight_tls_$mode.csv' AS SELECT * FROM st.basalt_it ORDER BY id;"; then
+      check "starrocks-flight-tls-$mode" "$out/flight_tls_$mode.csv" tests/integration/expected.csv
+    else
+      report "starrocks-flight-tls-$mode (run error)" bad
+    fi
+  done
+  if BASALT_CA_BUNDLE="$out/flight_ca.pem" brun run -c "$SRF LOAD INTO '$out/flight_tls_place.csv' AS SELECT * FROM sf.basalt_it ORDER BY id;"; then
+    check starrocks-flight-tls-place "$out/flight_tls_place.csv" tests/integration/expected.csv
+  else
+    report "starrocks-flight-tls-place (run error)" bad
+  fi
+  brun run -c "$SRM CALL execute_on('sr', \$\$SET GLOBAL arrow_flight_proxy = ''\$\$);" >/dev/null 2>&1 || true
 
   if brun run -c "CREATE CONNECTION sr TYPE starrocks OPTIONS (fe_host = '127.0.0.1', fe_port = 39030, database = 'it', user = 'root', password = '', connect_timeout = 30, query_timeout = 600);
 LOAD INTO '$out/timeout_starrocks.csv' AS SELECT id FROM sr.basalt_it ORDER BY id LIMIT 1;"; then
