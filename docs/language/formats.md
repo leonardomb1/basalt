@@ -241,6 +241,14 @@ inline or in the sidecar files under `_delta_log/_sidecars/` it names, of
 which only those two kinds of action are taken. A live file missing from storage (a
 `version` older than a `VACUUM` kept, say) fails the read naming it.
 
+Every file a table's log names (data files, deletion vectors, checkpoint
+sidecars) is read only from the table's own store: the same bucket (`s3://`),
+account and container (`az://`, `abfss://`), host and port (`sftp://`), host and
+share (`smb://`), or the local disk for a local table. A path elsewhere in that
+store, outside the table's folder (a shallow clone's absolute paths), is read; a
+path in another store fails the read, naming it, so a log cannot send a read to
+another bucket or host, or to the local disk, with the credentials the run holds.
+
 A Delta table is found by listing its log, which an `https://` URL cannot do; it
 is read from a local path, object storage, SFTP or SMB. `format = 'parquet'`
 reads the folder's files plain, removed ones included. EXPLAIN and `check` name
@@ -658,7 +666,11 @@ Delta file is by its statistics.
 Paths in an Iceberg table's metadata are absolute. A table read from another
 place than the one it was written to (copied, downloaded, or mounted elsewhere)
 finds its files below the folder read: every path below the location its
-metadata records is taken below the folder instead.
+metadata records is taken below the folder instead. Every path is then read only
+from the store the folder (or the location a catalog gives) is in, as a Delta
+table's files are: a manifest list, manifest, data, delete or Puffin file in
+another bucket, container or host, or on the local disk for a remote table,
+fails the read, naming it.
 
 A table's data files are Parquet; one in Avro or ORC fails the read naming it.
 A table of a format version past 3 is refused. `format = 'parquet'` reads the

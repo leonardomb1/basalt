@@ -2465,10 +2465,7 @@ const Summary = struct { contains_null: bool, contains_nan: ?bool, lower: ?[]con
 fn localPath(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, recorded: []const u8) ![]const u8 {
     const loc = std.mem.trimRight(u8, str(meta.get("location")) orelse p.location, "/");
     const root = if (p.files_root.len > 0) p.files_root else try dirOf(arena, try table.mapPath(arena, p.target, loc));
-    const mapped = try table.mapPath(arena, p.target, recorded);
-    const loc_mapped = try dirOf(arena, try table.mapPath(arena, p.target, loc));
-    if (std.mem.startsWith(u8, mapped, loc_mapped)) return std.mem.concat(arena, u8, &.{ root, mapped[loc_mapped.len..] });
-    return mapped;
+    return table.readPath(arena, root, try dirOf(arena, try table.mapPath(arena, p.target, loc)), recorded);
 }
 
 fn carriedManifests(arena: std.mem.Allocator, p: *const Plan, meta: std.json.ObjectMap, cur: std.json.ObjectMap) ![]const Carried {

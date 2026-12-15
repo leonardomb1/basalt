@@ -249,7 +249,7 @@ pub fn restore(arena: std.mem.Allocator, root: []const u8, at: table.At, now_ms:
     for (then.files.values()) |f| if (!is.contains(try fileId(arena, f))) try adds.append(f);
     var client: ?HttpClient = null;
     defer if (client) |*c| c.deinit();
-    for (adds.items) |f| if ((try table.modifiedMs(arena, try delta.fileKey(arena, now.key_root, try table.percentDecode(arena, f.raw)), &client)) == null)
+    for (adds.items) |f| if ((try table.modifiedMs(arena, try table.readPath(arena, now.key_root, "", try table.percentDecode(arena, f.raw)), &client)) == null)
         return refuse("{s} cannot be restored to version {d}: its file `{s}` is gone (a VACUUM deleted it)", .{ now.name, then.version, f.raw });
     const out = Restored{ .from = now.version, .to = then.version, .removed = removes.items.len, .added = adds.items.len };
     if (dry) return out;

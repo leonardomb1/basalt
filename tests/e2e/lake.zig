@@ -412,6 +412,39 @@ test "Delta replay keys a file by its resolved path and deletion vector; a missi
     try refused(a, &tmp, "SELECT * FROM '$B/e/'", "has a schema with no columns", false);
 }
 
+test "a lake table's log is read only in the table's own store: a file elsewhere on its disk is read, one on another host refused" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const sel = "CAST(id AS INT) AS id";
+    try dataFile(a, &tmp, "t/a.parquet", "id\n1\n", sel);
+    try dataFile(a, &tmp, "clone/b.parquet", "id\n2\n", sel);
+    const fields = try field(a, "id", "long");
+    try commit(a, &tmp, "t", 0, &.{ commit_info, protocol1, try meta(a, fields, "[]", "{}"), try add(a, "a.parquet", "{}"), try add(a, try std.fmt.allocPrint(a, "file://{s}/clone/b.parquet", .{base}), "{}") });
+    try testing.expectEqualStrings("id\n1\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/t/' ORDER BY id", 1));
+    try commit(a, &tmp, "t", 1, &.{ commit_info, try add(a, "smb://127.0.0.1:1/share/x.parquet", "{}") });
+    try refused(a, &tmp, "SELECT id FROM '$B/t/'", "names `smb://127.0.0.1:1/share/x.parquet`, which is outside the table's own store", false);
+
+    for ([_][]const u8{
+        "LOAD INTO '$B/ice/' WITH (format = 'iceberg') AS SELECT 1 AS id;",
+        "LOAD INTO '$B/ice/' AS SELECT 2 AS id;",
+    }) |q| {
+        const r = try runIn(a, &tmp, q, 1);
+        if (r.err != null) std.debug.print("statement failed: {s}\n", .{r.msg});
+        try testing.expect(r.err == null);
+    }
+    try testing.expectEqualStrings("id\n1\n2\n", try rows(a, &tmp, "SELECT id FROM '$B/ice/' ORDER BY id", 1));
+    const text = try tmp.dir.readFileAlloc(a, "ice/metadata/v2.metadata.json", 1 << 20);
+    const key = "\"manifest-list\":\"";
+    const at = std.mem.lastIndexOf(u8, text, key).? + key.len;
+    const end = std.mem.indexOfScalarPos(u8, text, at, '"').?;
+    try put(&tmp, "ice/metadata/v2.metadata.json", try std.mem.concat(a, u8, &.{ text[0..at], "smb://127.0.0.1:1/share/snap.avro", text[end..] }));
+    try refused(a, &tmp, "SELECT id FROM '$B/ice/'", "names `smb://127.0.0.1:1/share/snap.avro`, which is outside the table's own store", false);
+}
+
 test "a local Delta table of many files splits at files: rows as one lane reads them, column counts kept, a missing file named from its lane" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

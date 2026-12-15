@@ -1048,7 +1048,7 @@ pub fn layoutOf(arena: std.mem.Allocator, st: *const State, root: []const u8, ad
             p.* = (try table.partitionValue(arena, text, schema.fields[fi].ty)) orelse
                 return refuse("{s} has file `{s}` with partition value `{s}` for column `{s}`, which is not a {s}", .{ name, decoded, text.?, c, try schema.fields[fi].ty.name(arena) });
         }
-        f.* = .{ .path = try table.mapPath(arena, root, decoded), .size = a.size, .parts = parts, .stats = a.stats, .row_base = a.base_row_id, .row_version = a.row_version };
+        f.* = .{ .path = try table.readPath(arena, root, "", decoded), .size = a.size, .parts = parts, .stats = a.stats, .row_base = a.base_row_id, .row_version = a.row_version };
         if (a.dv) |dv| {
             const ref = try arena.create(dvs.Ref);
             ref.* = .{ .name = name, .root = root, .file = decoded, .d = try dvs.descriptor(name, decoded, dv) };
@@ -1140,7 +1140,7 @@ fn replay(arena: std.mem.Allocator, root_in: []const u8, at: table.At, listed_in
         const sides = st.sidecars.items;
         st.sidecars = .empty;
         st.files_only = true;
-        for (sides) |sp| try st.checkpoint(try table.mapPath(arena, sidecar_dir, try table.percentDecode(arena, sp)));
+        for (sides) |sp| try st.checkpoint(try table.readPath(arena, sidecar_dir, "", try table.percentDecode(arena, sp)));
         st.files_only = false;
     }
     var text_mem = std.heap.ArenaAllocator.init(pagecache.process);
