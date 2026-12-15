@@ -451,7 +451,11 @@ fn bytesOf(arena: std.mem.Allocator, b: Buf, c: ?Codec) Error![]const u8 {
     const rest = b.raw[8..];
     if (ulen == -1) return rest;
     if (ulen < 0) return Error.CorruptArrow;
-    if (@as(u64, @intCast(ulen)) > codec.expansionCap(rest.len)) return Error.CorruptArrow;
+    const most = codec.maxExpansion(switch (c.?) {
+        .lz4_frame => .lz4,
+        .zstd => .zstd,
+    }, rest.len).?;
+    if (@as(u64, @intCast(ulen)) > most) return Error.CorruptArrow;
     const out = try arena.alloc(u8, @intCast(ulen));
     switch (c.?) {
         .lz4_frame => try codec.lz4Frame(rest, out),
@@ -1970,6 +1974,22 @@ test "an empty dictionary reads null rows as null and refuses a present one, nev
     try std.testing.expectError(Error.CorruptArrow, dump(a, present, null));
     const nulls = try testStream(a, &cols, &.{ empty, .{ .rows = 2, .nodes = &.{ 2, 2 }, .bufs = &.{ "\x00", std.mem.sliceAsBytes(&[_]i32{ 5, 7 }) } } });
     try std.testing.expectEqualStrings("i=null\ni=null\n", try dump(a, nulls, null));
+}
+
+test "a zstd buffer of RLE blocks expanding past 1024:1 is read, as the format allows up to 32768:1" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const n = 32 * (128 << 10);
+    const frame = try codec.rleZstdFrame(a, 32, 0);
+    const raw = try a.alloc(u8, 8 + frame.len);
+    std.mem.writeInt(i64, raw[0..8], n, .little);
+    @memcpy(raw[8..], frame);
+    const out = try bytesOf(a, .{ .raw = raw, .compressed = true }, .zstd);
+    try std.testing.expectEqual(@as(usize, n), out.len);
+    try std.testing.expect(std.mem.allEqual(u8, out, 0));
+    std.mem.writeInt(i64, raw[0..8], @intCast(frame.len * 32768 + 1), .little);
+    try std.testing.expectError(Error.CorruptArrow, bytesOf(a, .{ .raw = raw, .compressed = true }, .zstd));
 }
 
 test "an Int, Time or dictionary index width past u16 is a corrupt file, not a trap" {

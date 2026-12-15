@@ -112,8 +112,7 @@ fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8
 }
 
 /// A declared size the bytes cannot produce is refused before it is allocated:
-/// Snappy states its length up front, LZ4 expands at most 255:1 and DEFLATE
-/// 1032:1 and ZSTD 32768:1.
+/// Snappy states its length up front, and the others are held to `maxExpansion`.
 fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void {
     switch (codec) {
         .snappy => {
@@ -121,10 +120,7 @@ fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void 
             const declared = varint.read(src, &i) catch return Error.CorruptCompressedData;
             if (declared != uncompressed_len) return Error.CorruptCompressedData;
         },
-        .lz4, .lz4_raw => if (uncompressed_len > (src.len *| 255) +| 16) return Error.CorruptCompressedData,
-        .gzip => if (uncompressed_len > src.len *| inflate_mod.max_ratio) return Error.CorruptCompressedData,
-        .zstd => if (uncompressed_len > src.len *| zstd_max_ratio) return Error.CorruptCompressedData,
-        else => {},
+        else => if (maxExpansion(codec, src.len)) |most| if (uncompressed_len > most) return Error.CorruptCompressedData,
     }
 }
 
@@ -132,12 +128,17 @@ fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void 
 /// header and one byte that yields at most Block_Maximum_Size, 128 KiB (RFC 8878 3.1.1.2).
 const zstd_max_ratio = 32768;
 
-/// The most a frame of `len` bytes is taken to decompress to when its codec bounds
-/// it no tighter: 1024 times its length, and 1 MiB besides so a small frame of one
-/// run still fits. A size declared past it is refused before it is allocated, as a
-/// hostile header may declare any size.
-pub fn expansionCap(len: usize) usize {
-    return len *| 1024 +| (1 << 20);
+/// The most `len` bytes of `codec` can decompress to, the format's own bound: LZ4
+/// 255:1 (and 16 bytes for a tiny block), DEFLATE 1032:1, ZSTD 32768:1. A size
+/// declared past it is refused before it is allocated, as a hostile header may
+/// declare any size; null for a codec without such a bound.
+pub fn maxExpansion(codec: Codec, len: usize) ?usize {
+    return switch (codec) {
+        .lz4, .lz4_raw => (len *| 255) +| 16,
+        .gzip => len *| inflate_mod.max_ratio,
+        .zstd => len *| zstd_max_ratio,
+        else => null,
+    };
 }
 
 fn inflate(
@@ -741,28 +742,35 @@ test "a gzip or zstd page declaring more than its bytes expand to is refused bef
     try t.expectEqualSlices(u8, zeros, try decompress(a, .gzip, try compress(a, .gzip, zeros), zeros.len));
 }
 
-test "a zstd page of RLE blocks expanding past 1024:1 is read, as the format allows up to 32768:1" {
-    var ar = std.heap.ArenaAllocator.init(t.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    const blocks = 32;
+/// A test's ZSTD frame of `blocks` RLE blocks of 128 KiB of `byte`, single-segment
+/// with its content size: about 4 bytes per block, the format's densest expansion.
+pub fn rleZstdFrame(arena: std.mem.Allocator, blocks: usize, byte: u8) ![]u8 {
     const block_len = 128 << 10;
-    var frame = std.array_list.Managed(u8).init(a);
+    var frame = std.array_list.Managed(u8).init(arena);
     try frame.appendSlice(&.{ 0x28, 0xB5, 0x2F, 0xFD, 0xA0 });
     var size: [4]u8 = undefined;
-    std.mem.writeInt(u32, &size, blocks * block_len, .little);
+    std.mem.writeInt(u32, &size, @intCast(blocks * block_len), .little);
     try frame.appendSlice(&size);
     for (0..blocks) |i| {
         var header: [3]u8 = undefined;
         std.mem.writeInt(u24, &header, (block_len << 3) | (1 << 1) | @as(u24, @intFromBool(i == blocks - 1)), .little);
         try frame.appendSlice(&header);
-        try frame.append('x');
+        try frame.append(byte);
     }
-    try t.expect(blocks * block_len > expansionCap(frame.items.len));
-    const out = try decompress(a, .zstd, frame.items, blocks * block_len);
-    try t.expectEqual(@as(usize, blocks * block_len), out.len);
+    return frame.toOwnedSlice();
+}
+
+test "a zstd page of RLE blocks expanding past 1024:1 is read, as the format allows up to 32768:1" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const n = 32 * (128 << 10);
+    const frame = try rleZstdFrame(a, 32, 'x');
+    try t.expect(n > frame.len * 1024 + (1 << 20));
+    const out = try decompress(a, .zstd, frame, n);
+    try t.expectEqual(@as(usize, n), out.len);
     try t.expect(std.mem.allEqual(u8, out, 'x'));
-    try t.expectError(Error.CorruptCompressedData, decompress(a, .zstd, frame.items, frame.items.len * zstd_max_ratio + 1));
+    try t.expectError(Error.CorruptCompressedData, decompress(a, .zstd, frame, frame.len * zstd_max_ratio + 1));
 }
 
 test "snappyHead: a block's first literal, short or long-tagged; null when it opens with a copy" {
