@@ -12,7 +12,8 @@
 //! system and an object's from its `Last-Modified`. The log (`_delta_log/`) and
 //! every path a part of which starts with `_` or `.` are never touched, but for
 //! the change data files under `_change_data/`, which no version reads and which
-//! age out with the retention as data files do. Nothing
+//! age out with the retention as data files do; nor is a file the store lists
+//! outside the table's folder (`table.within`). Nothing
 //! is committed: VACUUM changes no version, only which old ones stay readable.
 //!
 //! OPTIMIZE compacts a partition's small files (under the writer's 128 MiB roll)
@@ -76,7 +77,7 @@ pub fn vacuum(arena: std.mem.Allocator, root: []const u8, retain_ms: ?i64, now_m
     var out = Vacuumed{ .deleted = 0, .kept = 0 };
     for (listed) |u| {
         const rel = folder.below(u, root);
-        if (hidden(rel)) continue;
+        if (hidden(rel) or !table.within(root, u)) continue;
         if (needed.contains(rel)) {
             out.kept += 1;
             continue;
@@ -221,6 +222,36 @@ test "VACUUM never touches the log or a hidden path" {
     try testing.expect(hidden("_change_data/.c.parquet.crc"));
     try testing.expect(!hidden("x=1/part-0.parquet"));
     try testing.expect(!hidden("deletion_vector_1.bin"));
+}
+
+test "VACUUM deletes only files below the table's folder, whatever its store lists" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Fake = @import("../../testing/http_fake.zig").FakeServer;
+    const reply = Fake.reply;
+    const blobs = "<EnumerationResults><Blobs><Blob><Name>t/_delta_log/00000000000000000000.json</Name></Blob>";
+    const commit =
+        \\{"protocol":{"minReaderVersion":1,"minWriterVersion":2}}
+        \\{"metaData":{"id":"v","format":{"provider":"parquet","options":{}},"schemaString":"{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\",\"nullable\":true,\"metadata\":{}}]}","partitionColumns":[],"configuration":{},"createdTime":0}}
+        \\{"add":{"path":"live.parquet","partitionValues":{},"size":1,"modificationTime":0,"dataChange":true}}
+        \\
+    ;
+    var srv: Fake = undefined;
+    try srv.start(&.{
+        reply("200 OK", "", blobs ++ "</Blobs><NextMarker/></EnumerationResults>"),
+        reply("200 OK", "", commit),
+        reply("200 OK", "", commit),
+        reply("200 OK", "", blobs ++ "<Blob><Name>t/live.parquet</Name></Blob><Blob><Name>other/victim.parquet</Name></Blob></Blobs><NextMarker/></EnumerationResults>"),
+        reply("200 OK", "last-modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n", ""),
+        reply("202 Accepted", "", ""),
+    });
+    defer srv.stop();
+    try @import("../../store/azure.zig").register("vacuum_listing", .{ .account = "devstoreaccount1", .endpoint = try srv.url(a, ""), .sas_token = "sv=x&sig=y" });
+    const v = try vacuum(a, "az://vacuum_listing/ctr/t/", null, std.time.milliTimestamp(), false);
+    try testing.expectEqual(@as(usize, 0), v.deleted);
+    try testing.expectEqual(@as(usize, 1), v.kept);
+    try testing.expectEqual(@as(usize, 4), srv.requests());
 }
 
 pub const Restored = struct { from: u64, to: u64, removed: usize, added: usize };
