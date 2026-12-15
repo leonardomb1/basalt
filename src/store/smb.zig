@@ -556,11 +556,18 @@ pub const Session = struct {
         try self.loggedIn(m2);
     }
 
+    /// The successful last SESSION_SETUP reply ([MS-SMB2] 3.2.5.3.1), its signature
+    /// already checked when it carries one. A guest or anonymous session has no key
+    /// and is refused. Any other reply must come signed on 3.1.1, and on an older
+    /// dialect when the server requires signing, as such a server signs it: the
+    /// session flags, ENCRYPT_DATA among them, are the server's word only once signed.
     fn loggedIn(self: *Session, m: Msg) Error!void {
         if (m.body().len < 4) return fail(error.SmbProtocol, "short SESSION_SETUP response", .{});
         const flags = std.mem.readInt(u16, m.body()[2..4], .little);
         if (flags & 0x3 != 0)
             return fail(error.SmbLogonFailure, "the server logged {s} in as a guest — check the user name and password", .{self.cfg.user});
+        if (m.flags & flag_signed == 0 and (self.dialect == dialect_311 or self.server_signing_required))
+            return fail(error.SmbSignature, "the server's login reply came unsigned on SMB {s}, where the server signs it — the message may have been altered", .{dialectName(self.dialect)});
         if (flags & 0x4 != 0) {
             if (!self.have_keys) return fail(error.SmbEncryptionRequired, "the server requires an encrypted session, which needs SMB 3 with a cipher it shares with basalt", .{});
             self.seal_all = true;
@@ -1556,4 +1563,64 @@ test "smb: a response claiming to be NEGOTIATE does not skip the signature check
     s.signing = true;
     s.signing_key = [_]u8{7} ** 16;
     try std.testing.expectError(error.SmbSignature, s.wait(5));
+}
+
+test "smb: an unsigned login reply is refused on 3.1.1 and where the server requires signing, so its ENCRYPT_DATA cannot be stripped" {
+    const gpa = std.testing.allocator;
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var server = try addr.listen(.{});
+    defer server.deinit();
+    const stream = try std.net.tcpConnectToAddress(server.listen_address);
+    const peer = try server.accept();
+    defer peer.stream.close();
+    var frame = [_]u8{0} ** (4 + header_len + 8);
+    std.mem.writeInt(u32, frame[0..4], header_len + 8, .big);
+    @memcpy(frame[4..8], "\xfeSMB");
+    std.mem.writeInt(u16, frame[8..10], 64, .little);
+    std.mem.writeInt(u16, frame[16..18], @intFromEnum(Command.session_setup), .little);
+    std.mem.writeInt(u64, frame[28..36], 3, .little);
+    std.mem.writeInt(u16, frame[4 + header_len ..][0..2], 9, .little);
+    try peer.stream.writeAll(&frame);
+
+    const s = try gpa.create(Session);
+    defer gpa.destroy(s);
+    s.* = .{ .gpa = gpa, .stream = stream, .sr = undefined, .sw = undefined, .cfg = .{ .host = "h", .port = 445, .user = "u", .password = "p" }, .held = .init(gpa), .trees = .init(gpa) };
+    defer s.held.deinit();
+    defer s.trees.deinit();
+    defer stream.close();
+    s.sr = stream.reader(&s.rbuf);
+    s.sw = stream.writer(&s.wbuf);
+    s.dialect = dialect_311;
+    s.signing = true;
+    s.signing_key = [_]u8{7} ** 16;
+    s.have_keys = true;
+    s.preauth_mid = 3;
+    const m = try s.wait(3);
+    defer gpa.free(m.bytes);
+    try std.testing.expectError(error.SmbSignature, s.loggedIn(m));
+    try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "unsigned") != null);
+
+    const cases = [_]struct { dialect: u16, required: bool, signed: bool, session_flags: u16, want: ?Error }{
+        .{ .dialect = dialect_311, .required = false, .signed = false, .session_flags = 0x4, .want = error.SmbSignature },
+        .{ .dialect = dialect_311, .required = false, .signed = true, .session_flags = 0x4, .want = null },
+        .{ .dialect = dialect_302, .required = true, .signed = false, .session_flags = 0x4, .want = error.SmbSignature },
+        .{ .dialect = dialect_302, .required = false, .signed = false, .session_flags = 0x4, .want = null },
+        .{ .dialect = dialect_210, .required = true, .signed = false, .session_flags = 0, .want = error.SmbSignature },
+        .{ .dialect = dialect_311, .required = true, .signed = false, .session_flags = 0x1, .want = error.SmbLogonFailure },
+    };
+    for (cases) |c| {
+        var bytes = [_]u8{0} ** (header_len + 8);
+        std.mem.writeInt(u16, bytes[header_len + 2 ..][0..2], c.session_flags, .little);
+        const reply = Msg{ .status = 0, .command = 1, .flags = if (c.signed) flag_signed else 0, .session_id = 1, .tree_id = 0, .bytes = &bytes };
+        s.dialect = c.dialect;
+        s.server_signing_required = c.required;
+        s.seal_all = false;
+        if (c.want) |e| {
+            try std.testing.expectError(e, s.loggedIn(reply));
+            try std.testing.expect(!s.seal_all);
+        } else {
+            try s.loggedIn(reply);
+            try std.testing.expectEqual(c.session_flags & 0x4 != 0, s.seal_all);
+        }
+    }
 }
