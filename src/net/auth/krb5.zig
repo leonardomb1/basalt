@@ -823,22 +823,28 @@ fn kdcReply(gpa: std.mem.Allocator, cred: Credential, r: []const u8, key: *const
     const part = (El.at(plain, 0) orelse return error.KrbProtocol).inner() orelse return error.KrbProtocol;
     if ((part.field(2) orelse return error.KrbProtocol).int() != nonce)
         return fail(error.KrbProtocol, "the KDC's reply for {s} carries another request's nonce; refusing it as a replay", .{what});
-    const ek = part.field(0) orelse return error.KrbProtocol;
-    const kt: i32 = @intCast((ek.field(0) orelse return error.KrbProtocol).int());
-    const kv = ek.field(1) orelse return error.KrbProtocol;
-    if (kt != etype_aes256 and kt != etype_aes128) return fail(error.KrbEtypeUnsupported, "the KDC issued a key of type {d}; basalt uses AES only", .{kt});
-    var sk = Key{ .etype = kt, .len = kv.body.len };
-    if (kv.body.len != keyLen(kt)) return error.KrbProtocol;
-    @memcpy(sk.bytes[0..sk.len], kv.body);
+    const sk = try encryptionKey(part.field(0) orelse return error.KrbProtocol, "the KDC issued");
     const end = if (part.field(7)) |t| parseTime(t.body) else std.time.timestamp() + 3600;
     const srealm = if (part.field(9)) |s| s.body else cred.realm;
     return .{ .der = try gpa.dupe(u8, tdr.raw), .key = sk, .end = end, .realm = try gpa.dupe(u8, srealm) };
 }
 
+/// An EncryptionKey (RFC 4120 5.2.9) taken only as AES-128 or AES-256 of exactly its
+/// type's size; `who` names the sender in the refusal.
+fn encryptionKey(ek: El, who: []const u8) Error!Key {
+    const kt = std.math.cast(i32, (ek.field(0) orelse return error.KrbProtocol).int()) orelse return error.KrbProtocol;
+    const kv = ek.field(1) orelse return error.KrbProtocol;
+    if (kt != etype_aes256 and kt != etype_aes128) return fail(error.KrbEtypeUnsupported, "{s} a key of type {d}; basalt uses AES only", .{ who, kt });
+    if (kv.body.len != keyLen(kt)) return fail(error.KrbProtocol, "{s} a {d}-byte key of type {d}, which takes {d} bytes", .{ who, kv.body.len, kt, keyLen(kt) });
+    var k = Key{ .etype = kt, .len = kv.body.len };
+    @memcpy(k.bytes[0..k.len], kv.body);
+    return k;
+}
+
 /// An AP-REQ carrying `t`, its authenticator under the session key for `usage`:
 /// 7 inside a TGS-REQ (body checksum), 11 for the service (GSS checksum and subkey).
-fn apReq(b: *B, cred: Credential, t: *const Ticket, usage: u32, cksum: []const u8, subkey: ?*const Key, mutual: bool) ![]const u8 {
-    const now = std.time.microTimestamp();
+/// `now` is the authenticator's time in microseconds.
+fn apReq(b: *B, cred: Credential, t: *const Ticket, usage: u32, cksum: []const u8, subkey: ?*const Key, mutual: bool, now: i64) ![]const u8 {
     var fields = std.array_list.Managed([]const u8).init(b.gpa);
     defer fields.deinit();
     try fields.append(try b.ctx(0, try b.int(pvno)));
@@ -873,7 +879,7 @@ pub fn tgsExchange(gpa: std.mem.Allocator, cred: Credential, tgt: *const Ticket,
     const body = try reqBody(&b, cred.realm, null, try b.principal(nt_srv_inst, parts.items), nonce);
     const ck = checksum(&tgt.key, 6, body);
     const cksum = try b.seq(&.{ try b.ctx(0, try b.int(if (tgt.key.etype == etype_aes256) cksum_aes256 else cksum_aes128)), try b.ctx(1, try b.octets(&ck)) });
-    const ap = try apReq(&b, cred, tgt, 7, cksum, null, false);
+    const ap = try apReq(&b, cred, tgt, 7, cksum, null, false, std.time.microTimestamp());
     const pa = try b.seq(&.{ try b.ctx(1, try b.int(pa_tgs_req)), try b.ctx(2, try b.octets(ap)) });
     const req = try derOf(gpa, 0x6c, &.{try b.seq(&.{
         try b.ctx(1, try b.int(pvno)),
@@ -893,6 +899,8 @@ pub const Context = struct {
     token: []u8,
     ticket_key: Key,
     subkey: Key,
+    /// The authenticator's time in microseconds, which the AP-REP must carry back.
+    sent_us: i64,
 };
 
 /// The GSS InitialContextToken for the service of `t`, asking for mutual
@@ -906,13 +914,15 @@ pub fn initContext(gpa: std.mem.Allocator, cred: Credential, t: *const Ticket) !
     const cksum = try b.seq(&.{ try b.ctx(0, try b.int(0x8003)), try b.ctx(1, try b.octets(&gss)) });
     var sub = Key{ .etype = t.key.etype, .len = t.key.len };
     std.crypto.random.bytes(sub.bytes[0..sub.len]);
-    const ap = try apReq(&b, cred, t, 11, cksum, &sub, true);
+    const now = std.time.microTimestamp();
+    const ap = try apReq(&b, cred, t, 11, cksum, &sub, true, now);
     const token = try derOf(gpa, 0x60, &.{ &oid_krb5, &[_]u8{ 0x01, 0x00 }, ap });
-    return .{ .token = token, .ticket_key = t.key, .subkey = sub };
+    return .{ .token = token, .ticket_key = t.key, .subkey = sub, .sent_us = now };
 }
 
 /// Check the service's AP-REP inside its GSS token and return the context's key:
-/// the service's subkey when it sent one, else ours.
+/// the service's subkey when it sent one, else ours. Its ctime and cusec must be
+/// the authenticator's (RFC 4120 3.2.5), else it answers another AP-REQ.
 pub fn acceptReply(gpa: std.mem.Allocator, ctx: *const Context, token: []const u8) !Key {
     const g = El.at(token, 0) orelse return fail(error.KrbProtocol, "the server's Kerberos reply is not DER", .{});
     var rep_der: []const u8 = token;
@@ -934,14 +944,12 @@ pub fn acceptReply(gpa: std.mem.Allocator, ctx: *const Context, token: []const u
     };
     defer gpa.free(plain);
     const part = (El.at(plain, 0) orelse return error.KrbProtocol).inner() orelse return error.KrbProtocol;
-    if (part.field(2)) |sk| {
-        const kt: i32 = @intCast((sk.field(0) orelse return error.KrbProtocol).int());
-        const kv = sk.field(1) orelse return error.KrbProtocol;
-        if (kv.body.len > 32) return error.KrbProtocol;
-        var k = Key{ .etype = kt, .len = kv.body.len };
-        @memcpy(k.bytes[0..k.len], kv.body);
-        return k;
-    }
+    const ctime = part.field(0) orelse return error.KrbProtocol;
+    const cusec = part.field(1) orelse return error.KrbProtocol;
+    var tb: [15]u8 = undefined;
+    if (!std.mem.eql(u8, ctime.body, kerberosTime(&tb, @divFloor(ctx.sent_us, 1_000_000))) or cusec.int() != @mod(ctx.sent_us, 1_000_000))
+        return fail(error.KrbProtocol, "the server's AP-REP carries another authenticator's time; refusing it as a replay", .{});
+    if (part.field(2)) |sk| return encryptionKey(sk, "the server chose");
     return ctx.subkey;
 }
 
@@ -1416,6 +1424,44 @@ test "krb5: PA-ETYPE-INFO2 names the key's type, salt and rounds, and fewer roun
             try std.testing.expectEqualStrings("CORP.LOCALme-salt", s.salt);
             try std.testing.expectEqual(c.rounds orelse 4096, s.iterations);
         } else try std.testing.expectError(error.KrbProtocol, got);
+    }
+}
+
+test "krb5: an AP-REP is taken only when it carries back the authenticator's time, and its subkey only as a whole AES key" {
+    const gpa = std.testing.allocator;
+    const sent_us: i64 = 1791220049 * 1_000_000 + 123_456;
+    var ctx = Context{ .token = &.{}, .ticket_key = try stringToKey(etype_aes256, "svc", "CORP.LOCALsvc", 4096), .subkey = .{ .etype = etype_aes256, .len = 32 }, .sent_us = sent_us };
+    @memset(&ctx.subkey.bytes, 0x5c);
+    const Sub = struct { etype: i32, len: usize };
+    for ([_]struct { secs: i64, usec: i64, sub: ?Sub, want: anyerror!?usize }{
+        .{ .secs = 1791220049, .usec = 123_456, .sub = null, .want = null },
+        .{ .secs = 1791220049, .usec = 123_456, .sub = .{ .etype = etype_aes128, .len = 16 }, .want = 16 },
+        .{ .secs = 1791220049, .usec = 123_456, .sub = .{ .etype = etype_aes256, .len = 32 }, .want = 32 },
+        .{ .secs = 1791220050, .usec = 123_456, .sub = null, .want = error.KrbProtocol },
+        .{ .secs = 1791220049, .usec = 123_457, .sub = null, .want = error.KrbProtocol },
+        .{ .secs = 1791220049, .usec = 123_456, .sub = .{ .etype = etype_aes256, .len = 0 }, .want = error.KrbProtocol },
+        .{ .secs = 1791220049, .usec = 123_456, .sub = .{ .etype = etype_aes256, .len = 16 }, .want = error.KrbProtocol },
+        .{ .secs = 1791220049, .usec = 123_456, .sub = .{ .etype = 23, .len = 16 }, .want = error.KrbEtypeUnsupported },
+    }) |c| {
+        var b = B.init(gpa);
+        defer b.deinit();
+        const key_bytes = [_]u8{0x77} ** 32;
+        var fields = std.array_list.Managed([]const u8).init(gpa);
+        defer fields.deinit();
+        try fields.append(try b.ctx(0, try b.time(c.secs)));
+        try fields.append(try b.ctx(1, try b.int(c.usec)));
+        if (c.sub) |s| try fields.append(try b.ctx(2, try b.seq(&.{ try b.ctx(0, try b.int(s.etype)), try b.ctx(1, try b.octets(key_bytes[0..s.len])) })));
+        const part = try b.tag(0x7b, &.{try b.seq(fields.items)});
+        const cipher = try b.keep(try encrypt(gpa, &ctx.ticket_key, 12, part));
+        const rep = try b.tag(0x6f, &.{try b.seq(&.{ try b.ctx(0, try b.int(pvno)), try b.ctx(1, try b.int(15)), try b.ctx(2, try b.encrypted(etype_aes256, null, cipher)) })});
+        const got = acceptReply(gpa, &ctx, rep);
+        if (c.want) |len| {
+            const k = try got;
+            if (len) |n| {
+                try std.testing.expectEqual(c.sub.?.etype, k.etype);
+                try std.testing.expectEqualSlices(u8, key_bytes[0..n], k.slice());
+            } else try std.testing.expectEqualSlices(u8, ctx.subkey.slice(), k.slice());
+        } else |e| try std.testing.expectError(e, got);
     }
 }
 

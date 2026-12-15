@@ -509,10 +509,7 @@ pub const Session = struct {
         const reply = spnego.token(sessionBlob(m)) orelse
             return fail(error.SmbLogonFailure, "the server accepted the ticket without proving itself (no AP-REP)", .{});
         const key = krb5.acceptReply(self.gpa, &ctx, reply) catch |e| return krbFailed(e);
-        var session_key: [16]u8 = [_]u8{0} ** 16;
-        const kl = @min(16, key.len);
-        @memcpy(session_key[0..kl], key.bytes[0..kl]);
-        self.deriveSigningKey(session_key);
+        self.deriveSigningKey(key.bytes[0..16].*);
         self.signing = true;
         if (m.flags & flag_signed != 0) {
             var sig: [16]u8 = undefined;
