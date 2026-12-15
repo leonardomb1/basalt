@@ -430,6 +430,7 @@ pub const plan = [_]Rule{
     .{ .home = "objstore.Upload", .pattern = upload_pattern, .exact = true, .allow = &.{"store/objstore.zig"} },
     .{ .home = "filemap", .pattern = filemap_pattern, .exact = true, .allow = &.{"base/filemap.zig"} },
     .{ .home = "conn.LoginNote", .pattern = login_note_pattern, .exact = true, .allow = &.{"net/conn.zig"} },
+    .{ .home = "typemap.writeClickhouseName", .pattern = ch_name_pattern, .exact = true, .allow = &.{"db/typemap.zig"} },
     .{ .home = "formats_open", .pattern = format_arm_pattern, .exact = true },
     .{ .home = "output", .pattern = output_pattern, .under = "format/", .exact = true, .allow = &.{
         "format/lake/delta_checkpoint.zig",
@@ -487,6 +488,7 @@ pub const unsigned_pattern = "decimal\\(20, ?0\\)";
 /// saturating day-to-micros helper or multiply may return.
 pub const clamp_pattern = "dayMicros\\(|\\*\\| ?(civil\\.)?us_per_day";
 pub const http_std_pattern = "std\\.http\\.Client";
+pub const ch_name_pattern = "== '`' or \\w+ == '\\\\\\\\'";
 pub const percent_pattern = "percentEncode\\(|%\\{X:0>2\\}";
 pub const big_endian_pattern = "acc = \\(acc << 8\\) \\|";
 pub const expr_alloc_pattern = "create\\((ast\\.)?Expr\\)";
@@ -752,7 +754,7 @@ test "dupscan plan patterns: what each one catches and what it lets through" {
     try expectStarts(guard_pattern, "errdefer w.abort();\n    if (a) { b(); }\n    try w.close();", .file, &.{0});
 }
 
-test "dupscan queue, sql, guard, delta_types, unsigned, widen, clamp, print and login note patterns" {
+test "dupscan queue, sql, clickhouse name, guard, delta_types, unsigned, widen, clamp, print and login note patterns" {
     try expectNeedles(queue_pattern, &.{"next.fetchAdd("});
     try expectNeedles(delta_types_pattern, &.{ "\"timestamp_ntz\"", "\"decimal(\"" });
     try expectNeedles(unsigned_pattern, &.{"decimal(20,"});
@@ -771,6 +773,8 @@ test "dupscan queue, sql, guard, delta_types, unsigned, widen, clamp, print and 
         .{ sql_pattern, "switch (c) { '\\'' => n += 1, else => {} }", true },
         .{ sql_pattern, "try w.writeByte('\\'');", false },
         .{ sql_pattern, "try w.writeAll(\"'\");", false },
+        .{ ch_name_pattern, "if (c == '`' or c == '\\\\') try out.append('\\\\');", true },
+        .{ ch_name_pattern, "if (c == '`') try buf.append('`');", false },
         .{ delta_types_pattern, ".{ .name = \"timestamp_ntz\", .kind = .timestamp },", true },
         .{ delta_types_pattern, "if (oneOf(t, &.{ \"timestamp\", \"timestamp_ntz\" })) return T.init(.timestamp);", true },
         .{ delta_types_pattern, "if (std.mem.startsWith(u8, t, \"decimal(\") and std.mem.endsWith(u8, t, \")\")) {", true },
