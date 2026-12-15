@@ -400,7 +400,7 @@ pub const Call = struct {
     fn credit(self: *Call, n: u32, stream_open: bool) !void {
         const c = self.conn;
         c.unacked += n;
-        self.unacked += n;
+        if (stream_open) self.unacked += n;
         var sent = false;
         if (c.unacked >= window / 2) {
             try c.windowUpdate(0, c.unacked);
@@ -474,6 +474,21 @@ test "h2: another stream's header block is decoded too, so a later block naming 
     const goaway = [_]u8{ 0, 0, 0, 1, 0, 0, 0, 0 };
     try std.testing.expectError(error.ServerClosedConnection, c.control(.{ .t = .goaway, .flags = 0, .stream = 0, .payload = &goaway }));
     try std.testing.expect(c.spent);
+}
+
+test "h2: bytes another stream sends are credited to the connection only, never to the call's own stream" {
+    const gpa = std.testing.allocator;
+    var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+    defer server.deinit();
+    const c = try Conn.open(gpa, "127.0.0.1", server.listen_address.getPort(), .{});
+    defer c.close();
+    var call: Call = .{ .conn = c, .id = 1, .gpa = gpa, .headers = .init(gpa), .hdr_arena = .init(gpa), .pending = .init(gpa) };
+    defer call.free();
+    try call.credit(100, false);
+    try std.testing.expectEqual(@as(u32, 100), c.unacked);
+    try std.testing.expectEqual(@as(u32, 0), call.unacked);
+    try call.credit(50, true);
+    try std.testing.expectEqual(@as(u32, 50), call.unacked);
 }
 
 test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call before room is made for them; the client announces its header list size" {
