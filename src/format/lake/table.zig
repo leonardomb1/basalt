@@ -379,6 +379,25 @@ pub fn within(root: []const u8, path: []const u8) bool {
     return true;
 }
 
+/// Whether catalog `uri` is reached on this machine: its host is `localhost`, an
+/// address in 127.0.0.0/8, or `::1`. Only such a catalog may give a table a local
+/// location, so another machine's catalog cannot have this one's disk read and written.
+pub fn onLoopback(uri: []const u8) bool {
+    const u = std.Uri.parse(uri) catch return false;
+    const host = switch (u.host orelse return false) {
+        .raw, .percent_encoded => |h| h,
+    };
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1")) return true;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    if (!std.mem.eql(u8, parts.first(), "127")) return false;
+    var n: usize = 1;
+    while (parts.next()) |part| : (n += 1) {
+        for (part) |c| if (!std.ascii.isDigit(c)) return false;
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    return n == 4;
+}
+
 fn hostOf(authority: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
 }
@@ -462,7 +481,8 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         try testing.expectError(Error.LakeTableRefused, readPath(a, c[0], if (std.mem.startsWith(u8, c[0], "/copy")) "s3://prod/t/" else "", c[1]));
         const why = eval.takeFailure(Error.LakeTableRefused).?;
         try testing.expect(std.mem.indexOf(u8, why, "outside the table's own store") != null);
-        try testing.expect(std.mem.indexOf(u8, why, c[1]) != null);
+        var shown_buf: [256]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, why, @import("../../base/url.zig").withoutLogins(&shown_buf, c[1])) != null);
     }
 }
 

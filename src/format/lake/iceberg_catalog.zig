@@ -189,7 +189,20 @@ pub const Session = struct {
         const loc = v.object.get("metadata-location");
         const meta = v.object.get("metadata");
         if (meta == null or meta.? != .object) return refuse("Iceberg catalog `{s}` answered " ++ what ++ " `{s}` without its metadata", .{ self.ref.conn, self.shown });
-        return .{ .metadata_location = if (loc != null and loc.? == .string) loc.?.string else "", .metadata = meta.?.object };
+        const out: Loaded = .{ .metadata_location = if (loc != null and loc.? == .string) loc.?.string else "", .metadata = meta.?.object };
+        const root = out.metadata.get("location");
+        for ([_][]const u8{ out.metadata_location, if (root != null and root.? == .string) root.?.string else "" }) |at| try self.notLocal(at);
+        return out;
+    }
+
+    /// Refuses a local `location` (`file:` or a bare path) from a catalog not on a
+    /// loopback host, as Unity Catalog's are refused.
+    fn notLocal(self: *const Session, location: []const u8) !void {
+        if (location.len == 0) return;
+        if (std.mem.indexOf(u8, try table.mapPath(self.arena, "", location), "://") != null) return;
+        const uri = (Names.get(self.ref.conn) orelse return).uri;
+        if (table.onLoopback(uri)) return;
+        return refuse("Iceberg catalog `{s}` gives table `{s}` the local location `{s}`, but the catalog at `{s}` is not on a loopback host (localhost, 127.0.0.1, ::1): basalt takes a local location only from a catalog on this machine, so another machine's catalog cannot have this one's disk read and written; give the table a location in object storage", .{ self.ref.conn, self.shown, location, uri });
     }
 };
 
@@ -253,4 +266,28 @@ test "iceberg_catalog: a catalog table's path splits into its connection, namesp
     try testing.expectEqualStrings("orders", r.name);
     try testing.expect((try parseUrl(a, "iceberg://lake/orders/")) == null);
     try testing.expect((try parseUrl(a, "s3://lake/sales/orders/")) == null);
+}
+
+test "iceberg_catalog: a local metadata file or table location is taken only from a catalog on a loopback host" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Test = struct {
+        fn session(arena: std.mem.Allocator, conn: []const u8) Session {
+            return .{ .arena = arena, .ref = .{ .conn = conn, .namespace = &.{"ns"}, .name = "t" }, .shown = "ns.t", .headers = &.{}, .table_url = "", .tables_url = "" };
+        }
+    };
+    try register("ice_far", .{ .uri = "https://catalog.example.com:8181" });
+    try register("ice_near", .{ .uri = "http://127.0.0.1:8181" });
+    const far = Test.session(a, "ice_far");
+    const near = Test.session(a, "ice_near");
+    const local_meta = "{\"metadata-location\":\"file:///data/t/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"s3://b/t\"}}";
+    const local_root = "{\"metadata-location\":\"s3://b/t/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"/data/t\"}}";
+    for ([_][]const u8{ local_meta, local_root }) |body| {
+        try testing.expectError(table.Error.LakeTableRefused, far.loaded(body, "loading"));
+        const why = @import("../../exec/eval.zig").takeFailure(table.Error.LakeTableRefused).?;
+        try testing.expect(std.mem.indexOf(u8, why, "not on a loopback host") != null);
+        _ = try near.loaded(body, "loading");
+    }
+    _ = try far.loaded("{\"metadata-location\":\"s3://b/t/metadata/v1.metadata.json\",\"metadata\":{\"location\":\"s3://b/t\"}}", "loading");
 }

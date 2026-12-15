@@ -270,30 +270,12 @@ pub const Session = struct {
             if (!std.fs.path.isAbsolute(p))
                 return refuse("Unity Catalog `{s}` gives table `{s}` the location `{s}`, which is relative; a table's storage location is absolute (s3://…, abfss://…, az://…, file:///…)", .{ self.ref.conn, try self.shownName(), loc });
             const uri = (Names.get(self.ref.conn) orelse return unknown(self.ref.conn)).uri;
-            if (!onLoopback(uri))
+            if (!table.onLoopback(uri))
                 return refuse("Unity Catalog `{s}` gives table `{s}` the local location `{s}`, but the catalog at `{s}` is not on a loopback host (localhost, 127.0.0.1, ::1): basalt takes a local location only from a catalog on this machine, as a dev server's, so another machine's catalog cannot have this one's disk read and written; give the table a location in object storage", .{ self.ref.conn, try self.shownName(), loc, uri });
         }
         return if (std.mem.endsWith(u8, p, "/")) p else std.mem.concat(self.arena, u8, &.{ p, "/" });
     }
 };
-
-/// Whether catalog `uri` is reached on this machine: its host is `localhost`, an
-/// address in 127.0.0.0/8, or `::1`.
-fn onLoopback(uri: []const u8) bool {
-    const u = std.Uri.parse(uri) catch return false;
-    const host = switch (u.host orelse return false) {
-        .raw, .percent_encoded => |h| h,
-    };
-    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1")) return true;
-    var parts = std.mem.splitScalar(u8, host, '.');
-    if (!std.mem.eql(u8, parts.first(), "127")) return false;
-    var n: usize = 1;
-    while (parts.next()) |part| : (n += 1) {
-        for (part) |c| if (!std.ascii.isDigit(c)) return false;
-        _ = std.fmt.parseInt(u8, part, 10) catch return false;
-    }
-    return n == 4;
-}
 
 fn text(v: ?std.json.Value) ?[]const u8 {
     const x = v orelse return null;
