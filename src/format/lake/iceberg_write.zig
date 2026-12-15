@@ -21,6 +21,7 @@
 const std = @import("std");
 const platform = @import("../../base/platform.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
+const urls = @import("../../base/url.zig");
 const percent = @import("../../base/percent.zig");
 const civil = @import("../../base/civil.zig");
 const decimal = @import("../../base/decimal.zig");
@@ -2846,7 +2847,7 @@ pub fn deleteOldMetadata(arena: std.mem.Allocator, p: *const Plan, meta: std.jso
             break :blk null;
         };
         const gone = if (path) |at| removeFile(arena, p.files_root, at, &client) catch true else false;
-        if (!gone) @import("../../exec/obs.zig").logOr(null, .warn, "{s}: left metadata file `{s}`, which its metadata-log dropped, as it is not in the table's folder `{s}`; a commit deletes only the table's own files", .{ p.name, f, p.files_root });
+        if (!gone) @import("../../exec/obs.zig").logOr(null, .warn, "{s}: left metadata file `{f}`, which its metadata-log dropped, as it is not in the table's folder `{f}`; a commit deletes only the table's own files", .{ p.name, urls.fmtShown(f), urls.fmtShown(p.files_root) });
     }
 }
 
