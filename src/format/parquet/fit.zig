@@ -317,6 +317,10 @@ pub fn openMapped(arena: std.mem.Allocator, path: []const u8, size: ?u64, mappin
 pub const Deletes = struct {
     ctx: *const anyopaque,
     load: *const fn (ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap,
+    /// Whether `load` gives the only rows read rather than the rows deleted: a change
+    /// feed reads of a file whose deletion vector changed only the rows it changed,
+    /// so what it loads follows those rows, not the file's.
+    only: bool = false,
     /// Where every reader of the file finds them once one has loaded them.
     shared: ?*Shared = null,
 
