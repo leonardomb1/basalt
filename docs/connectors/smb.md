@@ -58,8 +58,13 @@ the login relayed to another service.
 
 Every request is signed and every signed reply checked — SMB 2.1 to 3.1.1, the
 latter with pre-authentication integrity — which Windows 11 24H2 and Server
-2025 require by default and older servers accept. A guest login is refused
-rather than taken as success. A share or session that requires encryption gets
+2025 require by default and older servers accept. On a server that settles below
+3.1.1, each share opened has the server confirm, signed, the dialect and
+security mode it negotiated (`VALIDATE_NEGOTIATE_INFO`); an answer that differs,
+an unsigned one, a refusal or a dropped connection means the negotiation was
+rewritten on the way, and the run fails with `SmbDowngrade` rather than go on at
+the lower level. A guest
+login is refused rather than taken as success. A share or session that requires encryption gets
 it: AES-128-GCM on SMB 3.1.1, AES-128-CCM on 3.0.
 
 Reads are by offset, as on SFTP: a Parquet file or an Excel workbook is read

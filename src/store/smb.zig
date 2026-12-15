@@ -9,7 +9,10 @@
 //! require signing by default, and a server that does not still accepts it:
 //! HMAC-SHA256 on 2.1, AES-CMAC on 3.x with keys derived by the SP800-108 KDF
 //! ([MS-SMB2] 3.1.4.2), on 3.1.1 over the SHA-512 hash of the negotiate and
-//! session setup exchange (pre-authentication integrity). Reads and writes are
+//! session setup exchange (pre-authentication integrity). Below 3.1.1, when the offer
+//! reached SMB 3, each share opened has the NEGOTIATE confirmed by the server
+//! (FSCTL_VALIDATE_NEGOTIATE_INFO, [MS-SMB2] 3.2.5.5), and a NEGOTIATE rewritten in
+//! transit ends the connection as a downgrade. Reads and writes are
 //! pipelined within the credits the server grants (each I/O at most a megabyte,
 //! 16 in flight per handle), matched back to their requests by message id;
 //! responses that arrive for another id are held until their own `wait`.
@@ -53,6 +56,7 @@ pub const Error = error{
     SmbSharingViolation,
     SmbEncryptionRequired,
     SmbSignature,
+    SmbDowngrade,
     SmbUnsupported,
     SmbFailure,
     SmbDisconnected,
@@ -90,6 +94,7 @@ const Command = enum(u16) {
     close = 6,
     read = 8,
     write = 9,
+    ioctl = 0x0B,
     echo = 0x0D,
     query_directory = 0x0E,
     set_info = 0x11,
@@ -125,11 +130,25 @@ const dialect_210: u16 = 0x0210;
 const dialect_300: u16 = 0x0300;
 const dialect_302: u16 = 0x0302;
 const dialect_311: u16 = 0x0311;
+const all_dialects = [_]u16{ dialect_210, dialect_300, dialect_302, dialect_311 };
+
+/// The dialects a NEGOTIATE offers: 2.1 up to `max`.
+fn offered(max: u16) []const u16 {
+    var n: usize = 0;
+    for (all_dialects) |d| {
+        if (d <= max) n += 1;
+    }
+    return all_dialects[0..n];
+}
 
 const signing_enabled: u16 = 0x1;
 const signing_required: u16 = 0x2;
 const cap_large_mtu: u32 = 0x4;
 const cap_encryption: u32 = 0x40;
+const client_caps = cap_large_mtu | cap_encryption;
+
+const fsctl_validate_negotiate_info: u32 = 0x0014_0204;
+const ioctl_is_fsctl: u32 = 0x1;
 
 const share_flag_encrypt: u32 = 0x8000;
 const cipher_ccm: u16 = 1;
@@ -177,6 +196,10 @@ pub const Session = struct {
 
     dialect: u16 = 0,
     server_signing_required: bool = false,
+    client_guid: [16]u8 = undefined,
+    server_guid: [16]u8 = undefined,
+    server_caps: u32 = 0,
+    server_mode: u16 = 0,
     large_mtu: bool = false,
     max_read: u32 = 65536,
     max_write: u32 = 65536,
@@ -397,23 +420,17 @@ pub const Session = struct {
     /// NEGOTIATE ([MS-SMB2] 2.2.3); on 3.1.1 with preauth-integrity (SHA-512) and
     /// encryption (GCM, CCM) contexts, 8-aligned from the SMB2 header.
     fn negotiate(self: *Session) Error!void {
-        const all = [_]u16{ dialect_210, dialect_300, dialect_302, dialect_311 };
-        var n_dialects: usize = 0;
-        for (all) |d| {
-            if (d <= self.cfg.max_dialect) n_dialects += 1;
-        }
-        const dialects = all[0..n_dialects];
+        const dialects = offered(self.cfg.max_dialect);
         const with_contexts = self.cfg.max_dialect >= dialect_311;
         var b = std.array_list.Managed(u8).init(self.gpa);
         defer b.deinit();
-        var guid: [16]u8 = undefined;
-        std.crypto.random.bytes(&guid);
+        std.crypto.random.bytes(&self.client_guid);
         put16(&b, 36);
         put16(&b, dialects.len);
         put16(&b, signing_enabled);
         put16(&b, 0);
-        put32(&b, cap_large_mtu | cap_encryption);
-        b.appendSlice(&guid) catch return error.SmbFailure;
+        put32(&b, client_caps);
+        b.appendSlice(&self.client_guid) catch return error.SmbFailure;
         const ctx_offset_at = b.items.len;
         put32(&b, 0);
         put16(&b, if (with_contexts) 2 else 0);
@@ -457,6 +474,9 @@ pub const Session = struct {
         const caps = std.mem.readInt(u32, r[24..28], .little);
         self.max_read = std.mem.readInt(u32, r[32..36], .little);
         self.max_write = std.mem.readInt(u32, r[36..40], .little);
+        self.server_mode = mode;
+        self.server_caps = caps;
+        @memcpy(&self.server_guid, r[8..24]);
         self.server_signing_required = mode & signing_required != 0;
         self.large_mtu = caps & cap_large_mtu != 0;
         switch (self.dialect) {
@@ -734,8 +754,75 @@ pub const Session = struct {
             self.sealed_trees[self.n_sealed] = m.tree_id;
             self.n_sealed += 1;
         }
+        if (self.validates()) _ = try self.validateNegotiate(m.tree_id);
         self.trees.put(self.gpa.dupe(u8, low) catch return error.SmbFailure, m.tree_id) catch return error.SmbFailure;
         return m.tree_id;
+    }
+
+    /// [MS-SMB2] 3.2.5.5: a share opened on a connection below 3.1.1 whose offer reached
+    /// SMB 3 has the NEGOTIATE validated. 3.1.1 hashes it into the session's keys instead,
+    /// and a server refuses the FSCTL there.
+    fn validates(self: *const Session) bool {
+        return self.dialect != dialect_311 and self.cfg.max_dialect >= dialect_300;
+    }
+
+    const Validated = enum { confirmed, unsupported };
+
+    /// FSCTL_VALIDATE_NEGOTIATE_INFO ([MS-SMB2] 2.2.31.4, 3.2.5.14.12): sends, signed or
+    /// sealed, the capabilities, GUID, security mode and dialects the NEGOTIATE offered,
+    /// and compares the server's capabilities, GUID, security mode and dialect with its
+    /// NEGOTIATE reply, so one a man in the middle rewrote (SIGNING_REQUIRED cleared, the
+    /// dialect lowered) ends the connection. A signed error other than ACCESS_DENIED is a
+    /// server without the FSCTL (SMB 2.1) and passes; ACCESS_DENIED, an unsigned answer and
+    /// a dropped connection (3.3.5.15.12) are a downgrade.
+    fn validateNegotiate(self: *Session, tree_id: u32) Error!Validated {
+        const dialects = offered(self.cfg.max_dialect);
+        var b = std.array_list.Managed(u8).init(self.gpa);
+        defer b.deinit();
+        put16(&b, 57);
+        put16(&b, 0);
+        put32(&b, fsctl_validate_negotiate_info);
+        b.appendNTimes(0xff, 16) catch return error.SmbFailure;
+        put32(&b, header_len + 56);
+        put32(&b, 24 + 2 * dialects.len);
+        put32(&b, 0);
+        put32(&b, header_len + 56);
+        put32(&b, 0);
+        put32(&b, 24);
+        put32(&b, ioctl_is_fsctl);
+        put32(&b, 0);
+        put32(&b, client_caps);
+        b.appendSlice(&self.client_guid) catch return error.SmbFailure;
+        put16(&b, signing_enabled);
+        put16(&b, dialects.len);
+        for (dialects) |d| put16(&b, d);
+        const host = self.cfg.host;
+        const m = self.call(.ioctl, tree_id, b.items, 1) catch |e| return switch (e) {
+            error.SmbDisconnected => fail(error.SmbDowngrade, "{s} closed the connection when asked to confirm the SMB {s} NEGOTIATE (VALIDATE_NEGOTIATE_INFO), as a server does when the one it received differs from the one basalt sent: rewritten in transit, a downgrade ([MS-SMB2] 3.3.5.15.12); reach the server over a network path that does not alter SMB", .{ host, dialectName(self.dialect) }),
+            error.SmbSignature => fail(error.SmbDowngrade, "{s} answered VALIDATE_NEGOTIATE_INFO unsigned or with a bad signature, which [MS-SMB2] 3.2.5.14.12 takes for a downgrade of the SMB {s} NEGOTIATE in transit; the connection is closed — reach the server over a network path that does not alter SMB", .{ host, dialectName(self.dialect) }),
+            else => e,
+        };
+        defer self.gpa.free(m.bytes);
+        if (m.status == Status.access_denied)
+            return fail(error.SmbDowngrade, "{s} refused VALIDATE_NEGOTIATE_INFO: the SMB {s} NEGOTIATE it received differs from the one basalt sent, rewritten in transit, a downgrade ([MS-SMB2] 3.2.5.14.12); the connection is closed — reach the server over a network path that does not alter SMB", .{ host, dialectName(self.dialect) });
+        if (m.status != Status.success) return .unsupported;
+        const r = m.body();
+        if (r.len < 48) return fail(error.SmbProtocol, "short IOCTL response", .{});
+        const off: usize = std.mem.readInt(u32, r[32..36], .little);
+        const n: usize = std.mem.readInt(u32, r[36..40], .little);
+        if (n < 24 or off > m.bytes.len or n > m.bytes.len - off)
+            return fail(error.SmbProtocol, "a VALIDATE_NEGOTIATE_INFO response is short or overruns its message", .{});
+        const v = m.bytes[off..][0..24];
+        const caps = std.mem.readInt(u32, v[0..4], .little);
+        const mode = std.mem.readInt(u16, v[20..22], .little);
+        const dialect = std.mem.readInt(u16, v[22..24], .little);
+        const same_guid = std.mem.eql(u8, v[4..20], &self.server_guid);
+        if (caps != self.server_caps or mode != self.server_mode or dialect != self.dialect or !same_guid)
+            return fail(error.SmbDowngrade, "{s} confirms SMB {s}, security mode 0x{x}, capabilities 0x{x}{s}, but its NEGOTIATE reply said SMB {s}, 0x{x}, 0x{x}: the NEGOTIATE was rewritten in transit, a downgrade ([MS-SMB2] 3.2.5.14.12); the connection is closed — reach the server over a network path that does not alter SMB", .{
+                host,                      dialectName(dialect), mode,             caps, if (same_guid) "" else " and another server GUID",
+                dialectName(self.dialect), self.server_mode,     self.server_caps,
+            });
+        return .confirmed;
     }
 
     pub const Handle = struct { tree: u32, id: [16]u8, size: u64, directory: bool };
@@ -1483,11 +1570,13 @@ test "smb: a live login, share, listing and read (BASALT_SMB_TEST_PORT)" {
     const gpa = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
-    for ([_]u16{ dialect_210, dialect_302, dialect_311 }) |d| {
+    for ([_]u16{ dialect_210, dialect_300, dialect_302, dialect_311 }) |d| {
         const s = try Session.connect(gpa, .{ .host = "127.0.0.1", .port = try std.fmt.parseInt(u16, port_s, 10), .user = "basalt", .password = "it", .max_dialect = d });
         defer s.close();
         try std.testing.expectEqual(d, s.dialect);
         try liveRoundTrip(s, ar.allocator());
+        try std.testing.expectEqual(d == dialect_300 or d == dialect_302, s.validates());
+        if (s.validates()) try std.testing.expectEqual(Session.Validated.confirmed, try s.validateNegotiate(try s.tree("data")));
     }
     for ([_]u16{ dialect_302, dialect_311 }) |d| {
         const s = try Session.connect(gpa, .{ .host = "127.0.0.1", .port = try std.fmt.parseInt(u16, port_s, 10), .user = "basalt", .password = "it", .max_dialect = d });
@@ -1572,6 +1661,122 @@ test "smb: a response claiming to be NEGOTIATE does not skip the signature check
     s.signing = true;
     s.signing_key = [_]u8{7} ** 16;
     try std.testing.expectError(error.SmbSignature, s.wait(5));
+}
+
+/// A session on `stream` as after a signed 3.0.2 login whose NEGOTIATE offered 2.1 to
+/// 3.1.1; `release` closes it.
+fn peerSession(gpa: std.mem.Allocator, stream: std.net.Stream) !*Session {
+    const s = try gpa.create(Session);
+    s.* = .{ .gpa = gpa, .stream = stream, .sr = undefined, .sw = undefined, .cfg = .{ .host = "h", .port = 445, .user = "u", .password = "p" }, .held = .init(gpa), .trees = .init(gpa) };
+    s.sr = stream.reader(&s.rbuf);
+    s.sw = stream.writer(&s.wbuf);
+    s.dialect = dialect_302;
+    s.signing = true;
+    s.signing_key = [_]u8{7} ** 16;
+    s.session_id = 0x1234;
+    s.client_guid = [_]u8{0xc1} ** 16;
+    s.server_guid = [_]u8{0x5e} ** 16;
+    s.server_caps = 0x2f;
+    s.server_mode = signing_enabled | signing_required;
+    return s;
+}
+
+test "smb: VALIDATE_NEGOTIATE_INFO runs on 2.1 to 3.0.2 when the offer reached 3.x, never on 3.1.1" {
+    const cases = [_]struct { dialect: u16, max: u16, want: bool }{
+        .{ .dialect = dialect_300, .max = dialect_311, .want = true },
+        .{ .dialect = dialect_302, .max = dialect_302, .want = true },
+        .{ .dialect = dialect_210, .max = dialect_311, .want = true },
+        .{ .dialect = dialect_210, .max = dialect_210, .want = false },
+        .{ .dialect = dialect_311, .max = dialect_311, .want = false },
+    };
+    for (cases) |c| {
+        var s: Session = undefined;
+        s.dialect = c.dialect;
+        s.cfg.max_dialect = c.max;
+        try std.testing.expectEqual(c.want, s.validates());
+    }
+}
+
+test "smb: VALIDATE_NEGOTIATE_INFO sends what the NEGOTIATE offered and takes a mismatch, ACCESS_DENIED, an unsigned answer or a dropped connection for a downgrade" {
+    const gpa = std.testing.allocator;
+    const Echo = enum { same, dialect, mode, caps, guid, short, none };
+    const cases = [_]struct { status: u32 = Status.success, echo: Echo = .same, signed: bool = true, drop: bool = false, want: ?Error = null, got: Session.Validated = .confirmed }{
+        .{},
+        .{ .echo = .dialect, .want = error.SmbDowngrade },
+        .{ .echo = .mode, .want = error.SmbDowngrade },
+        .{ .echo = .caps, .want = error.SmbDowngrade },
+        .{ .echo = .guid, .want = error.SmbDowngrade },
+        .{ .echo = .short, .want = error.SmbProtocol },
+        .{ .status = 0xC000_00BB, .echo = .none, .got = .unsupported },
+        .{ .status = 0xC000_0128, .echo = .none, .got = .unsupported },
+        .{ .status = Status.access_denied, .echo = .none, .want = error.SmbDowngrade },
+        .{ .signed = false, .want = error.SmbDowngrade },
+        .{ .drop = true, .want = error.SmbDowngrade },
+    };
+    for (cases, 0..) |c, k| {
+        const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+        var server = try addr.listen(.{});
+        defer server.deinit();
+        const stream = try std.net.tcpConnectToAddress(server.listen_address);
+        const peer = try server.accept();
+        defer peer.stream.close();
+        const s = try peerSession(gpa, stream);
+        defer gpa.destroy(s);
+        defer s.release();
+
+        var reply = [_]u8{0} ** (4 + header_len + 48 + 24);
+        const n: usize = if (c.echo == .none) header_len + 48 else if (c.echo == .short) header_len + 48 + 20 else header_len + 72;
+        std.mem.writeInt(u32, reply[0..4], @intCast(n), .big);
+        const r = reply[4..][0..n];
+        @memcpy(r[0..4], "\xfeSMB");
+        std.mem.writeInt(u16, r[4..6], 64, .little);
+        std.mem.writeInt(u32, r[8..12], c.status, .little);
+        std.mem.writeInt(u16, r[12..14], @intFromEnum(Command.ioctl), .little);
+        std.mem.writeInt(u16, r[14..16], 1, .little);
+        std.mem.writeInt(u32, r[16..20], 0x1 | (if (c.signed) flag_signed else 0), .little);
+        std.mem.writeInt(u32, r[36..40], 9, .little);
+        std.mem.writeInt(u64, r[40..48], s.session_id, .little);
+        std.mem.writeInt(u16, r[header_len..][0..2], 49, .little);
+        if (c.echo != .none) {
+            std.mem.writeInt(u32, r[header_len + 4 ..][0..4], fsctl_validate_negotiate_info, .little);
+            @memset(r[header_len + 8 ..][0..16], 0xff);
+            std.mem.writeInt(u32, r[header_len + 24 ..][0..4], header_len + 48, .little);
+            std.mem.writeInt(u32, r[header_len + 32 ..][0..4], header_len + 48, .little);
+            std.mem.writeInt(u32, r[header_len + 36 ..][0..4], @intCast(n - header_len - 48), .little);
+            var v: [24]u8 = undefined;
+            std.mem.writeInt(u32, v[0..4], if (c.echo == .caps) 0x2e else s.server_caps, .little);
+            @memset(v[4..20], if (c.echo == .guid) 0x5f else 0x5e);
+            std.mem.writeInt(u16, v[20..22], if (c.echo == .mode) signing_enabled else s.server_mode, .little);
+            std.mem.writeInt(u16, v[22..24], if (c.echo == .dialect) dialect_311 else dialect_302, .little);
+            @memcpy(r[header_len + 48 ..], v[0 .. n - header_len - 48]);
+        }
+        if (c.signed) @memcpy(r[48..64], &s.sign(r));
+        if (c.drop) try std.posix.shutdown(peer.stream.handle, .both) else try peer.stream.writeAll(reply[0 .. 4 + n]);
+
+        if (c.want) |e| {
+            try std.testing.expectError(e, s.validateNegotiate(9));
+            if (e == error.SmbDowngrade) try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "downgrade") != null);
+        } else try std.testing.expectEqual(c.got, try s.validateNegotiate(9));
+        if (k != 0) continue;
+
+        var req: [4 + header_len + 56 + 32]u8 = undefined;
+        try std.testing.expectEqual(req.len, try peer.stream.readAtLeast(&req, req.len));
+        const q = req[4..];
+        try std.testing.expectEqual(@as(u32, q.len), std.mem.readInt(u32, req[0..4], .big));
+        try std.testing.expectEqual(@as(u16, 0x0B), std.mem.readInt(u16, q[12..14], .little));
+        try std.testing.expectEqual(flag_signed, std.mem.readInt(u32, q[16..20], .little));
+        try std.testing.expectEqual(@as(u32, 9), std.mem.readInt(u32, q[36..40], .little));
+        const sig: [16]u8 = q[48..64].*;
+        @memset(q[48..64], 0);
+        try std.testing.expectEqualSlices(u8, &s.sign(q), &sig);
+        const body = q[header_len..];
+        const want_body = "3900" ++ "0000" ++ "04021400" ++ "ff" ** 16 ++ "78000000" ++ "20000000" ++ "00000000" ++
+            "78000000" ++ "00000000" ++ "18000000" ++ "01000000" ++ "00000000" ++
+            "44000000" ++ "c1" ** 16 ++ "0100" ++ "0400" ++ "1002" ++ "0003" ++ "0203" ++ "1103";
+        var want: [88]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&want, want_body);
+        try std.testing.expectEqualSlices(u8, &want, body);
+    }
 }
 
 test "smb: an unsigned login reply is refused on 3.1.1 and where the server requires signing, so its ENCRYPT_DATA cannot be stripped" {
