@@ -75,6 +75,9 @@ const TimedConn = struct {
     prof: *Profile,
     label: []const u8,
     connect_ns: u64,
+    /// `inner` was closed already, by the cursor a failed wrap had to close, so the
+    /// caller's close of this connection must not close it again.
+    gone: bool = false,
 
     const vtable = sql.Conn.VTable{ .queryCursor = vtQuery, .exec = vtExec, .close = vtClose, .last_error = vtLastError, .rerun = vtRerun };
 
@@ -93,6 +96,7 @@ const TimedConn = struct {
         req.ns += clock.ns();
         const t = self.prof.gpa.create(TimedCursor) catch |e| {
             cur.close();
+            self.gone = true;
             return e;
         };
         t.* = .{ .inner = cur, .req = req, .conn = self };
@@ -106,7 +110,7 @@ const TimedConn = struct {
 
     fn vtClose(ptr: *anyopaque) void {
         const self: *TimedConn = @ptrCast(@alignCast(ptr));
-        self.inner.close();
+        if (!self.gone) self.inner.close();
         self.prof.gpa.destroy(self);
     }
 
@@ -162,4 +166,48 @@ pub fn lookups(prof: *Profile, conn: sql.Conn, label: []const u8, connect_ns: u6
     };
     t.* = .{ .inner = conn, .prof = prof, .label = label, .connect_ns = connect_ns };
     return .{ .ptr = t, .vtable = &TimedConn.vtable };
+}
+
+/// A test connection counting its closes; its cursor's close closes it, as every
+/// driver's does.
+const CountingConn = struct {
+    closes: u32 = 0,
+
+    const conn_vtable = sql.Conn.VTable{ .queryCursor = query, .exec = exec, .close = close };
+    const cursor_vtable = sql.Cursor.VTable{ .schema = schema, .nextBatch = next, .close = close };
+
+    fn query(p: *anyopaque, _: []const u8) anyerror!sql.Cursor {
+        return .{ .ptr = p, .vtable = &cursor_vtable };
+    }
+    fn exec(_: *anyopaque, _: []const u8) anyerror!void {}
+    fn close(p: *anyopaque) void {
+        const self: *CountingConn = @ptrCast(@alignCast(p));
+        self.closes += 1;
+    }
+    fn schema(_: *anyopaque) types.Schema {
+        return .{ .fields = &.{} };
+    }
+    fn next(_: *anyopaque, _: std.mem.Allocator) anyerror!?Batch {
+        return null;
+    }
+
+    /// One lookup as a caller makes it: the connection closed by its cursor, or by the
+    /// caller when the query fails; either way exactly once.
+    fn lookupOnce(gpa: std.mem.Allocator, self: *CountingConn) !void {
+        self.closes = 0;
+        defer std.debug.assert(self.closes == 1);
+        var prof = Profile.init(gpa);
+        defer prof.deinit();
+        const conn = try lookups(&prof, .{ .ptr = self, .vtable = &conn_vtable }, "lookup", 0);
+        const cur = conn.queryCursor("SELECT 1") catch |e| {
+            conn.close();
+            return e;
+        };
+        cur.close();
+    }
+};
+
+test "a lookup closes its connection exactly once, whichever allocation fails" {
+    var c = CountingConn{};
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, CountingConn.lookupOnce, .{&c});
 }
