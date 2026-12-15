@@ -75,14 +75,15 @@ const TimedConn = struct {
     prof: *Profile,
     label: []const u8,
     connect_ns: u64,
-    /// `inner` was closed already, by the cursor a failed wrap had to close, so the
-    /// caller's close of this connection must not close it again.
+    /// `inner` was closed already, by the cursor a failed wrap had to close: the
+    /// caller's close must not close it again, nor its last error or rerun read it.
     gone: bool = false,
 
     const vtable = sql.Conn.VTable{ .queryCursor = vtQuery, .exec = vtExec, .close = vtClose, .last_error = vtLastError, .rerun = vtRerun };
 
     fn vtRerun(ptr: *anyopaque) bool {
         const self: *TimedConn = @ptrCast(@alignCast(ptr));
+        if (self.gone) return false;
         return self.inner.rerunnable();
     }
 
@@ -116,6 +117,7 @@ const TimedConn = struct {
 
     fn vtLastError(ptr: *anyopaque) []const u8 {
         const self: *TimedConn = @ptrCast(@alignCast(ptr));
+        if (self.gone) return "";
         return self.inner.lastError();
     }
 };
@@ -173,7 +175,18 @@ pub fn lookups(prof: *Profile, conn: sql.Conn, label: []const u8, connect_ns: u6
 const CountingConn = struct {
     closes: u32 = 0,
 
-    const conn_vtable = sql.Conn.VTable{ .queryCursor = query, .exec = exec, .close = close };
+    const conn_vtable = sql.Conn.VTable{ .queryCursor = query, .exec = exec, .close = close, .last_error = lastError, .rerun = rerun };
+
+    fn lastError(p: *anyopaque) []const u8 {
+        const self: *CountingConn = @ptrCast(@alignCast(p));
+        std.debug.assert(self.closes == 0);
+        return "";
+    }
+    fn rerun(p: *anyopaque) bool {
+        const self: *CountingConn = @ptrCast(@alignCast(p));
+        std.debug.assert(self.closes == 0);
+        return false;
+    }
     const cursor_vtable = sql.Cursor.VTable{ .schema = schema, .nextBatch = next, .close = close };
 
     fn query(p: *anyopaque, _: []const u8) anyerror!sql.Cursor {
@@ -200,6 +213,10 @@ const CountingConn = struct {
         defer prof.deinit();
         const conn = try lookups(&prof, .{ .ptr = self, .vtable = &conn_vtable }, "lookup", 0);
         const cur = conn.queryCursor("SELECT 1") catch |e| {
+            const closes = self.closes;
+            _ = conn.lastError();
+            _ = conn.rerunnable();
+            std.debug.assert(self.closes == closes);
             conn.close();
             return e;
         };
