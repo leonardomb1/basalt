@@ -34,7 +34,7 @@
 const std = @import("std");
 const utf16 = @import("../../base/utf16.zig");
 
-pub const Error = error{ NtlmBadMessage, NtlmUnsupported } || std.mem.Allocator.Error;
+pub const Error = error{ NtlmBadMessage, NtlmUnsupported, NtlmDowngrade } || std.mem.Allocator.Error;
 
 pub const Credential = struct {
     domain: []const u8,
@@ -127,7 +127,10 @@ pub const Authenticated = struct {
 /// `authenticate`, also handing back the session key. The LMv2 response is always
 /// computed: 3.1.5.1.2 allows Z(24) once a timestamp is present, but a correct one is accepted.
 /// With a MIC the header grows by its 16 bytes, at `mic_at`. The Type 3's flags are the
-/// Type 1's, with SPNEGO's additions only as far as the challenge grants them.
+/// Type 1's, with SPNEGO's additions only as far as the challenge grants them. Inside
+/// SPNEGO a challenge without a timestamp, extended session security or signing is
+/// refused (`NtlmDowngrade`): every SMB2 server sends all three, and the challenge is
+/// unsigned, so one without them is a man in the middle turning the MIC off.
 pub fn authenticateKeyed(
     gpa: std.mem.Allocator,
     cred: Credential,
@@ -136,6 +139,8 @@ pub fn authenticateKeyed(
     nonce: [8]u8,
 ) Error!Authenticated {
     const chal = try parseChallenge(ex.challenge);
+    if (ex.mic == .spnego and (chal.timestamp == null or chal.flags & negotiate_extended_session_security == 0 or chal.flags & negotiate_sign == 0))
+        return error.NtlmDowngrade;
     const key = try ntowfv2(gpa, cred);
     const granted = if (ex.mic == .spnego and chal.flags & negotiate_extended_session_security != 0) chal.flags & spnego_flags else 0;
     const mic = chal.timestamp != null and switch (ex.mic) {
@@ -682,7 +687,7 @@ test "Signer: SIGNKEY and a signature without key exchange match MS-NLMP 4.2.4.4
     try std.testing.expect(!s.verify(0, msg, &bent));
 }
 
-test "authenticate under SPNEGO asks for signing, sends the MIC only when the challenge grants it with extended session security, and hands back the signer" {
+test "authenticate under SPNEGO asks for signing, sends the MIC and hands back the signer, and refuses a challenge stripped of what the MIC needs" {
     const gpa = std.testing.allocator;
     const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
     const nonce = [_]u8{0xaa} ** 8;
@@ -712,19 +717,10 @@ test "authenticate under SPNEGO asks for signing, sends the MIC only when the ch
     unsigned[20] &= ~@as(u8, 0x10);
     var no_ess = chal;
     no_ess[22] &= ~@as(u8, 0x08);
-    for ([_][]const u8{ &unsigned, &no_ess }) |c| {
-        const b = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = c, .spn = "cifs/Server", .mic = .spnego }, 0, nonce);
-        defer gpa.free(b.msg);
-        try std.testing.expectEqual(@as(u32, mic_at), std.mem.readInt(u32, b.msg[32..36], .little));
-        try std.testing.expect(b.signer == null);
-    }
-
     var unstamped: [104]u8 = undefined;
     _ = try std.fmt.hexToBytes(&unstamped, example_challenge);
-    const u = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &unstamped, .spn = "", .mic = .spnego }, 0, nonce);
-    defer gpa.free(u.msg);
-    try std.testing.expectEqual(@as(u32, mic_at), std.mem.readInt(u32, u.msg[32..36], .little));
-    try std.testing.expect(u.signer == null);
+    for ([_][]const u8{ &unsigned, &no_ess, &unstamped }) |c|
+        try std.testing.expectError(error.NtlmDowngrade, authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = c, .spn = "cifs/Server", .mic = .spnego }, 0, nonce));
 
     const raw = try authenticateKeyed(gpa, cred, .{ .negotiate = neg, .challenge = &chal, .spn = "cifs/Server", .mic = .raw }, 0, nonce);
     defer gpa.free(raw.msg);

@@ -574,6 +574,7 @@ pub const Session = struct {
         const ex = ntlm.Exchange{ .negotiate = t1, .challenge = chal, .spn = try self.servicePrincipal(&spn_buf), .mic = .spnego };
         const auth = ntlm.authenticateKeyed(self.gpa, cred, ex, ntlm.filetimeNow(), nonce) catch |e| switch (e) {
             error.OutOfMemory => return error.SmbFailure,
+            error.NtlmDowngrade => return fail(error.SmbDowngrade, "the server's NTLM challenge lacks the timestamp, extended session security or signing every SMB2 server offers, so the login could not carry its integrity check (MIC); a man in the middle may have stripped them", .{}),
             else => return fail(error.SmbProtocol, "the server's NTLM challenge is malformed", .{}),
         };
         defer self.gpa.free(auth.msg);
