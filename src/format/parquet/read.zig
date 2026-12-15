@@ -37,9 +37,10 @@
 //! `Reader` reads one batch per row group, fetching only the footer and the
 //! column chunks a query projects, so resident memory tracks the widest row
 //! group's projected columns rather than the file. A table's file may have rows
-//! the table deletes (`Deletes`, a Delta deletion vector): each is dropped from
-//! its row group's batch by its position in the whole file, and a row group they
-//! delete whole is not fetched. `Bytes` is where those bytes
+//! the table deletes (`Deletes`, a Delta deletion vector), or that a read leaves
+//! out (`Deletes.only` names the rows a change feed takes instead): each is
+//! dropped from its row group's batch by its position in the whole file, and a
+//! row group dropped whole is not fetched. `Bytes` is where those bytes
 //! come from: a local file by pread, a resident buffer, an SFTP or SMB file by
 //! offset, or a `Remote` over HTTP range requests (`http(s)://`, or an `az://`
 //! blob whose Shared Key signature is redone per range). A server that answers a
@@ -316,7 +317,8 @@ pub const Reader = struct {
             var kept = rows;
             if (self.deletes) |d| {
                 const bm = try self.deletedRows(d);
-                const n = bm.count(self.firsts[gi], rows);
+                const held = bm.count(self.firsts[gi], rows);
+                const n = if (d.only) rows - held else held;
                 if (n == rows) continue;
                 if (n > 0) gone = bm;
                 kept = rows - n;
@@ -357,6 +359,9 @@ pub const Reader = struct {
                 const k = try arena.alloc(bool, rows);
                 @memset(k, true);
                 _ = bm.clear(self.firsts[gi], k);
+                if (self.deletes.?.only) for (k) |*x| {
+                    x.* = !x.*;
+                };
                 try column.gatherColumns(arena, cols, cols, k, kept);
             };
             const b = Batch{ .schema = &self.schema, .columns = cols, .len = kept };
@@ -607,6 +612,16 @@ test "deleted rows drop out, and a footer's row count is trusted for their mask 
     try testing.expectEqual(@as(i64, 4), b.columns[0].getValue(4).int);
     try testing.expectEqual(@as(i64, 6), b.columns[0].getValue(5).int);
     try testing.expectEqual(@as(i64, 6), b.columns[pos].getValue(5).int);
+
+    var only = deletes;
+    only.only = true;
+    const just = try Reader.open(a, path);
+    just.deletes = only;
+    const jpos = try just.wantPositions();
+    const j = (try just.next(a)).?;
+    try testing.expectEqual(@as(usize, 1), j.len);
+    try testing.expectEqual(@as(i64, 5), j.columns[0].getValue(0).int);
+    try testing.expectEqual(@as(i64, 5), j.columns[jpos].getValue(0).int);
 
     const lying = try Reader.open(a, path);
     lying.deletes = deletes;

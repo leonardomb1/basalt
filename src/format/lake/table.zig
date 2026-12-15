@@ -28,6 +28,7 @@ const stream = @import("../stream.zig");
 const trace = @import("../../base/iotrace.zig");
 const types = @import("../../lang/types.zig");
 const objstore = @import("../../store/objstore.zig");
+const remotefs = @import("../../store/remotefs.zig");
 const http_client = @import("../../net/http_client.zig");
 const testing = std.testing;
 
@@ -300,6 +301,8 @@ pub const percentDecode = @import("../../base/percent.zig").decode;
 /// A path a log names as one basalt reads: relative ones under `root`, `file:` URIs
 /// as local paths, Hadoop's `s3a://` and `s3n://` as `s3://`, and an ADLS
 /// `abfs[s]://container@account.dfs.core.windows.net/p` as `az://account/container/p`.
+/// A `file:` URI whose path is not absolute, or would read as a URL (holds `://`),
+/// is refused, so what it maps to is always a local path.
 pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]const u8 {
     if (std.mem.startsWith(u8, p, "file:")) {
         var rest = p["file:".len..];
@@ -310,6 +313,8 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
             if (host.len > 0 and !std.mem.eql(u8, host, "localhost")) return badScheme(p);
             rest = rest[slash..];
         }
+        if (!std.mem.startsWith(u8, rest, "/") or scheme.of(rest) != .local)
+            return refuse("path `{s}` is a file: URI whose path is not absolute or holds `://`; a file: URI names a local file by its absolute path (file:///data/t/a.parquet), and a URL is named as itself (s3://b/t/a.parquet)", .{p});
         return rest;
     }
     for ([_][]const u8{ "s3a://", "s3n://" }) |pre| if (std.mem.startsWith(u8, p, pre))
@@ -333,8 +338,12 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
 /// `mapPath`'s path, taken below `root` when it is below `home` (the location the
 /// table's metadata records, mapped and ending in `/`; "" for none), and refused
 /// when it is outside the table's own store (`sameStore`), so a log cannot point a
-/// read at another bucket or host, or at the local disk.
+/// read at another bucket or host, or at the local disk. A path with a `..` part
+/// is refused too: no table format names one, and a path-style S3 or Azure
+/// endpoint that resolves it would read past the table's bucket or container.
 pub fn readPath(arena: std.mem.Allocator, root: []const u8, home: []const u8, p: []const u8) ![]const u8 {
+    if (climbs(p))
+        return refuse("table `{s}` names `{s}`, a path with a `..` part: a Delta or Iceberg table names its files by paths that never climb, and a store that resolves `..` would read past the table's bucket or container; name the file by its own path", .{ root, p });
     const m = try mapPath(arena, root, p);
     const at = if (home.len > 0 and std.mem.startsWith(u8, m, home)) try std.mem.concat(arena, u8, &.{ root, m[home.len..] }) else m;
     if (sameStore(root, at)) return at;
@@ -358,15 +367,30 @@ fn sameStore(root: []const u8, path: []const u8) bool {
     var b = std.mem.splitScalar(u8, scheme.Scheme.rest(path), '/');
     const named = s == .s3 or s == .az;
     for (0..parts) |i| {
-        var x = a.next() orelse return false;
-        var y = b.next() orelse return false;
+        const x = a.next() orelse return false;
+        const y = b.next() orelse return false;
         if (i == 0 and !named) {
-            x = hostOf(x);
-            y = hostOf(y);
-        }
-        if (!(if (named) std.mem.eql(u8, x, y) else std.ascii.eqlIgnoreCase(x, y))) return false;
+            const p = endpoint(s, root) orelse return false;
+            const q = endpoint(s, path) orelse return false;
+            if (!std.ascii.eqlIgnoreCase(p.host, q.host) or p.port != q.port) return false;
+        } else if (!(if (named) std.mem.eql(u8, x, y) else std.ascii.eqlIgnoreCase(x, y))) return false;
     }
     return true;
+}
+
+/// The host and port a request for `url` (of scheme `s`) reaches, read by the
+/// parser that request is: std.Uri for http(s), whose authority ends at the first
+/// `/`, `?` or `#`, and `remotefs.authority` before the first `/` for sftp, ftp
+/// and smb. Null when that parser takes no host from it.
+fn endpoint(s: scheme.Scheme, url: []const u8) ?remotefs.Authority {
+    if (s.has(.http)) {
+        const u = scheme.parseUri(url) catch return null;
+        return .{ .host = switch (u.host orelse return null) {
+            .raw, .percent_encoded => |h| h,
+        }, .port = u.port };
+    }
+    const rest = scheme.Scheme.rest(url);
+    return remotefs.authority(rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len]);
 }
 
 /// Whether `path` is below the table folder `root` (ending in `/`) with no `..`
@@ -374,19 +398,21 @@ fn sameStore(root: []const u8, path: []const u8) bool {
 /// delete, whatever its metadata names.
 pub fn within(root: []const u8, path: []const u8) bool {
     if (!std.mem.endsWith(u8, root, "/") or !std.mem.startsWith(u8, path, root)) return false;
-    var it = std.mem.splitAny(u8, path[root.len..], "/\\");
-    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
-    return true;
+    return !climbs(path[root.len..]);
+}
+
+/// Whether `path` has a `..` part, its parts split at `/` or `\`.
+fn climbs(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return true;
+    return false;
 }
 
 /// Whether catalog `uri` is reached on this machine: its host is `localhost`, an
 /// address in 127.0.0.0/8, or `::1`. Only such a catalog may give a table a local
 /// location, so another machine's catalog cannot have this one's disk read and written.
 pub fn onLoopback(uri: []const u8) bool {
-    const u = std.Uri.parse(uri) catch return false;
-    const host = switch (u.host orelse return false) {
-        .raw, .percent_encoded => |h| h,
-    };
+    const host = (endpoint(.http, uri) orelse return false).host;
     if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "[::1]") or std.mem.eql(u8, host, "::1")) return true;
     var parts = std.mem.splitScalar(u8, host, '.');
     if (!std.mem.eql(u8, parts.first(), "127")) return false;
@@ -396,10 +422,6 @@ pub fn onLoopback(uri: []const u8) bool {
         _ = std.fmt.parseInt(u8, part, 10) catch return false;
     }
     return n == 4;
-}
-
-fn hostOf(authority: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
 }
 
 /// A pin on a folder that is no table: refused, as reading it plain would ignore
@@ -445,6 +467,10 @@ test "mapPath: relative, file:, s3a and abfss paths, and a scheme basalt does no
     try testing.expectEqualStrings("az://acct/ctr/t/a.parquet", try mapPath(a, "/t/", "abfss://ctr@acct.dfs.core.windows.net/t/a.parquet"));
     try testing.expectError(Error.LakeTableRefused, mapPath(a, "/t/", "hdfs://nn/t/a.parquet"));
     try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "`hdfs://nn/t/a.parquet`") != null);
+    for ([_][]const u8{ "file:///tmp/x://y/a.parquet", "file:http://evil.com/x", "file:s3://b/t/a.parquet", "file:t/a.parquet", "file://localhost/a://b/c" }) |p| {
+        try testing.expectError(Error.LakeTableRefused, mapPath(a, "/t/", p));
+        try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "a file: URI names a local file by its absolute path") != null);
+    }
     try testing.expectEqualStrings("ts=2026-01-01 00:00:00/a b.parquet", try percentDecode(a, "ts=2026-01-01%2000%3A00%3A00/a%20b.parquet"));
     try testing.expectEqualStrings("100%", try percentDecode(a, "100%"));
     try testing.expectEqualStrings("%zz", try percentDecode(a, "%zz"));
@@ -461,6 +487,7 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
     try testing.expectEqualStrings("az://acct/ctr/o/a.parquet", try readPath(a, "az://acct/ctr/t/", "", "abfss://ctr@acct.dfs.core.windows.net/o/a.parquet"));
     try testing.expectEqualStrings("sftp://h:2222/x/a.parquet", try readPath(a, "sftp://u@H:2222/t/", "", "sftp://h:2222/x/a.parquet"));
     try testing.expectEqualStrings("smb://H/Share/x/a.parquet", try readPath(a, "smb://d;u@h/share/t/", "", "smb://H/Share/x/a.parquet"));
+    try testing.expectEqualStrings("https://u@Good.com/o/a.parquet?v=1", try readPath(a, "https://good.com/t/", "", "https://u@Good.com/o/a.parquet?v=1"));
     const refused = [_][2][]const u8{
         .{ "s3://b/t/", "file:///home/u/x.parquet" },
         .{ "s3://b/t/", "/home/u/x.parquet" },
@@ -473,6 +500,9 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         .{ "smb://h/share/t/", "smb://h/other/t/a.parquet" },
         .{ "smb://h/share/t/", "smb://evil/share/t/a.parquet" },
         .{ "https://h/t/", "http://h/t/a.parquet" },
+        .{ "https://good.com/t/", "https://evil.com?@good.com/x" },
+        .{ "https://good.com/t/", "https://evil.com#@good.com/x" },
+        .{ "https://good.com/t/", "https://good.com:8443/t/a.parquet" },
         .{ "/t/", "smb://127.0.0.1/share/a.parquet" },
         .{ "t/", "s3://b/t/a.parquet" },
         .{ "/copy/t/", "s3://prod/elsewhere/a.parquet" },
@@ -484,6 +514,18 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         var shown_buf: [256]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, why, @import("../../base/url.zig").shownIn(&shown_buf, c[1])) != null);
     }
+    const climbing = [_][2][]const u8{
+        .{ "az://acct/ctr/t/", "../../other/a.parquet" },
+        .{ "s3://b/t/", "s3://b/t/../../other/a.parquet" },
+        .{ "s3://b/t/", "x=1/..\\..\\a.parquet" },
+        .{ "/t/", "file:///t/../etc/passwd" },
+        .{ "https://h/t/", "https://h/t/data/../../x/a.parquet" },
+    };
+    for (climbing) |c| {
+        try testing.expectError(Error.LakeTableRefused, readPath(a, c[0], "", c[1]));
+        try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "a path with a `..` part") != null);
+    }
+    try testing.expectEqualStrings("s3://b/t/a..b/c...parquet", try readPath(a, "s3://b/t/", "", "a..b/c...parquet"));
 }
 
 test "within: a table deletes only paths below its folder, none climbing out by `..`" {

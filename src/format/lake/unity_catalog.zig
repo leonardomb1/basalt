@@ -24,6 +24,7 @@ const platform = @import("../../base/platform.zig");
 const http_client = @import("../../net/http_client.zig");
 const remotefs = @import("../../store/remotefs.zig");
 const objstore = @import("../../store/objstore.zig");
+const stores = @import("../../store/scheme.zig");
 const dlog = @import("delta_log.zig");
 const table = @import("table.zig");
 
@@ -177,7 +178,8 @@ pub const Session = struct {
         if (reply.code == 404) return null;
         if (reply.code != 200) return status(self.ref.conn, "loading the table", reply);
         const v = try self.json(reply.body, "loading");
-        const md = v.object.get("metadata") orelse return refuse("Unity Catalog `{s}` answered loading `{s}` without its metadata", .{ self.ref.conn, try self.shownName() });
+        const md = v.object.get("metadata") orelse std.json.Value.null;
+        if (md != .object) return refuse("Unity Catalog `{s}` answered loading `{s}` without its metadata", .{ self.ref.conn, try self.shownName() });
         const loc = text(md.object.get("location")) orelse return refuse("Unity Catalog `{s}` gives table `{s}` no location", .{ self.ref.conn, try self.shownName() });
         var commits = std.array_list.Managed(Commit).init(self.arena);
         if (v.object.get("commits")) |cs| if (cs == .array) for (cs.array.items) |c| {
@@ -266,7 +268,7 @@ pub const Session = struct {
     /// machine's disk read and written.
     pub fn rootFor(self: *const Session, loc: []const u8) ![]const u8 {
         const p = try table.mapPath(self.arena, "", loc);
-        if (std.mem.indexOf(u8, p, "://") == null) {
+        if (stores.of(p) == .local) {
             if (!std.fs.path.isAbsolute(p))
                 return refuse("Unity Catalog `{s}` gives table `{s}` the location `{s}`, which is relative; a table's storage location is absolute (s3://…, abfss://…, az://…, file:///…)", .{ self.ref.conn, try self.shownName(), loc });
             const uri = (Names.get(self.ref.conn) orelse return unknown(self.ref.conn)).uri;
@@ -500,11 +502,16 @@ test "unity_catalog: a table's location is its root only when absolute, a local 
     defer ar.deinit();
     const a = ar.allocator();
     try loadRefused(a, "uc_relative", "{\"metadata\":{\"location\":\"tables/t\"}}", "`tables/t`, which is relative");
+    try loadRefused(a, "uc_md_text", "{\"metadata\":\"s3://b/t\"}", "without its metadata");
     try register("uc_far", .{ .uri = "https://uc.example.com:8443" });
     const far = try Session.open(a, "unity://uc_far/main/s/t/");
     for ([_][]const u8{ "file:///data/t", "file:/data/t", "/data/t" }) |loc| {
         try std.testing.expectError(table.Error.LakeTableRefused, far.rootFor(loc));
         try refusedFor("not on a loopback host");
+    }
+    for ([_][]const u8{ "file:///data/x://y/t", "file:http://evil.example/t" }) |loc| {
+        try std.testing.expectError(table.Error.LakeTableRefused, far.rootFor(loc));
+        try refusedFor("a file: URI names a local file by its absolute path");
     }
     try std.testing.expectEqualStrings("s3://b/t/", try far.rootFor("s3://b/t"));
     try std.testing.expectEqualStrings("az://acct/ctr/t/", try far.rootFor("abfss://ctr@acct.dfs.core.windows.net/t/"));

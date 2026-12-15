@@ -48,32 +48,27 @@ const Diff = struct {
     take: Take,
 
     fn deletes(self: *const Diff) fit.Deletes {
-        return .{ .ctx = self, .load = load };
+        return .{ .ctx = self, .load = load, .only = true };
     }
 
-    /// The rows a file's reader skips: every row but those the pair changed, the
-    /// ones its new deletion vector deletes and its old one did not, or the reverse.
+    /// The only rows a file's reader reads: those the pair changed, the ones its new
+    /// deletion vector deletes and its old one did not, or the reverse. Memory follows
+    /// the vectors' containers, never `rows`, the footer's count no column has proven.
     fn load(ctx: *const anyopaque, arena: std.mem.Allocator, rows: u64) anyerror!roaring.Bitmap {
         const self: *const Diff = @ptrCast(@alignCast(ctx));
-        const n = std.math.cast(usize, rows) orelse return error.OutOfMemory;
-        const kept_old = try kept(arena, self, self.old, n);
-        const kept_new = try kept(arena, self, self.new, n);
-        const skip = try arena.alloc(bool, n);
-        for (skip, kept_old, kept_new) |*k, o, w| k.* = switch (self.take) {
-            .newly_deleted => !(o and !w),
-            .restored => !(!o and w),
+        const old = try vectorOf(arena, self, self.old, rows);
+        const new = try vectorOf(arena, self, self.new, rows);
+        return switch (self.take) {
+            .newly_deleted => roaring.combine(arena, new, old, .first_only),
+            .restored => roaring.combine(arena, old, new, .first_only),
         };
-        return roaring.ofRows(arena, skip);
     }
 
-    fn kept(arena: std.mem.Allocator, self: *const Diff, d: ?dvs.Descriptor, n: usize) ![]bool {
-        const keep = try arena.alloc(bool, n);
-        @memset(keep, true);
-        const desc = d orelse return keep;
+    /// The rows deletion vector `d` deletes from a file of `rows` rows, none without one.
+    fn vectorOf(arena: std.mem.Allocator, self: *const Diff, d: ?dvs.Descriptor, rows: u64) !roaring.Bitmap {
+        const desc = d orelse return .{};
         const ref = dvs.Ref{ .name = self.name, .root = self.root, .file = self.file, .d = desc };
-        const bm = try dvs.load(arena, &ref, n);
-        _ = bm.clear(0, keep);
-        return keep;
+        return dvs.load(arena, &ref, rows);
     }
 };
 
@@ -266,4 +261,28 @@ fn commitChanges(arena: std.mem.Allocator, log: *const delta.Log, name: []const 
     }
     for (got) |*ch| ch.ms = ms;
     try out.appendSlice(arena, got);
+}
+
+test "a file whose deletion vector changed is read for only the rows the change made, its memory by those rows, not by a footer's count" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var o = std.json.ObjectMap.init(a);
+    try o.put("storageType", .{ .string = "i" });
+    try o.put("pathOrInlineDv", .{ .string = "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L" });
+    try o.put("sizeInBytes", .{ .integer = 44 });
+    try o.put("cardinality", .{ .integer = 6 });
+    const dv = try dvs.descriptor("T", "f.parquet", .{ .object = o });
+    const changed = [_]u64{ 3, 4, 7, 11, 18, 29 };
+    for ([_]Diff{
+        .{ .name = "T", .root = "/t/", .file = "f.parquet", .old = null, .new = dv, .take = .newly_deleted },
+        .{ .name = "T", .root = "/t/", .file = "f.parquet", .old = dv, .new = null, .take = .restored },
+    }) |d| {
+        try std.testing.expect(d.deletes().only);
+        try std.testing.expectEqualSlices(u64, &changed, try roaring.rowsIn(a, try Diff.load(&d, a, 1 << 46)));
+    }
+    for ([_]Take{ .newly_deleted, .restored }) |take| {
+        const same = Diff{ .name = "T", .root = "/t/", .file = "f.parquet", .old = dv, .new = dv, .take = take };
+        try std.testing.expectEqual(@as(u64, 0), (try Diff.load(&same, a, 30)).cardinality);
+    }
 }
