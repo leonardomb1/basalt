@@ -55,6 +55,32 @@ fn writeOrigin(w: *std.Io.Writer, url: []const u8) std.Io.Writer.Error!void {
     try w.writeAll(host);
 }
 
+/// `msg` copied into `buf` with the `user:pass@` of every URL in it dropped, as
+/// `shown` drops it. A login is skipped before anything after it is copied, so a
+/// message clipped at the end of `buf` never keeps part of one.
+pub fn withoutLogins(buf: []u8, msg: []const u8) []const u8 {
+    var n: usize = 0;
+    var rest = msg;
+    while (std.mem.indexOf(u8, rest, "://")) |at| {
+        const host = rest[at + 3 ..];
+        const end = std.mem.indexOfAny(u8, host, authority_end) orelse host.len;
+        n += copyClipped(buf[n..], rest[0 .. at + 3]);
+        rest = if (std.mem.lastIndexOfScalar(u8, host[0..end], '@')) |amp| host[amp + 1 ..] else host;
+    }
+    n += copyClipped(buf[n..], rest);
+    return buf[0..n];
+}
+
+/// What ends a URL's authority inside a message: its path, query or fragment, or the
+/// space, quote or backtick the message closes the URL with.
+const authority_end = "/?#` \t\r\n'\"";
+
+fn copyClipped(dst: []u8, src: []const u8) usize {
+    const k = @min(dst.len, src.len);
+    @memcpy(dst[0..k], src[0..k]);
+    return k;
+}
+
 /// `url` through `shown` for a `{f}` placeholder, with no buffer to size.
 pub fn fmtShown(url: []const u8) std.fmt.Alt([]const u8, formatShown) {
     return .{ .data = url };
@@ -92,6 +118,22 @@ test "shown drops userinfo and every query value" {
     var empty: [0]u8 = undefined;
     try testing.expectEqualStrings("", shown(&empty, ""));
     try testing.expectEqualStrings("(url)", shown(&empty, "x"));
+}
+
+test "withoutLogins drops the login of every URL in a message and leaves the rest as written" {
+    var buf: [256]u8 = undefined;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "`sftp://u:pw@h/x` and `ftp://a:b@c:21/y`", "`sftp://h/x` and `ftp://c:21/y`" },
+        .{ "could not read `s3://b/k@v?x=1`", "could not read `s3://b/k@v?x=1`" },
+        .{ "`smb://d;u:p@w@srv/s/a b.csv`", "`smb://srv/s/a b.csv`" },
+        .{ "http://u:pw@h", "http://h" },
+        .{ "a :// b @c", "a :// b @c" },
+        .{ "no url here", "no url here" },
+        .{ "", "" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], withoutLogins(&buf, c[0]));
+    var small: [12]u8 = undefined;
+    try testing.expectEqualStrings("see sftp://h", withoutLogins(&small, "see sftp://ana:s3cret@h/x"));
 }
 
 test "origin keeps only the scheme, host and port: no login, path, query or fragment" {

@@ -10,6 +10,7 @@ const Value = @import("../value.zig").Value;
 const ast = @import("../../lang/ast.zig");
 const fmt_bound = @import("format.zig").fmt_bound;
 const msgfmt = @import("../../base/msgfmt.zig");
+const url_text = @import("../../base/url.zig");
 const parseDateText = @import("time.zig").parseDateText;
 const parseTimestampText = @import("time.zig").parseTimestampText;
 const parseIsoTime = @import("time.zig").parseIsoTime;
@@ -121,11 +122,10 @@ threadlocal var regex_cache: RegexCache = .{};
 
 threadlocal var fail_note: struct { err: ?anyerror = null, buf: [1024]u8 = undefined, len: usize = 0 } = .{};
 
+/// Keeps `msg` as the thread's note for `e`, any URL in it without its login.
 pub fn explain(e: anyerror, msg: []const u8) anyerror {
     const n = &fail_note;
-    const k = @min(msg.len, n.buf.len);
-    @memcpy(n.buf[0..k], msg[0..k]);
-    n.len = k;
+    n.len = url_text.withoutLogins(&n.buf, msg).len;
     n.err = e;
     return e;
 }
@@ -516,6 +516,11 @@ test "compareValues: decimals order exactly against decimals and ints, at any sc
 test "toI64 trims text as a CAST to INT does" {
     try std.testing.expectEqual(@as(i64, 7), toI64(.{ .string = "\t7\n" }));
     try std.testing.expectEqual(@as(i64, 7), toI64(.{ .string = " 7 " }));
+}
+
+test "a failure note naming a URL with a login keeps it without the user and password" {
+    try std.testing.expect(explain(error.FileNotFound, "could not open `ftp://bob:hunter2@files.example.com/a.csv`") == error.FileNotFound);
+    try std.testing.expectEqualStrings("could not open `ftp://files.example.com/a.csv`", takeFailure(error.FileNotFound).?);
 }
 
 test "clip never cuts a UTF-8 sequence, so the message stays valid text" {

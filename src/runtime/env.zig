@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const msgfmt = @import("../base/msgfmt.zig");
+const url_text = @import("../base/url.zig");
 const ast = @import("../lang/ast.zig");
 const types = @import("../lang/types.zig");
 const op = @import("../exec/op.zig");
@@ -712,10 +713,9 @@ pub fn eqlAny(k: []const u8, opts: []const []const u8) bool {
     return false;
 }
 
+/// Keeps `msg` as the plan's failure, any URL in it without its login.
 pub fn setMsg(diag: *Diag, msg: []const u8) void {
-    const n = @min(msg.len, diag.buf.len);
-    @memcpy(diag.buf[0..n], msg[0..n]);
-    diag.msg = diag.buf[0..n];
+    diag.msg = url_text.withoutLogins(&diag.buf, msg);
     diag.pos = null;
     diag.end = null;
 }
@@ -947,6 +947,16 @@ test "connectorNote: none for a local path, an error no file connector names, or
     try std.testing.expectEqualStrings("local file: FileNotFound", try pathFail(ar.allocator(), "x_not_here.csv", error.FileNotFound));
     try std.testing.expectEqualStrings("local file: the folder `no_such_zz` does not exist", try pathFail(ar.allocator(), "no_such_zz/sub/x.csv", error.FileNotFound));
     try std.testing.expectEqualStrings("s3 object: S3Throttled", try pathFail(ar.allocator(), "s3://b/k", error.S3Throttled));
+}
+
+test "a plan error naming a URL with a login shows it without the user and password, even when the message is clipped" {
+    var diag: Diag = .{};
+    try std.testing.expect(planErr(&diag, "could not read csv `sftp://ana:s3cret@h/in.csv` (sftp: x), then `smb://d;u:pw@srv/share/a b.csv`") == error.PlanFailed);
+    try std.testing.expectEqualStrings("could not read csv `sftp://h/in.csv` (sftp: x), then `smb://srv/share/a b.csv`", diag.msg);
+    const pad = "x" ** (diag.buf.len - "could not read `sftp://ana:s3".len);
+    try std.testing.expect(planErrT(&diag, error.FileNotFound, "could not read `sftp://ana:s3cret@h/in.csv`" ++ pad) == error.PlanFailed);
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg, "s3") == null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.msg, "ana") == null);
 }
 
 test "pathFail: a failed TLS handshake says what is likely wrong, missing CA certificates or a chain they do not verify" {
