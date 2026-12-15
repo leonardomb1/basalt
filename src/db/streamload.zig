@@ -180,24 +180,49 @@ test "loadUrl percent-encodes the database and table" {
     try std.testing.expectEqualStrings("http://be:8040/api/my%20db/a%2Fb%3Fc%23d/_stream_load", u);
 }
 
-/// The first name the flavor cannot quote (`Dialect.quotable`), if any.
-pub fn unquotableName(flavor: Flavor, db: []const u8, table: []const u8, schema: types.Schema) ?[]const u8 {
+/// A database, table or column name a load cannot carry, and why: `control`, a CR,
+/// LF or other control character, which would end the `columns` header the names
+/// are sent in; `backtick`, one the flavor cannot quote (`Dialect.quotable`).
+pub const BadName = struct { name: []const u8, why: enum { control, backtick } };
+
+/// The first name the flavor cannot carry, if any.
+pub fn unquotableName(flavor: Flavor, db: []const u8, table: []const u8, schema: types.Schema) ?BadName {
     const d = flavor.dialect();
-    if (!d.quotable(db)) return db;
-    if (!d.quotable(table)) return table;
-    for (schema.fields) |f| if (!d.quotable(f.name)) return f.name;
+    for ([_][]const u8{ db, table }) |n| if (badName(d, n)) |b| return b;
+    for (schema.fields) |f| if (badName(d, f.name)) |b| return b;
+    return null;
+}
+
+fn badName(d: sql.Dialect, name: []const u8) ?BadName {
+    for (name) |c| if (std.ascii.isControl(c)) return .{ .name = name, .why = .control };
+    if (!d.quotable(name)) return .{ .name = name, .why = .backtick };
     return null;
 }
 
 test "unquotableName refuses a backtick on StarRocks only" {
     const fields = [_]types.Schema.Field{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = "a`b", .ty = types.Type.init(.string) } };
     const schema = types.Schema{ .fields = &fields };
-    try std.testing.expectEqualStrings("a`b", unquotableName(.starrocks, "db", "t", schema).?);
-    try std.testing.expectEqualStrings("t`x", unquotableName(.starrocks, "db", "t`x", .{ .fields = &.{} }).?);
+    try std.testing.expectEqualStrings("a`b", unquotableName(.starrocks, "db", "t", schema).?.name);
+    try std.testing.expectEqualStrings("t`x", unquotableName(.starrocks, "db", "t`x", .{ .fields = &.{} }).?.name);
     try std.testing.expect(unquotableName(.doris, "db", "t", schema) == null);
     try std.testing.expect(unquotableName(.starrocks, "db", "t", .{ .fields = fields[0..1] }) == null);
-    try std.testing.expectEqualStrings("w`h", unquotableName(.starrocks, "w`h", "t", schema).?);
+    try std.testing.expectEqualStrings("w`h", unquotableName(.starrocks, "w`h", "t", schema).?.name);
     try std.testing.expect(unquotableName(.doris, "w`h", "t`x", schema) == null);
+}
+
+test "unquotableName refuses a CR, LF or other control character in any name, on both flavors, before it reaches the columns header" {
+    for ([_][]const u8{ "a\r\nlabel: x", "a\nb", "a\rb", "t\x00", "x\x7f" }) |bad| for ([_]Flavor{ .starrocks, .doris }) |f| {
+        const fields = [_]types.Schema.Field{ .{ .name = "id", .ty = types.Type.init(.int) }, .{ .name = bad, .ty = types.Type.init(.string) } };
+        for ([_]?BadName{
+            unquotableName(f, "db", "t", .{ .fields = &fields }),
+            unquotableName(f, bad, "t", .{ .fields = fields[0..1] }),
+            unquotableName(f, "db", bad, .{ .fields = fields[0..1] }),
+        }) |got| {
+            try std.testing.expectEqualStrings(bad, got.?.name);
+            try std.testing.expect(got.?.why == .control);
+        }
+    };
+    try std.testing.expect(unquotableName(.doris, "db", "t", .{ .fields = &.{.{ .name = "naïve name", .ty = types.Type.init(.int) }} }) == null);
 }
 
 test "the FE catalog literal equals its pre-writeStrLit body" {
