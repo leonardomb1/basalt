@@ -71,6 +71,10 @@ pub const Conn = struct {
     frame: []u8 = &.{},
     /// Bytes read on the connection not yet handed back in a WINDOW_UPDATE.
     unacked: u32 = 0,
+    /// A frame read failed partway or a header block went undecoded, so the byte
+    /// stream or the HPACK table no longer matches the server's (RFC 7540 4.3):
+    /// no further call starts on it.
+    spent: bool = false,
 
     /// An HTTP/2 connection to `host:port`, its preface and settings sent.
     pub fn open(gpa: std.mem.Allocator, host: []const u8, port: u16, to: netconn.Timeouts) !*Conn {
@@ -127,6 +131,7 @@ pub const Conn = struct {
 
     /// The next frame, its payload in `self.frame` until the next read.
     fn readFrame(self: *Conn) !Frame {
+        errdefer self.spent = true;
         const r = self.wire.rd();
         var h: [9]u8 = undefined;
         try r.readSliceAll(&h);
@@ -194,6 +199,10 @@ pub const Call = struct {
 
     /// Calls `method` (`/package.Service/Method`) with request message `msg`.
     pub fn start(conn: *Conn, method: []const u8, extra: []const Header, msg: []const u8) !*Call {
+        if (conn.spent) {
+            try conn.wire.printError("{s}: an earlier reply on this HTTP/2 connection failed partway, so it takes no further call", .{conn.authority});
+            return error.FlightQueryFailed;
+        }
         const gpa = conn.wire.gpa;
         const self = try gpa.create(Call);
         errdefer gpa.destroy(self);
@@ -320,6 +329,7 @@ pub const Call = struct {
                 try self.credit(@intCast(f.payload.len), !self.ended);
             },
             .headers => {
+                errdefer c.spent = true;
                 var block = std.array_list.Managed(u8).init(self.gpa);
                 defer block.deinit();
                 var p = try unpad(f);
@@ -448,10 +458,10 @@ test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call
     try many.appendSlice(&frameHead(.headers, flag_end_stream, 1, status.items.len));
     try many.appendSlice(status.items);
     for (0..2000) |i| try many.appendSlice(&frameHead(.continuation, if (i == 1999) flag_end_headers else 0, 1, 0));
-    const cases = [_]struct { reply: []const u8, says: []const u8 }{
-        .{ .reply = wide.items, .says = "a header block past 64 KiB" },
-        .{ .reply = huge.items, .says = "a gRPC message of 1073741825 bytes, past the 1 GiB" },
-        .{ .reply = many.items, .says = "a header block in more than 64 frames" },
+    const cases = [_]struct { reply: []const u8, says: []const u8, spent: bool }{
+        .{ .reply = wide.items, .says = "a header block past 64 KiB", .spent = true },
+        .{ .reply = huge.items, .says = "a gRPC message of 1073741825 bytes, past the 1 GiB", .spent = false },
+        .{ .reply = many.items, .says = "a header block in more than 64 frames", .spent = true },
     };
     for (cases) |cs| {
         var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
@@ -465,6 +475,8 @@ test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call
         defer call.finish();
         try std.testing.expectError(error.FlightQueryFailed, call.next());
         try std.testing.expect(std.mem.indexOf(u8, c.wire.last_error, cs.says) != null);
+        try std.testing.expectEqual(cs.spent, c.spent);
+        if (cs.spent) try std.testing.expectError(error.FlightQueryFailed, Call.start(c, "/x.Y/Z", &.{}, "m"));
         const settings = seen[preface.len + 9 ..];
         try std.testing.expectEqual(@as(u16, 0x6), std.mem.readInt(u16, settings[18..20], .big));
         try std.testing.expectEqual(@as(u32, hpack.max_list), std.mem.readInt(u32, settings[20..24], .big));

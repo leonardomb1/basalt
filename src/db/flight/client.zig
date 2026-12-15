@@ -59,8 +59,8 @@ pub const Conn = struct {
     last_error: []const u8 = "",
     err_buf: std.array_list.Managed(u8),
     busy: bool = false,
-    /// `fe` was left mid-reply by a read that stopped early and could not be
-    /// replaced (`renewFrontend`): it is only closed.
+    /// `fe` was left mid-reply by a read that stopped early, or spent by a reply
+    /// that failed partway, and could not be replaced (`renewFrontend`): it is only closed.
     broken: bool = false,
 
     /// Logged in to the frontend's Flight port, the session in `opts.database`; a
@@ -185,10 +185,16 @@ pub const Conn = struct {
         self.fe = fresh;
     }
 
+    /// Replaces `fe` when an earlier reply left it spent (`h2.Conn.spent`).
+    fn freshFrontend(self: *Conn) void {
+        if (!self.broken and self.fe.spent) self.renewFrontend();
+    }
+
     /// `GetFlightInfo` for query `text`: the `FlightInfo` message, in `arena`.
     fn flightInfo(self: *Conn, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+        self.freshFrontend();
         if (self.broken) {
-            self.setError(try msgfmt.allocPrint(arena, "the Flight connection to {s}:{d} was left mid-reply by a read that stopped early and could not be reopened; run the query again", .{ self.opts.host, self.opts.port }));
+            self.setError(try msgfmt.allocPrint(arena, "the Flight connection to {s}:{d} was left mid-reply by a read that stopped early or a reply that failed, and could not be reopened; run the query again", .{ self.opts.host, self.opts.port }));
             return error.ServerClosedConnection;
         }
         const desc = try descriptor(arena, text);
@@ -506,6 +512,30 @@ test "flight: a cursor stopped mid-reply on the frontend replaces it once, or ma
             try std.testing.expectError(error.ServerClosedConnection, c.flightInfo(ar.allocator(), "SELECT 1"));
             try std.testing.expect(std.mem.indexOf(u8, c.last_error, "could not be reopened") != null);
         }
+    }
+}
+
+test "flight: a frontend connection a failed reply left spent is replaced before the next call, or marks the connection broken" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |reachable| {
+        var server = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
+        var listening = true;
+        defer if (listening) server.deinit();
+        const port = server.listen_address.getPort();
+        const fe = try h2.Conn.open(gpa, "127.0.0.1", port, .{});
+        fe.spent = true;
+        const c = try gpa.create(Conn);
+        c.* = .{ .gpa = gpa, .opts = .{ .host = "127.0.0.1", .port = port, .user = "", .password = "" }, .fe = fe, .err_buf = .init(gpa) };
+        defer c.close();
+        if (!reachable) {
+            server.deinit();
+            listening = false;
+        }
+        c.freshFrontend();
+        try std.testing.expectEqual(reachable, c.fe != fe);
+        try std.testing.expectEqual(!reachable, c.broken);
+        try std.testing.expect(!reachable or !c.fe.spent);
     }
 }
 
