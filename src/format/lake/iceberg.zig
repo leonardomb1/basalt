@@ -178,15 +178,21 @@ pub fn metadataNumber(base: []const u8) ?u64 {
 
 fn parseMetadata(arena: std.mem.Allocator, path: []const u8, name: []const u8) !std.json.ObjectMap {
     var text = try table.readWhole(arena, path);
-    if (text.len >= 18 and text[0] == 0x1f and text[1] == 0x8b) text = try gunzip(arena, text);
+    if (text.len >= 18 and text[0] == 0x1f and text[1] == 0x8b) text = gunzip(arena, text) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return refuse("{s} has metadata file `{s}` that is no gzip basalt reads ({s})", .{ name, baseName(path), @errorName(e) });
+    };
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch
         return refuse("{s} has metadata file `{s}` that is not JSON", .{ name, baseName(path) });
     if (v != .object) return refuse("{s} has metadata file `{s}` that is not a JSON object", .{ name, baseName(path) });
     return v.object;
 }
 
+/// A gzip member whole, sized by its trailer, which is held to what DEFLATE can
+/// expand the member to before the output is allocated.
 fn gunzip(arena: std.mem.Allocator, comp: []const u8) ![]const u8 {
     const n = std.mem.readInt(u32, comp[comp.len - 4 ..][0..4], .little);
+    if (n > comp.len *| inflate.max_ratio) return error.WrongSize;
     const out = try arena.alloc(u8, n);
     const scratch = try arena.alloc(u8, inflate.buffer_len);
     try inflate.decompress(comp, out, .gzip, scratch);
@@ -1031,6 +1037,22 @@ test "iceberg: metadata file names give their version, others none" {
     try testing.expect(!isMetadataPath("metadata/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/v2.metadata.json"));
     try testing.expect(!isMetadataPath("t/metadata/orders.json"));
+}
+
+test "iceberg: a gzipped metadata file whose size trailer claims more than DEFLATE expands to is refused by name before it is allocated" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const gz = try ar.allocator().dupe(u8, try @import("../compress/codecs.zig").compress(ar.allocator(), .gzip, "{}"));
+    std.mem.writeInt(u32, gz[gz.len - 4 ..][0..4], std.math.maxInt(u32), .little);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "v1.metadata.json.gz", .data = gz });
+    const path = try tmp.dir.realpathAlloc(ar.allocator(), "v1.metadata.json.gz");
+    const mem = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(mem);
+    var fba = std.heap.FixedBufferAllocator.init(mem);
+    try testing.expectError(error.LakeTableRefused, parseMetadata(fba.allocator(), path, "t"));
+    try testing.expectEqualStrings("t has metadata file `v1.metadata.json.gz` that is no gzip basalt reads (WrongSize)", @import("../../exec/eval.zig").takeFailure(error.LakeTableRefused).?);
 }
 
 test "iceberg: a manifest declaring its stats or equality ids as another type reads them as absent, never as the wrong storage" {
