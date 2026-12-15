@@ -1,5 +1,5 @@
 //! Vendored from Zig 0.15.2 `std.crypto.tls.Client`, without upstream's inline
-//! comments; `net/http_std.zig` runs HTTPS through it. Four functional changes:
+//! comments; `net/http_std.zig` runs HTTPS through it. Five functional changes:
 //!
 //! - Every issuer in a presented chain must be a CA (`trust.verifyIssuer`); std
 //!   checks only names, dates and the signature, so a trusted leaf could sign a
@@ -21,6 +21,11 @@
 //!   (refused as RFC 8446 §5.4 says), and a post-handshake message's header
 //!   and key_update body. A key_update is taken on TLS 1.3 only, since on 1.2
 //!   it would rewrite the 1.2 keys through the 1.3 field of the cipher union.
+//! - ALPN (RFC 7301): `Options.alpn` offers protocols, and the one the server
+//!   selects, in its EncryptedExtensions on TLS 1.3 or its ServerHello on 1.2, is
+//!   `Client.alpn`. A selection that was not offered, or ALPN in a TLS 1.3
+//!   ServerHello, fails the handshake. gRPC over TLS needs it: its servers refuse a
+//!   client that does not offer `h2`.
 //!
 //! The rest, options no caller sets included, stays as upstream has it: the record
 //! layer compiles to the same code as std's and the linker folds the two copies, so
@@ -78,6 +83,9 @@ write_seq: u64,
 received_close_notify: bool,
 allow_truncation_attacks: bool,
 application_cipher: tls.ApplicationCipher,
+/// The protocol the server selected by ALPN, a slice of `Options.alpn`; empty
+/// when none was offered or the server selected none.
+alpn: []const u8 = "",
 
 /// If non-null, ssl secrets are logged to a stream. Creating such a log file
 /// allows other programs with access to that file to decrypt all traffic over
@@ -163,6 +171,10 @@ pub const Options = struct {
     /// `.ca = .no_verification` to harvest a chain for out-of-band path building
     /// (see http_client.zig repairBundle) — capture alone grants no trust.
     chain: ?*ChainCapture = null,
+    /// The protocols ALPN offers, as the extension's ProtocolNameList holds them:
+    /// each a length byte and its name, most preferred first (`"\x02h2"`). Empty
+    /// offers none. Borrowed for the life of the client, which `Client.alpn` points into.
+    alpn: []const u8 = "",
 };
 
 /// Fixed-capacity sink for a server's presented certificate chain. Certs larger
@@ -300,9 +312,15 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         .no_verification => 0,
         .explicit => server_name_extension.len + host_len,
     };
+    const alpn_len: u16 = @intCast(options.alpn.len);
+    const alpn_extension = int(u16, @intFromEnum(tls.ExtensionType.application_layer_protocol_negotiation)) ++
+        int(u16, 2 + alpn_len) ++
+        int(u16, alpn_len);
+    const alpn_header: []const u8 = if (alpn_len == 0) "" else &alpn_extension;
+    const alpn_extension_len = alpn_header.len + alpn_len;
 
     const extensions_header =
-        int(u16, @intCast(extensions_payload.len + server_name_extension_len)) ++
+        int(u16, @intCast(extensions_payload.len + server_name_extension_len + alpn_extension_len)) ++
         extensions_payload ++
         server_name_extension;
 
@@ -315,12 +333,12 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         extensions_header;
 
     const out_handshake = .{@intFromEnum(tls.HandshakeType.client_hello)} ++
-        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u24, @intCast(client_hello.len - server_name_extension.len + server_name_extension_len + alpn_extension_len)) ++
         client_hello;
 
     const cleartext_header_buf = .{@intFromEnum(tls.ContentType.handshake)} ++
         int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_0)) ++
-        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len)) ++
+        int(u16, @intCast(out_handshake.len - server_name_extension.len + server_name_extension_len + alpn_extension_len)) ++
         out_handshake;
     const cleartext_header = switch (options.host) {
         .no_verification => cleartext_header_buf[0 .. cleartext_header_buf.len - server_name_extension.len],
@@ -328,8 +346,13 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     };
 
     {
-        var iovecs: [2][]const u8 = .{ cleartext_header, host };
-        try output.writeVecAll(iovecs[0..if (host.len == 0) 1 else 2]);
+        var iovecs: [4][]const u8 = .{ cleartext_header, host, alpn_header, options.alpn };
+        var n: usize = 0;
+        for (iovecs) |v| if (v.len > 0) {
+            iovecs[n] = v;
+            n += 1;
+        };
+        try output.writeVecAll(iovecs[0..n]);
         try output.flush();
     }
 
@@ -350,6 +373,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
     var pending_cipher_state: CipherState = .cleartext;
     var cipher_state = pending_cipher_state;
     var client_cert_requested = false;
+    var alpn: ?[]const u8 = null;
     const HandshakeState = enum {
         /// In this state we expect only a server hello message.
         hello,
@@ -523,6 +547,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                         try extd.ensure(key_size);
                                         try key_share.exchange(named_group, extd.slice(key_size));
                                     },
+                                    .application_layer_protocol_negotiation => {
+                                        if (alpn) |_| return error.TlsIllegalParameter;
+                                        alpn = try selectedProtocol(&extd, options.alpn);
+                                    },
                                     else => {},
                                 }
                             }
@@ -530,7 +558,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
 
                         tls_version = @enumFromInt(supported_version orelse legacy_version);
                         switch (tls_version) {
-                            .tls_1_3 => if (!mem.eql(u8, legacy_session_id_echo, &legacy_session_id)) return error.TlsIllegalParameter,
+                            .tls_1_3 => if (!mem.eql(u8, legacy_session_id_echo, &legacy_session_id) or alpn != null) return error.TlsIllegalParameter,
                             .tls_1_2 => if (mem.eql(u8, server_hello_rand[24..31], "DOWNGRD") and
                                 server_hello_rand[31] >> 1 == 0x00) return error.TlsIllegalParameter,
                             else => return error.TlsIllegalParameter,
@@ -554,6 +582,8 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 const p = &@field(handshake_cipher, @tagName(tag.with()));
                                 p.transcript_hash.update(cleartext_header[tls.record_header_len..]);
                                 p.transcript_hash.update(host);
+                                p.transcript_hash.update(alpn_header);
+                                p.transcript_hash.update(options.alpn);
                                 p.transcript_hash.update(wrapped_handshake);
                             },
 
@@ -625,10 +655,13 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             try all_extd.ensure(4);
                             const et = all_extd.decode(tls.ExtensionType);
                             const ext_size = all_extd.decode(u16);
-                            const extd = try all_extd.sub(ext_size);
-                            _ = extd;
+                            var extd = try all_extd.sub(ext_size);
                             switch (et) {
                                 .server_name => {},
+                                .application_layer_protocol_negotiation => {
+                                    if (alpn) |_| return error.TlsIllegalParameter;
+                                    alpn = try selectedProtocol(&extd, options.alpn);
+                                },
                                 else => {},
                             }
                         }
@@ -988,6 +1021,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             .received_close_notify = false,
                             .allow_truncation_attacks = options.allow_truncation_attacks,
                             .application_cipher = app_cipher,
+                            .alpn = alpn orelse "",
                         };
                     },
                     else => return error.TlsUnexpectedMessage,
@@ -1371,6 +1405,26 @@ fn logSecrets(w: *Writer, context: anytype, secrets: anytype) void {
     }) catch {};
 }
 
+/// The protocol a server's ALPN extension selects (RFC 7301 §3.1): a list of
+/// exactly one non-empty name, which must be among `offered`; the slice returned
+/// lies in `offered`, so it outlives the handshake.
+fn selectedProtocol(d: *tls.Decoder, offered: []const u8) error{ TlsDecodeError, TlsIllegalParameter }![]const u8 {
+    try d.ensure(2 + 1);
+    const list_len = d.decode(u16);
+    const name_len = d.decode(u8);
+    if (name_len == 0 or list_len != 1 + @as(u16, name_len)) return error.TlsDecodeError;
+    try d.ensure(name_len);
+    const name = d.slice(name_len);
+    if (!d.eof()) return error.TlsDecodeError;
+    var rest = offered;
+    while (rest.len > 0 and rest[0] < rest.len) {
+        const p = rest[1..][0..rest[0]];
+        if (mem.eql(u8, p, name)) return p;
+        rest = rest[1 + rest[0] ..];
+    }
+    return error.TlsIllegalParameter;
+}
+
 fn big(x: anytype) @TypeOf(x) {
     return switch (native_endian) {
         .big => x,
@@ -1672,10 +1726,13 @@ else
         .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     });
 
-/// A server for handshake tests: it takes the ClientHello `init` writes and
-/// answers with the records `respond` builds from it, then ends the stream.
+/// A server for handshake tests: it takes the ClientHello `init` writes, offering
+/// `alpn` and naming `host` when one is given, and answers with the records
+/// `respond` builds from it, then ends the stream.
 const TestServer = struct {
     respond: *const fn (client_hello: []const u8, flight: *Writer) anyerror!void,
+    alpn: []const u8 = "",
+    host: []const u8 = "",
     out_buf: [min_buffer_len]u8 = undefined,
     in_buf: [min_buffer_len]u8 = undefined,
     read_buf: [min_buffer_len]u8 = undefined,
@@ -1693,10 +1750,11 @@ const TestServer = struct {
             .end = 0,
         };
         return init(&s.input, &s.output, .{
-            .host = .no_verification,
+            .host = if (s.host.len == 0) .no_verification else .{ .explicit = s.host },
             .ca = .no_verification,
             .read_buffer = &s.read_buf,
             .write_buffer = &s.write_buf,
+            .alpn = s.alpn,
         });
     }
 
@@ -1765,16 +1823,24 @@ test "a ServerHello whose session id runs past the message fails the handshake" 
 }
 
 /// Answers as a TLS 1.3 server on x25519 and AES-128-GCM whose first
-/// encrypted record holds only padding. Without SNI the ClientHello ends with
-/// the client's x25519 share, and its 32-byte session id sits at a fixed offset.
+/// encrypted record holds only padding.
 fn serverPaddingOnlyHandshakeRecord(client_hello: []const u8, flight: *Writer) anyerror!void {
+    return tls13Answer(client_hello, 0, flight, [0]u8{}, [1]u8{0} ** 2);
+}
+
+/// A TLS 1.3 server's answer on x25519 and AES-128-GCM: its ServerHello with
+/// `hello_extra` among its extensions, then `inner` sealed under its handshake keys.
+/// Without SNI the ClientHello ends with the client's x25519 share but for `tail`
+/// bytes of ALPN, and its 32-byte session id sits at a fixed offset.
+fn tls13Answer(client_hello: []const u8, tail: usize, flight: *Writer, hello_extra: anytype, inner: anytype) !void {
     const A = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
     const X25519 = crypto.dh.X25519;
     const server_kp = try X25519.KeyPair.generateDeterministic(@splat(7));
-    const shared = try X25519.scalarmult(server_kp.secret_key, client_hello[client_hello.len - X25519.public_length ..][0..X25519.public_length].*);
+    const shared = try X25519.scalarmult(server_kp.secret_key, client_hello[client_hello.len - tail - X25519.public_length ..][0..X25519.public_length].*);
     const session_id = client_hello[tls.record_header_len + 4 + 2 + 32 + 1 ..][0..32];
     const extensions = tls.extension(.supported_versions, int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_3))) ++
-        tls.extension(.key_share, int(u16, @intFromEnum(tls.NamedGroup.x25519)) ++ array(u16, u8, server_kp.public_key));
+        tls.extension(.key_share, int(u16, @intFromEnum(tls.NamedGroup.x25519)) ++ array(u16, u8, server_kp.public_key)) ++
+        hello_extra;
     const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{32} ++ session_id.* ++
         int(u16, @intFromEnum(tls.CipherSuite.AES_128_GCM_SHA256)) ++ [1]u8{0} ++ array(u16, u8, extensions);
     const server_hello = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++ int(u24, body.len) ++ body;
@@ -1791,7 +1857,7 @@ fn serverPaddingOnlyHandshakeRecord(client_hello: []const u8, flight: *Writer) a
     const handshake_secret = A.Hkdf.extract(&derived_secret, &shared);
     const server_secret = hkdfExpandLabel(A.Hkdf, handshake_secret, "s hs traffic", &hello_hash, A.Hash.digest_length);
     try flight.writeAll(&sealTestRecord(
-        [1]u8{0} ** 2,
+        inner,
         hkdfExpandLabel(A.Hkdf, server_secret, "key", "", A.AEAD.key_length),
         hkdfExpandLabel(A.Hkdf, server_secret, "iv", "", A.AEAD.nonce_length),
     ));
@@ -1800,6 +1866,133 @@ fn serverPaddingOnlyHandshakeRecord(client_hello: []const u8, flight: *Writer) a
 test "a TLS 1.3 handshake record whose inner plaintext is only padding fails the handshake" {
     var server: TestServer = .{ .respond = serverPaddingOnlyHandshakeRecord };
     try std.testing.expectError(error.TlsUnexpectedMessage, server.handshake());
+}
+
+const test_alpn = "\x02h2\x08http/1.1";
+
+/// An ALPN extension as a server sends it, selecting `name`.
+fn testAlpnExtension(comptime name: []const u8) [4 + 3 + name.len]u8 {
+    return tls.extension(.application_layer_protocol_negotiation, array(u16, u8, [1]u8{name.len} ++ name[0..name.len].*));
+}
+
+/// Answers as a TLS 1.3 server whose EncryptedExtensions selects `name` by ALPN,
+/// to a client offering `test_alpn`, or with `in_hello` whose ServerHello does.
+fn tls13Selecting(comptime name: []const u8, comptime in_hello: bool) *const fn ([]const u8, *Writer) anyerror!void {
+    return &struct {
+        fn f(client_hello: []const u8, flight: *Writer) anyerror!void {
+            const tail = 4 + 2 + test_alpn.len;
+            if (in_hello) return tls13Answer(client_hello, tail, flight, testAlpnExtension(name), [1]u8{0} ** 2);
+            const ee = array(u16, u8, testAlpnExtension(name));
+            const msg = [1]u8{@intFromEnum(tls.HandshakeType.encrypted_extensions)} ++ int(u24, ee.len) ++ ee;
+            return tls13Answer(client_hello, tail, flight, [0]u8{}, msg ++ [1]u8{@intFromEnum(tls.ContentType.handshake)});
+        }
+    }.f;
+}
+
+/// Answers as a TLS 1.2 server whose ServerHello selects `name` by ALPN.
+fn tls12Selecting(comptime name: []const u8) *const fn ([]const u8, *Writer) anyerror!void {
+    return &struct {
+        fn f(client_hello: []const u8, flight: *Writer) anyerror!void {
+            _ = client_hello;
+            const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{0} ++
+                int(u16, @intFromEnum(tls.CipherSuite.ECDHE_RSA_WITH_AES_128_GCM_SHA256)) ++ [1]u8{0} ++ array(u16, u8, testAlpnExtension(name));
+            const server_hello = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++ int(u24, body.len) ++ body;
+            try flight.writeAll(&plainTestRecord(.handshake, server_hello));
+        }
+    }.f;
+}
+
+/// The value of extension `et` in a ClientHello record, after checking that the
+/// record's, the handshake's and the extensions' lengths each count what follows
+/// them; null when the hello carries no such extension.
+fn testHelloExtension(record: []const u8, et: tls.ExtensionType) !?[]const u8 {
+    var d: tls.Decoder = .fromTheirSlice(@constCast(record));
+    try d.ensure(tls.record_header_len + 4 + 2 + 32 + 1);
+    d.skip(3);
+    try std.testing.expectEqual(record.len - tls.record_header_len, d.decode(u16));
+    d.skip(1);
+    try std.testing.expectEqual(record.len - tls.record_header_len - 4, d.decode(u24));
+    d.skip(2 + 32);
+    const sid = d.decode(u8);
+    try d.ensure(sid + 2);
+    d.skip(sid);
+    const suites = d.decode(u16);
+    try d.ensure(suites + 1);
+    d.skip(suites);
+    const methods = d.decode(u8);
+    try d.ensure(methods + 2);
+    d.skip(methods);
+    var exts = try d.sub(d.decode(u16));
+    try std.testing.expect(d.eof());
+    var found: ?[]const u8 = null;
+    while (!exts.eof()) {
+        try exts.ensure(4);
+        const t = exts.decode(u16);
+        const n = exts.decode(u16);
+        try exts.ensure(n);
+        const v = exts.slice(n);
+        if (t == @intFromEnum(et)) found = v;
+    }
+    return found;
+}
+
+test "ALPN: the ClientHello offers the caller's protocols in an extension its lengths count, beside SNI or alone, and none when none are given" {
+    for ([_][]const u8{ "", "db.internal" }) |host| {
+        for ([_][]const u8{ test_alpn, "" }) |offer| {
+            var server: TestServer = .{ .respond = serverHelloSessionIdPastEnd, .alpn = offer, .host = host };
+            try std.testing.expectError(error.TlsDecodeError, server.handshake());
+            const hello = server.output.buffered();
+            const ext = try testHelloExtension(hello, .application_layer_protocol_negotiation);
+            if (offer.len == 0) try std.testing.expect(ext == null) else try std.testing.expectEqualSlices(u8, "\x00\x0c" ++ test_alpn, ext.?);
+            const sni = try testHelloExtension(hello, .server_name);
+            try std.testing.expectEqual(host.len > 0, sni != null);
+            if (sni) |s| try std.testing.expectEqualStrings(host, s[5..]);
+            try std.testing.expect(try testHelloExtension(hello, .key_share) != null);
+        }
+    }
+}
+
+test "ALPN: the server's choice is read from a TLS 1.3 EncryptedExtensions or a TLS 1.2 ServerHello, and one never offered, or ALPN in a TLS 1.3 ServerHello, fails the handshake" {
+    const cases = [_]struct { respond: *const fn ([]const u8, *Writer) anyerror!void, want: anyerror }{
+        .{ .respond = tls13Selecting("h2", false), .want = error.TlsConnectionTruncated },
+        .{ .respond = tls13Selecting("http/1.1", false), .want = error.TlsConnectionTruncated },
+        .{ .respond = tls13Selecting("h3", false), .want = error.TlsIllegalParameter },
+        .{ .respond = tls13Selecting("h2", true), .want = error.TlsIllegalParameter },
+        .{ .respond = tls12Selecting("h2"), .want = error.TlsConnectionTruncated },
+        .{ .respond = tls12Selecting("spdy/3"), .want = error.TlsIllegalParameter },
+    };
+    for (cases) |c| {
+        var server: TestServer = .{ .respond = c.respond, .alpn = test_alpn };
+        try std.testing.expectError(c.want, server.handshake());
+    }
+    var unasked: TestServer = .{ .respond = tls12Selecting("h2") };
+    try std.testing.expectError(error.TlsIllegalParameter, unasked.handshake());
+}
+
+test "ALPN: a selection is one non-empty name among those offered, handed back as the offered slice" {
+    const Case = struct { ext: []const u8, offered: []const u8, want: anyerror![]const u8 };
+    const cases = [_]Case{
+        .{ .ext = "\x00\x03\x02h2", .offered = test_alpn, .want = "h2" },
+        .{ .ext = "\x00\x09\x08http/1.1", .offered = test_alpn, .want = "http/1.1" },
+        .{ .ext = "\x00\x03\x02h3", .offered = test_alpn, .want = error.TlsIllegalParameter },
+        .{ .ext = "\x00\x03\x02h2", .offered = "", .want = error.TlsIllegalParameter },
+        .{ .ext = "\x00\x03\x02h2", .offered = "\x05h2", .want = error.TlsIllegalParameter },
+        .{ .ext = "\x00\x01\x00", .offered = test_alpn, .want = error.TlsDecodeError },
+        .{ .ext = "\x00\x06\x02h2\x02h3", .offered = test_alpn, .want = error.TlsDecodeError },
+        .{ .ext = "\x00\x03\x02h2x", .offered = test_alpn, .want = error.TlsDecodeError },
+        .{ .ext = "\x00\x03\x02h", .offered = test_alpn, .want = error.TlsDecodeError },
+    };
+    for (cases) |c| {
+        var buf: [16]u8 = undefined;
+        @memcpy(buf[0..c.ext.len], c.ext);
+        var d: tls.Decoder = .fromTheirSlice(buf[0..c.ext.len]);
+        const got = selectedProtocol(&d, c.offered);
+        if (c.want) |w| {
+            const p = try got;
+            try std.testing.expectEqualStrings(w, p);
+            try std.testing.expect(@intFromPtr(p.ptr) >= @intFromPtr(c.offered.ptr) and @intFromPtr(p.ptr) < @intFromPtr(c.offered.ptr) + c.offered.len);
+        } else |e| try std.testing.expectError(e, got);
+    }
 }
 
 /// A client past its handshake on AES-128-GCM with all-zero keys and IVs,

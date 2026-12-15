@@ -199,10 +199,40 @@ rather than 0/1, a `LARGEINT` an exact `DECIMAL(38,0)` rather than text, a
 `DECIMAL(p,s)` keeps its precision, and `ARRAY`, `MAP` and `STRUCT` columns are
 basalt's nested types rather than JSON text. Writes, DML, `execute_on` and the
 catalog's DDL still go over the MySQL port (`port`), opened only when one is
-needed. Flight here is cleartext gRPC (`grpc://`): a server that serves its rows
-only at a `grpc+tls://` place is refused, naming it, and so is `arrow_flight_port`
-beside `tls = 'require'` or `'insecure'`, whose password and rows would cross
-unencrypted; drop `arrow_flight_port` to read over MySQL under TLS.
+needed.
+
+Flight follows the connection's `tls` as the MySQL protocol does, on both ports:
+`'require'` verifies the server's certificate and name against the system's CA
+certificates and the PEM file `BASALT_CA_BUNDLE` (or `SSL_CERT_FILE`) names, and
+`'insecure'` encrypts without verifying. Neither StarRocks nor Doris serves TLS on
+its own Flight port, so encrypted Flight is a TLS front before the FE that passes
+gRPC on, such as nginx:
+
+```nginx
+server {
+  listen 9443 ssl;
+  http2 on;
+  ssl_certificate     /etc/nginx/fe.pem;
+  ssl_certificate_key /etc/nginx/fe.key;
+  location / { grpc_pass grpc://fe.internal:9408; }
+}
+```
+
+```sql
+CREATE CONNECTION sr TYPE starrocks OPTIONS (
+  host = 'fe.example.com', port = 9030, arrow_flight_port = 9443, tls = 'require',
+  database = 'sales', user = 'etl', password = env('SR_PASSWORD'));
+```
+
+The front must take HTTP/2 over TLS: basalt offers only `h2` by ALPN, as gRPC
+needs, and a server that does not choose it is named in the error. Under `tls`,
+a place the server names in cleartext (`grpc://`) on another address is refused,
+naming it, so the login's token and the rows never cross the network unencrypted.
+A StarRocks FE names its own Flight port for its rows, and in proxy mode for the
+backends' too, unless `arrow_flight_proxy` points at the front:
+`SET GLOBAL arrow_flight_proxy = 'grpcs://fe.example.com:9443'` has it name
+`grpc+tls://` places there. A `grpc+tls://` place is reached over TLS even under
+`tls = 'off'`, verified as `'require'` verifies.
 
 A StarRocks FE whose JVM lacks `--add-opens=java.base/java.nio=ALL-UNNAMED` in
 `JAVA_OPTS` fails Flight calls with `UNKNOWN: Application error processing RPC`

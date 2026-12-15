@@ -22,9 +22,10 @@ The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
   `aad` with `client_id` `resource` `token`; `ntlm`; `kerberos`) and, for
   Windows authentication, `domain realm kdc spn` (below).
 - `starrocks` and `doris`: `fe_host`/`host`, `fe_port`/`port`, `user`
-  `password`, a required `database`, and for loading `be_url` (also `load_url`)
+  `password` `tls`, a required `database`, and for loading `be_url` (also `load_url`)
   `buckets replication_num auto_create label_prefix load_size compression`;
-  `arrow_flight_port` reads over Arrow Flight SQL ([StarRocks](../connectors/databases.md#reading-over-arrow-flight-sql)).
+  `arrow_flight_port` reads over Arrow Flight SQL, under `tls` as the MySQL port
+  is ([StarRocks](../connectors/databases.md#reading-over-arrow-flight-sql)).
 - `clickhouse`: `host port database user password tls join_pushdown`, over HTTP
   (port 8123 by default) ([ClickHouse](../connectors/databases.md#clickhouse)).
 - `postgres`, `mysql` and `sqlserver` also take `join_pushdown` (`true`, the

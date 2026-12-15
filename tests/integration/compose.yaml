@@ -156,6 +156,35 @@ services:
       timeout: 5s
       retries: 120
 
+  # A TLS front before the FE's Flight port, for the starrocks suite, as encrypted
+  # Flight is deployed (StarRocks serves no TLS there): nginx takes gRPC over TLS
+  # and HTTP/2 and passes it to the FE in cleartext. Its CA is made at start;
+  # run.sh copies /pki/ca.pem out.
+  flighttls:
+    build:
+      dockerfile_inline: |
+        FROM nginx:alpine
+        RUN apk add --no-cache openssl
+    depends_on: [starrocks]
+    ports: ["39443:9443"]
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        mkdir -p /pki && cd /pki
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=basalt-it-flight-ca -keyout ca.key -out ca.pem -addext basicConstraints=critical,CA:TRUE -addext keyUsage=keyCertSign
+        openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=localhost -keyout leaf.key -out leaf.csr
+        printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > ext
+        openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out leaf.pem
+        printf 'server {\n listen 9443 ssl;\n http2 on;\n ssl_certificate /pki/leaf.pem;\n ssl_certificate_key /pki/leaf.key;\n location / { grpc_pass grpc://starrocks:9408; grpc_read_timeout 600s; }\n}\n' > /etc/nginx/conf.d/default.conf
+        exec nginx -g 'daemon off;'
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /pki/ca.pem && test -s /var/run/nginx.pid"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
   # OpenSSH, for the sftp suite: a password and a key login (the key is made per
   # run by run.sh, so nothing secret is kept here), sftp jailed to /config.
   sftp:

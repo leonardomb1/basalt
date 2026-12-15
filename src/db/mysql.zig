@@ -89,7 +89,7 @@ pub const Conn = struct {
         var rseq = seq + 1;
         if (tls_mode != .off) {
             try self.writeSslRequest(rseq, database);
-            try self.wire.startTls(host, tls_mode);
+            try self.wire.startTls(host, tls_mode, "");
             rseq += 1;
         }
 

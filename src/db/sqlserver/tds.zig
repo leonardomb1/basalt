@@ -172,7 +172,7 @@ pub const Conn = struct {
         self.shim = .{ .inner_r = self.wire.sr.interface(), .inner_w = &self.wire.sw.interface, .reader = undefined, .writer = undefined };
         self.shim.reader = .{ .vtable = &TlsShim.reader_vtable, .buffer = &self.shim.rbuf, .seek = 0, .end = 0 };
         self.shim.writer = .{ .vtable = &TlsShim.writer_vtable, .buffer = &self.shim.wbuf };
-        try self.wire.startTlsOver(host, mode, &self.shim.reader, &self.shim.writer);
+        try self.wire.startTlsOver(host, mode, "", &self.shim.reader, &self.shim.writer);
         self.shim.handshaking = false;
     }
 
