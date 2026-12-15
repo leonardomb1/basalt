@@ -83,7 +83,7 @@ pub fn localRead(env: *Env, rd: ast.Read) !ast.Read {
     const span = trace.begin(.download, rd.form.path);
     defer span.finish();
     out.form = .{ .path = ftp.localize(env.arena, rd.form.path) catch |e|
-        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not download `{s}` ({s})", .{ rd.form.path, try pathFail(env.arena, rd.form.path, e) })) };
+        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not download `{f}` ({s})", .{ urls.fmtShown(rd.form.path), try pathFail(env.arena, rd.form.path, e) })) };
     return out;
 }
 
