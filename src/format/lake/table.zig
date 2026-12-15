@@ -338,8 +338,12 @@ pub fn mapPath(arena: std.mem.Allocator, root: []const u8, p: []const u8) ![]con
 /// `mapPath`'s path, taken below `root` when it is below `home` (the location the
 /// table's metadata records, mapped and ending in `/`; "" for none), and refused
 /// when it is outside the table's own store (`sameStore`), so a log cannot point a
-/// read at another bucket or host, or at the local disk.
+/// read at another bucket or host, or at the local disk. A path with a `..` part
+/// is refused too: no table format names one, and a path-style S3 or Azure
+/// endpoint that resolves it would read past the table's bucket or container.
 pub fn readPath(arena: std.mem.Allocator, root: []const u8, home: []const u8, p: []const u8) ![]const u8 {
+    if (climbs(p))
+        return refuse("table `{s}` names `{s}`, a path with a `..` part: a Delta or Iceberg table names its files by paths that never climb, and a store that resolves `..` would read past the table's bucket or container; name the file by its own path", .{ root, p });
     const m = try mapPath(arena, root, p);
     const at = if (home.len > 0 and std.mem.startsWith(u8, m, home)) try std.mem.concat(arena, u8, &.{ root, m[home.len..] }) else m;
     if (sameStore(root, at)) return at;
@@ -394,9 +398,14 @@ fn endpoint(s: scheme.Scheme, url: []const u8) ?remotefs.Authority {
 /// delete, whatever its metadata names.
 pub fn within(root: []const u8, path: []const u8) bool {
     if (!std.mem.endsWith(u8, root, "/") or !std.mem.startsWith(u8, path, root)) return false;
-    var it = std.mem.splitAny(u8, path[root.len..], "/\\");
-    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
-    return true;
+    return !climbs(path[root.len..]);
+}
+
+/// Whether `path` has a `..` part, its parts split at `/` or `\`.
+fn climbs(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |part| if (std.mem.eql(u8, part, "..")) return true;
+    return false;
 }
 
 /// Whether catalog `uri` is reached on this machine: its host is `localhost`, an
@@ -505,6 +514,18 @@ test "readPath: a path a log names is read only in the table's own store, anywhe
         var shown_buf: [256]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, why, @import("../../base/url.zig").withoutLogins(&shown_buf, c[1])) != null);
     }
+    const climbing = [_][2][]const u8{
+        .{ "az://acct/ctr/t/", "../../other/a.parquet" },
+        .{ "s3://b/t/", "s3://b/t/../../other/a.parquet" },
+        .{ "s3://b/t/", "x=1/..\\..\\a.parquet" },
+        .{ "/t/", "file:///t/../etc/passwd" },
+        .{ "https://h/t/", "https://h/t/data/../../x/a.parquet" },
+    };
+    for (climbing) |c| {
+        try testing.expectError(Error.LakeTableRefused, readPath(a, c[0], "", c[1]));
+        try testing.expect(std.mem.indexOf(u8, eval.takeFailure(Error.LakeTableRefused).?, "a path with a `..` part") != null);
+    }
+    try testing.expectEqualStrings("s3://b/t/a..b/c...parquet", try readPath(a, "s3://b/t/", "", "a..b/c...parquet"));
 }
 
 test "within: a table deletes only paths below its folder, none climbing out by `..`" {
