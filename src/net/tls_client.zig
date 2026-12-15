@@ -16,7 +16,8 @@
 //!   null the behaviour is std's.
 //! - Lengths a server sends are checked where std's wrap or index past the
 //!   message, so a hostile peer gets an error instead of memory corruption in
-//!   ReleaseFast: the ServerHello session id.
+//!   ReleaseFast: the ServerHello session id, and a record shorter than its
+//!   cipher's IV and tag.
 //!
 //! The rest, options no caller sets included, stays as upstream has it: the record
 //! layer compiles to the same code as std's and the linker folds the two copies, so
@@ -1198,6 +1199,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
             .tls_1_3 => {
                 const pv = &p.tls_1_3;
                 const P = @TypeOf(p.*);
+                if (record_len < P.AEAD.tag_length) return failRead(c, error.TlsRecordOverflow);
                 const ad = input.take(tls.record_header_len) catch unreachable;
                 const ciphertext_len = record_len - P.AEAD.tag_length;
                 const ciphertext = input.take(ciphertext_len) catch unreachable;
@@ -1218,6 +1220,7 @@ fn readIndirect(c: *Client) Reader.Error!usize {
             .tls_1_2 => {
                 const pv = &p.tls_1_2;
                 const P = @TypeOf(p.*);
+                if (record_len < P.record_iv_length + P.mac_length) return failRead(c, error.TlsRecordOverflow);
                 const message_len: u16 = record_len - P.record_iv_length - P.mac_length;
                 const ad_header = input.take(tls.record_header_len) catch unreachable;
                 const ad = mem.toBytes(big(c.read_seq)) ++
@@ -1718,4 +1721,41 @@ fn serverHelloSessionIdPastEnd(client_hello: []const u8, flight: *Writer) Writer
 test "a ServerHello whose session id runs past the message fails the handshake" {
     var server: TestServer = .{ .respond = serverHelloSessionIdPastEnd };
     try std.testing.expectError(error.TlsDecodeError, server.handshake());
+}
+
+/// A client past its handshake on AES-128-GCM with all-zero keys and IVs,
+/// reading the records in `input`, for record layer tests.
+fn testClient(version: tls.ProtocolVersion, input: *Reader, read_buf: []u8) Client {
+    const A = @FieldType(tls.ApplicationCipher, "AES_128_GCM_SHA256");
+    return .{
+        .input = input,
+        .reader = .{
+            .buffer = read_buf,
+            .vtable = &.{ .stream = stream, .readVec = readVec },
+            .seek = 0,
+            .end = 0,
+        },
+        .output = undefined,
+        .writer = undefined,
+        .tls_version = version,
+        .read_seq = 0,
+        .write_seq = 0,
+        .received_close_notify = false,
+        .allow_truncation_attacks = false,
+        .application_cipher = .{ .AES_128_GCM_SHA256 = switch (version) {
+            .tls_1_3 => .{ .tls_1_3 = mem.zeroes(A.Tls_1_3) },
+            else => .{ .tls_1_2 = mem.zeroes(A.Tls_1_2) },
+        } },
+    };
+}
+
+test "a record shorter than its cipher's overhead fails the read" {
+    for ([_]tls.ProtocolVersion{ .tls_1_3, .tls_1_2 }) |version| {
+        const record = [_]u8{ @intFromEnum(tls.ContentType.application_data), 3, 3, 0, 5 } ++ [1]u8{0} ** 5;
+        var input: Reader = .fixed(&record);
+        var read_buf: [min_buffer_len]u8 = undefined;
+        var c = testClient(version, &input, &read_buf);
+        try std.testing.expectError(error.ReadFailed, c.reader.peekByte());
+        try std.testing.expectEqual(error.TlsRecordOverflow, c.read_err.?);
+    }
 }
