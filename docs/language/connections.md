@@ -158,8 +158,9 @@ one's disk read and written; a local location from a catalog elsewhere, or a
 relative one, fails the statement, naming it. A table the catalog manages (MANAGED, with the
 `catalogManaged` feature) is the catalog's to commit, as the Delta protocol asks:
 a read takes the commits the catalog has ratified and not yet published from
-`_delta_log/_staged_commits/`, ignoring any published version past the catalog's
-latest; a write stages its commit there, adds it through the catalog
+`_delta_log/_staged_commits/`, each from the file the protocol names a staged
+commit (`<version>.<uuid>.json`, a catalog naming any other failing the
+statement), ignoring any published version past the catalog's latest; a write stages its commit there, adds it through the catalog
 (`add-commit`, with `set-columns`, `set-properties`, `set-partition-columns` and
 `set-protocol` when the commit changes them, on the condition that the table is
 the one read), and then publishes it, and any earlier ratified one, as

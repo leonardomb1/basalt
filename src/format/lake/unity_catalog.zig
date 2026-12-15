@@ -182,8 +182,8 @@ pub const Session = struct {
         var commits = std.array_list.Managed(Commit).init(self.arena);
         if (v.object.get("commits")) |cs| if (cs == .array) for (cs.array.items) |c| {
             if (c != .object) continue;
-            const ver = int(c.object.get("version")) orelse continue;
-            try commits.append(.{ .version = @intCast(ver), .file_name = text(c.object.get("file-name")) orelse continue });
+            const ver = try self.version(int(c.object.get("version")) orelse continue);
+            try commits.append(.{ .version = ver, .file_name = try self.stagedName(ver, text(c.object.get("file-name")) orelse continue) });
         };
         var ops = std.array_list.Managed([]const u8).init(self.arena);
         if (v.object.get("allowed-maintenance-operations")) |xs| if (xs == .array) for (xs.array.items) |x| if (text(x)) |t| try ops.append(t);
@@ -194,7 +194,7 @@ pub const Session = struct {
             .uri = loc,
             .root = root,
             .managed = std.ascii.eqlIgnoreCase(text(md.object.get("table-type")) orelse "", "MANAGED"),
-            .latest = if (latest) |l| @intCast(l) else null,
+            .latest = if (latest) |l| try self.version(l) else null,
             .commits = commits.items,
             .maintenance = ops.items,
         };
@@ -236,6 +236,27 @@ pub const Session = struct {
             return refuse("Unity Catalog `{s}` answered " ++ what ++ " `{s}` with no JSON", .{ self.ref.conn, try self.shownName() });
         if (v != .object) return refuse("Unity Catalog `{s}` answered " ++ what ++ " `{s}` with no JSON object", .{ self.ref.conn, try self.shownName() });
         return v;
+    }
+
+    /// A table version the catalog gives, refused when negative.
+    fn version(self: *const Session, v: i64) !u64 {
+        return std.math.cast(u64, v) orelse refuse("Unity Catalog `{s}` gives table `{s}` version {d}, which is negative; a Delta table's versions count up from 0", .{ self.ref.conn, try self.shownName(), v });
+    }
+
+    /// The staged file of ratified commit `v` the catalog names, refused unless it
+    /// is the Delta protocol's `<v as 20 digits>.<uuid>.json`, so it is a file of
+    /// `_delta_log/_staged_commits/` and of that commit.
+    fn stagedName(self: *const Session, v: u64, name: []const u8) ![]const u8 {
+        const digits = 20;
+        const uuid_text = 36;
+        const shaped = name.len == digits + 1 + uuid_text + ".json".len and name[digits] == '.' and
+            std.mem.endsWith(u8, name, ".json") and @import("../uuid.zig").isText(name[digits + 1 ..][0..uuid_text]) and
+            for (name[0..digits]) |c| {
+                if (!std.ascii.isDigit(c)) break false;
+            } else true;
+        const n: ?u64 = if (shaped) std.fmt.parseInt(u64, name[0..digits], 10) catch null else null;
+        if (n != null and n.? == v) return name;
+        return refuse("Unity Catalog `{s}` gives table `{s}`'s commit {d} the file-name `{s}`, which is not `<version>.<uuid>.json` ({d:0>20}.<uuid>.json), the staged commit file the Delta protocol names; basalt reads a ratified commit only from such a file in _delta_log/_staged_commits/", .{ self.ref.conn, try self.shownName(), v, name, v });
     }
 
     /// A storage location the catalog gives the table, as basalt reads and writes
@@ -518,6 +539,31 @@ test "unity_catalog: a table's location is its root only when absolute, a local 
         try std.testing.expectError(table.Error.LakeTableRefused, away.rootFor("file:///data/t"));
         try refusedFor("not on a loopback host");
     }
+}
+
+test "unity_catalog: a loaded table's commit is refused for a file-name not `<version>.<uuid>.json`, and a version for being negative" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const at = "{\"metadata\":{\"location\":\"file:///tmp/basalt-uc-t\"},";
+    const name = "00000000000000000001.63e70f6f-5d43-4b2c-9c4e-2f1a7b8c9d0e.json";
+    try loadRefused(a, "uc_commit_0", at ++ "\"commits\":[{\"version\":1,\"file-name\":\"../../../../home/u/x.json\"}]}", "`../../../../home/u/x.json`, which is not `<version>.<uuid>.json`");
+    try loadRefused(a, "uc_commit_1", at ++ "\"commits\":[{\"version\":1,\"file-name\":\"" ++ name ++ "/../x.json\"}]}", "which is not `<version>.<uuid>.json`");
+    try loadRefused(a, "uc_commit_2", at ++ "\"commits\":[{\"version\":1,\"file-name\":\"00000000000000000001.63e70f6f-5d43-4b2c-9c4e-2f1a7b8c9d0e\\\\x.json\"}]}", "which is not `<version>.<uuid>.json`");
+    try loadRefused(a, "uc_commit_3", at ++ "\"commits\":[{\"version\":2,\"file-name\":\"" ++ name ++ "\"}]}", "which is not `<version>.<uuid>.json`");
+    try loadRefused(a, "uc_commit_4", at ++ "\"commits\":[{\"version\":1,\"file-name\":\"0000000000000000_001.63e70f6f-5d43-4b2c-9c4e-2f1a7b8c9d0e.json\"}]}", "which is not `<version>.<uuid>.json`");
+    try loadRefused(a, "uc_commit_5", at ++ "\"commits\":[{\"version\":-1,\"file-name\":\"" ++ name ++ "\"}]}", "version -1, which is negative");
+    try loadRefused(a, "uc_commit_6", at ++ "\"latest-table-version\":-1}", "version -1, which is negative");
+    const Fake = @import("../../testing/http_fake.zig").FakeServer;
+    var srv: Fake = undefined;
+    try srv.start(&.{Fake.reply("200 OK", "content-type: application/json\r\n", at ++ "\"commits\":[{\"version\":1,\"file-name\":\"" ++ name ++ "\"}],\"latest-table-version\":1}")});
+    defer srv.stop();
+    try register("uc_commit_ok", .{ .uri = try srv.url(a, "") });
+    const t = (try locate(a, "unity://uc_commit_ok/main/s/t/")).?;
+    try std.testing.expectEqualStrings("/tmp/basalt-uc-t/", t.root);
+    try std.testing.expectEqual(@as(?u64, 1), t.latest);
+    try std.testing.expectEqual(@as(u64, 1), t.commits[0].version);
+    try std.testing.expectEqualStrings(name, t.commits[0].file_name);
 }
 
 test "unity_catalog: a catalog table's path splits into its connection, catalog, schema and name" {
