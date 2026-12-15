@@ -134,7 +134,7 @@ pub fn tablePages(arena: std.mem.Allocator, prober: Prober, parts: []const []con
     };
     defer cur.close();
     const b = (cur.nextBatch(arena) catch return null) orelse return null;
-    if (b.len == 0) return null;
+    if (b.len == 0 or b.columns.len < 4) return null;
     const pages = intOf(b.columns[0].getValue(0)) orelse return null;
     const est = intOf(b.columns[1].getValue(0)) orelse return null;
     const ver = intOf(b.columns[2].getValue(0)) orelse return null;
@@ -142,6 +142,14 @@ pub fn tablePages(arena: std.mem.Allocator, prober: Prober, parts: []const []con
     if (ver < min_page_split_version or pages <= 0) return null;
     if (kind != .string or !(std.mem.eql(u8, kind.string, "r") or std.mem.eql(u8, kind.string, "m"))) return null;
     return .{ .pages = @intCast(pages), .est_rows = est };
+}
+
+/// A catalog cell's text; null for one of another type, an answer of another shape.
+fn textOf(v: Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
 }
 
 fn intOf(v: Value) ?i64 {
@@ -202,11 +210,13 @@ pub fn introspectPkCols(arena: std.mem.Allocator, prober: Prober, dialect: Diale
     defer cur.close();
     var cols = std.array_list.Managed([]const u8).init(arena);
     while (try cur.nextBatch(arena)) |b| {
+        if (b.columns.len < 1) return &.{};
         var r: usize = 0;
-        while (r < b.len) : (r += 1) {
-            const v = b.columns[0].getValue(r);
-            if (!v.isNull()) try cols.append(try arena.dupe(u8, v.string));
-        }
+        while (r < b.len) : (r += 1) switch (b.columns[0].getValue(r)) {
+            .null => {},
+            .string => |s| try cols.append(try arena.dupe(u8, s)),
+            else => return &.{},
+        };
     }
     return cols.toOwnedSlice();
 }
@@ -256,10 +266,10 @@ pub fn introspectKey(arena: std.mem.Allocator, prober: Prober, dialect: Dialect,
     };
     defer cur.close();
     const b = (try cur.nextBatch(arena)) orelse return null;
-    if (b.len != 1) return null;
+    if (b.len != 1 or b.columns.len < 3) return null;
     const name = b.columns[0].getValue(0);
     const typ = b.columns[1].getValue(0);
-    if (name.isNull() or typ.isNull()) return null;
+    if (name != .string or typ != .string) return null;
     const kind = keyKindFor(typ.string) orelse return null;
     const est = b.columns[2].getValue(0);
     const rows: i64 = if (est == .int) est.int else 0;
@@ -367,6 +377,7 @@ fn minMax(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, base: []co
     };
     defer cur.close();
     const b = (try cur.nextBatch(arena)) orelse return .{ .null, .null };
+    if (b.columns.len < 2) return null;
     if (b.len == 0) return .{ .null, .null };
     return .{ b.columns[0].getValue(0), b.columns[1].getValue(0) };
 }
@@ -569,13 +580,18 @@ pub fn uniqueKeys(arena: std.mem.Allocator, prober: Prober, dialect: Dialect, pa
     var names = std.array_list.Managed([]const u8).init(arena);
     var keys = std.array_list.Managed(struct { cols: std.array_list.Managed([]const u8), whole: bool }).init(arena);
     while (try cur.nextBatch(arena)) |b| for (0..b.len) |r| {
-        const name = b.columns[0].getValue(r).string;
+        if (b.columns.len < 3) return error.CatalogAnswerShape;
+        const name = textOf(b.columns[0].getValue(r)) orelse return error.CatalogAnswerShape;
+        const weight = switch (b.columns[2].getValue(r)) {
+            .int => |i| i,
+            else => return error.CatalogAnswerShape,
+        };
         if (name.len == 0) {
-            if (b.columns[2].getValue(r).int == 2) found = true else exists = true;
+            if (weight == 2) found = true else exists = true;
             continue;
         }
-        const col = try arena.dupe(u8, b.columns[1].getValue(r).string);
-        const whole = b.columns[2].getValue(r).int == 1;
+        const col = try arena.dupe(u8, textOf(b.columns[1].getValue(r)) orelse return error.CatalogAnswerShape);
+        const whole = weight == 1;
         const at = for (names.items, 0..) |n, i| {
             if (std.mem.eql(u8, n, name)) break i;
         } else blk: {
@@ -1270,6 +1286,37 @@ test "tablePages reads an ordinary table's pages on PostgreSQL 14 or later, null
     }) |base| {
         f = base;
         try std.testing.expectEqual(@as(?Pages, null), try tablePages(a, f.prober(), &.{"t"}));
+    }
+}
+
+test "catalog probes take an answer of fewer columns or another type than asked as no answer, never reading past it" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var f = FakeConn{ .arena = a, .rows = &.{&.{.{ .int = 9 }}} };
+    try std.testing.expectEqual(@as(?Pages, null), try tablePages(a, f.prober(), &.{"t"}));
+    for ([_][]const Value{
+        &.{.{ .string = "id" }},
+        &.{ .{ .int = 1 }, .{ .string = "int" }, .{ .int = 9 } },
+        &.{ .{ .string = "id" }, .{ .int = 7 }, .{ .int = 9 } },
+    }) |row| {
+        f = FakeConn{ .arena = a, .rows = &.{row} };
+        try std.testing.expectEqual(@as(?KeyInfo, null), try introspectKey(a, f.prober(), .postgres, &.{"t"}));
+    }
+    for ([_][]const Value{ &.{.{ .int = 1 }}, &.{} }) |row| {
+        f = FakeConn{ .arena = a, .rows = &.{row} };
+        try std.testing.expectEqual(@as(usize, 0), (try introspectPkCols(a, f.prober(), .postgres, &.{"t"})).len);
+    }
+    f = FakeConn{ .arena = a, .rows = &.{&.{.{ .int = 1 }}} };
+    try std.testing.expectEqual(@as(?[2]Value, null), try minMax(a, f.prober(), .postgres, "SELECT 1", "k"));
+    for ([_][]const Value{
+        &.{ .{ .string = "" }, .{ .string = "" } },
+        &.{ .{ .int = 1 }, .{ .string = "id" }, .{ .int = 1 } },
+        &.{ .{ .string = "key" }, .{ .int = 3 }, .{ .int = 1 } },
+        &.{ .{ .string = "" }, .{ .string = "" }, .{ .string = "2" } },
+    }) |row| {
+        f = FakeConn{ .arena = a, .rows = &.{row} };
+        try std.testing.expectError(error.CatalogAnswerShape, uniqueKeys(a, f.prober(), .postgres, &.{"t"}, null));
     }
 }
 
