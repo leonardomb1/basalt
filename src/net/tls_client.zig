@@ -1,5 +1,5 @@
 //! Vendored from Zig 0.15.2 `std.crypto.tls.Client`, without upstream's inline
-//! comments; `net/http_std.zig` runs HTTPS through it. Three functional changes:
+//! comments; `net/http_std.zig` runs HTTPS through it. Four functional changes:
 //!
 //! - Every issuer in a presented chain must be a CA (`trust.verifyIssuer`); std
 //!   checks only names, dates and the signature, so a trusted leaf could sign a
@@ -14,6 +14,9 @@
 //!   read, and under `.ca = .no_verification` the whole chain is read instead of
 //!   only the first certificate, for http_client's `repairBundle`. With `chain`
 //!   null the behaviour is std's.
+//! - Lengths a server sends are checked where std's wrap or index past the
+//!   message, so a hostile peer gets an error instead of memory corruption in
+//!   ReleaseFast: the ServerHello session id.
 //!
 //! The rest, options no caller sets included, stays as upstream has it: the record
 //! layer compiles to the same code as std's and the linker folds the two copies, so
@@ -486,7 +489,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             return error.TlsUnexpectedMessage;
                         }
                         const legacy_session_id_echo_len = hsd.decode(u8);
-                        try hsd.ensure(legacy_session_id_echo_len + 2 + 1);
+                        try hsd.ensure(@as(usize, legacy_session_id_echo_len) + 2 + 1);
                         const legacy_session_id_echo = hsd.slice(legacy_session_id_echo_len);
                         const cipher_suite_tag = hsd.decode(tls.CipherSuite);
                         hsd.skip(1);
@@ -1656,3 +1659,63 @@ else
         .AES_256_GCM_SHA384,
         .ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     });
+
+/// A server for handshake tests: it takes the ClientHello `init` writes and
+/// answers with the records `respond` builds from it, then ends the stream.
+const TestServer = struct {
+    respond: *const fn (client_hello: []const u8, flight: *Writer) Writer.Error!void,
+    out_buf: [min_buffer_len]u8 = undefined,
+    in_buf: [min_buffer_len]u8 = undefined,
+    read_buf: [min_buffer_len]u8 = undefined,
+    write_buf: [min_buffer_len]u8 = undefined,
+    output: Writer = undefined,
+    input: Reader = undefined,
+    answered: bool = false,
+
+    fn handshake(s: *TestServer) InitError!Client {
+        s.output = .fixed(&s.out_buf);
+        s.input = .{
+            .vtable = &.{ .stream = endStream, .readVec = answer },
+            .buffer = &s.in_buf,
+            .seek = 0,
+            .end = 0,
+        };
+        return init(&s.input, &s.output, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = &s.read_buf,
+            .write_buffer = &s.write_buf,
+        });
+    }
+
+    fn answer(r: *Reader, data: [][]u8) Reader.Error!usize {
+        _ = data;
+        const s: *TestServer = @alignCast(@fieldParentPtr("input", r));
+        if (s.answered) return error.EndOfStream;
+        s.answered = true;
+        var flight: Writer = .fixed(r.buffer[r.end..]);
+        s.respond(s.output.buffered(), &flight) catch return error.ReadFailed;
+        r.end += flight.end;
+        return 0;
+    }
+
+    fn endStream(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        _ = r;
+        _ = w;
+        _ = limit;
+        return error.EndOfStream;
+    }
+};
+
+fn serverHelloSessionIdPastEnd(client_hello: []const u8, flight: *Writer) Writer.Error!void {
+    _ = client_hello;
+    const body = int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ [1]u8{1} ** 32 ++ [1]u8{255};
+    const handshake = [1]u8{@intFromEnum(tls.HandshakeType.server_hello)} ++ int(u24, body.len) ++ body;
+    try flight.writeAll(&([1]u8{@intFromEnum(tls.ContentType.handshake)} ++
+        int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ int(u16, handshake.len) ++ handshake));
+}
+
+test "a ServerHello whose session id runs past the message fails the handshake" {
+    var server: TestServer = .{ .respond = serverHelloSessionIdPastEnd };
+    try std.testing.expectError(error.TlsDecodeError, server.handshake());
+}
