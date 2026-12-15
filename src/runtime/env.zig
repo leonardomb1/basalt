@@ -670,6 +670,7 @@ pub const LoopRow = struct {
 pub const tls_values_msg = "connection `tls` must be \"off\", \"require\" or \"insecure\"";
 pub const auth_values_msg = "connection `auth` must be \"sql\", \"aad\", \"ntlm\" or \"kerberos\"";
 pub const ntlm_needs_tls_msg = "connection `auth = 'ntlm'` requires an encrypted channel: set `tls = 'require'`, or `tls = 'insecure'` for a self-signed server certificate";
+pub const flight_cleartext_msg = "connection `arrow_flight_port` reads over cleartext gRPC, which `tls` forbids: basalt's Flight client has no TLS, so the password and rows would cross unencrypted; drop `arrow_flight_port` to read over the MySQL protocol under TLS, or set `tls = 'off'`";
 
 pub const body_stmt_rule = "a `FOR EACH` or statement-function body may contain only queries, `WITH`, `FOR EACH`, `CASE`, `CALL`, `PRINT`, `EXPLAIN` and `THROW` statements";
 

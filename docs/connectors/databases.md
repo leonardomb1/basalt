@@ -200,7 +200,9 @@ rather than 0/1, a `LARGEINT` an exact `DECIMAL(38,0)` rather than text, a
 basalt's nested types rather than JSON text. Writes, DML, `execute_on` and the
 catalog's DDL still go over the MySQL port (`port`), opened only when one is
 needed. Flight here is cleartext gRPC (`grpc://`): a server that serves its rows
-only at a `grpc+tls://` place is refused, naming it.
+only at a `grpc+tls://` place is refused, naming it, and so is `arrow_flight_port`
+beside `tls = 'require'` or `'insecure'`, whose password and rows would cross
+unencrypted; drop `arrow_flight_port` to read over MySQL under TLS.
 
 A StarRocks FE whose JVM lacks `--add-opens=java.base/java.nio=ALL-UNNAMED` in
 `JAVA_OPTS` fails Flight calls with `UNKNOWN: Application error processing RPC`
