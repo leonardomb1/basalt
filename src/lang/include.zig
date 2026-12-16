@@ -936,6 +936,10 @@ test "@include: `$since` is the PARAM or LET of that name a file sees, the chang
     const feed = "@include 'p.sql';\nLOAD INTO 'out.parquet' UPSERT ON (id) USING changes (sequence_by = s, position = p)\nAS SELECT id, s, p FROM 'in.csv' WHERE p > $since;\n";
     try testing.expectError(error.ParseFailed, loadProgram(a, feed, "main.sql", base, &diag));
     try testing.expectEqualStrings(ast.Changes.since_taken, diag.parse.msg);
+    const hole = "@include 'p.sql';\nLOAD INTO 'out.parquet' UPSERT ON (id) USING changes (sequence_by = s, position = p)\nAS SELECT id, s, p FROM 'in_${since}.csv';\n";
+    try testing.expectError(error.ParseFailed, loadProgram(a, hole, "main.sql", base, &diag));
+    try testing.expectEqualStrings(ast.Changes.since_taken, diag.parse.msg);
+    try testing.expectEqual(@as(u32, 3), diag.parse.line);
 }
 
 test "@include: a PARAM the root cannot bind needs a DEFAULT" {

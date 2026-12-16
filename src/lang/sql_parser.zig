@@ -118,16 +118,48 @@ pub fn parseSourceOpts(arena: std.mem.Allocator, src: []const u8, diag: *Diagnos
     for (toks) |t| {
         if (t.tag == .invalid) return p.failInvalid(t);
     }
-    if (p.scopes.len > 0) for (toks) |*t| if (t.tag == .string) {
-        t.text = try p.scopedText(t.text, t.file);
-    };
     p.known_conns = opts.known_conns;
     p.known_fns = opts.known_fns;
     p.known_tables = opts.known_tables;
     p.is_builtin = opts.is_builtin;
     p.known_names = opts.known_names;
     p.errors = opts.errors;
+    if (p.scopes.len > 0) {
+        var feed_end: usize = 0;
+        for (toks, 0..) |*t, k| {
+            if (k >= feed_end) if (changeFeedEnd(toks, k)) |end| {
+                feed_end = end;
+            };
+            if (t.tag != .string) continue;
+            p.change_feed = k < feed_end;
+            t.text = try p.scopedText(t.text, .{ .line = t.line, .col = t.col, .file = t.file });
+        }
+        p.change_feed = false;
+    }
     return p.parseProgram();
+}
+
+/// The token just past the statement a `LOAD` at `toks[k]` opens, when that statement
+/// is a change feed (`LOAD INTO ... USING changes ...`): its strings are read where
+/// `$since` is the position the table holds.
+fn changeFeedEnd(toks: []const Token, k: usize) ?usize {
+    if (toks[k].tag != .ident or !eqlNoCase(toks[k].text, "load")) return null;
+    if (k + 1 >= toks.len or toks[k + 1].tag != .ident or !eqlNoCase(toks[k + 1].text, "into")) return null;
+    var depth: usize = 0;
+    var feed = false;
+    var j = k + 2;
+    while (j < toks.len) : (j += 1) {
+        switch (toks[j].tag) {
+            .lparen => depth += 1,
+            .rparen => depth -|= 1,
+            .semi => if (depth == 0) break,
+            .ident => if (eqlNoCase(toks[j].text, "using") and j + 1 < toks.len and toks[j + 1].tag == .ident and eqlNoCase(toks[j + 1].text, "changes")) {
+                feed = true;
+            },
+            else => {},
+        }
+    }
+    return if (feed) j else null;
 }
 
 /// `text` as a message can carry it: bytes that are not UTF-8 become `\xNN`, so a
@@ -1127,10 +1159,10 @@ pub const Parser = struct {
     /// A string literal of file `file` as its scope makes it: the `${...}` holes'
     /// variables and functions by their program names, and an `sftp://`, `smb://`,
     /// `ftp://` or `az://` URL whose host names a connection (or `alias.conn`) by its.
-    fn scopedText(self: *Parser, text: []const u8, file: u16) Error![]const u8 {
+    fn scopedText(self: *Parser, text: []const u8, pos: Pos) Error![]const u8 {
         var out = text;
-        if (std.mem.indexOf(u8, out, "${") != null) out = try self.scopedHoles(out, file);
-        return self.scopedUrl(out, file);
+        if (std.mem.indexOf(u8, out, "${") != null) out = try self.scopedHoles(out, pos);
+        return self.scopedUrl(out, pos.file);
     }
 
     fn scopedUrl(self: *Parser, text: []const u8, file: u16) Error![]const u8 {
@@ -1151,9 +1183,10 @@ pub const Parser = struct {
         return text;
     }
 
-    /// Each `${...}` hole of `text` with its names resolved in file `file`'s scope;
-    /// a hole that does not lex is left for the run to report.
-    fn scopedHoles(self: *Parser, text: []const u8, file: u16) Error![]const u8 {
+    /// Each `${...}` hole of `text`, the string at `pos`, with its names resolved in
+    /// its file's scope; a hole that does not lex is left for the run to report.
+    fn scopedHoles(self: *Parser, text: []const u8, pos: Pos) Error![]const u8 {
+        const file = pos.file;
         const sc = self.scopeOf(file) orelse return text;
         var out = std.array_list.Managed(u8).init(self.arena);
         var i: usize = 0;
@@ -1191,7 +1224,7 @@ pub const Parser = struct {
                         repl = self.resolveName(.func, t.text, file);
                     } else if (!local(sc, t.text)) {
                         repl = self.resolveName(.variable, t.text, file);
-                        if (repl != null and self.change_feed and std.mem.eql(u8, t.text, "since")) return self.fail(self.prevPos(), "{s}", .{ast.Changes.since_taken});
+                        if (repl != null and self.change_feed and std.mem.eql(u8, t.text, "since")) return self.fail(pos, "{s}", .{ast.Changes.since_taken});
                     }
                 }
                 const r = repl orelse continue;
