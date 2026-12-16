@@ -43,7 +43,11 @@ declares are its own. Another file sees one only when it is declared `EXPORT` â€
 `EXPORT OR REPLACE ...` â€” and only when it includes that file itself: an export
 does not pass through a file in between. When `main.sql` includes `a.sql`, which
 includes `b.sql`, `main.sql` sees what `a.sql` exports and nothing of `b.sql`'s;
-to use `b.sql`'s, it includes `b.sql` too. Naming what an included file declares
+to use `b.sql`'s, it includes `b.sql` too. The one exception is the script that
+is run: a name an included file neither declares nor gets from its own includes
+is read from that script when it declares one (a session's declarations count as
+the script's), so such a file runs only where the script declares the name; a
+file meant to run anywhere includes what it reads. Naming what an included file declares
 without `EXPORT`, or what reaches the file only through another, is an error
 saying which file to change. So two files may each keep a private `pg` or
 `clean()` without meeting, and a helper inside a library is never called, or
