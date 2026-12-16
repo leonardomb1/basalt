@@ -546,7 +546,7 @@ pub fn runBlock(alloc: std.mem.Allocator, block: []const u8, sess: *Session, msg
     const prog = entry.prog;
     const pending = entry.pending;
 
-    const stands = try declarationsStand(a, &sess.decls, pending);
+    const stands = try declarationsStand(a, &sess.decls, entry);
     const fresh = try @import("../prepare.zig").freshTables(a, stands, pending);
     if (stands) for (pending) |p| try sess.decls.put(p.id, p.text);
 

@@ -1038,6 +1038,9 @@ pub const Options = struct {
     /// The table LETs a session holds, each read as held rather than its query typed
     /// again: a held table keeps the columns it was given.
     held_tables: []const KnownTable = &.{},
+    /// The value LETs a session holds, each the value it was given, its expression
+    /// not folded again, as the run reads it (`RunOptions.held`).
+    held_lets: []const env_mod.HeldLet = &.{},
 };
 
 pub fn analyzeOpts(arena: std.mem.Allocator, raw_program: ast.Program, opts: Options, diag: *Diag) error{ AnalyzeFailed, OutOfMemory }!Plan {
@@ -1122,6 +1125,12 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
             diag.pos = l.pos;
             return e;
         }
+        if (l.expr != null) if (env_mod.heldValue(opts.held_lets, l.name)) |v| {
+            try known_names.append(l.name);
+            try known_values.append(v);
+            try params_map.put(l.name, env_mod.mkLit(arena, v) catch return error.OutOfMemory);
+            continue;
+        };
         if (try letRefProblem(arena, program, l)) |why| {
             const e = failAt(diag, why.span, "{s}", .{why.msg});
             if (diag.pos == null) diag.pos = l.pos;

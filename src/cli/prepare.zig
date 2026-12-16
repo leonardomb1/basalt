@@ -3,6 +3,9 @@
 
 const DeclId = @import("entry.zig").DeclId;
 const DeclStore = @import("entry.zig").DeclStore;
+const HeldLet = @import("../runtime/env.zig").HeldLet;
+const HeldTable = @import("../runtime/held.zig").HeldTable;
+const types = @import("../lang/types.zig");
 const checkText = @import("cmd_check.zig").checkText;
 const Value = @import("../exec/value.zig").Value;
 const ast = @import("../lang/ast.zig");
@@ -52,13 +55,26 @@ fn withPrelude(a: std.mem.Allocator, decls: *const DeclStore, pending: []const P
     return .{ .text = buf.items, .entry_at = entry_at };
 }
 
-pub fn sessionText(a: std.mem.Allocator, decls: *const DeclStore, block: []const u8) !struct { text: []const u8, entry_at: usize } {
+pub fn sessionText(a: std.mem.Allocator, decls: *const DeclStore, block: []const u8) !struct { text: []const u8, entry_at: usize, pending: []const Pending } {
     var pending = std.array_list.Managed(Pending).init(a);
     for (try splitStatements(a, block)) |st| {
         if (declOf(st)) |id| try pending.append(.{ .id = id, .text = st });
     }
     const j = try withPrelude(a, decls, pending.items, block);
-    return .{ .text = j.text, .entry_at = j.entry_at };
+    return .{ .text = j.text, .entry_at = j.entry_at, .pending = pending.items };
+}
+
+/// The values the session holds for its LETs, less those `pending` declares anew,
+/// whose expressions are checked again.
+pub fn heldLetsBut(a: std.mem.Allocator, decls: *const DeclStore, pending: []const Pending) ![]const HeldLet {
+    var out = std.array_list.Managed(HeldLet).init(a);
+    for (try decls.heldLets(a)) |h| {
+        const anew = for (pending) |p| {
+            if (p.id.kind == .let and std.ascii.eqlIgnoreCase(p.id.name, h.name)) break true;
+        } else false;
+        if (!anew) try out.append(h);
+    }
+    return out.items;
 }
 
 /// Nothing is committed here: the caller commits `pending` once the entry stands, so a
@@ -100,9 +116,16 @@ pub fn prepareEntry(a: std.mem.Allocator, decls: *const DeclStore, block: []cons
 /// those they declare anew, check without error by themselves. An entry whose
 /// declarations do not is still run, to report why, but leaves the session as it
 /// was, so a declaration that cannot stand never fails the entries after it.
-pub fn declarationsStand(a: std.mem.Allocator, decls: *const DeclStore, pending: []const Pending) !bool {
+/// They check under the entry's own `@include` lines, which an entry's declarations
+/// may read as its other statements do, and against the LETs the session holds, whose
+/// queries and expressions are not asked again, but for those the entry declares anew.
+pub fn declarationsStand(a: std.mem.Allocator, decls: *const DeclStore, entry: Prepared) !bool {
+    const pending = entry.pending;
     if (pending.len == 0) return true;
     var buf = std.array_list.Managed(u8).init(a);
+    const cut = include.directivesEnd(entry.text);
+    try buf.appendSlice(entry.text[0..cut]);
+    if (cut > 0 and entry.text[cut - 1] != '\n') try buf.append('\n');
     for (decls.items.items) |e| {
         const shadowed = for (pending) |p| {
             if (p.id.kind == e.kind and std.ascii.eqlIgnoreCase(p.id.name, e.name)) break true;
@@ -111,11 +134,14 @@ pub fn declarationsStand(a: std.mem.Allocator, decls: *const DeclStore, pending:
         try buf.appendSlice(e.text);
         try buf.appendSlice(";\n");
     }
+    var anew = std.array_list.Managed([]const u8).init(a);
     for (pending) |p| {
         try buf.appendSlice(p.text);
         try buf.appendSlice(";\n");
+        if (p.id.kind == .let and p.id.table) try anew.append(p.id.name);
     }
-    const issues = try checkText(a, buf.items, "<repl>", ".", .{ .declarations_only = true });
+    const held = try @constCast(&decls.tables).factsExcept(a, anew.items);
+    const issues = try checkText(a, buf.items, "<repl>", ".", .{ .held = held, .held_lets = try heldLetsBut(a, decls, pending), .declarations_only = true, .fetch = include_fetch.fetch() });
     for (issues) |is| if (!is.warning) return false;
     return true;
 }
@@ -177,12 +203,12 @@ test "a declaration under a leading comment replaces the session's own, so the e
     defer decls.deinit();
     var diag: include.Diag = .{};
     const first = try prepareEntry(a, &decls, "-- file one\nPARAM p BOOL DEFAULT false;\nSELECT 1 AS a;", &diag, null);
-    try std.testing.expect(try declarationsStand(a, &decls, first.pending));
+    try std.testing.expect(try declarationsStand(a, &decls, first));
     for (first.pending) |x| try decls.put(x.id, x.text);
 
     const second = try prepareEntry(a, &decls, "-- file two\nPARAM p BOOL DEFAULT false;\n/* lib */ CREATE FUNCTION ws(s STRING) AS trim(s);\nSELECT ws(' a ') AS w;", &diag, null);
     try std.testing.expectEqual(@as(usize, 2), second.pending.len);
-    try std.testing.expect(try declarationsStand(a, &decls, second.pending));
+    try std.testing.expect(try declarationsStand(a, &decls, second));
     for (try checkText(a, second.text, "<repl>", ".", .{})) |is| try std.testing.expect(is.warning);
 }
 
@@ -204,8 +230,39 @@ test "a LET whose query holds a WITH is one declaration, its whole text, and sta
         try std.testing.expectEqualStrings(c.decl, e.pending[0].text);
         try std.testing.expectEqual(c.table, e.pending[0].id.table);
         try std.testing.expectEqual(c.executable, e.executable);
-        try std.testing.expect(try declarationsStand(a, &decls, e.pending));
+        try std.testing.expect(try declarationsStand(a, &decls, e));
     }
+}
+
+test "an entry's declarations that read what its @include exports stand, as they check in the entry" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "lib.sql", .data = "EXPORT FUNCTION twice(x) AS $x * 2;\n" });
+    const lib = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "lib.sql" });
+
+    var decls = DeclStore.init(std.testing.allocator);
+    defer decls.deinit();
+    const block = try std.fmt.allocPrint(a, "@include '{s}';\nLET t = TABLE (SELECT twice(21) AS c);\nLET n = twice(2);\nSELECT 1 AS ok;", .{lib});
+    var diag: include.Diag = .{};
+    const e = try prepareEntry(a, &decls, block, &diag, null);
+    try std.testing.expectEqual(@as(usize, 2), e.pending.len);
+    try std.testing.expect(try declarationsStand(a, &decls, e));
+
+    for (e.pending) |x| try decls.put(x.id, x.text);
+    try decls.hold("n", .{ .int = 4 });
+    const t = try HeldTable.create(std.testing.allocator, "t");
+    t.schema = .{ .fields = try t.arena.allocator().dupe(types.Schema.Field, &.{.{ .name = "c", .ty = types.Type.init(.int) }}) };
+    t.rows = 1;
+    decls.tables.put(t) catch |err| {
+        t.destroy(std.testing.allocator);
+        return err;
+    };
+    const later = try prepareEntry(a, &decls, "LET m = $n + 1;\nSELECT $m AS m, (SELECT COUNT(*) FROM t) AS k;", &diag, null);
+    try std.testing.expect(try declarationsStand(a, &decls, later));
+    for (try checkText(a, later.text, "<repl>", ".", .{ .held = try decls.tables.facts(a), .held_lets = try heldLetsBut(a, &decls, later.pending) })) |is| try std.testing.expect(is.warning);
 }
 
 test "an entry's @include runs after the session has declarations, its lines keeping their numbers" {

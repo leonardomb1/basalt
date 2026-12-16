@@ -2,6 +2,7 @@
 //! script order, as text or JSON for an editor.
 
 const ErrOut = @import("args.zig").ErrOut;
+const HeldLet = @import("../runtime/env.zig").HeldLet;
 const analyze = @import("../runtime/analyze.zig");
 const ast = @import("../lang/ast.zig");
 const include = @import("../lang/include.zig");
@@ -26,9 +27,12 @@ pub const CheckOpts = struct {
     known: []const analyze.KnownTable = &.{},
     /// The table LETs a session holds, read with the columns they were given.
     held: []const analyze.KnownTable = &.{},
+    /// The value LETs a session holds, read as the values they were given.
+    held_lets: []const HeldLet = &.{},
     declarations_only: bool = false,
     strict_params: ?ParamVia = null,
     remote: ?*remote.Resolver = null,
+    fetch: ?remote.Fetch = null,
 };
 
 /// Every problem in `text`, in script order: each statement that does not parse
@@ -41,7 +45,7 @@ pub fn checkText(a: std.mem.Allocator, text: []const u8, label: []const u8, dir:
     for (opts.known) |k| try names.append(k.name);
     var perrs = std.array_list.Managed(parser.Diagnostic).init(a);
     var idiag: include.Diag = .{};
-    const prog = include.loadProgramOpts(a, text, label, dir, &idiag, .{ .parse = .{ .known_tables = names.items, .errors = &perrs, .is_builtin = @import("../exec/builtins.zig").isBuiltin }, .remote = opts.remote }) catch |e| switch (e) {
+    const prog = include.loadProgramOpts(a, text, label, dir, &idiag, .{ .parse = .{ .known_tables = names.items, .errors = &perrs, .is_builtin = @import("../exec/builtins.zig").isBuiltin }, .remote = opts.remote, .fetch = opts.fetch }) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.ParseFailed => {
             const p = idiag.parse;
@@ -61,6 +65,7 @@ pub fn checkText(a: std.mem.Allocator, text: []const u8, label: []const u8, dir:
         .overrides = overrides,
         .known_tables = opts.known,
         .held_tables = opts.held,
+        .held_lets = opts.held_lets,
         .issues = &found,
         .declarations_only = opts.declarations_only or perrs.items.len > 0,
     }, &adiag);

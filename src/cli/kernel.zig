@@ -477,7 +477,7 @@ fn checkScript(a: std.mem.Allocator, out: *Out, decls: *const cli.DeclStore, req
 
     const st = try cli.sessionText(a, decls, script);
     const held = try @constCast(&decls.tables).facts(a);
-    const issues = try cli.checkText(a, st.text, "<repl>", ".", .{ .overrides = overrides, .known = known, .held = held, .declarations_only = true, .strict_params = .request });
+    const issues = try cli.checkText(a, st.text, "<repl>", ".", .{ .overrides = overrides, .known = known, .held = held, .held_lets = try cli.heldLetsBut(a, decls, st.pending), .declarations_only = true, .strict_params = .request });
 
     var aw = std.Io.Writer.Allocating.init(a);
     const w = &aw.writer;
@@ -1113,7 +1113,7 @@ fn runScript(
     for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } });
 
-    const stands = try cli.declarationsStand(a, decls, entry.pending);
+    const stands = try cli.declarationsStand(a, decls, entry);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
     const fresh = try cli.freshTables(a, stands, entry.pending);
     {
@@ -1332,7 +1332,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } });
 
-    const stands = try cli.declarationsStand(a, decls, entry.pending);
+    const stands = try cli.declarationsStand(a, decls, entry);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
     const fresh = try cli.freshTables(a, stands, entry.pending);
     for (kept) |p| {

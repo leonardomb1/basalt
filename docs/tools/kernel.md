@@ -12,7 +12,9 @@ every later script, and `LET n = (SELECT count(*) ...)` or a list from
 `array_agg` is not queried again, however its source changes. Declare it again
 to recompute it. The REPL keeps `LET`s the same way. A script whose declarations
 do not check with the session's still runs to report why, but none of them is
-kept, so it cannot fail the scripts after it.
+kept, so it cannot fail the scripts after it. An `@include` lasts for its script:
+its declarations may read what it exports, and are kept as any others, a `LET`
+holding the value it was given, but the include's own exports are not kept.
 
 A table LET, `LET t = TABLE (<query>)` ([Parameters and
 LET](../language/parameters.md#table-let)), holds its query's rows the same way:

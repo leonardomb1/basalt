@@ -377,7 +377,7 @@ fn checkFirst(gpa: std.mem.Allocator, program: ast.Program, opts: RunOptions, ta
     const overrides = try arena.alloc(analyze.ParamOverride, opts.params.len);
     for (opts.params, overrides) |kv, *o| o.* = .{ .name = kv.key, .value = kv.val };
     var adiag = analyze.Diag{};
-    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables, .held_tables = try held.factsExcept(arena, opts.fresh_tables) }, &adiag) catch |e| switch (e) {
+    _ = analyze.analyzeOpts(arena, program, .{ .overrides = overrides, .declarations_only = opts.declarations_only, .tables = tables, .held_tables = try held.factsExcept(arena, opts.fresh_tables), .held_lets = opts.held }, &adiag) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.AnalyzeFailed => {
             const err = planErr(diag, adiag.msg);
