@@ -98,6 +98,9 @@ pub fn parseLoadInto(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
     try self.expectKw("as");
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);
     self.top_names = .load;
+    const feed_was = self.change_feed;
+    self.change_feed = write.changes != null;
+    defer self.change_feed = feed_was;
     try self.parseQuery(out, &stages);
     if (change_items) |items| try self.changeStages(&stages, &write, items, pos);
     try stages.append(.{ .node = .{ .write = write }, .hints = try whints.toOwnedSlice(), .pos = pos });

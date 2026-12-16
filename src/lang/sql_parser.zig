@@ -546,6 +546,9 @@ pub const Parser = struct {
     hidden_keys: std.ArrayList([2][]const u8) = .empty,
     pending_semijoins: std.array_list.Managed(PendingSemiJoin) = undefined,
     in_where: bool = false,
+    /// While the query of a `LOAD ... USING changes` is read, whose `$since` is the
+    /// position the table holds, never a PARAM or LET of that name.
+    change_feed: bool = false,
     win_sink: ?*std.array_list.Managed(WinCall) = null,
     qual_sink: ?*std.array_list.Managed(QualRef) = null,
     notes: std.ArrayListUnmanaged(ast.Note) = .empty,
@@ -1084,7 +1087,8 @@ pub const Parser = struct {
 
     /// A variable reference `$name...` (its parts) as file `file`'s scope makes it:
     /// the first part a module variable's program name, or `$alias.x` one its library
-    /// exports; a block's own name (a loop variable, a parameter) and `$since` as is.
+    /// exports; a block's own name (a loop variable, a parameter) as is, and `$since`
+    /// too where the file sees no PARAM or LET of that name, the change feed's position.
     /// A table LET's name is refused: its rows are read `FROM t`, never as a value.
     pub fn scopedVar(self: *Parser, parts: []const []const u8, pos: Pos) Error![]const []const u8 {
         if (parts.len > 0 and self.isTableLet(parts[0]) and !try self.blockLocal(parts[0], pos))
@@ -1092,8 +1096,9 @@ pub const Parser = struct {
         if (self.scopes.len == 0 or parts.len == 0) return parts;
         const sc = self.scopeOf(pos.file) orelse return parts;
         const first = parts[0];
-        if (std.mem.eql(u8, first, "since") or local(sc, first)) return parts;
+        if (local(sc, first)) return parts;
         if (self.resolveName(.variable, first, pos.file)) |n| {
+            if (self.change_feed and std.mem.eql(u8, first, "since")) return self.fail(pos, "{s}", .{ast.Changes.since_taken});
             const out = try self.arena.dupe([]const u8, parts);
             out[0] = n;
             return out;
@@ -1104,6 +1109,7 @@ pub const Parser = struct {
             @memcpy(out[1..], parts[2..]);
             return out;
         };
+        if (std.mem.eql(u8, first, "since")) return parts;
         try self.refuseHidden(.variable, first, pos.file, pos);
         return parts;
     }
@@ -1183,8 +1189,9 @@ pub const Parser = struct {
                 if (repl == null) {
                     if (calls) {
                         repl = self.resolveName(.func, t.text, file);
-                    } else if (!std.mem.eql(u8, t.text, "since") and !local(sc, t.text)) {
+                    } else if (!local(sc, t.text)) {
                         repl = self.resolveName(.variable, t.text, file);
+                        if (repl != null and self.change_feed and std.mem.eql(u8, t.text, "since")) return self.fail(self.prevPos(), "{s}", .{ast.Changes.since_taken});
                     }
                 }
                 const r = repl orelse continue;

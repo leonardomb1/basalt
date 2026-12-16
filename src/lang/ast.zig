@@ -751,6 +751,10 @@ pub const Changes = struct {
     /// The column a change's delete is kept as, true for a key the source deleted.
     pub const deleted_col = "_deleted";
 
+    /// Why a `USING changes` statement is refused when its `$since` would read a
+    /// PARAM or LET of that name.
+    pub const since_taken = "`$since` is bound by `USING changes` to the position the table holds; rename the PARAM or LET named `since`";
+
     pub const seq_col = "\x00change_seq";
     pub const del_col = "\x00change_del";
     pub const pos_col = "\x00change_pos";

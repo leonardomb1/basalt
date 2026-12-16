@@ -1816,7 +1816,7 @@ const Ctx = struct {
         const last = pipe.stages[pipe.stages.len - 1].node;
         if (last == .write) if (last.write.changes != null) {
             if (self.params.get(since_name) != null)
-                return fail(self.diag, "`$since` is bound by `USING changes` to the position the table holds; rename the PARAM or LET named `since`", .{});
+                return fail(self.diag, "{s}", .{ast.Changes.since_taken});
             var local = try self.params.cloneWithAllocator(self.arena);
             try local.put(since_name, try mk(self.arena, .null_lit));
             const saved = self.params;

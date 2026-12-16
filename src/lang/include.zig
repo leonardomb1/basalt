@@ -906,6 +906,38 @@ test "@include AS: a library's exports are used through its prefix — connectio
     try testing.expect(std.mem.endsWith(u8, diag.parse.msg, "lib.sql` exports no connection `mysql`; it exports pg, share, env, dir, path"));
 }
 
+test "@include: `$since` is the PARAM or LET of that name a file sees, the change feed's position only where it sees none" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeFile(&tmp, "p.sql", "EXPORT PARAM since DATE;\n");
+    try writeFile(&tmp, "own.sql", "LET since = 1;\nEXPORT LET v = $since + 1;\n");
+    try writeFile(&tmp, "none.sql", "EXPORT LET w = 2;\n");
+
+    var diag: Diag = .{};
+    const imported = try loadProgram(a, "@include 'p.sql';\nSELECT $since AS s FROM 'in.csv';\n", "main.sql", base, &diag);
+    try testing.expectEqualStrings("__m1_since", imported.inputName("since").?);
+    const out = imported.stmts[imported.stmts.len - 1].output;
+    try testing.expectEqualStrings("__m1_since", out.stages[1].node.select[0].computed.expr.field.last());
+
+    const own = try loadProgram(a, "@include 'own.sql';\nSELECT $v AS v FROM 'in.csv';\n", "main.sql", base, &diag);
+    const v = for (own.stmts) |s| {
+        if (s == .let_const and std.mem.eql(u8, s.let_const.name, "__m1_v")) break s.let_const;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("__m1_since", v.expr.?.binary.l.field.last());
+
+    const builtin = try loadProgram(a, "@include 'none.sql';\nSELECT $since AS s FROM 'in.csv';\n", "main.sql", base, &diag);
+    const bout = builtin.stmts[builtin.stmts.len - 1].output;
+    try testing.expectEqualStrings("since", bout.stages[1].node.select[0].computed.expr.field.last());
+
+    const feed = "@include 'p.sql';\nLOAD INTO 'out.parquet' UPSERT ON (id) USING changes (sequence_by = s, position = p)\nAS SELECT id, s, p FROM 'in.csv' WHERE p > $since;\n";
+    try testing.expectError(error.ParseFailed, loadProgram(a, feed, "main.sql", base, &diag));
+    try testing.expectEqualStrings(ast.Changes.since_taken, diag.parse.msg);
+}
+
 test "@include: a PARAM the root cannot bind needs a DEFAULT" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
