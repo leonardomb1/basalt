@@ -20,6 +20,7 @@ const buildStage = @import("../plan.zig").buildStage;
 const catalog = @import("../connect/catalog_cache.zig");
 const driver = @import("../../exec/driver.zig");
 const prefetch = @import("../connect/prefetch.zig");
+const scan_cache = @import("scan_cache.zig");
 const descendLeadingWhere = @import("../plan.zig").descendLeadingWhere;
 const buildPipelineLateLead = @import("../plan.zig").buildPipelineLateLead;
 const chunk_copy = @import("chunk_copy.zig");
@@ -1286,6 +1287,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     _ = try materializeBinding(env, opts, stages, lanes_used, batch_arena, &run_first);
     try materializeJoinSides(env, opts, stages, lanes_used, batch_arena, &run_first);
     stages = try inlineHeadBindings(env, stages);
+    stages = try scan_cache.apply(env, opts, stages, lanes_used, batch_arena, &run_first, &swapped);
     const wtk = try windowTopKLanes(env, opts, stages, lanes_used);
     defer if (wtk != null) {
         _ = env.materialized.remove(window_topk);

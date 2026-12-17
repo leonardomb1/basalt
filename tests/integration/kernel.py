@@ -266,6 +266,151 @@ def table_lets(binary):
     k.close()
 
 
+def scan_cache(binary, lanes):
+    """`--scan-cache`: a file or lake read held across scripts, checked by version."""
+    tag = f"scan cache -j {lanes}"
+    k = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB")
+    o = Kernel(binary, "--format", "json", "-j", lanes)
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "src.csv")
+    with open(src, "w") as f:
+        f.write("id,grp,amt,note\n" + "".join(f"{i},g{i % 7},{i % 101}.5,n{i % 13}\n" for i in range(200000)))
+    pq = os.path.join(d, "t.parquet")
+    _, st = o.run(f"LOAD INTO '{pq}' AS SELECT * FROM '{src}';")
+    report(f"{tag}: the parquet file is written", st["ok"], st)
+
+    q = (f"PARAM lo INT DEFAULT 0; PARAM hi INT DEFAULT 0;\n"
+         f"SELECT grp, sum(amt) AS s, count(*) AS n FROM '{pq}' WHERE id BETWEEN $lo AND $hi GROUP BY grp ORDER BY grp;")
+
+    def both(script, **kw):
+        got, st = k.run(script, **kw)
+        want, ost = o.run(script, **kw)
+        return rows(got), st, rows(want), ost
+
+    got, st, want, _ = both(q, params={"lo": 10, "hi": 90000})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a first read is held, its rows as a plain read gives them",
+           st["ok"] and got == want and len(got) == 7 and c.get("misses") == 1 and c.get("hits") == 0 and c.get("entries") == 1, (st, got[:2], want[:2]))
+    got, st, want, _ = both(q, params={"lo": 5000, "hi": 7000})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a later read with other PARAM values is served from memory, filtered by them",
+           st["ok"] and got == want and c.get("hits") == 1 and c.get("misses") == 0 and st.get("rows_read") == 0, (st, got[:2], want[:2]))
+
+    wide = f"SELECT note, count(*) AS n FROM '{pq}' WHERE id < 50 GROUP BY note ORDER BY note;"
+    got, st, want, _ = both(wide)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a read of a column the entry lacks reads both sets into one entry",
+           st["ok"] and got == want and c.get("misses") == 1 and c.get("entries") == 1, (st, got[:2], want[:2]))
+    got, st, want, _ = both(q, params={"lo": 1, "hi": 3})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: the wider entry serves the narrower read", st["ok"] and got == want and c.get("hits") == 1, (st, got, want))
+
+    star = f"SELECT * FROM '{pq}' WHERE id IN (3, 4) ORDER BY id;"
+    got, st, want, _ = both(star)
+    report(f"{tag}: SELECT * reads every column, each one as a plain read gives it",
+           st["ok"] and got == want and len(got) == 2 and list(got[0]) == ["id", "grp", "amt", "note"], (st, got, want))
+
+    join = (f"SELECT a.grp, count(*) AS n FROM '{pq}' a JOIN '{pq}' b ON a.id = b.id + 1 "
+            f"WHERE a.id < 1000 GROUP BY a.grp ORDER BY a.grp;")
+    both(join)
+    got, st, want, _ = both(join)
+    report(f"{tag}: a file joined to itself reads as a plain join does", st["ok"] and got == want and len(got) == 7, (st, got, want))
+
+    with open(src, "w") as f:
+        f.write("id,grp,amt,note\n" + "".join(f"{i},h{i % 3},{i % 11}.5,m{i % 5}\n" for i in range(1000)))
+    _, st = o.run(f"LOAD INTO '{pq}' AS SELECT * FROM '{src}';")
+    got, st, want, _ = both(q, params={"lo": 10, "hi": 90000})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a file rewritten is read anew, never its old rows",
+           st["ok"] and got == want and [r["grp"] for r in got] == ["h0", "h1", "h2"] and c.get("misses") == 1 and c.get("hits") == 0, (st, got, want))
+
+    csv_q = f"SELECT grp, count(*) AS n FROM '{src}' WHERE amt > 3 GROUP BY grp ORDER BY grp;"
+    both(csv_q)
+    got, st, want, _ = both(csv_q)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a CSV read is held too", st["ok"] and got == want and c.get("hits") == 1, (st, got, want))
+
+    lake = os.path.join(d, "lake/")
+    _, st = o.run(f"LOAD INTO '{lake}' WITH (format = 'delta') AS SELECT * FROM '{src}' WHERE id < 100;")
+    lq = f"SELECT count(*) AS n, sum(id) AS s FROM '{lake}' WHERE grp <> 'zz';"
+    both(lq)
+    got, st, want, _ = both(lq)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a Delta table's read is held for its version", st["ok"] and got == want and got == [{"n": 100, "s": 4950}] and c.get("hits") == 1, (st, got))
+    _, st = o.run(f"INSERT INTO '{lake}' SELECT * FROM '{src}' WHERE id BETWEEN 100 AND 104;")
+    got, st, want, _ = both(lq)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a Delta commit is read at its new version", st["ok"] and got == want and got == [{"n": 105, "s": 5460}] and c.get("misses") == 1, (st, got, want))
+
+    log = os.path.join(d, "explain.log")
+    with open(log, "w") as err:
+        ek = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB", stderr=err)
+    ek.run(lq)
+    _, st = ek.run(f"EXPLAIN ANALYZE {lq}")
+    ek.close()
+    with open(log) as f:
+        text = f.read()
+    report(f"{tag}: EXPLAIN ANALYZE names a read the cache serves", st["ok"] and "scan cache hit" in text, text[-800:])
+
+    k.send(op="reset", id="sr")
+    k.reply()
+    _, st = k.run(lq)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: reset empties the cache", st["ok"] and c.get("misses") == 1 and c.get("entries") == 1, st)
+    k.close()
+
+    small = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "4KB")
+    got, st = small.run(q, params={"lo": 10, "hi": 90000})
+    want, _ = o.run(q, params={"lo": 10, "hi": 90000})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a read past the budget is read as before and not held",
+           st["ok"] and rows(got) == rows(want) and c.get("entries") == 0 and c.get("bytes") == 0, (st, got))
+    small.close()
+    _, st = o.run("SELECT 1 AS v;")
+    report(f"{tag}: without the flag the status has no scan_cache", st["ok"] and "scan_cache" not in st, st)
+    o.close()
+
+
+def scan_cache_remote(binary, base):
+    """`--scan-cache` over an object store: a blob checked by its ETag, a Delta table by its log."""
+    tag = f"scan cache {base.split(':')[0]}"
+    k = Kernel(binary, "--format", "json", "-j", "4", "--scan-cache", "256MB")
+    o = Kernel(binary, "--format", "json", "-j", "4")
+    blob = base + "sc.parquet"
+    _, st = o.run(f"LOAD INTO '{blob}' AS SELECT range AS id, range % 5 AS g FROM range(50000);")
+    report(f"{tag}: the blob is written", st["ok"], st)
+    q = f"PARAM m INT DEFAULT 0;\nSELECT g, count(*) AS n FROM '{blob}' WHERE id >= $m GROUP BY g ORDER BY g;"
+
+    def both(script, **kw):
+        got, st = k.run(script, **kw)
+        want, _ = o.run(script, **kw)
+        return rows(got), st, rows(want)
+
+    got, st, want = both(q, params={"m": 10})
+    got2, st2, want2 = both(q, params={"m": 40000})
+    c1, c2 = st.get("scan_cache") or {}, st2.get("scan_cache") or {}
+    report(f"{tag}: a blob read is held, then served for other PARAM values",
+           st["ok"] and st2["ok"] and got == want and got2 == want2 and c1.get("misses") == 1 and c2.get("hits") == 1, (st, st2))
+    _, st = o.run(f"LOAD INTO '{blob}' AS SELECT range AS id, 7 AS g FROM range(30);")
+    got, st, want = both(q, params={"m": 0})
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a blob written again has a new ETag and is read anew",
+           st["ok"] and got == want and got == [{"g": 7, "n": 30}] and c.get("misses") == 1, (st, got))
+    lake = base + "sc_lake/"
+    _, st = o.run(f"LOAD INTO '{lake}' WITH (format = 'delta') AS SELECT range AS id FROM range(100);")
+    lq = f"SELECT count(*) AS n, sum(id) AS s FROM '{lake}' WHERE id >= 0;"
+    both(lq)
+    got, st, want = both(lq)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: a Delta table on the store is held for its version", st["ok"] and got == want == [{"n": 100, "s": 4950}] and c.get("hits") == 1, (st, got))
+    _, st = o.run(f"INSERT INTO '{lake}' SELECT range + 100 AS id FROM range(5);")
+    got, st, want = both(lq)
+    c = st.get("scan_cache") or {}
+    report(f"{tag}: its next commit is read anew", st["ok"] and got == want == [{"n": 105, "s": 5460}] and c.get("misses") == 1, (st, got))
+    k.close()
+    o.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
@@ -752,10 +897,15 @@ def main(binary):
 
     table_lets(binary)
     catalog_cache(binary)
+    scan_cache(binary, "1")
+    scan_cache(binary, "4")
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 3 and sys.argv[2] == "--scan-remote":
+        scan_cache_remote(sys.argv[1], sys.argv[3])
+        sys.exit(1 if failed else 0)
     sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else os.path.join("zig-out", "bin", "basalt")))

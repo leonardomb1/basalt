@@ -94,6 +94,11 @@
 //! `--catalog-ttl` seconds (300), until `reset`, or until a script may have
 //! changed its database, so a query run again asks the catalog nothing.
 //!
+//! With `--scan-cache SIZE` the rows file and lake reads decode are kept across
+//! scripts in one `ScanCache` (`runtime/run/scan_cache.zig`), checked against the
+//! source's version on every read and emptied by `reset`; each `run` status
+//! carries its counts.
+//!
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
 //! succeeds. A table LET (`LET t = TABLE (...)`) holds its rows so, in memory while
@@ -110,6 +115,7 @@ const msgfmt = @import("../base/msgfmt.zig");
 const Flags = @import("args.zig").Flags;
 const sharedFlag = @import("args.zig").sharedFlag;
 const paramProblem = @import("args.zig").paramProblem;
+const args_mod = @import("args.zig");
 const cli = @import("cli.zig");
 const include = @import("../lang/include.zig");
 const ast = @import("../lang/ast.zig");
@@ -301,6 +307,8 @@ const Opts = struct {
     catalog: ?*runtime.CatalogCache = null,
     /// The session's idle SQL connections, kept across its scripts until `reset`.
     conn_pool: ?*runtime.ConnPool = null,
+    /// The session's scan cache (`--scan-cache`), kept across its scripts until `reset`.
+    scan_cache: ?*runtime.ScanCache = null,
 };
 
 pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
@@ -315,6 +323,8 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var conn_pool = runtime.ConnPool.init(alloc);
     conn_pool.max_idle_ms = runtime.session_idle_ms;
     defer conn_pool.deinit();
+    var scan_cache: ?runtime.ScanCache = null;
+    defer if (scan_cache) |*c| c.deinit();
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
@@ -327,12 +337,18 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             catalog_cache.ttl_ms = @as(i64, secs) * std.time.ms_per_s;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--scan-cache")) {
+            const v = (try args_mod.nextVal(args, &i, "--scan-cache", stderr)) orelse return 2;
+            const n = (try args_mod.sizeFlag(v, "--scan-cache", stderr)) orelse return 2;
+            scan_cache = runtime.ScanCache.init(alloc, n);
+            continue;
+        }
         if (!((try sharedFlag(args, &i, &fl, .{ .output = true }, stderr)) orelse return 2)) {
             try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{args[i]});
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool };
+    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -392,6 +408,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             shared.catalog_mu.unlock();
             catalog_cache.clear();
             conn_pool.clear();
+            if (scan_cache) |*c| c.clear();
             try reply(a, &out, req.id, .{ .ok = true });
         } else if (std.mem.eql(u8, req.op, "close")) {
             try reply(a, &out, req.id, .{ .ok = true });
@@ -753,6 +770,7 @@ const Status = struct {
     hover: ?[]const u8 = null,
     definition: ?[]const u8 = null,
     formatted: ?[]const u8 = null,
+    scan_cache: ?runtime.ScanCache.Stats = null,
 };
 
 fn anyTruncated(results: ?[]const ResultFrame) bool {
@@ -785,6 +803,7 @@ fn reply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, st: Status) !void {
         const s = l.summary;
         try w.print("],\"loads_ok\":{d},\"loads_failed\":{d},\"rows_read\":{d},\"rows_loaded\":{d},\"lanes\":{d}", .{ s.loads, s.loads_failed, s.rows_read, s.rows_loaded orelse 0, s.threads });
     }
+    if (st.scan_cache) |c| try w.print(",\"scan_cache\":{{\"hits\":{d},\"misses\":{d},\"bytes\":{d},\"entries\":{d}}}", .{ c.hits, c.misses, c.bytes, c.entries });
     if (st.complete) |c| {
         try w.writeAll(",\"complete\":");
         try w.writeAll(c);
@@ -1078,6 +1097,13 @@ const Capture = struct {
     }
 };
 
+/// A `run` request's status frame, with the scan cache's counts when it is on.
+fn runReply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, opts: Opts, st_in: Status) !void {
+    var st = st_in;
+    if (opts.scan_cache) |c| st.scan_cache = c.stats();
+    return reply(a, out, id, st);
+}
+
 fn runScript(
     gpa: std.mem.Allocator,
     a: std.mem.Allocator,
@@ -1087,15 +1113,16 @@ fn runScript(
     req: Request,
     opts: Opts,
 ) !void {
+    if (opts.scan_cache) |c| c.beginRequest();
     const decls = shared.decls;
     const id = req.id orelse "";
     const script = req.script orelse
-        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`run` needs a `script`" } });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`run` needs a `script`" } });
     const params = paramArgs(a, req.params) catch
-        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
-        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow" } });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow" } });
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1106,12 +1133,12 @@ fn runScript(
             const pe = pdiag.parse;
             locate(&ei, text, text.len - script.len, pdiag.label, .{ .line = pe.line, .col = pe.col }, if (pe.end_line > 0) ast.Pos{ .line = pe.end_line, .col = pe.end_col } else null);
             if (req.utf16) inUnits(a, &ei, script);
-            return reply(a, out, req.id, .{ .ok = false, .@"error" = ei });
+            return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = ei });
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
     for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
-        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = why } });
 
     const stands = try cli.declarationsStand(a, decls, entry);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
@@ -1130,7 +1157,7 @@ fn runScript(
     if (entry.executable == 0) {
         if (!stands or declaresLet(entry.pending)) {
             runtime.resetAbort();
-            if (!q.start()) return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+            if (!q.start()) return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
             defer q.stop();
             var freezer = cli.LetFreezer.init(a);
             var rdiag: runtime.Diag = .{};
@@ -1139,6 +1166,7 @@ fn runScript(
                 .log = opts.log,
                 .catalog_cache = opts.catalog,
                 .conn_pool = opts.conn_pool,
+                .scan_cache = opts.scan_cache,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
@@ -1154,7 +1182,7 @@ fn runScript(
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (e == error.Aborted or runtime.aborting()) {
                     runtime.resetAbort();
-                    return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
+                    return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
                 }
                 var ei = ErrorInfo{
                     .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1162,7 +1190,7 @@ fn runScript(
                 };
                 locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
                 if (req.utf16) inUnits(a, &ei, script);
-                return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left, .@"error" = ei });
+                return runReply(a, out, req.id, opts, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left, .@"error" = ei });
             };
             shared.lock.lock();
             defer shared.lock.unlock();
@@ -1170,11 +1198,11 @@ fn runScript(
             if (stands) try freezer.commit(decls);
             heldRows(declared, decls);
         }
-        return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+        return runReply(a, out, req.id, opts, .{ .ok = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     }
 
     runtime.resetAbort();
-    if (!q.start()) return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+    if (!q.start()) return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     defer q.stop();
     var cap = Capture{ .out = out, .id = id, .results = std.array_list.Managed(ResultFrame).init(a), .loads = std.array_list.Managed(runtime.LoadDone).init(a), .units = if (req.utf16) script else null };
     var summary: obs.Summary = .{ .run_id = 0, .loads = 0 };
@@ -1217,6 +1245,7 @@ fn runScript(
             .log = opts.log,
             .catalog_cache = opts.catalog,
             .conn_pool = opts.conn_pool,
+            .scan_cache = opts.scan_cache,
             .explain = entry.prog.explain == .analyze,
             .stdout_format = format,
             .items = false,
@@ -1249,11 +1278,11 @@ fn runScript(
     const loads: ?Loads = if (ran) .{ .list = cap.loads.items, .summary = summary } else null;
 
     const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
-    const e = failed orelse return reply(a, out, req.id, .{ .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
+    const e = failed orelse return runReply(a, out, req.id, opts, .{ .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     if (e == error.OutOfMemory) return error.OutOfMemory;
     if (e == error.Aborted or runtime.aborting()) {
         runtime.resetAbort();
-        return reply(a, out, req.id, .{ .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     }
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1261,7 +1290,7 @@ fn runScript(
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
-    return reply(a, out, req.id, .{ .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
+    return runReply(a, out, req.id, opts, .{ .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
 }
 
 /// The session for a host with no threads, pipes or signals (the WebAssembly

@@ -51,6 +51,44 @@ its query was read to the end with no transaction open; one that ran a statement
 failed or was cut short is closed, and one the server dropped meanwhile is dialed
 again. One idle for five minutes is closed, as `reset` closes them all.
 
+### Scan cache
+
+`basalt kernel --scan-cache 2GB` keeps the rows a script reads from a file or a
+lake table in memory, so a later script that reads the same source is served
+from there, as if it had held the read in a table LET itself. Every stage after
+the read still runs: a `WHERE` over a `PARAM` applies to the held rows, so a
+script run again with other values reads nothing.
+
+- **What is held:** a read of a local, S3 or Azure file, a local folder of files,
+  or a Delta or Iceberg table (pinned to a version or not), whose `WITH` options
+  are all literals. A change feed (`changes_from`), a remote plain folder, an
+  SFTP, SMB, FTP or HTTP file and every database read are read as before.
+- **Columns:** a read holds the columns the query takes. A later read of fewer is
+  served a view of them; one of a column the source has and the entry lacks reads
+  both sets anew into one entry.
+- **Never stale:** the source's version is checked on every read: a local file's
+  size, modification time and inode (each file's, for a folder), an S3 or Azure
+  object's ETag (one HEAD request per read), a lake table's snapshot as the read
+  resolves it. A source that changed is read anew; nothing ages out by time.
+- **Memory:** the entries share the size given and never spill. A read whose rows
+  pass it is abandoned and read as before, and that version is not tried again.
+  The least recently used entries go first, except those the running script
+  reads, which stay until it ends. `reset` empties the cache.
+- **Cost:** a read that is not held yet reads its columns of the whole source,
+  without skipping row groups by the query's filters, and holds them while the
+  query runs over them.
+
+The status of each `run` carries the cache's counts: `hits` and `misses` (reads
+held anew) of that script, and the `bytes` and `entries` the cache holds after
+it:
+
+```text
+{"type":"status","id":"c3","ok":true,...,"scan_cache":{"hits":1,"misses":0,"bytes":172749754,"entries":1}}
+```
+
+`EXPLAIN ANALYZE` names such a read `scan cache hit` or `scan cache miss`, with
+its rows and the columns held.
+
 ## Requests
 
 Requests are NDJSON on stdin, one object per line:

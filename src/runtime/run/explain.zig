@@ -155,7 +155,7 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
             .read => |rd| try prof.describe(at, .scan, try readText(env, rd, st.hints)),
             .ref => |name| if (env.bindings.get(name)) |b| {
                 try noteStages(env, prof, b.stages, depth + 1);
-            } else if (try heldText(env, name)) |text| try prof.describe(at, .scan, text),
+            } else if (try heldText(env, name)) |text| try prof.describe(at, .scan, text) else if (@import("scan_cache.zig").note(env, name)) |text| try prof.describe(at, .scan, text),
             .sort => |s| {
                 try prof.describe(at, .sort, try profile.stageText(env.arena, st));
                 if (i + 1 < stages.len and stages[i + 1].node == .limit)

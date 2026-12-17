@@ -192,6 +192,8 @@ pub const RunOptions = struct {
     /// A session's table LETs, kept across its runs: one it holds is read as held, and
     /// one the run declares is held there. Null gives the run a store of its own.
     table_store: ?*TableStore = null,
+    /// A session's scan cache (`run/scan_cache.zig`); null reads every source anew.
+    scan_cache: ?*ScanCache = null,
     /// Table LETs the run declares anew that the session does not take (their
     /// declarations did not stand): each runs its query into the run's own store, the
     /// session's table of the name neither read nor replaced.
@@ -351,6 +353,11 @@ pub const Env = struct {
     catalog_notes: std.ArrayListUnmanaged(@import("connect/catalog_cache.zig").Note) = .empty,
     /// The run's idle SQL connections (`connect/pool.zig`).
     conn_pool: ?*@import("connect/pool.zig").Pool = null,
+    /// The session's scan cache, null when off or within a PARALLEL loop's row.
+    scan_cache: ?*ScanCache = null,
+    scan_cache_seq: usize = 0,
+    /// What EXPLAIN ANALYZE names each reference to the scan cache's rows.
+    scan_notes: std.StringHashMapUnmanaged([]const u8) = .{},
     /// Connections holding open the transaction whose snapshot a page-range read's
     /// lanes import (`connect/split.zig`), closed as the statement ends.
     snapshot_holders: std.ArrayListUnmanaged(sql.Conn) = .empty,
@@ -484,6 +491,8 @@ pub const Env = struct {
 
 pub const PipeRes = struct { op: op.Op, schema: types.Schema };
 
+pub const ScanCache = @import("run/scan_cache.zig").ScanCache;
+
 pub const Materialized = struct { schema: types.Schema, batches: []const Batch };
 
 pub const MemSink = struct {
@@ -493,6 +502,8 @@ pub const MemSink = struct {
     /// The rows it takes before failing with `error.PastMemCap`, which abandons a
     /// run held only as long as it stays small (`run/output.zig`'s `flipLaterJoin`).
     cap_rows: ?u64 = null,
+    /// The bytes it holds before failing with `error.PastMemCap`: a scan cache entry's.
+    cap_bytes: ?u64 = null,
     rows: u64 = 0,
     /// Whether its columns keep the join sides they came from, so that the rest of a
     /// pipeline split there still reads `o.o_orderkey` (`flipLaterJoin`).
@@ -514,6 +525,10 @@ pub const MemSink = struct {
                 const self: *MemSink = @ptrCast(@alignCast(p));
                 self.rows += b.len;
                 if (self.cap_rows) |cap| if (self.rows > cap) return error.PastMemCap;
+                if (self.cap_bytes) |cap| {
+                    self.bytes += b.heapBytes();
+                    if (self.bytes > cap) return error.PastMemCap;
+                }
                 if (self.spill_at) |cap| if (self.space) |sp| {
                     const n = b.heapBytes();
                     if (self.spilled != null or self.bytes + n > cap) {

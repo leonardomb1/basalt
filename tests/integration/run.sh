@@ -98,6 +98,13 @@ report() { # $1 name, $2 ok|bad
   fi
 }
 
+scan_remote() { # $1 base URL: the kernel's scan cache over that store
+  python3 tests/integration/kernel.py "$B" --scan-remote "$1" >"$out/scan-remote.log" 2>&1 || true
+  grep -E '^(PASS|FAIL) ' "$out/scan-remote.log" || tail -20 "$out/scan-remote.log"
+  pass=$((pass + $(grep -c '^PASS ' "$out/scan-remote.log" || true)))
+  fail=$((fail + $(grep -c '^FAIL ' "$out/scan-remote.log" || true)))
+}
+
 check() { # $1 name, $2 actual csv, $3 expected csv
   if diff -u "$3" "$2" >"$out/$1.diff" 2>&1; then
     report "$1" ok
@@ -2357,6 +2364,8 @@ if runs azure; then
     report "azure (run error)" bad
   fi
 
+  scan_remote "az://devstoreaccount1/basalt-it/"
+
   # Prefix read: two blobs under one prefix must read back as a single table, in
   # listing order. Guards the multi-blob rollover, which one blob cannot.
   if brun run -c "LOAD INTO 'az://devstoreaccount1/basalt-it/parts/a.csv' AS SELECT * FROM 'tests/integration/seed.csv' WHERE id <= 1;" &&
@@ -2464,6 +2473,8 @@ if runs s3; then
   else
     report "s3 (run error)" bad
   fi
+
+  scan_remote "s3://basalt-it/"
 
   # Prefix read: two objects under one prefix must read back as a single table,
   # in listing order. ListObjectsV2 paging or ordering bugs show up here and

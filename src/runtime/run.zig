@@ -96,6 +96,7 @@ pub const ResultInfo = arrow.ResultInfo;
 pub const CatalogCache = @import("env.zig").CatalogCache;
 pub const ConnPool = @import("connect/pool.zig").Pool;
 pub const session_idle_ms = @import("connect/pool.zig").session_idle_ms;
+pub const ScanCache = env_mod.ScanCache;
 pub const SummaryMode = @import("env.zig").SummaryMode;
 pub const terminate = @import("env.zig").terminate;
 
@@ -276,6 +277,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     env.catalog_run = catalog.beginRun();
     defer catalog.endRun();
     env.conn_pool = opts.conn_pool orelse &own_pool;
+    env.scan_cache = opts.scan_cache;
     env.loads = &loads;
     env.items = opts.items and (manyLoads(program.stmts[1..]) or opts.log.format == .json);
 
