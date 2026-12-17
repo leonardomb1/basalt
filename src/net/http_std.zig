@@ -14,6 +14,8 @@
 //!   request to the proxy in the clear; and `no_proxy` hosts are reached directly.
 //! - A header holding a CR or LF fails the request in every build; std only asserted
 //!   against a CRLF, and only in safe builds.
+//! - A response head ended by a bare LF is refused; std took it, then walking its
+//!   headers read past the end of the head and crashed.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -511,7 +513,11 @@ pub const Response = struct {
             InvalidContentLength,
         };
 
+        /// The head `bytes`, which must end in an empty CRLF line: std's
+        /// `HeaderIterator` walks the headers by CRLF, so a head a bare LF ends
+        /// (as std's `HeadParser` takes one) is refused.
         pub fn parse(bytes: []const u8) ParseError!Head {
+            if (!mem.endsWith(u8, bytes, "\r\n\r\n")) return error.HttpHeadersInvalid;
             var res: Head = .{
                 .bytes = bytes,
                 .status = undefined,
@@ -2021,4 +2027,14 @@ test "a response head's aws-chunked content coding is dropped, as S3 drops it fr
     const zipped = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked, gzip\r\n\r\n");
     try std.testing.expectEqual(http.ContentEncoding.gzip, zipped.content_encoding);
     try std.testing.expectError(error.HttpContentEncodingUnsupported, Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n"));
+}
+
+test "a response head ended by a bare LF is refused, never read past its end when its headers are walked" {
+    for ([_][]const u8{ "HTTP/1.1 200 OK\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n" }) |bytes| {
+        try std.testing.expectError(error.HttpHeadersInvalid, Response.Head.parse(bytes));
+    }
+    const head = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    var it = head.iterateHeaders();
+    try std.testing.expectEqualStrings("Content-Length", it.next().?.name);
+    try std.testing.expect(it.next() == null);
 }
