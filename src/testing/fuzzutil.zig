@@ -53,3 +53,23 @@ pub fn pound(
         try testOne({}, buf[0..len]);
     }
 }
+
+/// The bytes of a hex literal, at comptime, for corpus entries written as tests write them.
+pub fn unhex(comptime s: []const u8) *const [s.len / 2]u8 {
+    comptime {
+        @setEvalBranchQuota(20 * s.len);
+        var b: [s.len / 2]u8 = undefined;
+        _ = std.fmt.hexToBytes(&b, s) catch unreachable;
+        const out = b;
+        return &out;
+    }
+}
+
+/// A DER element of `tag` around `body` (under 256 bytes), at comptime, for corpus entries.
+pub fn tlv(comptime tag: u8, comptime body: []const u8) []const u8 {
+    comptime {
+        const head: []const u8 = if (body.len < 0x80) &.{ tag, @intCast(body.len) } else &.{ tag, 0x81, @intCast(body.len) };
+        const out = (head ++ body)[0..].*;
+        return &out;
+    }
+}

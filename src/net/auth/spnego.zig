@@ -195,3 +195,29 @@ test "spnego: a token past 64 KiB round-trips through a three-byte DER length" {
     defer std.testing.allocator.free(resp);
     try std.testing.expectEqualSlices(u8, big, token(resp).?);
 }
+
+/// A server's NegTokenResp searched for its responseToken and mechListMIC, each found
+/// one checked to lie inside the blob.
+fn fuzzResp(_: void, input: []const u8) anyerror!void {
+    const inside = struct {
+        fn f(blob: []const u8, part: []const u8) !void {
+            const lo = @intFromPtr(blob.ptr);
+            const at = @intFromPtr(part.ptr);
+            if (at < lo or at + part.len > lo + blob.len) return error.OutsideBlob;
+        }
+    }.f;
+    if (token(input)) |t| try inside(input, t);
+    if (mechListMic(input)) |m| try inside(input, m);
+}
+
+const fuzzResp_corpus = [_][]const u8{
+    &[_]u8{ 0xa1, 0x22, 0x30, 0x20, 0xa0, 0x03, 0x0a, 0x01, 0x01, 0xa1, 0x0c } ++ oid_ntlmssp ++ [_]u8{ 0xa2, 0x0b, 0x04, 0x09 } ++ "NTLMSSP\x00\x02",
+    &[_]u8{ 0xa1, 0x23, 0x30, 0x21, 0xa2, 0x0b, 0x04, 0x09 } ++ "NTLMSSP\x00\x03" ++ [_]u8{ 0xa3, 0x12, 0x04, 0x10 } ++ [_]u8{ 0x01, 0, 0, 0 } ++ [_]u8{0xab} ** 12,
+    &[_]u8{ 0xa1, 0x07, 0x30, 0x05, 0xa0, 0x03, 0x0a, 0x01, 0x00 },
+    &[_]u8{ 0xa1, 0x84, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x82, 0x00, 0x06, 0xa2, 0x81, 0x03, 0x04, 0x01, 0x5a },
+};
+
+test "fuzz: SPNEGO NegTokenResp survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzResp, .{ .corpus = &fuzzResp_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzResp, &fuzzResp_corpus);
+}
