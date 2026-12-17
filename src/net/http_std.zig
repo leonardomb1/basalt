@@ -14,6 +14,12 @@
 //!   request to the proxy in the clear; and `no_proxy` hosts are reached directly.
 //! - A header holding a CR or LF fails the request in every build; std only asserted
 //!   against a CRLF, and only in safe builds.
+//! - A response head ended by a bare LF is refused; std took it, then walking its
+//!   headers read past the end of the head and crashed.
+//! - A body of known length asked for more once it ended says end of stream; std's
+//!   read a union field no longer active (`Response.ownFraming`).
+//! - A chunk claiming a size within two bytes of 2^64 fails the body; std's chunked
+//!   reader overflowed adding the chunk's CRLF to it.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -511,7 +517,11 @@ pub const Response = struct {
             InvalidContentLength,
         };
 
+        /// The head `bytes`, which must end in an empty CRLF line: std's
+        /// `HeaderIterator` walks the headers by CRLF, so a head a bare LF ends
+        /// (as std's `HeadParser` takes one) is refused.
         pub fn parse(bytes: []const u8) ParseError!Head {
+            if (!mem.endsWith(u8, bytes, "\r\n\r\n")) return error.HttpHeadersInvalid;
             var res: Head = .{
                 .bytes = bytes,
                 .status = undefined,
@@ -737,7 +747,164 @@ pub const Response = struct {
         const req = response.request;
         if (!req.method.responseHasBody()) return .ending;
         const head = &response.head;
-        return req.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        const body = req.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        ownFraming(&req.reader);
+        return body;
+    }
+
+    /// The body `bodyReader` set up read through basalt's own framing readers:
+    /// `chunked_vtable` for a chunked body, and `length_vtable` for one of known
+    /// length, since std's reads the union's `body_remaining_content_length` again
+    /// after it has ended and set `ready`, which `readVec` does whenever it held
+    /// bytes back at the end (a short `readSliceShort`), a safety-checked crash and
+    /// undefined behavior otherwise.
+    fn ownFraming(hr: *http.Reader) void {
+        switch (hr.state) {
+            .body_remaining_content_length => hr.interface.vtable = &length_vtable,
+            .body_remaining_chunk_len => hr.interface.vtable = &chunked_vtable,
+            else => {},
+        }
+    }
+
+    const length_vtable: Reader.VTable = .{ .stream = lengthStream, .discard = lengthDiscard };
+
+    fn lengthLeft(hr: *http.Reader) ?u64 {
+        const left = switch (hr.state) {
+            .body_remaining_content_length => |n| n,
+            else => return null,
+        };
+        if (left == 0) {
+            hr.state = .ready;
+            return null;
+        }
+        return left;
+    }
+
+    fn lengthStream(io_r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = lengthLeft(hr) orelse return error.EndOfStream;
+        const n = try hr.in.stream(w, limit.min(.limited64(left)));
+        hr.state.body_remaining_content_length = left - n;
+        return n;
+    }
+
+    fn lengthDiscard(io_r: *Reader, limit: std.Io.Limit) Reader.Error!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = lengthLeft(hr) orelse return error.EndOfStream;
+        const n = try hr.in.discard(limit.min(.limited64(left)));
+        hr.state.body_remaining_content_length = left - n;
+        return n;
+    }
+
+    /// std's chunked body reader, but a chunk claiming a size within two bytes of
+    /// 2^64 is `HttpChunkInvalid`: std counts what is left of a chunk with its CRLF
+    /// in a u64, and such a size overflowed it.
+    const chunked_vtable: Reader.VTable = .{ .stream = chunkedStream, .discard = chunkedDiscard };
+
+    fn chunkedStream(io_r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = switch (hr.state) {
+            .ready => return error.EndOfStream,
+            .body_remaining_chunk_len => |*x| x,
+            else => unreachable,
+        };
+        return chunkedMove(hr, left, w, limit) catch |e| switch (e) {
+            error.ReadFailed, error.WriteFailed => |x| x,
+            error.EndOfStream => chunkFailed(hr, error.HttpChunkTruncated),
+            else => |x| chunkFailed(hr, x),
+        };
+    }
+
+    fn chunkedDiscard(io_r: *Reader, limit: std.Io.Limit) Reader.Error!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = switch (hr.state) {
+            .ready => return error.EndOfStream,
+            .body_remaining_chunk_len => |*x| x,
+            else => unreachable,
+        };
+        return chunkedMove(hr, left, null, limit) catch |e| switch (e) {
+            error.ReadFailed => error.ReadFailed,
+            error.WriteFailed => unreachable,
+            error.EndOfStream => chunkFailed(hr, error.HttpChunkTruncated),
+            else => |x| chunkFailed(hr, x),
+        };
+    }
+
+    fn chunkFailed(hr: *http.Reader, e: http.Reader.BodyError) error{ReadFailed} {
+        hr.body_err = e;
+        return error.ReadFailed;
+    }
+
+    /// The next bytes of the body to `w`, or discarded when it is null.
+    fn chunkedMove(hr: *http.Reader, left: *http.Reader.RemainingChunkLen, w: ?*Writer, limit: std.Io.Limit) (http.Reader.BodyError || Reader.StreamError)!usize {
+        const in = hr.in;
+        len: switch (left.*) {
+            .head => {
+                var cp: http.ChunkParser = .init;
+                while (true) {
+                    const i = cp.feed(in.buffered());
+                    in.toss(i);
+                    switch (cp.state) {
+                        .invalid => return error.HttpChunkInvalid,
+                        .data => break,
+                        else => try in.fillMore(),
+                    }
+                }
+                if (cp.chunk_len == 0) return chunkTrailers(hr);
+                if (cp.chunk_len > std.math.maxInt(u64) - 2) return error.HttpChunkInvalid;
+                const n = try chunkMove(in, w, limit.min(.limited64(cp.chunk_len)));
+                left.* = .init(cp.chunk_len + 2 - n);
+                return n;
+            },
+            .n => {
+                if ((try in.peekByte()) != '\n') return error.HttpChunkInvalid;
+                in.toss(1);
+                continue :len .head;
+            },
+            .rn => {
+                const rn = try in.peekArray(2);
+                if (rn[0] != '\r' or rn[1] != '\n') return error.HttpChunkInvalid;
+                in.toss(2);
+                continue :len .head;
+            },
+            else => |rest| {
+                const n = try chunkMove(in, w, limit.min(.limited64(rest.int() - 2)));
+                left.* = .init(rest.int() - n);
+                return n;
+            },
+        }
+    }
+
+    fn chunkMove(in: *Reader, w: ?*Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        return if (w) |to| in.stream(to, limit) else in.discard(limit);
+    }
+
+    /// The end of a chunked body: its CRLF, or its trailers kept in `trailers`.
+    fn chunkTrailers(hr: *http.Reader) (http.Reader.BodyError || Reader.Error)!usize {
+        const in = hr.in;
+        const rn = try in.peekArray(2);
+        if (rn[0] == '\r' and rn[1] == '\n') {
+            in.toss(2);
+            hr.state = .ready;
+            return 0;
+        }
+        var hp: http.HeadParser = .{ .state = .seen_rn };
+        var len: usize = 2;
+        while (true) {
+            if (in.buffer.len - len == 0) return error.HttpHeadersOversize;
+            const remaining = in.buffered()[len..];
+            if (remaining.len == 0) {
+                try in.fillMore();
+                continue;
+            }
+            len += hp.feed(remaining);
+            if (hp.state == .finished) {
+                hr.state = .ready;
+                hr.trailers = in.buffered()[0..len];
+                in.toss(len);
+                return 0;
+            }
+        }
     }
 
     /// The body as its framing (chunked, a length, or to the close) delivers it,
@@ -752,7 +919,9 @@ pub const Response = struct {
         const head = &response.head;
         if (response.request.method == .HEAD or head.status.class() == .informational or
             head.status == .no_content or head.status == .not_modified) return .ending;
-        return response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        const body = response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        ownFraming(&response.request.reader);
+        return body;
     }
 
     /// If compressed body has been negotiated this will return decompressed bytes.
@@ -772,7 +941,7 @@ pub const Response = struct {
     ) *Reader {
         response.head.invalidateStrings();
         const head = &response.head;
-        return response.request.reader.bodyReaderDecompressing(
+        const body = response.request.reader.bodyReaderDecompressing(
             transfer_buffer,
             head.transfer_encoding,
             head.content_length,
@@ -780,6 +949,8 @@ pub const Response = struct {
             decompress,
             decompress_buffer,
         );
+        ownFraming(&response.request.reader);
+        return body;
     }
 
     /// After receiving `error.ReadFailed` from the `Reader` returned by
@@ -2021,4 +2192,125 @@ test "a response head's aws-chunked content coding is dropped, as S3 drops it fr
     const zipped = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: aws-chunked, gzip\r\n\r\n");
     try std.testing.expectEqual(http.ContentEncoding.gzip, zipped.content_encoding);
     try std.testing.expectError(error.HttpContentEncodingUnsupported, Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n\r\n"));
+}
+
+test "a response head ended by a bare LF is refused, never read past its end when its headers are walked" {
+    for ([_][]const u8{ "HTTP/1.1 200 OK\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n" }) |bytes| {
+        try std.testing.expectError(error.HttpHeadersInvalid, Response.Head.parse(bytes));
+    }
+    const head = try Response.Head.parse("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    var it = head.iterateHeaders();
+    try std.testing.expectEqualStrings("Content-Length", it.next().?.name);
+    try std.testing.expect(it.next() == null);
+}
+
+/// A `method` request already sent, its answer read from `in` and no connection
+/// behind it but `conn`, for reading a response in a test.
+fn offlineRequest(in: *Reader, conn: *Connection, method: http.Method, redirects: Request.RedirectBehavior) Request {
+    conn.closing = false;
+    return .{
+        .uri = undefined,
+        .client = undefined,
+        .connection = conn,
+        .reader = .{ .in = in, .state = .ready, .interface = undefined, .max_head_len = in.buffer.len },
+        .keep_alive = true,
+        .method = method,
+        .transfer_encoding = .none,
+        .redirect_behavior = redirects,
+        .handle_continue = true,
+        .headers = .{},
+        .extra_headers = &.{},
+        .privileged_headers = &.{},
+    };
+}
+
+test "a body of known length read in pieces ends at its length, asked again after it held bytes back" {
+    var in_buf: [256]u8 = undefined;
+    var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" }});
+    var conn: Connection = undefined;
+    var req = offlineRequest(&src.interface, &conn, .GET, .not_allowed);
+    var resp = try req.receiveHead(&.{});
+    var transfer: [64]u8 = undefined;
+    const body = resp.framedReader(&transfer);
+    var piece: [7]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try body.readSliceShort(&piece));
+    try std.testing.expectEqualStrings("hello", piece[0..5]);
+    try std.testing.expectEqual(@as(usize, 0), try body.readSliceShort(&piece));
+    try std.testing.expectError(error.EndOfStream, body.discardAll(1));
+}
+
+test "a chunk claiming a size within two bytes of 2^64 fails the body, never overflows" {
+    for ([_][]const u8{ "fffffffffffffffe", "ffffffffffffffff" }) |size| {
+        var head_buf: [128]u8 = undefined;
+        const answer = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{s}\r\nabc", .{size});
+        var in_buf: [256]u8 = undefined;
+        var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = answer }});
+        var conn: Connection = undefined;
+        var req = offlineRequest(&src.interface, &conn, .GET, .not_allowed);
+        var resp = try req.receiveHead(&.{});
+        var transfer: [64]u8 = undefined;
+        const body = resp.framedReader(&transfer);
+        var sink_buf: [16]u8 = undefined;
+        var sink = std.Io.Writer.Discarding.init(&sink_buf);
+        try std.testing.expectError(error.ReadFailed, body.streamRemaining(&sink.writer));
+    }
+}
+
+/// Reads `input[1..]` as a server's whole answer to a request, as `objstore` and
+/// the format readers take one: `receiveHead` (status line, headers, a 100 Continue
+/// skipped, a redirect refused), every header, and the body by its framing
+/// (chunked with trailers, a length, or to the close). `input[0]` picks the method, how
+/// the bytes arrive (one piece or many small ones), the transfer buffer and how
+/// the body is read, so chunk boundaries fall everywhere.
+fn fuzzResponse(_: void, input: []const u8) anyerror!void {
+    if (input.len == 0) return;
+    const sel = input[0];
+    const bytes = input[1..];
+    var calls: [64]std.testing.Reader.Call = undefined;
+    var n: usize = 0;
+    const step: usize = if (sel & 0x10 != 0) bytes.len + 1 else (sel >> 5) * 5 + 1;
+    var at: usize = 0;
+    while (at < bytes.len) : (n += 1) {
+        const end = if (n + 1 == calls.len) bytes.len else @min(bytes.len, at + step);
+        calls[n] = .{ .buffer = bytes[at..end] };
+        at = end;
+    }
+    var in_buf: [1024]u8 = undefined;
+    var src = std.testing.Reader.init(&in_buf, calls[0..n]);
+    var conn: Connection = undefined;
+    const methods = [_]http.Method{ .GET, .HEAD, .PUT, .POST };
+    var req = offlineRequest(&src.interface, &conn, methods[sel & 3], if (sel & 4 != 0) .unhandled else .not_allowed);
+    var resp = req.receiveHead(&.{}) catch return;
+    var it = resp.head.iterateHeaders();
+    while (it.next()) |_| {}
+    var small: [1]u8 = undefined;
+    var wide: [64]u8 = undefined;
+    const body = resp.framedReader(if (sel & 8 != 0) &small else &wide);
+    if (sel & 0x20 != 0) {
+        var piece: [7]u8 = undefined;
+        while (true) {
+            const got = body.readSliceShort(&piece) catch return;
+            if (got < piece.len) break;
+        }
+    } else {
+        var sink_buf: [16]u8 = undefined;
+        var sink = std.Io.Writer.Discarding.init(&sink_buf);
+        _ = body.streamRemaining(&sink.writer) catch return;
+    }
+}
+
+const fuzzResponse_corpus = [_][]const u8{
+    "\x00HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    "\x21HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1a;ext=1\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\nX-Checksum: abc\r\nX-More: 1\r\n\r\n",
+    "\x48HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+    "\x00HTTP/1.1 302 Found\r\nLocation: http://other.example/x\r\nContent-Length: 3\r\n\r\nabc",
+    "\x01HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n",
+    "\x30HTTP/1.0 200 OK\r\nContent-Encoding: aws-chunked, gzip\r\n\r\nto the close of the connection",
+    "\x02HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+    "\x29HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff0\r\nabc",
+};
+
+test "fuzz: http response head and body framing survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzResponse, .{ .corpus = &fuzzResponse_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzResponse, &fuzzResponse_corpus);
 }

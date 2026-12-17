@@ -807,3 +807,43 @@ test "flight: endpoints are read with their tickets and first location" {
     try std.testing.expectEqualStrings("\x0a\x03abc", eps[0].ticket);
     try std.testing.expect(eps[1].location == null);
 }
+
+/// Every protobuf field of `msg`, length-delimited ones read again as messages
+/// down to `depth` levels, as a server's nesting would be walked.
+fn walkProto(msg: []const u8, depth: u8) void {
+    var r = proto.Reader.init(msg);
+    while (r.next() catch return) |f| {
+        if (f.wire == .len and depth > 0) walkProto(f.bytes, depth - 1);
+    }
+}
+
+/// Reads `input` as each message a Flight server sends this client: a
+/// `FlightInfo` with its endpoints and the places they name, and a `FlightData`
+/// with its IPC header checked for a schema.
+fn fuzzMessage(_: void, input: []const u8) anyerror!void {
+    var mem: [256 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    var arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer arena.deinit();
+    walkProto(input, 4);
+    if (endpoints(arena.allocator(), input)) |eps| {
+        for (eps) |ep| {
+            const loc = ep.location orelse continue;
+            const place = (Place.parse(loc) catch continue) orelse continue;
+            _ = place.mode(.require);
+        }
+    } else |_| {}
+    const fd = flightData(input) catch return;
+    _ = Cursor.isSchema(fd.meta);
+}
+
+const fuzzMessage_corpus = [_][]const u8{
+    "\x0a\x06schema\x1a\x1c\x0a\x05\x0a\x03abc\x12\x13\x0a\x11grpc://be1:9419/x\x1a\x05\x0a\x03xyz\x20\x0a",
+    "\x1a\x22\x0a\x02t1\x12\x1c\x0a\x1agrpc+tls://[::1]:8815/path\x12\x00",
+    "\x12\x10\x10\x00\x00\x00\x0c\x00\x0e\x00\x06\x00\x05\x00\x08\x00\x0a\x00\xc2\x3e\x04\x01\x02\x03\x04",
+};
+
+test "fuzz: flight message decode survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzMessage, .{ .corpus = &fuzzMessage_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzMessage, &fuzzMessage_corpus);
+}
