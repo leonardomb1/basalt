@@ -710,11 +710,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                                 _ = all_extd;
                             }
 
-                            const subject_cert: Certificate = .{
-                                .buffer = certd.buf,
-                                .index = @intCast(certd.idx),
-                            };
-                            const subject = try subject_cert.parse();
+                            const subject = try trust.parse(certd.buf[certd.idx..][0..cert_size]);
                             if (options.chain) |cap| cap.add(certd.buf[certd.idx..][0..cert_size]);
                             if (cert_index == 0) {
                                 switch (options.host) {
@@ -1591,7 +1587,7 @@ const CertificatePublicKey = struct {
         crypto.errors.NonCanonicalError ||
         SchemeEcdsa(.ecdsa_secp256r1_sha256).Signature.VerifyError ||
         SchemeEcdsa(.ecdsa_secp384r1_sha384).Signature.VerifyError ||
-        error{TlsBadRsaSignatureBitCount} ||
+        error{ TlsBadRsaSignatureBitCount, CertificateSignatureInvalidLength } ||
         Certificate.rsa.PublicKey.ParseDerError ||
         Certificate.rsa.PublicKey.FromBytesError ||
         Certificate.rsa.PSSSignature.VerifyError ||
@@ -1660,6 +1656,7 @@ const CertificatePublicKey = struct {
                 const modulus = components.modulus;
                 switch (modulus.len) {
                     inline 128, 256, 384, 512 => |modulus_len| {
+                        if (encoded_sig.len != modulus_len) return error.CertificateSignatureInvalidLength;
                         const key: PublicKey = try .fromBytes(exponent, modulus);
                         const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
                         try RsaSignature.concatVerify(modulus_len, sig, msg, key, Hash);
@@ -2082,4 +2079,19 @@ test "a key_update is taken on TLS 1.3 with a one-byte body and refused otherwis
         try std.testing.expectError(error.ReadFailed, readIndirect(&c));
         try std.testing.expectEqual(error.TlsUnexpectedMessage, c.read_err.?);
     }
+}
+
+test "an RSA CertificateVerify signature longer than its key's modulus is refused before it is copied" {
+    const cert = try trust.parse(@embedFile("testdata/rsa.der"));
+    var key: CertificatePublicKey = undefined;
+    try key.init(.rsaEncryption, cert.pubKey());
+    var buf: [4 + 600]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], @intFromEnum(tls.SignatureScheme.rsa_pss_rsae_sha256), .big);
+    std.mem.writeInt(u16, buf[2..4], 600, .big);
+    @memset(buf[4..], 0x41);
+    var d = tls.Decoder.fromTheirSlice(&buf);
+    try std.testing.expectError(error.CertificateSignatureInvalidLength, key.verifySignature(&d, &.{"x"}));
+    std.mem.writeInt(u16, buf[2..4], 255, .big);
+    var short = tls.Decoder.fromTheirSlice(buf[0 .. 4 + 255]);
+    try std.testing.expectError(error.CertificateSignatureInvalidLength, key.verifySignature(&short, &.{"x"}));
 }
