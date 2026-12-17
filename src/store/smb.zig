@@ -338,7 +338,8 @@ pub const Session = struct {
     }
 
     /// Reads frames until `id`'s response arrives, holding others; an interim
-    /// STATUS_PENDING is skipped.
+    /// STATUS_PENDING is skipped. A second final response for a message id already
+    /// held is a protocol violation, refused rather than kept over the first.
     fn wait(self: *Session, id: u64) Error!Msg {
         if (self.held.fetchRemove(id)) |kv| return kv.value;
         while (true) {
@@ -389,7 +390,10 @@ pub const Session = struct {
                 @memcpy(bytes[48..64], &sig);
             }
             if (mid == id) return m;
-            self.held.put(mid, m) catch return error.SmbFailure;
+            const slot = self.held.getOrPut(mid) catch return error.SmbFailure;
+            if (slot.found_existing)
+                return fail(error.SmbProtocol, "the server answered message id {d} twice", .{mid});
+            slot.value_ptr.* = m;
         }
     }
 
@@ -1873,4 +1877,42 @@ test "smb: an unsigned login reply is refused on 3.1.1 and where the server requ
             try std.testing.expectEqual(c.session_flags & 0x4 != 0, s.seal_all);
         }
     }
+}
+
+/// A response frame as a server sends it: the direct-TCP length, the SMB2 header for
+/// `cmd` with `status`, message id `mid`, `flags`, tree 5 and one credit, then `body`.
+fn smbFrame(comptime cmd: Command, comptime status: u32, comptime mid: u64, comptime flags: u32, comptime body: []const u8) []const u8 {
+    comptime {
+        var h = [_]u8{0} ** header_len;
+        h[0..4].* = "\xfeSMB".*;
+        std.mem.writeInt(u16, h[4..6], 64, .little);
+        std.mem.writeInt(u32, h[8..12], status, .little);
+        std.mem.writeInt(u16, h[12..14], @intFromEnum(cmd), .little);
+        std.mem.writeInt(u16, h[14..16], 1, .little);
+        std.mem.writeInt(u32, h[16..20], flags, .little);
+        std.mem.writeInt(u64, h[24..32], mid, .little);
+        std.mem.writeInt(u32, h[36..40], 5, .little);
+        std.mem.writeInt(u64, h[40..48], 0x1234, .little);
+        const out = std.mem.toBytes(std.mem.nativeToBig(u32, header_len + body.len)) ++ h ++ body[0..body.len].*;
+        return &out;
+    }
+}
+
+test "smb: a second response to a request whose first is still held is refused, never leaked over it" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const gpa = std.testing.allocator;
+    var fds: [2]i32 = undefined;
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    const theirs = std.net.Stream{ .handle = fds[1] };
+    defer theirs.close();
+    const echo = "\x04\x00\x00\x00";
+    try theirs.writeAll(comptime smbFrame(.echo, Status.success, 7, 0, echo) ++ smbFrame(.echo, Status.success, 7, 0, echo) ++ smbFrame(.echo, Status.success, 0, 0, echo));
+    try std.posix.shutdown(fds[1], .send);
+    const s = try peerSession(gpa, .{ .handle = fds[0] });
+    defer gpa.destroy(s);
+    defer s.release();
+    s.signing = false;
+    try std.testing.expectError(error.SmbProtocol, s.wait(0));
+    try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "message id 7") != null);
 }
