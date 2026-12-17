@@ -1879,6 +1879,68 @@ test "smb: an unsigned login reply is refused on 3.1.1 and where the server requ
     }
 }
 
+/// The first byte picks the exchange, the rest is what the server sends back over a
+/// socket pair, its write side then shut so a short reply ends in a disconnect: the
+/// NEGOTIATE (0), the NTLM login through both SESSION_SETUPs (1), TREE_CONNECT with
+/// VALIDATE_NEGOTIATE_INFO (2), CREATE (3), pipelined READs (4), QUERY_DIRECTORY (5),
+/// a sealed reply (6, bit 3 picking GCM over CCM) and a signed one (7, bit 3 picking
+/// 2.1's HMAC over CMAC), on a session as `peerSession` leaves it but unsigned where
+/// the exchange allows, so a reply's body is reached.
+fn fuzzResponses(_: void, input: []const u8) anyerror!void {
+    if (comptime @import("builtin").os.tag != .linux) return;
+    if (input.len == 0) return;
+    const linux = std.os.linux;
+    const gpa = std.testing.allocator;
+    var fds: [2]i32 = undefined;
+    if (std.posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS) return error.SocketPair;
+    const theirs = std.net.Stream{ .handle = fds[1] };
+    defer theirs.close();
+    try theirs.writeAll(input[1..]);
+    try std.posix.shutdown(fds[1], .send);
+
+    const s = try peerSession(gpa, .{ .handle = fds[0] });
+    defer gpa.destroy(s);
+    defer s.release();
+    s.signing = false;
+    const h = Session.Handle{ .tree = 5, .id = [_]u8{0x1d} ** 16, .size = 300, .directory = false };
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    switch (input[0] % 8) {
+        0 => {
+            s.dialect = 0;
+            s.signing = false;
+            s.negotiate() catch {};
+        },
+        1 => s.loginNtlm() catch {},
+        2 => _ = s.tree("share") catch {},
+        3, 4, 5 => {
+            try s.trees.put(try gpa.dupe(u8, "share"), 5);
+            s.max_read = 128;
+            s.max_write = 128;
+            switch (input[0] % 8) {
+                3 => _ = s.open("share", "dir\\f.csv", Access.read_data, disposition_open, option_non_directory) catch {},
+                4 => {
+                    var out: [300]u8 = undefined;
+                    _ = s.readAt(h, 0, &out) catch {};
+                },
+                else => _ = s.list(ar.allocator(), h) catch {},
+            }
+        },
+        6 => {
+            s.have_keys = true;
+            s.seal_all = true;
+            s.cipher = if (input[0] & 8 != 0) cipher_gcm else cipher_ccm;
+            s.dec_key = [_]u8{0x3c} ** 16;
+            if (s.wait(0)) |m| gpa.free(m.bytes) else |_| {}
+        },
+        else => {
+            s.signing = true;
+            if (input[0] & 8 != 0) s.dialect = dialect_210;
+            if (s.wait(0)) |m| gpa.free(m.bytes) else |_| {}
+        },
+    }
+}
+
 /// A response frame as a server sends it: the direct-TCP length, the SMB2 header for
 /// `cmd` with `status`, message id `mid`, `flags`, tree 5 and one credit, then `body`.
 fn smbFrame(comptime cmd: Command, comptime status: u32, comptime mid: u64, comptime flags: u32, comptime body: []const u8) []const u8 {
@@ -1898,6 +1960,79 @@ fn smbFrame(comptime cmd: Command, comptime status: u32, comptime mid: u64, comp
     }
 }
 
+const fuzzutil = @import("../testing/fuzzutil.zig");
+
+/// A NEGOTIATE response body choosing `dialect`, with 3.1.1's preauth and CCM contexts.
+fn negotiateBody(comptime dialect: u16) []const u8 {
+    comptime {
+        var b = [_]u8{0} ** 64;
+        std.mem.writeInt(u16, b[0..2], 65, .little);
+        std.mem.writeInt(u16, b[2..4], signing_enabled | signing_required, .little);
+        std.mem.writeInt(u16, b[4..6], dialect, .little);
+        std.mem.writeInt(u16, b[6..8], if (dialect == dialect_311) 2 else 0, .little);
+        b[8..24].* = [_]u8{0x5e} ** 16;
+        std.mem.writeInt(u32, b[24..28], 0x2f, .little);
+        std.mem.writeInt(u32, b[28..32], 1 << 20, .little);
+        std.mem.writeInt(u32, b[32..36], 1 << 20, .little);
+        std.mem.writeInt(u32, b[36..40], 1 << 20, .little);
+        std.mem.writeInt(u32, b[60..64], header_len + 64, .little);
+        if (dialect != dialect_311) {
+            const out = b;
+            return &out;
+        }
+        const ctx = fuzzutil.unhex("0100260000000000" ++ "01002000" ++ "01" ++ "00" ++ ("ab" ** 32) ++ "0000" ++
+            "0200040000000000" ++ "01000100");
+        const out = b ++ ctx.*;
+        return &out;
+    }
+}
+
+const fuzz_challenge = fuzzutil.unhex("4e544c4d53535000" ++ "02000000" ++
+    "0c000c0038000000" ++ "33828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
+    "3000300044000000" ++
+    "0000000000000000" ++ "530065007200760065007200" ++
+    "02000c0044006f006d00610069006e00" ++
+    "01000c00530065007200760065007200" ++
+    "070008000102030405060708" ++
+    "00000000");
+
+/// A SESSION_SETUP response body carrying `blob`.
+fn setupBody(comptime blob: []const u8) []const u8 {
+    comptime {
+        var b = [_]u8{0} ** 8;
+        std.mem.writeInt(u16, b[0..2], 9, .little);
+        std.mem.writeInt(u16, b[4..6], header_len + 8, .little);
+        std.mem.writeInt(u16, b[6..8], blob.len, .little);
+        const out = b ++ blob[0..blob.len].*;
+        return &out;
+    }
+}
+
+const tlv = fuzzutil.tlv;
+
+const fuzzResponses_corpus = [_][]const u8{
+    "\x00" ++ smbFrame(.negotiate, Status.success, 0, 0, negotiateBody(dialect_311)),
+    "\x00" ++ smbFrame(.negotiate, Status.success, 0, 0, negotiateBody(dialect_302)),
+    "\x01" ++ smbFrame(.session_setup, Status.more_processing, 0, 0, setupBody(tlv(0xa1, tlv(0x30, tlv(0xa0, "\x0a\x01\x01") ++ tlv(0xa2, tlv(0x04, fuzz_challenge)))))) ++
+        smbFrame(.session_setup, Status.success, 1, 0, setupBody(tlv(0xa1, tlv(0x30, tlv(0xa0, "\x0a\x01\x00") ++ tlv(0xa3, tlv(0x04, "\x01\x00\x00\x00" ++ "\x77" ** 12)))))),
+    "\x02" ++ smbFrame(.tree_connect, Status.success, 0, 0, "\x10\x00\x01\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00" ++ "\xff\x01\x1f\x00") ++
+        smbFrame(.ioctl, Status.success, 1, 0, "\x31\x00\x00\x00" ++ "\x04\x02\x14\x00" ++ "\xff" ** 16 ++ "\x70\x00\x00\x00" ++ "\x00\x00\x00\x00" ++
+            "\x70\x00\x00\x00" ++ "\x18\x00\x00\x00" ++ "\x00" ** 8 ++ "\x2f\x00\x00\x00" ++ "\x5e" ** 16 ++ "\x03\x00" ++ "\x02\x03"),
+    "\x03" ++ smbFrame(.create, Status.success, 0, 0, "\x59\x00\x00\x00" ++ "\x01\x00\x00\x00" ++ "\x00" ** 32 ++ "\x00\x02\x00\x00\x00\x00\x00\x00" ++
+        "\x2c\x01\x00\x00\x00\x00\x00\x00" ++ "\x20\x00\x00\x00" ++ "\x00" ** 4 ++ "\x1d" ** 16 ++ "\x00" ** 8),
+    "\x04" ++ smbFrame(.read, Status.success, 0, 0, "\x11\x00\x50\x00" ++ "\x80\x00\x00\x00" ++ "\x00" ** 8 ++ "r" ** 128) ++
+        smbFrame(.read, Status.success, 1, 0, "\x11\x00\x50\x00" ++ "\x80\x00\x00\x00" ++ "\x00" ** 8 ++ "s" ** 128) ++
+        smbFrame(.read, Status.end_of_file, 2, 0, "\x09\x00\x00\x00\x00\x00\x00\x00\x00"),
+    "\x05" ++ smbFrame(.query_directory, Status.success, 0, 0, "\x09\x00\x48\x00" ++ "\x92\x00\x00\x00" ++
+        "\x48\x00\x00\x00" ++ "\x00" ** 52 ++ "\x10\x00\x00\x00" ++ "\x08\x00\x00\x00" ++ "s\x00u\x00b\x00\x00\xd8" ++
+        "\x00\x00\x00\x00" ++ "\x00" ** 52 ++ "\x20\x00\x00\x00" ++ "\x0a\x00\x00\x00" ++ "f\x00.\x00c\x00s\x00v\x00") ++
+        smbFrame(.query_directory, Status.no_more_files, 1, 0, "\x09\x00\x00\x00\x00\x00\x00\x00\x00"),
+    "\x06" ++ "\x00\x00\x00\x40" ++ "\xfdSMB" ++ "\x00" ** 32 ++ "\x0c\x00\x00\x00" ++ "\x00\x00\x01\x00" ++ "\x34\x12" ++ "\x00" ** 6 ++ "\x00" ** 12,
+    "\x0e" ++ "\x00\x00\x00\x40" ++ "\xfdSMB" ++ "\x00" ** 32 ++ "\x0c\x00\x00\x00" ++ "\x00\x00\x01\x00" ++ "\x34\x12" ++ "\x00" ** 6 ++ "\x00" ** 12,
+    "\x07" ++ smbFrame(.echo, Status.success, 0, flag_signed, "\x04\x00\x00\x00"),
+    "\x0f" ++ smbFrame(.echo, Status.success, 0, flag_signed, "\x04\x00\x00\x00"),
+};
+
 test "smb: a second response to a request whose first is still held is refused, never leaked over it" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const linux = std.os.linux;
@@ -1915,4 +2050,9 @@ test "smb: a second response to a request whose first is still held is refused, 
     s.signing = false;
     try std.testing.expectError(error.SmbProtocol, s.wait(0));
     try std.testing.expect(std.mem.indexOf(u8, netconn.lastNote(), "message id 7") != null);
+}
+
+test "fuzz: SMB2 responses survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzResponses, .{ .corpus = &fuzzResponses_corpus });
+    try fuzzutil.pound(fuzzResponses, &fuzzResponses_corpus);
 }
