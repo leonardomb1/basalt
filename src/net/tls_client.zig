@@ -1782,29 +1782,42 @@ fn plainTestRecord(ct: tls.ContentType, fragment: anytype) [tls.record_header_le
 /// A TLS 1.3 record of `inner`, its content type included, sealed under
 /// AES-128-GCM with `key` and `iv` as the first record under them.
 fn sealTestRecord(inner: anytype, key: [16]u8, iv: [12]u8) [tls.record_header_len + inner.len + 16]u8 {
-    const Aead = crypto.aead.aes_gcm.Aes128Gcm;
-    var record: [tls.record_header_len + inner.len + Aead.tag_length]u8 = undefined;
-    const header = record[0..tls.record_header_len];
-    header.* = [1]u8{@intFromEnum(tls.ContentType.application_data)} ++
-        int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ int(u16, inner.len + Aead.tag_length);
-    Aead.encrypt(record[header.len..][0..inner.len], record[header.len + inner.len ..][0..Aead.tag_length], &inner, header, iv, key);
+    var record: [tls.record_header_len + inner.len + 16]u8 = undefined;
+    var w: Writer = .fixed(&record);
+    sealTestRecordTo(&w, &inner, key, iv) catch unreachable;
     return record;
+}
+
+/// `sealTestRecord` for an `inner` of any length, written to `w`.
+fn sealTestRecordTo(w: *Writer, inner: []const u8, key: [16]u8, iv: [12]u8) Writer.Error!void {
+    const Aead = crypto.aead.aes_gcm.Aes128Gcm;
+    const header = [1]u8{@intFromEnum(tls.ContentType.application_data)} ++
+        int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++ int(u16, @intCast(inner.len + Aead.tag_length));
+    try w.writeAll(&header);
+    const body = try w.writableSlice(inner.len + Aead.tag_length);
+    Aead.encrypt(body[0..inner.len], body[inner.len..][0..Aead.tag_length], inner, &header, iv, key);
 }
 
 /// A TLS 1.2 record of `fragment` sealed as `testClient` opens it: AES-128-GCM
 /// with all-zero keys and explicit IV, at sequence 0.
 fn sealTestRecordTls12(ct: tls.ContentType, fragment: anytype) [tls.record_header_len + 8 + fragment.len + 16]u8 {
+    var record: [tls.record_header_len + 8 + fragment.len + 16]u8 = undefined;
+    var w: Writer = .fixed(&record);
+    sealTestRecordTls12To(&w, ct, &fragment) catch unreachable;
+    return record;
+}
+
+/// `sealTestRecordTls12` for a `fragment` of any length, written to `w`.
+fn sealTestRecordTls12To(w: *Writer, ct: tls.ContentType, fragment: []const u8) Writer.Error!void {
     const Aead = crypto.aead.aes_gcm.Aes128Gcm;
     const explicit_iv_len = Aead.nonce_length - 4;
-    var record: [tls.record_header_len + explicit_iv_len + fragment.len + Aead.tag_length]u8 = undefined;
-    const header = record[0..tls.record_header_len];
-    header.* = [1]u8{@intFromEnum(ct)} ++ int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
-        int(u16, explicit_iv_len + fragment.len + Aead.tag_length);
-    record[header.len..][0..explicit_iv_len].* = @splat(0);
-    const ad = int(u64, 0) ++ header[0 .. 1 + 2].* ++ int(u16, fragment.len);
-    const body = record[header.len + explicit_iv_len ..];
-    Aead.encrypt(body[0..fragment.len], body[fragment.len..][0..Aead.tag_length], &fragment, &ad, @splat(0), @splat(0));
-    return record;
+    const header = [1]u8{@intFromEnum(ct)} ++ int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+        int(u16, @intCast(explicit_iv_len + fragment.len + Aead.tag_length));
+    try w.writeAll(&header);
+    try w.splatByteAll(0, explicit_iv_len);
+    const ad = int(u64, 0) ++ header[0 .. 1 + 2].* ++ int(u16, @intCast(fragment.len));
+    const body = try w.writableSlice(fragment.len + Aead.tag_length);
+    Aead.encrypt(body[0..fragment.len], body[fragment.len..][0..Aead.tag_length], fragment, &ad, @splat(0), @splat(0));
 }
 
 fn serverHelloSessionIdPastEnd(client_hello: []const u8, flight: *Writer) anyerror!void {
@@ -1830,6 +1843,11 @@ fn serverPaddingOnlyHandshakeRecord(client_hello: []const u8, flight: *Writer) a
 /// Without SNI the ClientHello ends with the client's x25519 share but for `tail`
 /// bytes of ALPN, and its 32-byte session id sits at a fixed offset.
 fn tls13Answer(client_hello: []const u8, tail: usize, flight: *Writer, hello_extra: anytype, inner: anytype) !void {
+    return tls13AnswerSlice(client_hello, tail, flight, hello_extra, &inner);
+}
+
+/// `tls13Answer` for an `inner` of any length.
+fn tls13AnswerSlice(client_hello: []const u8, tail: usize, flight: *Writer, hello_extra: anytype, inner: []const u8) !void {
     const A = @FieldType(tls.HandshakeCipher, "AES_128_GCM_SHA256").A;
     const X25519 = crypto.dh.X25519;
     const server_kp = try X25519.KeyPair.generateDeterministic(@splat(7));
@@ -1853,11 +1871,12 @@ fn tls13Answer(client_hello: []const u8, tail: usize, flight: *Writer, hello_ext
     const derived_secret = hkdfExpandLabel(A.Hkdf, early_secret, "derived", &empty_hash, A.Hash.digest_length);
     const handshake_secret = A.Hkdf.extract(&derived_secret, &shared);
     const server_secret = hkdfExpandLabel(A.Hkdf, handshake_secret, "s hs traffic", &hello_hash, A.Hash.digest_length);
-    try flight.writeAll(&sealTestRecord(
+    try sealTestRecordTo(
+        flight,
         inner,
         hkdfExpandLabel(A.Hkdf, server_secret, "key", "", A.AEAD.key_length),
         hkdfExpandLabel(A.Hkdf, server_secret, "iv", "", A.AEAD.nonce_length),
-    ));
+    );
 }
 
 test "a TLS 1.3 handshake record whose inner plaintext is only padding fails the handshake" {
@@ -2094,4 +2113,131 @@ test "an RSA CertificateVerify signature longer than its key's modulus is refuse
     std.mem.writeInt(u16, buf[2..4], 255, .big);
     var short = tls.Decoder.fromTheirSlice(buf[0 .. 4 + 255]);
     try std.testing.expectError(error.CertificateSignatureInvalidLength, key.verifySignature(&short, &.{"x"}));
+}
+
+/// The server bytes a fuzz harness answers the ClientHello with.
+var fuzz_flight: []const u8 = "";
+
+/// Answers the ClientHello with `fuzz_flight` as it stands.
+fn fuzzFlightRaw(client_hello: []const u8, flight: *Writer) anyerror!void {
+    _ = client_hello;
+    try flight.writeAll(fuzz_flight);
+}
+
+/// Answers as a TLS 1.3 server whose one encrypted record holds `fuzz_flight`,
+/// to a client offering `test_alpn`.
+fn fuzzFlightSealed(client_hello: []const u8, flight: *Writer) anyerror!void {
+    return tls13AnswerSlice(client_hello, 4 + 2 + test_alpn.len, flight, [0]u8{}, fuzz_flight);
+}
+
+/// A handshake message of type `t` around `body`.
+fn testHandshake(t: tls.HandshakeType, body: anytype) [4 + body.len]u8 {
+    return [1]u8{@intFromEnum(t)} ++ int(u24, body.len) ++ body;
+}
+
+/// A TLS 1.2 Certificate message presenting `der`, or in the TLS 1.3 form.
+fn testCertificateMsg(comptime der: []const u8, comptime v13: bool) []const u8 {
+    const entry = int(u24, der.len) ++ der[0..der.len].* ++ (if (v13) int(u16, 0) else [0]u8{});
+    const body = (if (v13) [1]u8{0} else [0]u8{}) ++ int(u24, entry.len) ++ entry;
+    return &testHandshake(.certificate, body);
+}
+
+/// A signature as CertificateVerify and ServerKeyExchange carry it: scheme, then `len` filler bytes.
+fn testSignature(scheme: tls.SignatureScheme, comptime len: u16) [4 + len]u8 {
+    return int(u16, @intFromEnum(scheme)) ++ int(u16, len) ++ [1]u8{0x5a} ** len;
+}
+
+const fuzz_tls12_hello = plainTestRecord(.handshake, testHandshake(.server_hello, int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+    [1]u8{1} ** 32 ++ [1]u8{0} ++ int(u16, @intFromEnum(tls.CipherSuite.ECDHE_RSA_WITH_AES_128_GCM_SHA256)) ++ [1]u8{0} ++
+    array(u16, u8, testAlpnExtension("h2"))));
+
+/// A TLS 1.2 ServerKeyExchange on x25519 signed under `scheme`.
+fn fuzzTls12Kx(scheme: tls.SignatureScheme, comptime sig_len: u16) [tls.record_header_len + 4 + 4 + 32 + 4 + sig_len]u8 {
+    return plainTestRecord(.handshake, testHandshake(.server_key_exchange, [1]u8{0x03} ++
+        int(u16, @intFromEnum(tls.NamedGroup.x25519)) ++ [1]u8{32} ++ [1]u8{9} ++ [1]u8{0} ** 31 ++ testSignature(scheme, sig_len)));
+}
+
+const fuzzServerFlight_corpus = [_][]const u8{
+    &(fuzz_tls12_hello ++ plainTestRecord(.handshake, testCertificateMsg(@embedFile("testdata/rsa.der"), false)[0..].*) ++
+        fuzzTls12Kx(.rsa_pss_rsae_sha256, 256) ++ plainTestRecord(.handshake, testHandshake(.server_hello_done, [0]u8{}))),
+    &(fuzz_tls12_hello ++ plainTestRecord(.handshake, testCertificateMsg(@embedFile("testdata/leaf.der"), false)[0..].*) ++
+        fuzzTls12Kx(.ecdsa_secp256r1_sha256, 8)),
+    &plainTestRecord(.handshake, testHandshake(.server_hello, int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_2)) ++
+        [1]u8{1} ** 32 ++ [1]u8{32} ++ [1]u8{0} ** 32 ++ int(u16, @intFromEnum(tls.CipherSuite.AES_128_GCM_SHA256)) ++ [1]u8{0} ++
+        array(u16, u8, tls.extension(.supported_versions, int(u16, @intFromEnum(tls.ProtocolVersion.tls_1_3))) ++
+            tls.extension(.key_share, int(u16, @intFromEnum(tls.NamedGroup.x25519)) ++ array(u16, u8, [1]u8{9} ++ [1]u8{0} ** 31))))),
+    &(plainTestRecord(.change_cipher_spec, [1]u8{1}) ++ plainTestRecord(.alert, [2]u8{ 2, 40 })),
+};
+
+fn fuzzServerFlight(_: void, input: []const u8) anyerror!void {
+    fuzz_flight = input;
+    var server: TestServer = .{ .respond = fuzzFlightRaw, .alpn = test_alpn };
+    _ = server.handshake() catch return;
+}
+
+test "fuzz: TLS handshake flight survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzServerFlight, .{ .corpus = &fuzzServerFlight_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzServerFlight, &fuzzServerFlight_corpus);
+}
+
+const fuzz_tls13_ee = testHandshake(.encrypted_extensions, array(u16, u8, testAlpnExtension("h2")));
+const fuzz_tls13_cert_request = testHandshake(.certificate_request, [1]u8{0} ++ int(u16, 0));
+const fuzz_tls13_finished = testHandshake(.finished, [1]u8{0} ** 32);
+const fuzz_hs_ct = [1]u8{@intFromEnum(tls.ContentType.handshake)};
+
+const fuzzTls13Inner_corpus = [_][]const u8{
+    &(fuzz_tls13_ee ++ fuzz_tls13_cert_request ++ testCertificateMsg(@embedFile("testdata/leaf.der"), true)[0..].* ++
+        testHandshake(.certificate_verify, testSignature(.ecdsa_secp256r1_sha256, 8)) ++ fuzz_tls13_finished ++ fuzz_hs_ct),
+    &(fuzz_tls13_ee ++ testCertificateMsg(@embedFile("testdata/rsa.der"), true)[0..].* ++
+        testHandshake(.certificate_verify, testSignature(.rsa_pss_rsae_sha256, 256)) ++ fuzz_hs_ct ++ [1]u8{0} ** 3),
+    &(testHandshake(.encrypted_extensions, int(u16, 0)) ++ fuzz_hs_ct),
+};
+
+fn fuzzTls13Inner(_: void, input: []const u8) anyerror!void {
+    fuzz_flight = input;
+    var server: TestServer = .{ .respond = fuzzFlightSealed, .alpn = test_alpn };
+    _ = server.handshake() catch return;
+}
+
+test "fuzz: TLS 1.3 encrypted handshake messages survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzTls13Inner, .{ .corpus = &fuzzTls13Inner_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzTls13Inner, &fuzzTls13Inner_corpus);
+}
+
+/// The first byte picks the version (bit 0: TLS 1.2) and whether the rest is
+/// sealed as one record's plaintext under `testClient`'s keys (bit 1) or read as
+/// raw records; a sealed TLS 1.2 record takes its content type from the second byte.
+fn fuzzRecordRead(_: void, input: []const u8) anyerror!void {
+    if (input.len < 2) return;
+    const version: tls.ProtocolVersion = if (input[0] & 1 != 0) .tls_1_2 else .tls_1_3;
+    var sealed: [8192]u8 = undefined;
+    var w: Writer = .fixed(&sealed);
+    const records = if (input[0] & 2 == 0) input[1..] else blk: {
+        switch (version) {
+            .tls_1_3 => try sealTestRecordTo(&w, input[1..], @splat(0), @splat(0)),
+            else => try sealTestRecordTls12To(&w, @enumFromInt(input[1]), input[2..]),
+        }
+        break :blk w.buffered();
+    };
+    var in: Reader = .fixed(records);
+    var read_buf: [min_buffer_len]u8 = undefined;
+    var c = testClient(version, &in, &read_buf);
+    for (0..16) |_| {
+        _ = readIndirect(&c) catch return;
+        c.reader.tossBuffered();
+    }
+}
+
+const fuzzRecordRead_corpus = [_][]const u8{
+    &([1]u8{2} ++ [_]u8{ 'h', 'i', @intFromEnum(tls.ContentType.application_data) }),
+    &([1]u8{2} ++ testHandshake(.key_update, [1]u8{1}) ++ testHandshake(.new_session_ticket, [1]u8{0} ** 8) ++ fuzz_hs_ct),
+    &([1]u8{2} ++ [_]u8{ 2, 50, @intFromEnum(tls.ContentType.alert), 0, 0 }),
+    &([_]u8{ 3, @intFromEnum(tls.ContentType.handshake) } ++ testHandshake(.new_session_ticket, [1]u8{0} ** 4)),
+    &([_]u8{ 3, @intFromEnum(tls.ContentType.alert), 1, 0 }),
+    &([1]u8{0} ++ plainTestRecord(.application_data, [1]u8{0} ** 20)),
+};
+
+test "fuzz: TLS record layer survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzRecordRead, .{ .corpus = &fuzzRecordRead_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzRecordRead, &fuzzRecordRead_corpus);
 }
