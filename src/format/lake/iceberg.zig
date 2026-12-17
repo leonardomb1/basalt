@@ -1133,3 +1133,135 @@ test "iceberg: a manifest declaring its stats or equality ids as another type re
     try testing.expectEqual(7, up[0].id);
     try testing.expectEqualStrings("z", up[0].value.bytes);
 }
+
+const fuzz_fixtures = @import("../testdata/fixtures.zig").iceberg_tables;
+
+/// The fixture tables a fuzz input is laid into: a v2 table with position deletes
+/// and a v3 table with a deletion vector, each with its snapshots' ids.
+const fuzz_tables = [_]struct { prefix: []const u8, snapshots: []const i64 }{
+    .{ .prefix = "v2_posdel/", .snapshots = &.{ 1642643872149713990, 2212176763691051630, 6761234035006542298 } },
+    .{ .prefix = "v3_dv/", .snapshots = &.{ 5200954244620393536, 7298978199811784599 } },
+};
+
+/// Fixture table `t` written to `dir` with the file at `swap` (a path below the
+/// table) replaced by `bytes`; the metadata path to read it by.
+fn fuzzTable(a: std.mem.Allocator, dir: std.fs.Dir, t: usize, swap: []const u8, bytes: []const u8) ![]const u8 {
+    const prefix = fuzz_tables[t].prefix;
+    try dir.makePath("metadata");
+    try dir.makePath("data");
+    for (fuzz_fixtures) |f| if (std.mem.startsWith(u8, f[0], prefix)) {
+        const rel = f[0][prefix.len..];
+        if (std.mem.eql(u8, rel, swap)) continue;
+        if (std.mem.endsWith(u8, rel, ".metadata.json") and std.mem.startsWith(u8, swap, "metadata/v")) continue;
+        try dir.writeFile(.{ .sub_path = rel, .data = f[1] });
+    };
+    try dir.writeFile(.{ .sub_path = swap, .data = bytes });
+    const real = try dir.realpathAlloc(a, ".");
+    return std.mem.concat(a, u8, &.{ real, "/", if (std.mem.startsWith(u8, swap, "metadata/v")) swap else latestOf(t) });
+}
+
+fn latestOf(t: usize) []const u8 {
+    return if (t == 0) "metadata/v4.metadata.json" else "metadata/v3.metadata.json";
+}
+
+/// The table at `path` resolved as a read meets it, as `mode` picks: current, at its
+/// first or last snapshot by id, or by a time.
+fn fuzzResolve(a: std.mem.Allocator, t: usize, path: []const u8, mode: u8) void {
+    const snaps = fuzz_tables[t].snapshots;
+    const at: table.At = switch (mode & 3) {
+        0 => .{},
+        1 => .{ .snapshot_id = snaps[0] },
+        2 => .{ .snapshot_id = snaps[snaps.len - 1] },
+        else => .{ .timestamp_us = 1_796_916_276_934_000 },
+    };
+    _ = resolve(a, path, at, null) catch {};
+}
+
+/// Arbitrary text as a table's newest metadata file, the table's manifests beside it.
+fn fuzzIcebergMetadata(_: void, input: []const u8) anyerror!void {
+    const t: usize = if (input.len > 0) input[0] & 1 else 0;
+    const body = if (input.len > 0) input[1..] else input;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    fuzzResolve(a, t, try fuzzTable(a, tmp.dir, t, "metadata/v9.metadata.json", body), if (input.len > 0) input[0] >> 1 else 0);
+}
+
+const fuzzIcebergMetadata_corpus = blk: {
+    @setEvalBranchQuota(100_000);
+    var out: []const []const u8 = &.{};
+    for (fuzz_fixtures) |f| for (fuzz_tables, 0..) |tb, i| {
+        if (std.mem.startsWith(u8, f[0], tb.prefix) and std.mem.endsWith(u8, f[0], ".metadata.json"))
+            out = out ++ &[_][]const u8{&[_]u8{i} ++ f[1]};
+    };
+    break :blk out[0..].*;
+};
+
+const fuzzIceberg_dict = [_][]const u8{ "{", "}", "[", "]", "\"", ":", ",", "null", "-1", "0", "2147483647", "9223372036854775807", "\"snapshot-id\"", "\"current-snapshot-id\"", "\"schema-id\"", "\"current-schema-id\"", "\"fields\"", "\"type\"", "\"struct\"", "\"list\"", "\"map\"", "\"element\"", "\"decimal(9,2)\"", "\"fixed[4]\"", "\"timestamp_ns\"", "\"variant\"", "\"id\"", "\"location\"", "\"manifest-list\"", "\"partition-specs\"", "\"transform\"", "\"bucket[16]\"", "\"truncate[3]\"", "\"day\"", "\"snapshot-log\"", "\"timestamp-ms\"", "\"format-version\"", "3", "file:/", "/", ".." };
+
+test "fuzz: iceberg metadata survives arbitrary text" {
+    try std.testing.fuzz({}, fuzzIcebergMetadata, .{ .corpus = &fuzzIcebergMetadata_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzIcebergMetadata, &fuzzIcebergMetadata_corpus);
+    try @import("../../testing/fuzzutil.zig").poundText(fuzzIcebergMetadata, &fuzzIcebergMetadata_corpus, &fuzzIceberg_dict);
+}
+
+/// One Avro file of a fixture table: its path below the table, its schema, and its
+/// records' bytes as one block of `count`, inflated from the file's blocks.
+const FuzzAvro = struct { table: usize, rel: []const u8, schema: []const u8 };
+
+var fuzz_avros: []const FuzzAvro = &.{};
+
+fn fuzzLong(in: *std.Io.Reader) !i64 {
+    const varint = @import("../../base/varint.zig");
+    return varint.unzigzag((try varint.take(in)) orelse return error.EndOfStream);
+}
+
+/// The fixture tables' manifest lists and manifests, each split into its schema and
+/// a seed input: its index, its record count and its records inflated.
+fn fuzzAvroSeeds(a: std.mem.Allocator, seeds: *std.array_list.Managed([]const u8)) ![]const FuzzAvro {
+    var out = std.array_list.Managed(FuzzAvro).init(a);
+    for (fuzz_fixtures) |f| for (fuzz_tables, 0..) |tb, ti| {
+        if (!std.mem.startsWith(u8, f[0], tb.prefix) or !std.mem.endsWith(u8, f[0], ".avro")) continue;
+        var in = std.Io.Reader.fixed(f[1]);
+        const head = try avro.readHeader(a, &in);
+        var records = std.array_list.Managed(u8).init(a);
+        var count: usize = 0;
+        while (in.seek < f[1].len) {
+            count += @intCast(try fuzzLong(&in));
+            const block = try in.take(@intCast(try fuzzLong(&in)));
+            var raw = std.Io.Reader.fixed(block);
+            var inf = inflate.Inflate.init(&raw, .raw, try a.alloc(u8, inflate.buffer_len));
+            try records.appendSlice(try inf.reader.allocRemaining(a, .unlimited));
+            _ = try in.take(16);
+        }
+        try seeds.append(try std.mem.concat(a, u8, &.{ &.{ @intCast(out.items.len), @intCast(count) }, records.items }));
+        try out.append(.{ .table = ti, .rel = f[0][tb.prefix.len..], .schema = head.schema_text });
+    };
+    return out.items;
+}
+
+/// Arbitrary records as one manifest list or manifest of a table, under that file's
+/// own schema: the input's first byte picks the file, its second the record count.
+fn fuzzIcebergManifest(_: void, input: []const u8) anyerror!void {
+    if (input.len < 2 or fuzz_avros.len == 0) return;
+    const f = fuzz_avros[(input[0] & 31) % fuzz_avros.len];
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bytes = try @import("../avro/testing_util.zig").file(a, f.schema, .null, &.{.{ .count = input[1], .bytes = input[2..] }});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    fuzzResolve(a, f.table, try fuzzTable(a, tmp.dir, f.table, f.rel, bytes), input[0] >> 5);
+}
+
+test "fuzz: iceberg manifest lists and manifests survive arbitrary records" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    var seeds = std.array_list.Managed([]const u8).init(ar.allocator());
+    fuzz_avros = try fuzzAvroSeeds(ar.allocator(), &seeds);
+    defer fuzz_avros = &.{};
+    try std.testing.fuzz({}, fuzzIcebergManifest, .{ .corpus = seeds.items });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzIcebergManifest, seeds.items);
+}
