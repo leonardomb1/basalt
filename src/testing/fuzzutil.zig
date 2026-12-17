@@ -8,15 +8,17 @@
 //! decoders' bugs are shallow too — the first one fell to the empty input.
 //!
 //! Deterministic on purpose: a failure reproduces by running the same test
-//! again, no crash file needed. The default budget of 500 iterations keeps all
-//! the harnesses together to a few seconds of a Debug test run, so the suite
-//! stays fast enough to keep being run; `FUZZ_ITERS=200000` makes a real hunt,
-//! and `FUZZ_SECONDS` caps each harness's time so one slow harness cannot hold
-//! the hunt (`zig build fuzz`).
+//! again, no crash file needed. The default budget, 500 iterations or one second
+//! a harness, whichever ends first, keeps all the harnesses together to about a
+//! minute of a Debug test run on a slow CI runner, so the suite stays fast enough
+//! to keep being run; `FUZZ_ITERS=200000` makes a real hunt, and `FUZZ_SECONDS`
+//! sets each harness's time instead (`zig build fuzz`). A run cut by time ran the
+//! same first inputs, so a failure still reproduces.
 
 const std = @import("std");
 
 const default_iters = 500;
+const default_seconds = 1;
 
 /// Half the runs mutate a corpus entry (truncated, bit-flipped, or stamped with an
 /// extreme length field, where bounds bugs live); the other half are random noise.
@@ -73,22 +75,22 @@ pub fn tlv(comptime tag: u8, comptime body: []const u8) []const u8 {
 }
 
 /// A harness's budget: `default` runs, or `FUZZ_ITERS`, stopping early once
-/// `FUZZ_SECONDS` have passed since `start`.
+/// `FUZZ_SECONDS` (`default_seconds` when unset) have passed since `start`.
 pub const Run = struct {
     iters: usize,
-    deadline: ?i128,
+    deadline: i128,
     done: usize = 0,
 
     pub fn start(default: usize) Run {
         const iters = if (std.posix.getenv("FUZZ_ITERS")) |s| std.fmt.parseInt(usize, s, 10) catch default else default;
-        const secs = if (std.posix.getenv("FUZZ_SECONDS")) |s| std.fmt.parseInt(u32, s, 10) catch null else null;
-        return .{ .iters = iters, .deadline = if (secs) |n| std.time.nanoTimestamp() + @as(i128, n) * std.time.ns_per_s else null };
+        const secs = if (std.posix.getenv("FUZZ_SECONDS")) |s| std.fmt.parseInt(u32, s, 10) catch default_seconds else default_seconds;
+        return .{ .iters = iters, .deadline = std.time.nanoTimestamp() + @as(i128, secs) * std.time.ns_per_s };
     }
 
     /// The next run's index, or null once the budget is spent.
     pub fn next(self: *Run) ?usize {
         if (self.done >= self.iters) return null;
-        if (self.deadline) |d| if (std.time.nanoTimestamp() >= d) return null;
+        if (std.time.nanoTimestamp() >= self.deadline) return null;
         self.done += 1;
         return self.done - 1;
     }
