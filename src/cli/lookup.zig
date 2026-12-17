@@ -409,15 +409,20 @@ fn pastComments(stmt: []const u8) []const u8 {
     return stmt[i..];
 }
 
-/// The words of leading comments, their markers dropped; null when there are none.
+/// The words of the leading comments directly above a statement, their markers
+/// dropped; null when there are none. A blank line ends a block of comments, so a
+/// file's header above a blank line is no doc of the declaration after it.
 fn commentText(arena: std.mem.Allocator, lead: []const u8) !?[]const u8 {
     var out = std.array_list.Managed(u8).init(arena);
     var i: usize = 0;
+    var last: usize = 0;
     while (i < lead.len) {
         const sp = sql_lexer.spanAt(lead, i) orelse {
             i += 1;
             continue;
         };
+        if (std.mem.count(u8, lead[last..i], "\n") > 1) out.clearRetainingCapacity();
+        last = sp.end;
         var body = lead[i..sp.end];
         body = if (sp.kind == .line_comment) body[2..] else if (body.len >= 4) body[2 .. body.len - 2] else "";
         var words = std.mem.tokenizeAny(u8, body, " \t\r\n*");
@@ -427,6 +432,7 @@ fn commentText(arena: std.mem.Allocator, lead: []const u8) !?[]const u8 {
         }
         i = sp.end;
     }
+    if (std.mem.count(u8, lead[last..], "\n") > 1) return null;
     return if (out.items.len == 0) null else out.items;
 }
 
@@ -695,4 +701,14 @@ test "writeHover and writeDefinition: offsets and columns in UTF-16 units past t
     aw = std.Io.Writer.Allocating.init(a);
     try writeHover(&aw.writer, null, t2, true);
     try testing.expectEqualStrings("null", aw.written());
+}
+
+test "commentText: a declaration's doc is the comment block directly above it, a blank line ending the one before" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("First ship date counted.", (try commentText(a, "-- Revenue per ship mode.\n\n-- First ship date counted.\n")).?);
+    try std.testing.expectEqualStrings("one two", (try commentText(a, "-- one\n-- two\n")).?);
+    try std.testing.expect((try commentText(a, "-- File header.\n\n")) == null);
+    try std.testing.expectEqualStrings("a b", (try commentText(a, "/* a\n\n b */\n")).?);
 }
