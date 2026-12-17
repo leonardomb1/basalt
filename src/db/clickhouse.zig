@@ -576,3 +576,67 @@ test "clickhouse: a mid-stream exception block yields its Code line" {
     try std.testing.expectEqualStrings("Code: 395. DB::Exception: Value passed to 'throwIf' function is non-zero. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)", exceptionText(body).?);
     try std.testing.expect(exceptionText("garbage") == null);
 }
+
+/// A reply body read as a query's cursor reads it: framed message by message by
+/// `feedNext` into the Arrow reader and every batch decoded, an `__exception__` block
+/// where a message should start taken for the error; the summary header's parse too.
+fn fuzzReply(_: void, input: []const u8) anyerror!void {
+    const gpa = std.testing.allocator;
+    std.mem.doNotOptimizeAway(exceptionText(input));
+    std.mem.doNotOptimizeAway(writtenRows(input));
+    var conn: Conn = .{ .gpa = gpa, .opts = .{ .host = "" }, .client = undefined, .base = "", .err_buf = .init(gpa) };
+    defer conn.err_buf.deinit();
+    var body = std.Io.Reader.fixed(input);
+    const cur = try gpa.create(Cursor);
+    cur.* = .{ .conn = &conn, .x = .init(gpa), .buf = .init(gpa) };
+    defer cur.free();
+    cur.x.body = &body;
+    cur.reader = arrow.Reader.openFeed(cur.x.arena.allocator(), .{ .ctx = cur, .next = Cursor.feedNext }, null) catch return;
+    defer cur.reader.close();
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    while (cur.reader.next(ar.allocator()) catch return) |_| {}
+}
+
+test "fuzz: ClickHouse reply bodies survive arbitrary bytes" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const V = @import("../exec/value.zig").Value;
+    const column = @import("../exec/column.zig");
+    const fields = [_]types.Schema.Field{
+        .{ .name = "i", .ty = types.Type.init(.int).asNullable() },
+        .{ .name = "s", .ty = types.Type.init(.string).asNullable() },
+        .{ .name = "b", .ty = types.Type.init(.bool) },
+        .{ .name = "d", .ty = types.Type.decimal(18, 2) },
+        .{ .name = "dt", .ty = types.Type.init(.date) },
+        .{ .name = "ts", .ty = types.Type.init(.timestamp) },
+        .{ .name = "f", .ty = types.Type.init(.float) },
+        .{ .name = "by", .ty = types.Type.init(.bytes).asNullable() },
+    };
+    const schema = types.Schema{ .fields = &fields };
+    const rows = [_][8]V{
+        .{ .{ .int = 1 }, .{ .string = "ana" }, .{ .bool = true }, .{ .decimal = .{ .unscaled = 1050, .scale = 2 } }, .{ .date = 20000 }, .{ .timestamp = 1_700_000_000_000_000 }, .{ .float = 1.5 }, .{ .bytes = "\x00\xff" } },
+        .{ .null, .null, .{ .bool = false }, .{ .decimal = .{ .unscaled = -3, .scale = 2 } }, .{ .date = -1 }, .{ .timestamp = 0 }, .{ .float = -2.25 }, .null },
+    };
+    const cols = try a.alloc(column.Column, fields.len);
+    for (cols, 0..) |*c, k| {
+        var b = column.Builder.init(a, fields[k].ty);
+        for (rows) |r| try b.append(r[k]);
+        c.* = try b.finish();
+    }
+    var out = std.Io.Writer.Allocating.init(a);
+    var sw = try arrow_write.StreamWriter.init(a, &out.writer, schema, &.{});
+    try sw.writeBatch(a, .{ .schema = &schema, .columns = cols, .len = rows.len });
+    const head_len = out.written().len;
+    try sw.finish();
+    const whole = out.written();
+    const corpus = [_][]const u8{
+        whole,
+        try std.mem.concat(a, u8, &.{ whole[0..head_len], "\r\n__exception__\r\nabc\r\nCode: 395. DB::Exception: boom\r\n3 abc\r\n__exception__\r\n" }),
+        "{\"read_rows\":\"3\",\"written_rows\":\"3\",\"written_bytes\":\"1568\"}",
+    };
+    try std.testing.fuzz({}, fuzzReply, .{ .corpus = &corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzReply, &corpus);
+}

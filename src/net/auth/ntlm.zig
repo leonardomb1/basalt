@@ -796,3 +796,33 @@ test "utf16le on format/utf16 equals std's encoding, and invalid UTF-8 is still 
     for ([_][]const u8{ "\xff", "a\xed\xa0\x80", "\xc0\xaf", "pass\xf0\x9f" }) |s|
         try std.testing.expectError(error.NtlmUnsupported, utf16le(gpa, s));
 }
+
+/// A CHALLENGE_MESSAGE through the whole Type 3 build under each MIC mode, its AV
+/// pairs rewritten with an SPN; std.testing.allocator, so a leak on a refusal fails.
+fn fuzzChallenge(_: void, input: []const u8) anyerror!void {
+    const gpa = std.testing.allocator;
+    const cred = Credential{ .domain = "Domain", .user = "User", .password = "Password", .workstation = "COMPUTER" };
+    for ([_]Mic{ .none, .raw, .spnego }) |mic| {
+        const ex = Exchange{ .negotiate = signature ++ "\x01\x00\x00\x00", .challenge = input, .spn = if (mic == .none) "" else "cifs/Server", .mic = mic };
+        const a = authenticateKeyed(gpa, cred, ex, 0, [_]u8{0xaa} ** 8) catch continue;
+        gpa.free(a.msg);
+    }
+}
+
+const fuzzutil = @import("../../testing/fuzzutil.zig");
+const unhex = fuzzutil.unhex;
+
+const fuzzChallenge_corpus = [_][]const u8{
+    unhex(example_challenge),
+    unhex(stamped_challenge),
+    unhex("4e544c4d53535000" ++ "02000000" ++ "0c000c0038000000" ++ "15828ae2" ++ "0123456789abcdef" ++ "0000000000000000" ++
+        "3400340044000000" ++ "0000000000000000" ++ "530065007200760065007200" ++
+        "02000c0044006f006d00610069006e00" ++ "0600040002000000" ++ "070008000102030405060708" ++
+        "090008006300690066007300" ++ "00000000"),
+    unhex("4e544c4d53535000" ++ "02000000" ++ "0000000000000000" ++ "05028000" ++ "0123456789abcdef"),
+};
+
+test "fuzz: NTLM challenge parse and AV pair rewrite survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzChallenge, .{ .corpus = &fuzzChallenge_corpus });
+    try fuzzutil.pound(fuzzChallenge, &fuzzChallenge_corpus);
+}

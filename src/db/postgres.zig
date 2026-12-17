@@ -977,3 +977,97 @@ test "a refused login keeps the server's words as the note, as user@host:port: w
         try std.testing.expect(std.mem.indexOf(u8, note, "s3cret") == null);
     }
 }
+
+/// A backend message stream read as the connection reads it, each message given to
+/// the parser of its type: a RowDescription types the DataRows after it, cell by cell
+/// through the wire converters; ErrorResponse, Authentication (md5 salt, SCRAM
+/// attributes), CommandComplete and ReadyForQuery as their readers take them.
+fn fuzzBackend(_: void, input: []const u8) anyerror!void {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var conn = Conn{ .wire = .{ .gpa = gpa, .stream = undefined, .msg = .init(gpa) } };
+    defer conn.wire.msg.deinit();
+    defer if (conn.wire.last_error.len > 0) gpa.free(conn.wire.last_error);
+    var builders: []column.Builder = &.{};
+    var r = std.Io.Reader.fixed(input);
+    while (true) {
+        const t = readMessage(&r, &conn.wire.msg) catch break;
+        const p = conn.wire.msg.items;
+        switch (t) {
+            'T' => {
+                const rd = parseRowDescription(a, p) catch continue;
+                conn.cols = rd.cols;
+                builders = try a.alloc(column.Builder, rd.cols.len);
+                for (builders, rd.cols) |*b, c| b.* = column.Builder.init(a, c.engine_type);
+            },
+            'D' => parseDataRow(&conn, p, builders) catch {},
+            'E' => try conn.serverError(p),
+            'R' => {
+                const code = authCode(p) catch continue;
+                std.mem.doNotOptimizeAway(authName(code));
+                if (code == 11 or code == 12) for ("rsiv") |k| if (scramAttr(p[4..], k)) |v| {
+                    if (k == 'i') _ = scramIterations(v) catch {};
+                };
+            },
+            'C' => {
+                std.mem.doNotOptimizeAway(changedRows(p));
+                std.mem.doNotOptimizeAway(parseCopyCount(p));
+            },
+            else => {},
+        }
+    }
+    for (builders) |*b| _ = b.finish() catch {};
+}
+
+/// `t` with its length, at comptime, as a server frames a backend message.
+fn pgMsg(comptime t: u8, comptime body: []const u8) []const u8 {
+    comptime {
+        const out = ([_]u8{t} ++ std.mem.toBytes(std.mem.nativeToBig(u32, body.len + 4)) ++ body[0..body.len].*);
+        return &out;
+    }
+}
+
+/// One RowDescription field: `name`, type `oid`, `typmod`, text format.
+fn pgField(comptime name: []const u8, comptime oid: i32, comptime typmod: i32) []const u8 {
+    comptime {
+        const out = (name[0..name.len].* ++ [_]u8{0} ++ [_]u8{0} ** 6 ++ std.mem.toBytes(std.mem.nativeToBig(i32, oid)) ++
+            [_]u8{ 0xff, 0xff } ++ std.mem.toBytes(std.mem.nativeToBig(i32, typmod)) ++ [_]u8{ 0, 0 });
+        return &out;
+    }
+}
+
+/// One DataRow cell: its length and text, or -1 for NULL.
+fn pgCell(comptime text: ?[]const u8) []const u8 {
+    comptime {
+        const s = text orelse return &[_]u8{ 0xff, 0xff, 0xff, 0xff };
+        const out = std.mem.toBytes(std.mem.nativeToBig(u32, s.len)) ++ s[0..s.len].*;
+        return &out;
+    }
+}
+
+const fuzz_pg_rowdesc = pgMsg('T', "\x00\x0b" ++ pgField("i", 23, -1) ++ pgField("t", 25, -1) ++ pgField("n", 1700, (12 << 16 | 3) + 4) ++
+    pgField("b", 16, -1) ++ pgField("f", 701, -1) ++ pgField("d", 1082, -1) ++ pgField("ts", 1114, -1) ++
+    pgField("tz", 1184, -1) ++ pgField("by", 17, -1) ++ pgField("tm", 1083, -1) ++ pgField("big", 20, -1));
+
+const fuzzBackend_corpus = [_][]const u8{
+    fuzz_pg_rowdesc ++
+        pgMsg('D', "\x00\x0b" ++ pgCell("42") ++ pgCell("héllo") ++ pgCell("-123456789.125") ++ pgCell("t") ++ pgCell("1.5e300") ++
+            pgCell("2024-02-29") ++ pgCell("2024-02-29 23:59:59.999999") ++ pgCell("1999-12-31 23:00:00+05:30") ++
+            pgCell("\\x01ff5c") ++ pgCell("12:34:56.5") ++ pgCell("-9223372036854775808")) ++
+        pgMsg('D', "\x00\x0b" ++ pgCell(null) ++ pgCell("") ++ pgCell("NaN") ++ pgCell("f") ++ pgCell("-Infinity") ++
+            pgCell("infinity") ++ pgCell("0001-01-01 00:00:00 BC") ++ pgCell(null) ++ pgCell("\\001a\\\\b") ++ pgCell("24:00:00") ++ pgCell("0")) ++
+        pgMsg('C', "SELECT 2\x00") ++ pgMsg('Z', "I"),
+    pgMsg('E', "SERROR\x00VERROR\x00C40P01\x00Mdeadlock detected\x00\x00") ++ pgMsg('Z', "E"),
+    pgMsg('R', "\x00\x00\x00\x05\x01\x02\x03\x04") ++ pgMsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00") ++
+        pgMsg('R', "\x00\x00\x00\x0br=abcdefXYZ,s=QSXCR+Q6sek8bf92,i=4096") ++
+        pgMsg('R', "\x00\x00\x00\x0cv=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") ++ pgMsg('R', "\x00\x00\x00\x00") ++
+        pgMsg('S', "TimeZone\x00UTC\x00") ++ pgMsg('K', "\x00\x00\x00\x01\x00\x00\x00\x02") ++ pgMsg('Z', "I"),
+    pgMsg('G', "\x00\x00\x01\x00\x00") ++ pgMsg('C', "COPY 42\x00") ++ pgMsg('C', "INSERT 0 5\x00") ++ pgMsg('Z', "T"),
+};
+
+test "fuzz: PostgreSQL backend messages survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzBackend, .{ .corpus = &fuzzBackend_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzBackend, &fuzzBackend_corpus);
+}

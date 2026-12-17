@@ -1501,3 +1501,82 @@ test "the first login to a realm goes to the KDC that answers a connect first, w
     try std.testing.expect(std.time.milliTimestamp() - t0 < 2000);
     try std.testing.expectEqual(@as(?usize, null), fastestKdc(&.{ "kdc.invalid:88", "kdc2.invalid:88" }, 5000));
 }
+
+/// The first byte picks the decoder, the rest is its input: a KDC reply as sent
+/// (0), an EncKDCRepPart sealed under the test key inside a valid AS-REP so the
+/// decode behind the integrity check is reached (1), a service's GSS token as sent
+/// (2), an EncAPRepPart sealed the same way (3), a KRB-ERROR's PA-ETYPE-INFO2 and
+/// error mapping (4). std.testing.allocator, so a leak on a refusal fails.
+fn fuzzKdc(_: void, input: []const u8) anyerror!void {
+    if (input.len == 0) return;
+    const gpa = std.testing.allocator;
+    const cred = Credential{ .user = "me", .password = "p", .realm = "CORP.LOCAL" };
+    var key = Key{ .etype = etype_aes256, .len = 32 };
+    @memset(&key.bytes, 0x42);
+    const body = input[1..];
+    var b = B.init(gpa);
+    defer b.deinit();
+    switch (input[0] % 5) {
+        0, 1 => {
+            const rep = if (input[0] % 5 == 0) body else try b.tag(0x6b, &.{try b.seq(&.{
+                try b.ctx(0, try b.int(pvno)),
+                try b.ctx(1, try b.int(11)),
+                try b.ctx(3, try b.str(cred.realm)),
+                try b.ctx(5, try b.tag(0x61, &.{try b.seq(&.{try b.ctx(0, try b.int(pvno))})})),
+                try b.ctx(6, try b.encrypted(etype_aes256, null, try b.keep(try encrypt(gpa, &key, 3, body)))),
+            })});
+            const t = kdcReply(gpa, cred, rep, &key, 3, "the login", 4242) catch return;
+            gpa.free(t.der);
+            gpa.free(t.realm);
+        },
+        2, 3 => {
+            var ctx = Context{ .token = &.{}, .ticket_key = key, .subkey = .{ .etype = etype_aes128, .len = 16 }, .sent_us = parseTime(fuzz_ctime) * 1_000_000 + 123_456 };
+            @memset(&ctx.subkey.bytes, 0x5c);
+            const tok = if (input[0] % 5 == 2) body else try b.tag(0x6f, &.{try b.seq(&.{
+                try b.ctx(0, try b.int(pvno)),
+                try b.ctx(1, try b.int(15)),
+                try b.ctx(2, try b.encrypted(etype_aes256, null, try b.keep(try encrypt(gpa, &key, 12, body)))),
+            })});
+            _ = acceptReply(gpa, &ctx, tok) catch return;
+        },
+        else => {
+            const e = El.at(body, 0) orelse return;
+            const err = if (e.tag == 0x7e) e.inner() orelse return else e;
+            var salt_buf: [512]u8 = undefined;
+            _ = s2kParams(err, cred, &salt_buf) catch {};
+            const refused = kdcError(err, cred, "the login");
+            std.mem.doNotOptimizeAway(refused);
+        },
+    }
+}
+
+/// The authenticator time the fuzzed AP-REPs answer.
+const fuzz_ctime = "20261005170729Z";
+
+const fuzzutil = @import("../../testing/fuzzutil.zig");
+const tlv = fuzzutil.tlv;
+
+const fuzz_krb_error = tlv(0x7e, tlv(0x30, tlv(0xa4, tlv(0x18, fuzz_ctime)) ++ tlv(0xa6, "\x02\x01\x19") ++ tlv(0xab, tlv(0x1b, "needs preauth")) ++
+    tlv(0xac, tlv(0x04, tlv(0x30, tlv(0x30, tlv(0xa1, "\x02\x01\x13") ++ tlv(0xa2, tlv(0x04, tlv(0x30, tlv(0x30, tlv(0xa0, "\x02\x01\x11")) ++
+        tlv(0x30, tlv(0xa0, "\x02\x01\x12") ++ tlv(0xa1, tlv(0x1b, "CORP.LOCALme")) ++ tlv(0xa2, tlv(0x04, "\x00\x00\x10\x00"))))))))))));
+
+const fuzzKdc_corpus = [_][]const u8{
+    "\x00" ++ fuzz_krb_error,
+    "\x00" ++ tlv(0x6b, tlv(0x30, tlv(0xa0, "\x02\x01\x05") ++ tlv(0xa1, "\x02\x01\x0b") ++ tlv(0xa3, tlv(0x1b, "CORP.LOCAL")) ++
+        tlv(0xa5, tlv(0x61, tlv(0x30, tlv(0xa0, "\x02\x01\x05")))) ++ tlv(0xa6, tlv(0x30, tlv(0xa0, "\x02\x01\x12") ++ tlv(0xa2, tlv(0x04, "\x5a" ** 44)))))),
+    "\x01" ++ tlv(0x79, tlv(0x30, tlv(0xa0, tlv(0x30, tlv(0xa0, "\x02\x01\x12") ++ tlv(0xa1, tlv(0x04, "\x11" ** 32)))) ++
+        tlv(0xa1, tlv(0x30, "")) ++ tlv(0xa2, "\x02\x02\x10\x92") ++ tlv(0xa3, tlv(0x03, "\x00\x00\x00\x00\x00")) ++
+        tlv(0xa7, tlv(0x18, fuzz_ctime)) ++ tlv(0xa9, tlv(0x1b, "CORP.LOCAL")))),
+    "\x02" ++ tlv(0x60, oid_krb5 ++ "\x02\x00" ++ tlv(0x6f, tlv(0x30, tlv(0xa0, "\x02\x01\x05") ++ tlv(0xa1, "\x02\x01\x0f") ++
+        tlv(0xa2, tlv(0x30, tlv(0xa0, "\x02\x01\x12") ++ tlv(0xa2, tlv(0x04, "\x5a" ** 40))))))),
+    "\x02" ++ tlv(0x60, oid_krb5 ++ "\x03\x00" ++ fuzz_krb_error),
+    "\x03" ++ tlv(0x7b, tlv(0x30, tlv(0xa0, tlv(0x18, fuzz_ctime)) ++ tlv(0xa1, "\x02\x03\x01\xe2\x40") ++
+        tlv(0xa2, tlv(0x30, tlv(0xa0, "\x02\x01\x11") ++ tlv(0xa1, tlv(0x04, "\x77" ** 16)))))),
+    "\x04" ++ fuzz_krb_error,
+    "\x04" ++ tlv(0x30, tlv(0xa4, tlv(0x18, "99991231235959Z")) ++ tlv(0xa6, "\x02\x01\x25")),
+};
+
+test "fuzz: Kerberos KDC replies, AP-REP and KRB-ERROR survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzKdc, .{ .corpus = &fuzzKdc_corpus });
+    try fuzzutil.pound(fuzzKdc, &fuzzKdc_corpus);
+}
