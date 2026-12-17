@@ -402,6 +402,7 @@ getting data out of the systems that hold it and into the ones that need it:
 ```console
 zig build test          # unit, end-to-end and documentation tests
 zig build coverage      # line coverage of src/ (needs kcov)
+zig build fuzz -Doptimize=ReleaseSafe   # every fuzz harness, 200000 mutations each
 zig build wasm && node tests/wasm/smoke.mjs   # basalt.wasm and its smoke test
 zig fmt --check src tests tools build.zig
 ```
