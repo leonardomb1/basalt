@@ -20,6 +20,8 @@
 //!   read a union field no longer active (`Response.ownFraming`).
 //! - A chunk claiming a size within two bytes of 2^64 fails the body; std's chunked
 //!   reader overflowed adding the chunk's CRLF to it.
+//! - A chunk size is hex digits only, at least one, within u64; std read the
+//!   letters g-z as digits 16-35 and let some 17-digit sizes wrap.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -840,7 +842,7 @@ pub const Response = struct {
         const in = hr.in;
         len: switch (left.*) {
             .head => {
-                var cp: http.ChunkParser = .init;
+                var cp: ChunkHead = .{};
                 while (true) {
                     const i = cp.feed(in.buffered());
                     in.toss(i);
@@ -874,6 +876,50 @@ pub const Response = struct {
             },
         }
     }
+
+    /// A chunk's size line (RFC 9112 7.1): one or more hex digits, then an extension
+    /// from `;` or blank space, then CRLF or a bare LF. Unlike std's ChunkParser it
+    /// takes no letter past `f` as a digit, needs a digit, and refuses a size past
+    /// u64 instead of wrapping it.
+    const ChunkHead = struct {
+        state: enum { size, ext, r, data, invalid } = .size,
+        chunk_len: u64 = 0,
+        digits: u8 = 0,
+
+        fn feed(p: *ChunkHead, bytes: []const u8) usize {
+            for (bytes, 0..) |c, i| switch (p.state) {
+                .size => switch (c) {
+                    '0'...'9', 'a'...'f', 'A'...'F' => {
+                        if (p.chunk_len > std.math.maxInt(u64) >> 4) return p.fail(i);
+                        p.chunk_len = p.chunk_len << 4 | (std.fmt.charToDigit(c, 16) catch unreachable);
+                        p.digits = 1;
+                    },
+                    ';', ' ', '\t' => p.state = if (p.digits == 0) .invalid else .ext,
+                    '\r' => p.state = if (p.digits == 0) .invalid else .r,
+                    '\n' => return p.end(i),
+                    else => return p.fail(i),
+                },
+                .ext => switch (c) {
+                    '\r' => p.state = .r,
+                    '\n' => return p.end(i),
+                    else => {},
+                },
+                .r => return if (c == '\n') p.end(i) else p.fail(i),
+                .data, .invalid => return i,
+            };
+            return bytes.len;
+        }
+
+        fn end(p: *ChunkHead, i: usize) usize {
+            p.state = if (p.digits == 0) .invalid else .data;
+            return i + 1;
+        }
+
+        fn fail(p: *ChunkHead, i: usize) usize {
+            p.state = .invalid;
+            return i;
+        }
+    };
 
     fn chunkMove(in: *Reader, w: ?*Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         return if (w) |to| in.stream(to, limit) else in.discard(limit);
@@ -2253,6 +2299,31 @@ test "a chunk claiming a size within two bytes of 2^64 fails the body, never ove
         var sink_buf: [16]u8 = undefined;
         var sink = std.Io.Writer.Discarding.init(&sink_buf);
         try std.testing.expectError(error.ReadFailed, body.streamRemaining(&sink.writer));
+    }
+}
+
+/// `answer`'s chunked body read whole into `out`, or the read's failure.
+fn readChunked(answer: []const u8, out: []u8) ![]const u8 {
+    var in_buf: [256]u8 = undefined;
+    var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = answer }});
+    var conn: Connection = undefined;
+    var req = offlineRequest(&src.interface, &conn, .GET, .not_allowed);
+    var resp = try req.receiveHead(&.{});
+    var transfer: [64]u8 = undefined;
+    const body = resp.framedReader(&transfer);
+    var w = std.Io.Writer.fixed(out);
+    _ = try body.streamRemaining(&w);
+    return w.buffered();
+}
+
+test "a chunk size with a letter past f, no digit, or more than 64 bits fails the body, never read as another length" {
+    const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    var out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("abcdefghijklmnopq", try readChunked(head ++ "B;x=1\r\nabcdefghijk\r\n6 \r\nlmnopq\r\n0\r\n\r\n", &out));
+    for ([_][]const u8{ "g\r\n0123456789abcdef\r\n0\r\n\r\n", "\r\nabc\r\n0\r\n\r\n", ";x\r\nabc\r\n0\r\n\r\n", "1fffffffffffffff0\r\nabc\r\n0\r\n\r\n", "10000000000000000\r\n\r\n" }) |chunks| {
+        var buf: [128]u8 = undefined;
+        const answer = try std.fmt.bufPrint(&buf, head ++ "{s}", .{chunks});
+        try std.testing.expectError(error.ReadFailed, readChunked(answer, &out));
     }
 }
 
