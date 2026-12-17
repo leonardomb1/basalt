@@ -10,7 +10,9 @@
 //! Deterministic on purpose: a failure reproduces by running the same test
 //! again, no crash file needed. The default budget of 500 iterations keeps all
 //! the harnesses together to a few seconds of a Debug test run, so the suite
-//! stays fast enough to keep being run; `FUZZ_ITERS=200000` makes a real hunt.
+//! stays fast enough to keep being run; `FUZZ_ITERS=200000` makes a real hunt,
+//! and `FUZZ_SECONDS` caps each harness's time so one slow harness cannot hold
+//! the hunt (`zig build fuzz`).
 
 const std = @import("std");
 
@@ -22,13 +24,12 @@ pub fn pound(
     comptime testOne: fn (ctx: void, input: []const u8) anyerror!void,
     corpus: []const []const u8,
 ) !void {
-    const iters = iterations();
+    var run = Run.start(default_iters);
     var prng = std.Random.DefaultPrng.init(0xba5a17_f011);
     const r = prng.random();
     var buf: [4096]u8 = undefined;
 
-    var i: usize = 0;
-    while (i < iters) : (i += 1) {
+    while (run.next()) |_| {
         var len: usize = 0;
         if (corpus.len > 0 and r.boolean()) {
             const base = corpus[r.uintLessThan(usize, corpus.len)];
@@ -71,11 +72,27 @@ pub fn tlv(comptime tag: u8, comptime body: []const u8) []const u8 {
     }
 }
 
-/// The iterations a harness runs: `default_iters`, or `FUZZ_ITERS` for a real hunt.
-fn iterations() usize {
-    const s = std.posix.getenv("FUZZ_ITERS") orelse return default_iters;
-    return std.fmt.parseInt(usize, s, 10) catch default_iters;
-}
+/// A harness's budget: `default` runs, or `FUZZ_ITERS`, stopping early once
+/// `FUZZ_SECONDS` have passed since `start`.
+pub const Run = struct {
+    iters: usize,
+    deadline: ?i128,
+    done: usize = 0,
+
+    pub fn start(default: usize) Run {
+        const iters = if (std.posix.getenv("FUZZ_ITERS")) |s| std.fmt.parseInt(usize, s, 10) catch default else default;
+        const secs = if (std.posix.getenv("FUZZ_SECONDS")) |s| std.fmt.parseInt(u32, s, 10) catch null else null;
+        return .{ .iters = iters, .deadline = if (secs) |n| std.time.nanoTimestamp() + @as(i128, n) * std.time.ns_per_s else null };
+    }
+
+    /// The next run's index, or null once the budget is spent.
+    pub fn next(self: *Run) ?usize {
+        if (self.done >= self.iters) return null;
+        if (self.deadline) |d| if (std.time.nanoTimestamp() >= d) return null;
+        self.done += 1;
+        return self.done - 1;
+    }
+};
 
 /// `pound` for the text formats, where a flipped bit rarely makes a quote or a
 /// bracket: each run stacks a few edits on a corpus entry, splicing in a token of
@@ -86,14 +103,13 @@ pub fn poundText(
     corpus: []const []const u8,
     dict: []const []const u8,
 ) !void {
-    const iters = iterations();
+    var run = Run.start(default_iters);
     var prng = std.Random.DefaultPrng.init(0x7e47_f011);
     const r = prng.random();
     var buf: [8192]u8 = undefined;
     var tmp: [64]u8 = undefined;
 
-    var i: usize = 0;
-    while (i < iters) : (i += 1) {
+    while (run.next()) |_| {
         const base = corpus[r.uintLessThan(usize, corpus.len)];
         var len: usize = @min(buf.len, base.len);
         @memcpy(buf[0..len], base[0..len]);

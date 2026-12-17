@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
     run_unit_tests.setCwd(b.path("."));
 
     const fuzz_iters = b.option(u32, "fuzz-iters", "Mutations per harness for `zig build fuzz` (default 200000)") orelse 200_000;
+    const fuzz_seconds = b.option(u32, "fuzz-seconds", "Most seconds per harness for `zig build fuzz` (default 60)") orelse 60;
     const fuzz_tests = b.addRunArtifact(b.addTest(.{
         .name = "fuzz",
         .root_module = root_module,
@@ -105,8 +106,9 @@ pub fn build(b: *std.Build) void {
     }));
     fuzz_tests.setCwd(b.path("."));
     fuzz_tests.setEnvironmentVariable("FUZZ_ITERS", b.fmt("{d}", .{fuzz_iters}));
+    fuzz_tests.setEnvironmentVariable("FUZZ_SECONDS", b.fmt("{d}", .{fuzz_seconds}));
     fuzz_tests.has_side_effects = true;
-    b.step("fuzz", "Pound every fuzz harness with -Dfuzz-iters mutations (use -Doptimize=ReleaseSafe)").dependOn(&fuzz_tests.step);
+    b.step("fuzz", "Pound every fuzz harness with -Dfuzz-iters mutations or for -Dfuzz-seconds, whichever ends first (use -Doptimize=ReleaseSafe)").dependOn(&fuzz_tests.step);
 
     const basalt_module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

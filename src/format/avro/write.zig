@@ -478,7 +478,8 @@ fn randomValue(r: std.Random, a: std.mem.Allocator, ty: types.Type) !Value {
 
 test "fuzz: random tables of every type round-trip through each codec, any batch split" {
     const kinds = [_]types.TypeKind{ .bool, .int, .float, .decimal, .string, .bytes, .date, .time, .timestamp };
-    for (0..@import("testing_util.zig").iters(150)) |seed| {
+    var run = @import("../../testing/fuzzutil.zig").Run.start(150);
+    while (run.next()) |seed| {
         var ar = std.heap.ArenaAllocator.init(testing.allocator);
         defer ar.deinit();
         const a = ar.allocator();

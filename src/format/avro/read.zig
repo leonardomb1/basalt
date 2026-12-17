@@ -530,7 +530,8 @@ const fixtures = [_][]const u8{
 };
 
 test "fuzz: random schemas and datums read every row, alike under every codec" {
-    for (0..tu.iters(300)) |seed| {
+    var run = @import("../../testing/fuzzutil.zig").Run.start(300);
+    while (run.next()) |seed| {
         var ar = std.heap.ArenaAllocator.init(testing.allocator);
         defer ar.deinit();
         const a = ar.allocator();
@@ -571,14 +572,16 @@ test "fuzz: corrupted blocks, headers and schemas never crash, leak or hang the 
     try corpus.appendSlice(&fixtures);
     var g = tu.Gen{ .r = r, .a = a };
     for (0..24) |i| try corpus.append((try tu.randomFile(&g, @enumFromInt(i % 3), 1 + r.uintLessThan(usize, 12))).bytes);
-    for (0..tu.iters(2000)) |_| {
+    var bodies = @import("../../testing/fuzzutil.zig").Run.start(2000);
+    while (bodies.next()) |_| {
         var it = std.heap.ArenaAllocator.init(testing.allocator);
         defer it.deinit();
         const base = corpus.items[r.uintLessThan(usize, corpus.items.len)];
         readAny(try tu.mutateBody(r, it.allocator(), base, try tu.headerLen(it.allocator(), base)));
     }
     try @import("../../testing/fuzzutil.zig").pound(fuzzOne, corpus.items[0..4]);
-    for (0..tu.iters(2000)) |_| {
+    var raws = @import("../../testing/fuzzutil.zig").Run.start(2000);
+    while (raws.next()) |_| {
         var it = std.heap.ArenaAllocator.init(testing.allocator);
         defer it.deinit();
         const ia = it.allocator();

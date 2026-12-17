@@ -289,10 +289,3 @@ pub fn mutateBody(r: std.Random, a: std.mem.Allocator, bytes: []const u8, head: 
     }
     return out.items;
 }
-
-/// The iterations a fuzz test runs: `default`, or `FUZZ_ITERS` for a real hunt, as
-/// `testing/fuzzutil.zig` reads it.
-pub fn iters(default: usize) usize {
-    const s = std.posix.getenv("FUZZ_ITERS") orelse return default;
-    return std.fmt.parseInt(usize, s, 10) catch default;
-}
