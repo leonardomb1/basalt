@@ -51,7 +51,10 @@ pub fn evalRow(arena: std.mem.Allocator, expr: *const ast.Expr, batch: Batch, ro
                     .decimal => |d| .{ .decimal = decimal.negate(d) },
                     else => error.TypeMismatch,
                 },
-                .not => .{ .bool = !v.bool },
+                .not => switch (v) {
+                    .bool => |x| .{ .bool = !x },
+                    else => error.TypeMismatch,
+                },
                 .bit_not => switch (v) {
                     .int => |x| .{ .int = ~x },
                     else => error.TypeMismatch,
@@ -441,6 +444,13 @@ test "integer arithmetic overflow is an error, not a silent wrap" {
     defer ar.deinit();
     try std.testing.expectError(error.IntOverflow, evalLit(ar.allocator(), "-(-9223372036854775807 - 1)"));
     try std.testing.expectError(error.IntOverflow, evalLit(ar.allocator(), "abs(-9223372036854775807 - 1)"));
+}
+
+test "NOT of a value that is not a boolean is a type error, not a crash" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    for ([_][]const u8{ "NOT 1", "NOT 'x'", "NOT 1.5" }) |src| try std.testing.expectError(error.TypeMismatch, evalLit(ar.allocator(), src));
+    try std.testing.expect(!(try evalLit(ar.allocator(), "NOT true")).bool);
 }
 
 test "writeJsonValue through jsontext writes what it wrote, but for \\b, \\f and invalid UTF-8" {

@@ -294,3 +294,10 @@ test "check takes schema_from silently, and refuses the removed ANCHOR SCHEMA an
     const new = try checkText(a, "SELECT * FROM 'a.csv' UNION ALL BY NAME SELECT * FROM 'b.csv' WITH (schema_from = 'first');", "t.sql", ".", .{ .declarations_only = true });
     try std.testing.expectEqual(@as(usize, 0), new.len);
 }
+
+test "check refuses a LET of NOT over a number, naming the LET, rather than crash" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const got = try checkText(ar.allocator(), "LET n = NOT 1;\nSELECT $n AS x;", "t.sql", ".", .{});
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    try std.testing.expect(std.mem.indexOf(u8, got[0].msg, "LET `n`") != null);

@@ -305,7 +305,11 @@ fn unaryVec(arena: std.mem.Allocator, u: ast.Expr.Unary, batch: Batch) VecError!
             },
         },
         .not => switch (v) {
-            .scalar => |s| return .{ .scalar = if (s.isNull()) .null else .{ .bool = !s.bool } },
+            .scalar => |s| return .{ .scalar = switch (s) {
+                .null => .null,
+                .bool => |x| .{ .bool = !x },
+                else => return error.Unsupported,
+            } },
             .col => |c| {
                 if (c.ty.kind != .bool) return error.Unsupported;
                 const n = c.len;
