@@ -176,3 +176,13 @@ test "PARAM BOOL text reads as CAST reads it, and anything else is refused at ch
         try std.testing.expect(analyze.paramTextProblem(a, types.Type.init(.bool), t) != null);
     }
 }
+
+test "a DECIMAL PARAM past its digits before the point says how many it holds, not that it is no number" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ty = types.Type.decimal(18, 2);
+    try std.testing.expectEqualStrings("a number of at most 16 digits before the point, as decimal(18,2) holds", analyze.paramTextProblem(a, ty, "12345678901234567.25").?);
+    try std.testing.expect(analyze.paramTextProblem(a, ty, "1234567890123456.25") == null);
+    try std.testing.expectEqualStrings("a number", analyze.paramTextProblem(a, ty, "abc").?);
+}

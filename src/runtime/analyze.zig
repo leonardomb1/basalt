@@ -860,6 +860,8 @@ pub fn paramTextProblem(arena: std.mem.Allocator, ty: types.Type, text: []const 
         else => true,
     };
     if (ok) return null;
+    if (ty.kind == .decimal and paramFromText(arena, types.Type.decimal(38, ty.scale), text) != null)
+        return msgfmt.allocPrint(arena, "a number of at most {d} digits before the point, as {s} holds", .{ ty.precision -| ty.scale, ty.name(arena) catch "its DECIMAL" }) catch "a number";
     return switch (ty.kind) {
         .int => "an integer",
         .float, .decimal => "a number",
