@@ -16,6 +16,8 @@
 //!   against a CRLF, and only in safe builds.
 //! - A response head ended by a bare LF is refused; std took it, then walking its
 //!   headers read past the end of the head and crashed.
+//! - A body of known length asked for more once it ended says end of stream; std's
+//!   read a union field no longer active (`Response.ownFraming`).
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -743,7 +745,51 @@ pub const Response = struct {
         const req = response.request;
         if (!req.method.responseHasBody()) return .ending;
         const head = &response.head;
-        return req.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        const body = req.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        ownFraming(&req.reader);
+        return body;
+    }
+
+    /// The body `bodyReader` set up read through basalt's own framing readers:
+    /// `length_vtable` for one of known length, since std's reads the union's
+    /// `body_remaining_content_length` again after it has ended and set `ready`,
+    /// which `readVec` does whenever it held bytes back at the end (a short
+    /// `readSliceShort`), a safety-checked crash and undefined behavior otherwise.
+    fn ownFraming(hr: *http.Reader) void {
+        switch (hr.state) {
+            .body_remaining_content_length => hr.interface.vtable = &length_vtable,
+            else => {},
+        }
+    }
+
+    const length_vtable: Reader.VTable = .{ .stream = lengthStream, .discard = lengthDiscard };
+
+    fn lengthLeft(hr: *http.Reader) ?u64 {
+        const left = switch (hr.state) {
+            .body_remaining_content_length => |n| n,
+            else => return null,
+        };
+        if (left == 0) {
+            hr.state = .ready;
+            return null;
+        }
+        return left;
+    }
+
+    fn lengthStream(io_r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = lengthLeft(hr) orelse return error.EndOfStream;
+        const n = try hr.in.stream(w, limit.min(.limited64(left)));
+        hr.state.body_remaining_content_length = left - n;
+        return n;
+    }
+
+    fn lengthDiscard(io_r: *Reader, limit: std.Io.Limit) Reader.Error!usize {
+        const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const left = lengthLeft(hr) orelse return error.EndOfStream;
+        const n = try hr.in.discard(limit.min(.limited64(left)));
+        hr.state.body_remaining_content_length = left - n;
+        return n;
     }
 
     /// The body as its framing (chunked, a length, or to the close) delivers it,
@@ -758,7 +804,9 @@ pub const Response = struct {
         const head = &response.head;
         if (response.request.method == .HEAD or head.status.class() == .informational or
             head.status == .no_content or head.status == .not_modified) return .ending;
-        return response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        const body = response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
+        ownFraming(&response.request.reader);
+        return body;
     }
 
     /// If compressed body has been negotiated this will return decompressed bytes.
@@ -778,7 +826,7 @@ pub const Response = struct {
     ) *Reader {
         response.head.invalidateStrings();
         const head = &response.head;
-        return response.request.reader.bodyReaderDecompressing(
+        const body = response.request.reader.bodyReaderDecompressing(
             transfer_buffer,
             head.transfer_encoding,
             head.content_length,
@@ -786,6 +834,8 @@ pub const Response = struct {
             decompress,
             decompress_buffer,
         );
+        ownFraming(&response.request.reader);
+        return body;
     }
 
     /// After receiving `error.ReadFailed` from the `Reader` returned by
@@ -2037,4 +2087,39 @@ test "a response head ended by a bare LF is refused, never read past its end whe
     var it = head.iterateHeaders();
     try std.testing.expectEqualStrings("Content-Length", it.next().?.name);
     try std.testing.expect(it.next() == null);
+}
+
+/// A `method` request already sent, its answer read from `in` and no connection
+/// behind it but `conn`, for reading a response in a test.
+fn offlineRequest(in: *Reader, conn: *Connection, method: http.Method, redirects: Request.RedirectBehavior) Request {
+    conn.closing = false;
+    return .{
+        .uri = undefined,
+        .client = undefined,
+        .connection = conn,
+        .reader = .{ .in = in, .state = .ready, .interface = undefined, .max_head_len = in.buffer.len },
+        .keep_alive = true,
+        .method = method,
+        .transfer_encoding = .none,
+        .redirect_behavior = redirects,
+        .handle_continue = true,
+        .headers = .{},
+        .extra_headers = &.{},
+        .privileged_headers = &.{},
+    };
+}
+
+test "a body of known length read in pieces ends at its length, asked again after it held bytes back" {
+    var in_buf: [256]u8 = undefined;
+    var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" }});
+    var conn: Connection = undefined;
+    var req = offlineRequest(&src.interface, &conn, .GET, .not_allowed);
+    var resp = try req.receiveHead(&.{});
+    var transfer: [64]u8 = undefined;
+    const body = resp.framedReader(&transfer);
+    var piece: [7]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 5), try body.readSliceShort(&piece));
+    try std.testing.expectEqualStrings("hello", piece[0..5]);
+    try std.testing.expectEqual(@as(usize, 0), try body.readSliceShort(&piece));
+    try std.testing.expectError(error.EndOfStream, body.discardAll(1));
 }
