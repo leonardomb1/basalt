@@ -567,3 +567,87 @@ test "h2: a header block past 64 KiB and a gRPC message past 1 GiB fail the call
         try std.testing.expectEqual(@as(u32, hpack.max_list), std.mem.readInt(u32, settings[20..24], .big));
     }
 }
+
+/// A connection with no socket for the fuzz harness: it reads `input` as all the
+/// server sent, and what it writes is dropped.
+fn memConn(gpa: std.mem.Allocator, input: []const u8) !*Conn {
+    const c = try gpa.create(Conn);
+    errdefer gpa.destroy(c);
+    c.* = .{ .wire = .{ .gpa = gpa, .stream = .{ .handle = -1 }, .msg = .init(gpa) }, .authority = "fuzz:1" };
+    c.wire.sr = .init(c.wire.stream, &c.wire.read_buf);
+    c.wire.sr.file_reader.interface = .fixed(input);
+    c.wire.sw = .init(c.wire.stream, &c.wire.write_buf);
+    c.wire.sw.interface.vtable = &.{ .drain = sinkDrain };
+    c.hp = hpack.Decoder.init(gpa);
+    c.frame = try gpa.alloc(u8, max_frame);
+    return c;
+}
+
+fn sinkDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    w.end = 0;
+    return std.Io.Writer.countSplat(data, splat);
+}
+
+fn freeMemConn(c: *Conn) void {
+    const gpa = c.wire.gpa;
+    c.hp.deinit();
+    gpa.free(c.frame);
+    c.wire.msg.deinit();
+    if (c.wire.last_error.len > 0) gpa.free(c.wire.last_error);
+    gpa.destroy(c);
+}
+
+/// Starts a call on a connection that reads `input` as the server's frames and
+/// reads its reply to the end: every frame type, padding, priority, CONTINUATION,
+/// HPACK, gRPC message framing, flow-control credit and the status trailers.
+fn fuzzReply(_: void, input: []const u8) anyerror!void {
+    const gpa = std.testing.allocator;
+    const c = try memConn(gpa, input);
+    defer freeMemConn(c);
+    const call = try Call.start(c, "/x.Y/Z", &.{.{ .name = "authorization", .value = "Bearer t" }}, "m");
+    defer call.finish();
+    while (call.next() catch return) |_| {}
+}
+
+fn seedFrame(comptime t: FrameType, comptime flags: u8, comptime stream: u32, comptime payload: []const u8) []const u8 {
+    const out = comptime frameHead(t, flags, stream, payload.len) ++ payload[0..payload.len].*;
+    return &out;
+}
+
+const seed_head = "\x88\x0f\x10\x10application/grpc";
+const seed_ok = "\x40\x0bgrpc-status\x010";
+const seed_msg = "\x00\x00\x00\x00\x06\x12\x01m\xc2\x3e\x00";
+
+const fuzzReply_corpus = [_][]const u8{
+    seedFrame(.settings, 0, 0, "\x00\x05\x00\x00\x40\x00\x00\x04\x00\x01\x00\x00") ++
+        seedFrame(.headers, flag_end_headers, 1, seed_head) ++
+        seedFrame(.data, 0, 1, seed_msg ++ seed_msg[0..7]) ++
+        seedFrame(.data, flag_padded, 1, "\x02" ++ seed_msg[7..] ++ "\x00\x00") ++
+        seedFrame(.ping, 0, 0, "12345678") ++
+        seedFrame(.headers, flag_end_headers | flag_end_stream, 1, seed_ok),
+    seedFrame(.headers, flag_priority | flag_padded, 1, "\x01\x00\x00\x00\x03\x10" ++ seed_head[0..5] ++ "\x00") ++
+        seedFrame(.continuation, flag_end_headers, 1, seed_head[5..]) ++
+        seedFrame(.headers, flag_end_headers, 3, seed_ok) ++
+        seedFrame(.data, flag_end_stream, 3, seed_msg) ++
+        seedFrame(.window_update, 0, 0, "\x00\x00\x10\x00") ++
+        seedFrame(.data, 0, 1, seed_msg) ++
+        seedFrame(.headers, flag_end_headers | flag_end_stream, 1, "\xbe"),
+    seedFrame(.headers, flag_end_headers | flag_end_stream, 1, seed_head ++ "\x40\x0bgrpc-status\x0213\x40\x0cgrpc-message\x05a%20b"),
+    seedFrame(.headers, flag_end_headers, 1, seed_head) ++ seedFrame(.rst_stream, 0, 1, "\x00\x00\x00\x08"),
+    seedFrame(.goaway, 0, 0, "\x00\x00\x00\x01\x00\x00\x00\x02bye"),
+};
+
+test "fuzz: h2 gRPC reply survives arbitrary bytes" {
+    for (fuzzReply_corpus[0..2], [_]usize{ 2, 1 }) |seed, want| {
+        const c = try memConn(std.testing.allocator, seed);
+        defer freeMemConn(c);
+        const call = try Call.start(c, "/x.Y/Z", &.{}, "m");
+        defer call.finish();
+        var got: usize = 0;
+        while (try call.next()) |msg| : (got += 1) try std.testing.expectEqualStrings(seed_msg[5..], msg);
+        try std.testing.expectEqual(want, got);
+        try std.testing.expectEqual(@as(?u32, 0), call.status);
+    }
+    try std.testing.fuzz({}, fuzzReply, .{ .corpus = &fuzzReply_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzReply, &fuzzReply_corpus);
+}
