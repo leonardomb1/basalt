@@ -22,6 +22,8 @@
 //!   reader overflowed adding the chunk's CRLF to it.
 //! - A chunk size is hex digits only, at least one, within u64; std read the
 //!   letters g-z as digits 16-35 and let some 17-digit sizes wrap.
+//! - A response that cannot carry a body reads as an empty reader of its own;
+//!   std handed out `Reader.ending`, a const cast writable, so reading it faulted.
 //!
 //! Every other `std.http` type stays std's. Drop this vendor once std checks
 //! issuers' basicConstraints and takes socket deadlines; `dupscan` keeps
@@ -747,7 +749,7 @@ pub const Response = struct {
     pub fn reader(response: *Response, transfer_buffer: []u8) *Reader {
         response.head.invalidateStrings();
         const req = response.request;
-        if (!req.method.responseHasBody()) return .ending;
+        if (!req.method.responseHasBody()) return noBody(&req.reader);
         const head = &response.head;
         const body = req.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
         ownFraming(&req.reader);
@@ -760,6 +762,14 @@ pub const Response = struct {
     /// after it has ended and set `ready`, which `readVec` does whenever it held
     /// bytes back at the end (a short `readSliceShort`), a safety-checked crash and
     /// undefined behavior otherwise.
+    /// An empty body of this response's own: std's `Reader.ending` is one const
+    /// reader cast writable, and reading it writes its fields, a fault in read-only
+    /// memory in a release build.
+    fn noBody(hr: *http.Reader) *Reader {
+        hr.interface = .fixed(&.{});
+        return &hr.interface;
+    }
+
     fn ownFraming(hr: *http.Reader) void {
         switch (hr.state) {
             .body_remaining_content_length => hr.interface.vtable = &length_vtable,
@@ -964,7 +974,7 @@ pub const Response = struct {
         response.head.invalidateStrings();
         const head = &response.head;
         if (response.request.method == .HEAD or head.status.class() == .informational or
-            head.status == .no_content or head.status == .not_modified) return .ending;
+            head.status == .no_content or head.status == .not_modified) return noBody(&response.request.reader);
         const body = response.request.reader.bodyReader(transfer_buffer, head.transfer_encoding, head.content_length);
         ownFraming(&response.request.reader);
         return body;
@@ -2299,6 +2309,26 @@ test "a chunk claiming a size within two bytes of 2^64 fails the body, never ove
         var sink_buf: [16]u8 = undefined;
         var sink = std.Io.Writer.Discarding.init(&sink_buf);
         try std.testing.expectError(error.ReadFailed, body.streamRemaining(&sink.writer));
+    }
+}
+
+test "a body a HEAD, 204 or 304 cannot carry is an empty reader of the response's own, read in pieces like any other" {
+    for ([_]struct { http.Method, []const u8 }{
+        .{ .HEAD, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n" },
+        .{ .GET, "HTTP/1.1 204 No Content\r\n\r\n" },
+        .{ .GET, "HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\n\r\n" },
+    }) |case| {
+        var in_buf: [256]u8 = undefined;
+        var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = case[1] }});
+        var conn: Connection = undefined;
+        var req = offlineRequest(&src.interface, &conn, case[0], .not_allowed);
+        var resp = try req.receiveHead(&.{});
+        var transfer: [64]u8 = undefined;
+        const body = resp.framedReader(&transfer);
+        try std.testing.expect(body != Reader.ending);
+        var piece: [7]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), try body.readSliceShort(&piece));
+        try std.testing.expectError(error.EndOfStream, body.peekByte());
     }
 }
 
