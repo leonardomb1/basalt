@@ -737,3 +737,46 @@ test "a document cut short, with no element or text outside its root, is an erro
     try testing.expectError(error.BadXml, readAll(a, deep.items, .{}));
     try testing.expectEqual(@as(usize, 0), (try readAll(a, "<r/>", .{})).rows.len);
 }
+
+/// The read a fuzz input's first byte picks: a `row` name, an encoding override, a
+/// sample of one, a projection and small batches; the rest is the document. The
+/// tokenizer's in-memory helpers read the same bytes.
+fn fuzzXml(_: void, input: []const u8) anyerror!void {
+    const ctl: u8 = if (input.len > 0) input[0] else 0;
+    const body = if (input.len > 0) input[1..] else input;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    _ = token.elementTexts(a, body, "Key") catch {};
+    _ = token.firstRawText(body, "Key");
+    const opts = Options{
+        .row = if (ctl & 1 != 0) "row" else null,
+        .encoding = ([_]?Encoding{ null, null, .latin1, .cp1252 })[(ctl >> 1) & 3],
+        .sample = if (ctl & 8 != 0) 1 else 1024,
+        .batch_rows = if (ctl & 16 != 0) 2 else 2048,
+        .project = if (ctl & 32 != 0) &.{ "a", "@id" } else null,
+        .text = if (ctl & 64 != 0) &.{"a"} else &.{},
+    };
+    var in = std.Io.Reader.fixed(body);
+    const r = Reader.open(a, testing.allocator, &in, opts) catch return;
+    defer r.close();
+    while (r.next(a) catch return) |b| for (b.columns) |c| {
+        for (0..b.len) |i| _ = c.getValue(i);
+    };
+}
+
+const fuzzXml_corpus = [_][]const u8{
+    "\x00<?xml version=\"1.0\"?>\n<orders xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><order id=\"1\" status=\"new\"><a>Ana &amp; Co</a><total currency=\"BRL\">10.50</total><ship><city>Recife</city></ship><tag>a</tag><tag>b</tag><note/></order><order id=\"2\"><a><![CDATA[<Bob>]]></a><total xsi:nil=\"true\"/></order></orders>",
+    "\x01<!DOCTYPE x><r><g><row a=\"1\">t<b>&#233;&#x41;</b>mixed</row></g><!-- c --><row><n:a>2</n:a><_x0041_>q</_x0041_></row></r>",
+    "\x02<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><r><x><a>\xe9</a></x></r>",
+    "\x38<r><x id=\"7\"><a>1</a></x><x><a>no</a><z/></x></r>",
+    "\x00<ListBucketResult><Contents><Key>a/b.csv</Key></Contents><Contents><Key>c&lt;d</Key></Contents></ListBucketResult>",
+};
+
+const fuzzXml_dict = [_][]const u8{ "<", ">", "/>", "</", "<?", "?>", "<!--", "-->", "<![CDATA[", "]]>", "<!", "&", "&amp;", "&#", "&#x", ";", "=", "\"", "'", " ", ":", "_x", "_x0041_", "xsi:nil=\"true\"", "<row>", "</row>", "\xff" };
+
+test "fuzz: xml reader survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzXml, .{ .corpus = &fuzzXml_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzXml, &fuzzXml_corpus);
+    try @import("../../testing/fuzzutil.zig").poundText(fuzzXml, &fuzzXml_corpus, &fuzzXml_dict);
+}

@@ -437,3 +437,19 @@ test "sql lexer: bitwise operators stay distinct from concat and comparisons" {
     try testing.expectEqual(want.len, toks.len);
     for (want, toks) |w, t| try testing.expectEqual(w, t.tag);
 }
+
+/// Every token of arbitrary text, and the span an editor would ask for at each byte.
+fn fuzzLex(_: void, input: []const u8) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = tokenize(arena.allocator(), input) catch return;
+    for (0..input.len) |at| if (spanAt(input, at)) |s| try testing.expect(s.end <= input.len);
+}
+
+const script_corpus = @import("../testing/script_corpus.zig");
+
+test "fuzz: sql lexer survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzLex, .{ .corpus = &script_corpus.corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzLex, &script_corpus.corpus);
+    try @import("../testing/fuzzutil.zig").poundText(fuzzLex, &script_corpus.corpus, &script_corpus.dict);
+}

@@ -22,10 +22,7 @@ pub fn pound(
     comptime testOne: fn (ctx: void, input: []const u8) anyerror!void,
     corpus: []const []const u8,
 ) !void {
-    const iters: usize = blk: {
-        const s = std.posix.getenv("FUZZ_ITERS") orelse break :blk default_iters;
-        break :blk std.fmt.parseInt(usize, s, 10) catch default_iters;
-    };
+    const iters = iterations();
     var prng = std.Random.DefaultPrng.init(0xba5a17_f011);
     const r = prng.random();
     var buf: [4096]u8 = undefined;
@@ -71,5 +68,68 @@ pub fn tlv(comptime tag: u8, comptime body: []const u8) []const u8 {
         const head: []const u8 = if (body.len < 0x80) &.{ tag, @intCast(body.len) } else &.{ tag, 0x81, @intCast(body.len) };
         const out = (head ++ body)[0..].*;
         return &out;
+    }
+}
+
+/// The iterations a harness runs: `default_iters`, or `FUZZ_ITERS` for a real hunt.
+fn iterations() usize {
+    const s = std.posix.getenv("FUZZ_ITERS") orelse return default_iters;
+    return std.fmt.parseInt(usize, s, 10) catch default_iters;
+}
+
+/// `pound` for the text formats, where a flipped bit rarely makes a quote or a
+/// bracket: each run stacks a few edits on a corpus entry, splicing in a token of
+/// `dict` (the format's delimiters, quotes, keywords), deleting, duplicating or
+/// cutting a span, or joining one entry's head to another's tail.
+pub fn poundText(
+    comptime testOne: fn (ctx: void, input: []const u8) anyerror!void,
+    corpus: []const []const u8,
+    dict: []const []const u8,
+) !void {
+    const iters = iterations();
+    var prng = std.Random.DefaultPrng.init(0x7e47_f011);
+    const r = prng.random();
+    var buf: [8192]u8 = undefined;
+    var tmp: [64]u8 = undefined;
+
+    var i: usize = 0;
+    while (i < iters) : (i += 1) {
+        const base = corpus[r.uintLessThan(usize, corpus.len)];
+        var len: usize = @min(buf.len, base.len);
+        @memcpy(buf[0..len], base[0..len]);
+        var edits = 1 + r.uintLessThan(usize, 4);
+        while (edits > 0) : (edits -= 1) {
+            const at = r.uintAtMost(usize, len);
+            switch (r.uintLessThan(u8, 6)) {
+                0, 1 => {
+                    const tok = if (dict.len > 0) dict[r.uintLessThan(usize, dict.len)] else "\x00";
+                    const n = @min(tok.len, buf.len - len);
+                    std.mem.copyBackwards(u8, buf[at + n .. len + n], buf[at..len]);
+                    @memcpy(buf[at..][0..n], tok[0..n]);
+                    len += n;
+                },
+                2 => {
+                    const n = r.uintAtMost(usize, @min(len - at, 16));
+                    std.mem.copyForwards(u8, buf[at .. len - n], buf[at + n .. len]);
+                    len -= n;
+                },
+                3 => {
+                    const n = @min(r.uintAtMost(usize, @min(len - at, tmp.len)), buf.len - len);
+                    @memcpy(tmp[0..n], buf[at..][0..n]);
+                    std.mem.copyBackwards(u8, buf[at + n .. len + n], buf[at..len]);
+                    @memcpy(buf[at..][0..n], tmp[0..n]);
+                    len += n;
+                },
+                4 => len = at,
+                else => {
+                    const other = corpus[r.uintLessThan(usize, corpus.len)];
+                    const from = r.uintAtMost(usize, other.len);
+                    const n = @min(other.len - from, buf.len - at);
+                    @memcpy(buf[at..][0..n], other[from..][0..n]);
+                    len = at + n;
+                },
+            }
+        }
+        try testOne({}, buf[0..len]);
     }
 }

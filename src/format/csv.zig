@@ -2862,3 +2862,80 @@ test "a file of several scan windows is found quote-free, quoted or holding a qu
         }
     }
 }
+
+/// The dialect a fuzz input's first byte picks: delimiter, header, comment byte,
+/// encoding and whether the read projects its first column; the rest is the file.
+fn fuzzDialect(ctl: u8) Dialect {
+    return .{
+        .delim = ",;\t|"[ctl & 3],
+        .header = ctl & 4 == 0,
+        .comment = if (ctl & 8 != 0) '#' else null,
+        .encoding = ([_]Encoding{ .utf8, .utf8, .latin1, .cp1252 })[(ctl >> 4) & 3],
+    };
+}
+
+fn fuzzDrain(src: anytype, a: std.mem.Allocator) void {
+    while (src.next(a) catch return) |b| for (b.columns) |c| {
+        for (0..b.len) |i| _ = c.getValue(i);
+    };
+}
+
+/// Both readers on one input: the streaming one through a read buffer of a few bytes,
+/// so every record crosses its edge, and the mapped one whole and cut into lanes as
+/// the parallel read cuts a file without quoted newlines.
+fn fuzzCsv(_: void, input: []const u8) anyerror!void {
+    const ctl: u8 = if (input.len > 0) input[0] else 0;
+    const body = if (input.len > 0) input[1..] else input;
+    const d = fuzzDialect(ctl);
+    const project = ctl & 64 != 0;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    serial: {
+        const buf = try a.alloc(u8, 16 + (ctl >> 7) * 48);
+        const calls = [_]std.testing.Reader.Call{.{ .buffer = body }};
+        var tr = std.testing.Reader.init(buf, &calls);
+        tr.artificial_limit = .limited(7);
+        const s = try a.create(Stream);
+        s.* = .{ .reader = &tr.interface, .name = "fuzz.csv", .arena = a, .backend = .{ .borrowed = undefined } };
+        const r = CsvReader.openStream(a, s, d) catch break :serial;
+        if (project and r.schema.fields.len > 0) r.project(&.{r.schema.fields[0].name}) catch break :serial;
+        if (ctl & 32 != 0) {
+            const sp = try Spans.open(a, r);
+            fuzzDrain(sp, a);
+        } else fuzzDrain(r, a);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "f.csv", .data = body });
+    const path = try tmp.dir.realpathAlloc(a, "f.csv");
+    const m = MappedCsv.open(a, path, d, 1) catch return;
+    defer m.close();
+    if (project and m.schema.fields.len > 0) m.project(a, &.{m.schema.fields[0].name}) catch return;
+    const lanes: usize = if (m.quoted_newlines) 1 else 3;
+    for (0..lanes) |i| {
+        var sr = m.reader(i, lanes, &m.schema);
+        fuzzDrain(&sr, a);
+    }
+}
+
+const fuzzCsv_corpus = [_][]const u8{
+    "\x00id,name,amount,day\n1,ana,10.5,2026-01-02\n2,\"b,o\"\"b\",-3,2026-02-03\n3,,7,\n",
+    "\x00a,b,c\r\n\"x\ny\",2,3\r\n4,\"5\",\"\"\r\n",
+    "\x05a;b\n1;\"q;q\"\n#c\n2;x\n",
+    "\x0a#note\nx\ty\n1\t2\n# mid\n3\t4\n",
+    "\x24\xef\xbb\xbfh\n\n007\n+1\n",
+    "\x23a|b\n\xe9|\x80\n",
+    "\x00one\n\n\n2\n",
+    "\x40a,b\n12\" pipe,2\n\"open,3\n",
+};
+
+const fuzzCsv_dict = [_][]const u8{ "\"", "\"\"", ",", ";", "\t", "|", "\n", "\r\n", "\r", "#", "\xef\xbb\xbf", "\xff", "\xc3", "1", "-", ".", "2026-01-01", "e", "  " };
+
+test "fuzz: csv readers survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzCsv, .{ .corpus = &fuzzCsv_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzCsv, &fuzzCsv_corpus);
+    try @import("../testing/fuzzutil.zig").poundText(fuzzCsv, &fuzzCsv_corpus, &fuzzCsv_dict);
+}

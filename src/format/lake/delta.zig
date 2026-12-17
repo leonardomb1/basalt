@@ -1435,3 +1435,58 @@ test "schemaString primitives from delta_types read as the reader's old table di
         try testing.expectEqual(old.?.asNullable(), new.asNullable());
     }
 }
+
+const fuzz_dir = "../testdata/delta/";
+
+/// The deletion vector files a fuzzed log's descriptors may point into.
+const fuzz_dv_files = [_][2][]const u8{
+    .{ "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin", @embedFile(fuzz_dir ++ "table-with-dv-small/deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin") },
+    .{ "deletion_vector_8aebe228-b96c-4831-b0b6-22882eb9a3d3.bin", @embedFile(fuzz_dir ++ "dat-deletion_vectors/deletion_vector_8aebe228-b96c-4831-b0b6-22882eb9a3d3.bin") },
+};
+
+/// A table whose one commit is arbitrary text: replayed, resolved to its layout,
+/// each file's statistics read against its column and each deletion vector loaded.
+fn fuzzDelta(_: void, input: []const u8) anyerror!void {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("_delta_log");
+    try tmp.dir.writeFile(.{ .sub_path = "_delta_log/00000000000000000000.json", .data = input });
+    for (fuzz_dv_files) |f| try tmp.dir.writeFile(.{ .sub_path = f[0], .data = f[1] });
+    const root = try std.mem.concat(a, u8, &.{ try tmp.dir.realpathAlloc(a, "."), "/" });
+    if (resolve(a, root, .{}, null)) |r| {
+        const l = r.layout;
+        for (l.files) |f| {
+            const s = dtypes.parseStats(a, f.stats orelse continue) orelse continue;
+            for (l.schema.fields) |fd| {
+                _ = dtypes.allNull(s, fd.name);
+                for ([_]dtypes.Bound{ .min, .max }) |b| _ = dtypes.statValue(a, s, b, fd.name, fd.ty) catch {};
+            }
+        }
+    } else |_| {}
+    const st = snapshotWhole(a, root, 0) catch return;
+    for (st.files.values()) |f| {
+        const d = dvs.descriptor(st.name, f.path, f.dv orelse continue) catch continue;
+        if (std.mem.indexOf(u8, d.where, "://") != null) continue;
+        const ref = dvs.Ref{ .name = st.name, .root = root, .file = f.path, .d = d };
+        _ = dvs.load(a, &ref, 1000) catch {};
+    }
+}
+
+const fuzzDelta_corpus = [_][]const u8{
+    @embedFile(fuzz_dir ++ "table-with-dv-small/_delta_log/00000000000000000000.json") ++ @embedFile(fuzz_dir ++ "table-with-dv-small/_delta_log/00000000000000000001.json"),
+    @embedFile(fuzz_dir ++ "dat-deletion_vectors/_delta_log/00000000000000000000.json") ++ @embedFile(fuzz_dir ++ "dat-deletion_vectors/_delta_log/00000000000000000001.json") ++ @embedFile(fuzz_dir ++ "dat-deletion_vectors/_delta_log/00000000000000000002.json"),
+    @embedFile(fuzz_dir ++ "log-replay-dv-key-cases/_delta_log/00000000000000000000.json") ++ @embedFile(fuzz_dir ++ "log-replay-dv-key-cases/_delta_log/00000000000000000001.json") ++ @embedFile(fuzz_dir ++ "log-replay-dv-key-cases/_delta_log/00000000000000000002.json"),
+    @embedFile(fuzz_dir ++ "dat-column_mapping/_delta_log/00000000000000000000.json") ++ @embedFile(fuzz_dir ++ "dat-column_mapping/_delta_log/00000000000000000002.json"),
+    "{\"protocol\":{\"minReaderVersion\":3,\"minWriterVersion\":7,\"readerFeatures\":[\"columnMapping\"]}}\n{\"metaData\":{\"id\":\"x\",\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[{\\\"name\\\":\\\"p\\\",\\\"type\\\":\\\"date\\\",\\\"nullable\\\":true,\\\"metadata\\\":{\\\"delta.columnMapping.physicalName\\\":\\\"c1\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{\\\"type\\\":\\\"map\\\",\\\"keyType\\\":\\\"string\\\",\\\"valueType\\\":{\\\"type\\\":\\\"array\\\",\\\"elementType\\\":\\\"decimal(10,2)\\\",\\\"containsNull\\\":true},\\\"valueContainsNull\\\":true},\\\"nullable\\\":true,\\\"metadata\\\":{}}]}\",\"partitionColumns\":[\"p\"],\"configuration\":{\"delta.columnMapping.mode\":\"name\"}}}\n{\"add\":{\"path\":\"p=2026-01-01/a%20b.parquet\",\"partitionValues\":{\"c1\":\"2026-01-01\"},\"size\":10,\"stats\":\"{\\\"numRecords\\\":3,\\\"minValues\\\":{\\\"c1\\\":\\\"2026-01-01\\\"},\\\"nullCount\\\":{\\\"c1\\\":0}}\",\"baseRowId\":4}}\n{\"txn\":{\"appId\":\"a\",\"version\":3}}\n{\"domainMetadata\":{\"domain\":\"delta.rowTracking\",\"configuration\":\"{\\\"rowIdHighWaterMark\\\":9}\",\"removed\":false}}\n{\"commitInfo\":{\"inCommitTimestamp\":5}}\n",
+};
+
+const fuzzDelta_dict = [_][]const u8{ "{", "}", "[", "]", "\"", "\\\"", ":", ",", "\n", "null", "true", "-1", "0", "9223372036854775807", "\"add\"", "\"remove\"", "\"metaData\"", "\"protocol\"", "\"path\"", "\"deletionVector\"", "\"storageType\":\"i\"", "\"storageType\":\"u\"", "\"offset\"", "\"sizeInBytes\"", "\"cardinality\"", "\"partitionValues\"", "\"stats\"", "\"schemaString\"", "\"struct\"", "\"array\"", "\"map\"", "\"decimal(38,0)\"", "%", "%2", "/", "..", "file:/" };
+
+test "fuzz: delta log replay survives arbitrary commits" {
+    try std.testing.fuzz({}, fuzzDelta, .{ .corpus = &fuzzDelta_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzDelta, &fuzzDelta_corpus);
+    try @import("../../testing/fuzzutil.zig").poundText(fuzzDelta, &fuzzDelta_corpus, &fuzzDelta_dict);
+}

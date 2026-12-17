@@ -1509,3 +1509,26 @@ test {
     _ = @import("parse/tests/window.zig");
     _ = @import("parse/testing_util.zig");
 }
+
+/// Arbitrary text through the parser as `run` meets it (the first error ends it) and
+/// as `check` does (each statement that fails is noted and parsing resumes), and as
+/// a `${ }` hole's expression and a type name.
+fn fuzzParse(_: void, input: []const u8) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    _ = parseSource(a, input, &diag) catch {};
+    var errs = std.array_list.Managed(Diagnostic).init(a);
+    _ = parseSourceOpts(a, input, &diag, .{ .errors = &errs }) catch {};
+    _ = parseExprStr(a, input, &diag) catch {};
+    _ = parseTypeStr(a, input);
+}
+
+const script_corpus = @import("../testing/script_corpus.zig");
+
+test "fuzz: sql parser survives arbitrary scripts" {
+    try std.testing.fuzz({}, fuzzParse, .{ .corpus = &script_corpus.corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzParse, &script_corpus.corpus);
+    try @import("../testing/fuzzutil.zig").poundText(fuzzParse, &script_corpus.corpus, &script_corpus.dict);
+}
