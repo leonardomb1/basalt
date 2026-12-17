@@ -1145,3 +1145,76 @@ test "the column shortcuts append exactly what the general path does, whenever t
     }
     try testing.expect(taken > 10_000);
 }
+
+/// The read a fuzz input's first byte picks: shape, an `items` path, a projection and
+/// a read chunk of a few bytes, so values cross its edge; the rest is the document.
+fn fuzzOptions(ctl: u8) Options {
+    return .{
+        .shape = ([_]Shape{ .auto, .ndjson, .json, .auto })[ctl & 3],
+        .items = if (ctl & 4 != 0) "data.rows" else null,
+        .project = if (ctl & 8 != 0) &.{ "a", "b" } else null,
+        .sample = if (ctl & 16 != 0) 1 else 1024,
+        .batch_rows = if (ctl & 32 != 0) 2 else 2048,
+        .chunk = if (ctl & 64 != 0) 5 else 64 << 10,
+    };
+}
+
+fn fuzzDrain(r: *Reader, a: std.mem.Allocator) void {
+    while (r.next(a) catch return) |b| for (b.columns) |c| {
+        for (0..b.len) |i| _ = c.getValue(i);
+    };
+}
+
+/// The streaming reader, its spans, and the mapped one whole and cut into two lanes
+/// at a newline, as `MappedCsv.lane` reads an NDJSON file, each typed by the first.
+fn fuzzJson(_: void, input: []const u8) anyerror!void {
+    const ctl: u8 = if (input.len > 0) input[0] else 0;
+    const body = if (input.len > 0) input[1..] else input;
+    const opts = fuzzOptions(ctl);
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    streamed: {
+        var in = std.Io.Reader.fixed(body);
+        const r = Reader.open(a, testing.allocator, &in, opts) catch break :streamed;
+        defer r.close();
+        if (ctl & 128 != 0) {
+            const sp = (Spans.open(a, r) catch break :streamed) orelse break :streamed;
+            while (sp.next(a) catch break :streamed) |_| {}
+        } else fuzzDrain(r, a);
+    }
+
+    if (opts.items != null) return;
+    var whole = opts;
+    whole.shape = .ndjson;
+    const first = Reader.openMapped(a, testing.allocator, body, whole) catch return;
+    defer first.close();
+    const mid = if (std.mem.indexOfScalarPos(u8, body, body.len / 2, '\n')) |n| n + 1 else body.len;
+    for ([_][]const u8{ body[0..mid], body[mid..] }) |part| {
+        var lane = whole;
+        lane.schema = first.schema;
+        lane.whole = body;
+        const r = Reader.openMapped(a, testing.allocator, part, lane) catch continue;
+        defer r.close();
+        fuzzDrain(r, a);
+    }
+    fuzzDrain(first, a);
+}
+
+const fuzzJson_corpus = [_][]const u8{
+    "\x00{\"a\":1,\"b\":\"x\",\"c\":[1,{\"d\":null}]}\n{\"a\":2.5,\"b\":true}\n{\"e\":\"\\u00e9\\n\"}\n",
+    "\x02[{\"a\":1},{\"a\":-2e3,\"b\":{\"k\":[]}},7,\"s\"]",
+    "\x04{\"meta\":{\"n\":2},\"data\":{\"rows\":[{\"a\":1},{\"b\":2}]}}",
+    "\x11{\"a\":1}\n{\"a\":\"no\"}\n{\"z\":0}\n",
+    "\x68{\"a\":\"\\\"]}\",\"b\":[[[[1]]]]}\r\n\n{\"a\":12345678901234567890,\"b\":1e400}\n",
+    "\x80{\"a\":1} {\"a\":2}{\"a\":3}",
+};
+
+const fuzzJson_dict = [_][]const u8{ "{", "}", "[", "]", "\"", ":", ",", "\\", "\\u", "\\ud800", "\n", " ", "null", "true", "false", "-", "0", "1e", ".5", "\"a\"", "\"b\"", "\xff" };
+
+test "fuzz: json and ndjson reader survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzJson, .{ .corpus = &fuzzJson_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzJson, &fuzzJson_corpus);
+    try @import("../../testing/fuzzutil.zig").poundText(fuzzJson, &fuzzJson_corpus, &fuzzJson_dict);
+}
