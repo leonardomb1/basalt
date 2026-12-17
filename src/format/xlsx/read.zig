@@ -1089,3 +1089,82 @@ test "edge workbook: prefixes, rows and cells without r, escapes, 1904 dates, a 
         got,
     );
 }
+
+/// The parts of a small workbook a fuzz input stands in for, by its first byte:
+/// relationships, workbook, shared strings, styles or a sheet.
+const fuzz_parts = [_][2][]const u8{
+    .{ "_rels/.rels", "<Relationships><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>" },
+    .{ "xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet\" Target=\"chartsheets/sheet1.xml\"/><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"/xl/worksheets/dados.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>" },
+    .{ "xl/workbook.xml", "<x:workbook xmlns:x=\"m\" xmlns:r=\"r\"><x:workbookPr date1904=\"1\"/><x:sheets><x:sheet name=\"Grafico\" sheetId=\"1\" r:id=\"rId9\"/><x:sheet name=\"Dados &amp; mais\" sheetId=\"2\" r:id=\"rId1\"/></x:sheets></x:workbook>" },
+    .{ "xl/sharedStrings.xml", "<x:sst count=\"5\" uniqueCount=\"5\"><x:si><x:t>nome</x:t></x:si><x:si><x:r><x:t>ric</x:t></x:r><x:r><x:rPr><x:b/></x:rPr><x:t>h</x:t></x:r><x:rPh sb=\"0\" eb=\"1\"><x:t>P</x:t></x:rPh></x:si><x:si><x:t xml:space=\"preserve\">line_x000D_two</x:t></x:si><x:si><x:t>total</x:t></x:si><x:si><x:t>merged</x:t></x:si></x:sst>" },
+    .{ "xl/styles.xml", "<styleSheet><numFmts count=\"2\"><numFmt numFmtId=\"170\" formatCode=\"dd/mm/yyyy;@\"/><numFmt numFmtId=\"171\" formatCode=\"[h]:mm:ss&quot;x&quot;\"/></numFmts><cellStyleXfs count=\"1\"><xf numFmtId=\"14\"/></cellStyleXfs><cellXfs count=\"4\"><xf numFmtId=\"0\"/><xf numFmtId=\"170\"/><xf numFmtId=\"4\"/><xf numFmtId=\"171\"/></cellXfs></styleSheet>" },
+    .{ "xl/worksheets/dados.xml", "<x:worksheet><x:sheetData><x:row r=\"1\"><x:c t=\"s\"><x:v>0</x:v></x:c><x:c><x:v>2026</x:v></x:c><x:c/><x:c t=\"s\"><x:v>3</x:v></x:c><x:c r=\"E1\" t=\"s\"><x:v>3</x:v></x:c></x:row>" ++
+        "<x:row r=\"2\"><x:c r=\"A2\" t=\"s\"><x:v>1</x:v></x:c><x:c r=\"B2\" s=\"1\"><x:v>0</x:v></x:c><x:c r=\"C2\" t=\"e\"><x:v>#N/A</x:v></x:c><x:c r=\"D2\"><x:v>9007199254740993</x:v></x:c><x:c r=\"E2\" s=\"3\"><x:v>1.5</x:v></x:c></x:row>" ++
+        "<x:row r=\"3\"><x:c r=\"A3\" t=\"s\"><x:v>2</x:v></x:c><x:c r=\"B3\" s=\"1\"><x:v>44927.75</x:v></x:c><x:c r=\"C3\" t=\"inlineStr\"><x:is><x:t>in_x005F_x0041_line</x:t></x:is></x:c><x:c r=\"D3\"><x:v>1</x:v></x:c><x:c r=\"F3\" s=\"2\"><x:v>0.1</x:v></x:c><x:c r=\"G3\" t=\"str\"><x:f>\"S\"&amp;\"F\"</x:f><x:v>S &amp; F_x000D_</x:v></x:c></x:row>" ++
+        "<x:row r=\"5\"><x:c r=\"A5\" t=\"str\"><x:v>nome!</x:v></x:c><x:c r=\"D5\" t=\"b\"><x:v>1</x:v></x:c></x:row><x:row><x:c r=\"A6\" s=\"2\"/><x:c s=\"1\"/></x:row></x:sheetData></x:worksheet>" },
+    .{ "xl/chartsheets/sheet1.xml", "<chartsheet/>" },
+};
+
+/// A stored workbook whose part `input[0]` picks is the rest of the input, read
+/// through every entry point a query reaches: its sheet names, a write's layout, and
+/// the reader on the default sheet or a named one, with or without a header or range.
+fn fuzzXlsx(_: void, input: []const u8) anyerror!void {
+    const ctl: u8 = if (input.len > 0) input[0] else 0;
+    const body = if (input.len > 0) input[1..] else input;
+    const which = (ctl & 7) % (fuzz_parts.len - 1);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var aw = std.Io.Writer.Allocating.init(a);
+    const z = try @import("../compress/zipwrite.zig").Writer.init(a, &aw.writer);
+    defer z.deinit();
+    for (fuzz_parts, 0..) |p, i| try z.addStored(p[0], if (i == which) body else p[1]);
+    try z.finish();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "f.xlsx", .data = aw.written() });
+    const path = try tmp.dir.realpathAlloc(a, "f.xlsx");
+    _ = sheetNames(a, std.testing.allocator, path) catch {};
+    _ = layout(a, std.testing.allocator, path, "Dados & mais") catch {};
+    const opts = Options{
+        .sheet = if (ctl & 8 != 0) "dados & MAIS" else null,
+        .header = ctl & 16 == 0,
+        .range = if (ctl & 32 != 0) parseRange("B2:F") else if (ctl & 64 != 0) parseRange("C1:AB1048576") else null,
+    };
+    const r = Reader.open(a, std.testing.allocator, path, opts) catch return;
+    defer r.close();
+    while (r.next(a) catch return) |b| for (b.columns) |*c| {
+        for (0..b.len) |row| switch (c.getValue(row)) {
+            .date, .timestamp, .time => |v| _ = serial.text(a, v, serial.timestamp_layout) catch {},
+            else => {},
+        };
+    };
+}
+
+const fuzzXlsx_corpus = blk: {
+    var out: [fuzz_parts.len - 1][]const u8 = undefined;
+    for (&out, 0..) |*o, i| o.* = &[_]u8{@intCast(i)} ++ fuzz_parts[i][1];
+    break :blk out;
+};
+
+const fuzzXlsx_dict = [_][]const u8{ "<", ">", "/>", "</", "\"", "&amp;", "&#", "_x", "_x000D_", " r=\"", " t=\"", " s=\"", "\"s\"", "\"b\"", "\"e\"", "\"str\"", "\"inlineStr\"", "<x:c>", "</x:c>", "<x:v>", "</x:v>", "<x:row>", "</x:row>", "<x:t>", "</x:t>", "<x:si>", "</x:si>", "<xf numFmtId=\"", "formatCode=\"", "Target=\"", "../", "/", "XFD", "1048577", "4294967296", "-1", "1e308", "9", "0" };
+
+test "fuzz: xlsx reader survives arbitrary workbook parts" {
+    try std.testing.fuzz({}, fuzzXlsx, .{ .corpus = &fuzzXlsx_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzXlsx, &fuzzXlsx_corpus);
+    try @import("../../testing/fuzzutil.zig").poundText(fuzzXlsx, &fuzzXlsx_corpus, &fuzzXlsx_dict);
+}
+
+fn fuzzXlsxFile(_: void, input: []const u8) anyerror!void {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    _ = dumpFixture(ar.allocator(), input, .{}) catch {};
+}
+
+const fuzzXlsxFile_corpus = [_][]const u8{ @embedFile("../testdata/edge.xlsx"), @embedFile("../testdata/duckdb.xlsx") };
+
+test "fuzz: xlsx reader survives arbitrary file bytes" {
+    try std.testing.fuzz({}, fuzzXlsxFile, .{ .corpus = &fuzzXlsxFile_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzXlsxFile, &fuzzXlsxFile_corpus);
+}

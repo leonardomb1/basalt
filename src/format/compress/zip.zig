@@ -467,3 +467,31 @@ test "streamRange: a member's ranged GET keeps its store's credentials off a red
     try std.testing.expect(std.mem.indexOf(u8, origin.headOf(0), "secret") != null);
     try std.testing.expect(std.mem.indexOf(u8, target.headOf(0), "secret") == null);
 }
+
+/// An archive of arbitrary bytes on disk: its directory listed, then the lone
+/// member and each named one opened and read to its end, inflate and CRC check
+/// included.
+fn fuzzZip(_: void, input: []const u8) anyerror!void {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeFixture(a, &tmp, "f.zip", input);
+    const all = names(a, path) catch return;
+    fuzzMember(a, path, null);
+    for (all[0..@min(all.len, 3)]) |n| fuzzMember(a, path, n);
+}
+
+fn fuzzMember(a: std.mem.Allocator, path: []const u8, want: ?[]const u8) void {
+    const m = openMember(a, path, want) catch return;
+    defer m.close();
+    _ = m.reader.discardRemaining() catch {};
+}
+
+const fuzzZip_corpus = [_][]const u8{ fx_one, fx_two, @embedFile("../testdata/gz_member.zip") };
+
+test "fuzz: zip directory and members survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzZip, .{ .corpus = &fuzzZip_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzZip, &fuzzZip_corpus);
+}
