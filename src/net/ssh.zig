@@ -1658,6 +1658,7 @@ fn testSession(a: std.mem.Allocator, cfg: Config) !*Session {
 }
 
 fn freeTestSession(a: std.mem.Allocator, s: *Session) void {
+    if (s.server_version.len > 0) a.free(s.server_version);
     s.packet.deinit();
     s.out.deinit();
     s.why.deinit();
@@ -1733,4 +1734,177 @@ test "a session's config is its own copy, so a pooled session outlives the URL i
     try std.testing.expectEqualStrings("bob", cfg.user);
     try std.testing.expectEqualStrings("/tmp/kh", cfg.known_hosts.?);
     try std.testing.expect(cfg.password == null);
+}
+
+/// A writer's drain that keeps nothing, for a test session's sends.
+fn discardDrain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+    w.end = 0;
+    var n: usize = 0;
+    for (data[0 .. data.len - 1]) |d| n += d.len;
+    return n + data[data.len - 1].len * splat;
+}
+
+/// A test session that reads `input` as the server's bytes and discards what it sends.
+fn wireTestSession(a: std.mem.Allocator, cfg: Config, input: []const u8) !*Session {
+    const s = try testSession(a, cfg);
+    s.sr.interface().* = .fixed(input);
+    s.sw.interface = .{ .vtable = &.{ .drain = discardDrain }, .buffer = &s.wbuf };
+    return s;
+}
+
+fn wireU32(v: u32) [4]u8 {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .big);
+    return b;
+}
+
+/// An SSH `string`.
+fn wireStr(comptime s: []const u8) [4 + s.len]u8 {
+    return wireU32(s.len) ++ s[0..s.len].*;
+}
+
+/// `payload` framed as an unencrypted packet with four bytes of padding.
+fn wirePacket(comptime payload: []const u8) [4 + 1 + payload.len + 4]u8 {
+    return wireU32(1 + payload.len + 4) ++ [1]u8{4} ++ payload[0..payload.len].* ++ [1]u8{0} ** 4;
+}
+
+fn wireKexinit(comptime kex_algs: []const u8, comptime hk: []const u8) []const u8 {
+    const enc = wireStr("chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes128-ctr");
+    const mac = wireStr("hmac-sha2-256-etm@openssh.com,hmac-sha2-256");
+    return &([1]u8{msg.kexinit} ++ [1]u8{0x5c} ** 16 ++ wireStr(kex_algs) ++ wireStr(hk) ++ enc ++ enc ++ mac ++ mac ++
+        wireStr("none") ++ wireStr("none") ++ wireStr("") ++ wireStr("") ++ [1]u8{0} ++ wireU32(0));
+}
+
+const fuzz_p256_point = "\x04\x6b\x17\xd1\xf2\xe1\x2c\x42\x47\xf8\xbc\xe6\xe5\x63\xa4\x40\xf2\x77\x03\x7d\x81\x2d\xeb\x33\xa0\xf4\xa1\x39\x45\xd8\x98\xc2\x96\x4f\xe3\x42\xe2\xfe\x1a\x7f\x9b\x8e\xe7\xeb\x4a\x7c\x0f\x9e\x16\x2b\xce\x33\x57\x6b\x31\x5e\xce\xcb\xb6\x40\x68\x37\xbf\x51\xf5";
+
+/// Host key blobs a fuzz input can pin by its first byte, and a signature in each one's form.
+const fuzz_host_keys = [_][]const u8{
+    &(wireStr("ssh-ed25519") ++ wireStr(&([1]u8{0x11} ** 32))),
+    &(wireStr("ecdsa-sha2-nistp256") ++ wireStr("nistp256") ++ wireStr(fuzz_p256_point)),
+    &(wireStr("ssh-rsa") ++ wireStr("\x01\x00\x01") ++ wireStr(&([1]u8{0} ++ [1]u8{0xc5} ** 256))),
+};
+const fuzz_host_sigs = [_][]const u8{
+    &wireStr(&(wireStr("ssh-ed25519") ++ wireStr(&([1]u8{0x22} ** 64)))),
+    &wireStr(&(wireStr("ecdsa-sha2-nistp256") ++ wireStr(&(wireStr(&([1]u8{1} ** 32)) ++ wireStr(&([1]u8{2} ** 32)))))),
+    &wireStr(&(wireStr("rsa-sha2-256") ++ wireStr(&([1]u8{0x33} ** 256)))),
+};
+const fuzz_x25519_q = [1]u8{9} ++ [1]u8{0} ** 31;
+
+/// A KEX_ECDH_REPLY under host key `i` with the signature `fuzz_host_sigs[i]` already wrapped.
+fn fuzzKexReply(comptime i: usize, comptime q_s: []const u8) []const u8 {
+    return &([1]u8{msg.kex_ecdh_reply} ++ wireStr(fuzz_host_keys[i]) ++ wireStr(q_s) ++ fuzz_host_sigs[i][0..fuzz_host_sigs[i].len].*);
+}
+
+const fuzzKex_corpus = [_][]const u8{
+    &([1]u8{0} ++ "SSH-2.0-OpenSSH_9.6\r\n".* ++ wirePacket(wireKexinit("curve25519-sha256,kex-strict-s-v00@openssh.com", "ssh-ed25519")) ++
+        wirePacket(fuzzKexReply(0, &fuzz_x25519_q)) ++ wirePacket(&.{msg.newkeys})),
+    &([1]u8{1} ++ "banner\r\nSSH-2.0-x\r\n".* ++ wirePacket(wireKexinit("mlkem768x25519-sha256", "ecdsa-sha2-nistp256")) ++
+        wirePacket(fuzzKexReply(1, &([1]u8{0x3c} ** MLKem768.ciphertext_length ++ fuzz_x25519_q))) ++ wirePacket(&.{msg.newkeys})),
+    &([1]u8{2} ++ "SSH-1.99-y\n".* ++ wirePacket(&.{ msg.ignore, 0, 0, 0, 0 }) ++ wirePacket(wireKexinit("curve25519-sha256@libssh.org", "rsa-sha2-256")) ++
+        wirePacket(fuzzKexReply(2, &fuzz_x25519_q))),
+    &([1]u8{0} ++ "SSH-2.0-z\r\n".* ++ wirePacket(&([1]u8{msg.disconnect} ++ wireU32(11) ++ wireStr("bye") ++ wireStr("")))),
+};
+
+/// The first byte pins one of `fuzz_host_keys`; the rest is what the server sends
+/// from its version line on, through the first key exchange.
+fn fuzzKex(_: void, input: []const u8) anyerror!void {
+    if (input.len < 1) return;
+    const a = std.testing.allocator;
+    var fp_buf: [64]u8 = undefined;
+    const pin = fingerprint(fuzz_host_keys[input[0] % fuzz_host_keys.len], &fp_buf);
+    const s = try wireTestSession(a, .{ .host = "h", .user = "u", .host_key = pin }, input[1..]);
+    defer freeTestSession(a, s);
+    s.handshake() catch return;
+}
+
+test "fuzz: SSH version line and key exchange survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzKex, .{ .corpus = &fuzzKex_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzKex, &fuzzKex_corpus);
+}
+
+const fuzz_dirs = [_]struct { CipherKind, MacKind }{
+    .{ .none, .none },     .{ .chacha, .none },   .{ .gcm128, .none },       .{ .gcm256, .none },
+    .{ .ctr128, .sha256 }, .{ .ctr256, .sha512 }, .{ .ctr128, .sha256_etm }, .{ .ctr256, .sha512_etm },
+};
+
+/// The wire a fuzz input's packets are sealed onto.
+var fuzz_wire: [512 * 1024]u8 = undefined;
+
+/// The first byte picks the cipher (bits 0-2) and whether the rest is read as the
+/// wire itself (bit 7) or as payloads, each a u16 length and its bytes, sealed as
+/// the server would; the second picks the client step that reads them.
+fn fuzzPackets(_: void, input: []const u8) anyerror!void {
+    if (input.len < 2) return;
+    const a = std.testing.allocator;
+    const kinds = fuzz_dirs[input[0] & 7];
+    const dir = Dir{ .cipher = kinds[0], .mac = kinds[1], .key = @splat(0x4b), .iv = @splat(0x17), .mac_key = @splat(0x6d) };
+    var fp_buf: [64]u8 = undefined;
+    const cfg: Config = .{ .host = "h", .user = "u", .password = "pw", .host_key = fingerprint(fuzz_host_keys[0], &fp_buf) };
+    var wire: []const u8 = input[2..];
+    if (input[0] & 0x80 == 0) {
+        const srv = try testSession(a, cfg);
+        defer freeTestSession(a, srv);
+        srv.sw.interface = .fixed(&fuzz_wire);
+        srv.tx = dir;
+        var rest = input[2..];
+        while (rest.len > 0) {
+            const n = if (rest.len < 2) rest.len else @min(rest.len - 2, std.mem.readInt(u16, rest[0..2], .big));
+            const body = if (rest.len < 2) rest else rest[2..][0..n];
+            rest = rest[@min(rest.len, 2 + n)..];
+            srv.sendPacket(body) catch break;
+        }
+        wire = fuzz_wire[0..srv.sw.interface.end];
+    }
+    const s = try wireTestSession(a, cfg, wire);
+    defer freeTestSession(a, s);
+    s.rx = dir;
+    s.have_session_id = true;
+    s.session_id = @splat(0x5e);
+    s.local_window = Session.local_window_size;
+    var out = std.array_list.Managed(u8).init(a);
+    defer out.deinit();
+    switch (input[1] % 4) {
+        0 => {},
+        1 => s.openSubsystem("sftp") catch return,
+        2 => s.authenticate() catch return,
+        else => {
+            s.remote_max_packet = Session.local_max_packet;
+            s.send("hello") catch return;
+        },
+    }
+    for (0..64) |_| s.recv(&out) catch return;
+}
+
+/// A payload as `fuzzPackets` reads one: its u16 length, then its bytes.
+fn fuzzChunk(comptime p: []const u8) [2 + p.len]u8 {
+    return [2]u8{ @intCast(p.len >> 8), @intCast(p.len & 0xff) } ++ p[0..p.len].*;
+}
+
+const fuzzPackets_corpus = [_][]const u8{
+    &([_]u8{ 1, 0 } ++ fuzzChunk(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("hello"))) ++
+        fuzzChunk(&([1]u8{msg.channel_window_adjust} ++ wireU32(0) ++ wireU32(1000))) ++
+        fuzzChunk(&([1]u8{msg.channel_request} ++ wireU32(0) ++ wireStr("exit-status") ++ [1]u8{1} ++ wireU32(0))) ++
+        fuzzChunk(&([1]u8{msg.channel_extended_data} ++ wireU32(0) ++ wireU32(1) ++ wireStr("err"))) ++
+        fuzzChunk(&.{msg.channel_eof})),
+    &([_]u8{ 2, 1 } ++ fuzzChunk(&([1]u8{msg.channel_open_confirmation} ++ wireU32(0) ++ wireU32(7) ++ wireU32(1 << 20) ++ wireU32(32768))) ++
+        fuzzChunk(&([1]u8{msg.channel_window_adjust} ++ wireU32(7) ++ wireU32(10))) ++ fuzzChunk(&.{msg.channel_success}) ++
+        fuzzChunk(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("\x00\x00\x00\x05\x02\x00\x00\x00\x03")))),
+    &([_]u8{ 4, 2 } ++ fuzzChunk(&([1]u8{msg.service_accept} ++ wireStr("ssh-userauth"))) ++
+        fuzzChunk(&([1]u8{msg.userauth_failure} ++ wireStr("password,keyboard-interactive") ++ [1]u8{0})) ++
+        fuzzChunk(&([1]u8{msg.userauth_info_request} ++ wireStr("") ++ wireStr("") ++ wireStr("") ++ wireU32(1) ++ wireStr("Password: ") ++ [1]u8{0})) ++
+        fuzzChunk(&.{msg.userauth_success})),
+    &([_]u8{ 6, 3 } ++ fuzzChunk(&([1]u8{msg.userauth_banner} ++ wireStr("hi") ++ wireStr(""))) ++
+        fuzzChunk(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("early"))) ++
+        fuzzChunk(&([1]u8{msg.channel_window_adjust} ++ wireU32(0) ++ wireU32(100)))),
+    &([_]u8{ 5, 0 } ++ fuzzChunk(wireKexinit("curve25519-sha256", "ssh-ed25519")) ++ fuzzChunk(fuzzKexReply(0, &fuzz_x25519_q)) ++
+        fuzzChunk(&.{msg.newkeys}) ++ fuzzChunk(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("x")))),
+    &([_]u8{ 3, 0 } ++ fuzzChunk(&([1]u8{msg.global_request} ++ wireStr("keepalive@openssh.com") ++ [1]u8{1})) ++
+        fuzzChunk(&([1]u8{msg.disconnect} ++ wireU32(11) ++ wireStr("bye") ++ wireStr("")))),
+    &([_]u8{ 0x80, 0 } ++ wirePacket(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("raw")))),
+    &([_]u8{ 7, 0 } ++ fuzzChunk(&([1]u8{msg.channel_data} ++ wireU32(0) ++ wireStr("etm")))),
+};
+
+test "fuzz: SSH packets and connection messages survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzPackets, .{ .corpus = &fuzzPackets_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzPackets, &fuzzPackets_corpus);
 }
