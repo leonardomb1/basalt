@@ -574,3 +574,123 @@ test "hpack: a block indexing one large table entry over and over stops at max_l
     defer e.deinit();
     try std.testing.expectEqual(most, (try e.decode(ar.allocator(), block.items[0 .. head + most - 1])).len);
 }
+
+/// RFC 7541 C.3 (plain strings) and C.4 (the same requests in Huffman code), then
+/// C.5 and C.6 (responses, plain then Huffman, over a 256-byte table).
+const rfc_requests_plain = [_][]const u8{
+    "\x82\x86\x84\x41\x0f\x77\x77\x77\x2e\x65\x78\x61\x6d\x70\x6c\x65\x2e\x63\x6f\x6d",
+    "\x82\x86\x84\xbe\x58\x08\x6e\x6f\x2d\x63\x61\x63\x68\x65",
+    "\x82\x87\x85\xbf\x40\x0a\x63\x75\x73\x74\x6f\x6d\x2d\x6b\x65\x79\x0c\x63\x75\x73\x74\x6f\x6d\x2d\x76\x61\x6c\x75\x65",
+};
+const rfc_requests_huffman = [_][]const u8{
+    "\x82\x86\x84\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff",
+    "\x82\x86\x84\xbe\x58\x86\xa8\xeb\x10\x64\x9c\xbf",
+    "\x82\x87\x85\xbf\x40\x88\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf",
+};
+const rfc_responses_plain = [_][]const u8{
+    "\x48\x03\x33\x30\x32\x58\x07\x70\x72\x69\x76\x61\x74\x65\x61\x1d\x4d\x6f\x6e\x2c\x20\x32\x31\x20\x4f\x63\x74\x20\x32\x30\x31\x33\x20\x32\x30\x3a\x31\x33\x3a\x32\x31\x20\x47\x4d\x54\x6e\x17\x68\x74\x74\x70\x73\x3a\x2f\x2f\x77\x77\x77\x2e\x65\x78\x61\x6d\x70\x6c\x65\x2e\x63\x6f\x6d",
+    "\x48\x03\x33\x30\x37\xc1\xc0\xbf",
+    "\x88\xc1\x61\x1d\x4d\x6f\x6e\x2c\x20\x32\x31\x20\x4f\x63\x74\x20\x32\x30\x31\x33\x20\x32\x30\x3a\x31\x33\x3a\x32\x32\x20\x47\x4d\x54\xc0\x5a\x04\x67\x7a\x69\x70\x77\x38\x66\x6f\x6f\x3d\x41\x53\x44\x4a\x4b\x48\x51\x4b\x42\x5a\x58\x4f\x51\x57\x45\x4f\x50\x49\x55\x41\x58\x51\x57\x45\x4f\x49\x55\x3b\x20\x6d\x61\x78\x2d\x61\x67\x65\x3d\x33\x36\x30\x30\x3b\x20\x76\x65\x72\x73\x69\x6f\x6e\x3d\x31",
+};
+const rfc_responses_huffman = [_][]const u8{
+    "\x48\x82\x64\x02\x58\x85\xae\xc3\x77\x1a\x4b\x61\x96\xd0\x7a\xbe\x94\x10\x54\xd4\x44\xa8\x20\x05\x95\x04\x0b\x81\x66\xe0\x82\xa6\x2d\x1b\xff\x6e\x91\x9d\x29\xad\x17\x18\x63\xc7\x8f\x0b\x97\xc8\xe9\xae\x82\xae\x43\xd3",
+    "\x48\x83\x64\x0e\xff\xc1\xc0\xbf",
+    "\x88\xc1\x61\x96\xd0\x7a\xbe\x94\x10\x54\xd4\x44\xa8\x20\x05\x95\x04\x0b\x81\x66\xe0\x84\xa6\x2d\x1b\xff\xc0\x5a\x83\x9b\xd9\xab\x77\xad\x94\xe7\x82\x1d\xd7\xf2\xe6\xc7\xb3\x35\xdf\xdf\xcd\x5b\x39\x60\xd5\xaf\x27\x08\x7f\x36\x72\xc1\xab\x27\x0f\xb5\x29\x1f\x95\x87\x31\x60\x65\xc0\x03\xed\x4e\xe5\xb1\x06\x3d\x50\x07",
+};
+
+test "hpack: RFC 7541 C.3-C.6 plain and Huffman blocks decode to the same lists, the table at the RFC's sizes" {
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const want_requests = [_][]const [2][]const u8{
+        &.{ .{ ":method", "GET" }, .{ ":scheme", "http" }, .{ ":path", "/" }, .{ ":authority", "www.example.com" } },
+        &.{ .{ ":method", "GET" }, .{ ":scheme", "http" }, .{ ":path", "/" }, .{ ":authority", "www.example.com" }, .{ "cache-control", "no-cache" } },
+        &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":path", "/index.html" }, .{ ":authority", "www.example.com" }, .{ "custom-key", "custom-value" } },
+    };
+    const date1 = "Mon, 21 Oct 2013 20:13:21 GMT";
+    const date2 = "Mon, 21 Oct 2013 20:13:22 GMT";
+    const loc = "https://www.example.com";
+    const want_responses = [_][]const [2][]const u8{
+        &.{ .{ ":status", "302" }, .{ "cache-control", "private" }, .{ "date", date1 }, .{ "location", loc } },
+        &.{ .{ ":status", "307" }, .{ "cache-control", "private" }, .{ "date", date1 }, .{ "location", loc } },
+        &.{ .{ ":status", "200" }, .{ "cache-control", "private" }, .{ "date", date2 }, .{ "location", loc }, .{ "content-encoding", "gzip" }, .{ "set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1" } },
+    };
+    const runs = [_]struct { blocks: []const []const u8, want: []const []const [2][]const u8, max: usize, sizes: [3]usize }{
+        .{ .blocks = &rfc_requests_plain, .want = &want_requests, .max = 4096, .sizes = .{ 57, 110, 164 } },
+        .{ .blocks = &rfc_requests_huffman, .want = &want_requests, .max = 4096, .sizes = .{ 57, 110, 164 } },
+        .{ .blocks = &rfc_responses_plain, .want = &want_responses, .max = 256, .sizes = .{ 222, 222, 215 } },
+        .{ .blocks = &rfc_responses_huffman, .want = &want_responses, .max = 256, .sizes = .{ 222, 222, 215 } },
+    };
+    for (runs) |run| {
+        var d = Decoder.init(gpa);
+        defer d.deinit();
+        d.max = run.max;
+        for (run.blocks, run.want, run.sizes) |block, want, size| {
+            const got = try d.decode(a, block);
+            try std.testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| {
+                try std.testing.expectEqualStrings(w[0], g.name);
+                try std.testing.expectEqualStrings(w[1], g.value);
+            }
+            try std.testing.expectEqual(size, d.size);
+        }
+    }
+}
+
+/// Decodes `input` as up to four header blocks on one decoder (the first byte
+/// saying how they split and whether the table holds 256 bytes or 4096), so the
+/// dynamic table carries across blocks, checking its size against its entries
+/// after each; then reads `input` as fields to encode and checks they decode back.
+fn fuzzDecode(_: void, input: []const u8) anyerror!void {
+    if (input.len == 0) return;
+    const gpa = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    var d = Decoder.init(gpa);
+    defer d.deinit();
+    if (input[0] & 0x80 != 0) d.max = 256;
+    const parts: usize = (input[0] & 3) + 1;
+    var rest = input[1..];
+    for (0..parts) |p| {
+        const n = if (p + 1 == parts) rest.len else @min(rest.len, rest.len / (parts - p) + (input[0] >> 2 & 7));
+        const block = rest[0..n];
+        rest = rest[n..];
+        _ = d.decode(ar.allocator(), block) catch break;
+        var size: usize = 0;
+        for (d.table.items) |h| size += fieldSize(h);
+        try std.testing.expectEqual(size, d.size);
+        try std.testing.expect(d.size <= d.max);
+    }
+    var fields = std.array_list.Managed(Header).init(ar.allocator());
+    var i: usize = 1;
+    while (i + 2 <= input.len) {
+        const nl = @min(input[i], input.len - i - 2);
+        const vl = @min(input[i + 1], input.len - i - 2 - nl);
+        try fields.append(.{ .name = input[i + 2 ..][0..nl], .value = input[i + 2 + nl ..][0..vl] });
+        i += 2 + nl + vl;
+    }
+    var out = std.array_list.Managed(u8).init(ar.allocator());
+    try encode(&out, fields.items);
+    var e = Decoder.init(gpa);
+    defer e.deinit();
+    const back = try e.decode(ar.allocator(), out.items);
+    try std.testing.expectEqual(fields.items.len, back.len);
+    for (fields.items, back) |f, b| {
+        try std.testing.expectEqualStrings(f.name, b.name);
+        try std.testing.expectEqualStrings(f.value, b.value);
+    }
+}
+
+const fuzzDecode_corpus = [_][]const u8{
+    "\x02" ++ rfc_requests_huffman[0] ++ rfc_requests_huffman[1] ++ rfc_requests_huffman[2],
+    "\x02" ++ rfc_requests_plain[0] ++ rfc_requests_plain[1] ++ rfc_requests_plain[2],
+    "\x82" ++ rfc_responses_huffman[0] ++ rfc_responses_huffman[1] ++ rfc_responses_huffman[2],
+    "\x82" ++ rfc_responses_plain[0] ++ rfc_responses_plain[1] ++ rfc_responses_plain[2],
+    "\x00\x3f\xe1\x1f\x88\x40\x0bgrpc-status\x010\x0f\x2b\x82\x64\x02",
+};
+
+test "fuzz: hpack header block decode survives arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzDecode, .{ .corpus = &fuzzDecode_corpus });
+    try @import("../../testing/fuzzutil.zig").pound(fuzzDecode, &fuzzDecode_corpus);
+}
