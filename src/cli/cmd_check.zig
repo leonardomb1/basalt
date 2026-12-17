@@ -301,3 +301,29 @@ test "check refuses a LET of NOT over a number, naming the LET, rather than cras
     const got = try checkText(ar.allocator(), "LET n = NOT 1;\nSELECT $n AS x;", "t.sql", ".", .{});
     try std.testing.expectEqual(@as(usize, 1), got.len);
     try std.testing.expect(std.mem.indexOf(u8, got[0].msg, "LET `n`") != null);
+}
+
+/// Arbitrary text through `basalt check`, parse and analysis, from an empty folder:
+/// a script that could name a path outside it (absolute, `..`, `~`, a URL) or an
+/// include is left to the parser harness, so a mutated path never reads the tree
+/// around it.
+fn fuzzCheck(_: void, input: []const u8) anyerror!void {
+    for ([_][]const u8{ "'/", "$/", "\"/", "\\", "..", "~", "://", "file:", "include" }) |far| if (std.ascii.indexOfIgnoreCase(input, far) != null) return;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home = try std.fs.cwd().openDir(".", .{});
+    defer home.close();
+    try tmp.dir.setAsCwd();
+    defer home.setAsCwd() catch {};
+    _ = checkText(ar.allocator(), input, "t.sql", ".", .{}) catch {};
+}
+
+const script_corpus = @import("../testing/script_corpus.zig");
+
+test "fuzz: check survives arbitrary scripts" {
+    try std.testing.fuzz({}, fuzzCheck, .{ .corpus = &script_corpus.corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzCheck, &script_corpus.corpus);
+    try @import("../testing/fuzzutil.zig").poundText(fuzzCheck, &script_corpus.corpus, &script_corpus.dict);
+}
