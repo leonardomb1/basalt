@@ -2255,3 +2255,62 @@ test "a chunk claiming a size within two bytes of 2^64 fails the body, never ove
         try std.testing.expectError(error.ReadFailed, body.streamRemaining(&sink.writer));
     }
 }
+
+/// Reads `input[1..]` as a server's whole answer to a request, as `objstore` and
+/// the format readers take one: `receiveHead` (status line, headers, a 100 Continue
+/// skipped, a redirect refused), every header, and the body by its framing
+/// (chunked with trailers, a length, or to the close). `input[0]` picks the method, how
+/// the bytes arrive (one piece or many small ones), the transfer buffer and how
+/// the body is read, so chunk boundaries fall everywhere.
+fn fuzzResponse(_: void, input: []const u8) anyerror!void {
+    if (input.len == 0) return;
+    const sel = input[0];
+    const bytes = input[1..];
+    var calls: [64]std.testing.Reader.Call = undefined;
+    var n: usize = 0;
+    const step: usize = if (sel & 0x10 != 0) bytes.len + 1 else (sel >> 5) * 5 + 1;
+    var at: usize = 0;
+    while (at < bytes.len) : (n += 1) {
+        const end = if (n + 1 == calls.len) bytes.len else @min(bytes.len, at + step);
+        calls[n] = .{ .buffer = bytes[at..end] };
+        at = end;
+    }
+    var in_buf: [1024]u8 = undefined;
+    var src = std.testing.Reader.init(&in_buf, calls[0..n]);
+    var conn: Connection = undefined;
+    const methods = [_]http.Method{ .GET, .HEAD, .PUT, .POST };
+    var req = offlineRequest(&src.interface, &conn, methods[sel & 3], if (sel & 4 != 0) .unhandled else .not_allowed);
+    var resp = req.receiveHead(&.{}) catch return;
+    var it = resp.head.iterateHeaders();
+    while (it.next()) |_| {}
+    var small: [1]u8 = undefined;
+    var wide: [64]u8 = undefined;
+    const body = resp.framedReader(if (sel & 8 != 0) &small else &wide);
+    if (sel & 0x20 != 0) {
+        var piece: [7]u8 = undefined;
+        while (true) {
+            const got = body.readSliceShort(&piece) catch return;
+            if (got < piece.len) break;
+        }
+    } else {
+        var sink_buf: [16]u8 = undefined;
+        var sink = std.Io.Writer.Discarding.init(&sink_buf);
+        _ = body.streamRemaining(&sink.writer) catch return;
+    }
+}
+
+const fuzzResponse_corpus = [_][]const u8{
+    "\x00HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    "\x21HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n1a;ext=1\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\nX-Checksum: abc\r\nX-More: 1\r\n\r\n",
+    "\x48HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+    "\x00HTTP/1.1 302 Found\r\nLocation: http://other.example/x\r\nContent-Length: 3\r\n\r\nabc",
+    "\x01HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n",
+    "\x30HTTP/1.0 200 OK\r\nContent-Encoding: aws-chunked, gzip\r\n\r\nto the close of the connection",
+    "\x02HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+    "\x29HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffff0\r\nabc",
+};
+
+test "fuzz: http response head and body framing survive arbitrary bytes" {
+    try std.testing.fuzz({}, fuzzResponse, .{ .corpus = &fuzzResponse_corpus });
+    try @import("../testing/fuzzutil.zig").pound(fuzzResponse, &fuzzResponse_corpus);
+}
