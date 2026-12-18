@@ -32,8 +32,7 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
         const e = try self.parseExpr();
         _ = try self.expect(.rparen);
         const tmpl = try self.exprToTemplate(e);
-        if (!hasLiteralExt(tmpl))
-            return self.fail(pos, "dynamic path needs a literal extension (end it with `|| '.csv'`, `|| '.parquet'`, …)", .{});
+        if (!hasLiteralExt(tmpl)) self.ext_pending = pos;
         node = .{ .read = .{ .connector = "csv", .form = .{ .path = tmpl } } };
     } else if (self.isKw("http") and self.peekTag() == .lparen) {
         _ = self.advance();

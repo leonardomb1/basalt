@@ -478,6 +478,25 @@ test "sql: FROM IDENTIFIER without a literal extension is a parse error" {
     const r = parseSource(a, "LOAD INTO '/tmp/o.csv' AS SELECT * FROM IDENTIFIER('dir/' || name);", &diag);
     try testing.expectError(error.ParseFailed, r);
     try testing.expect(std.mem.indexOf(u8, diag.msg, "literal extension") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.msg, "WITH (format = 'csv')") != null);
+}
+
+test "sql: FROM IDENTIFIER with a format hint needs no extension, at FROM, JOIN and DESCRIBE" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const prog = try parseTest(a,
+        \\PARAM body STRING;
+        \\LOAD INTO '/tmp/o.csv' AS SELECT * FROM IDENTIFIER($body) WITH (format = 'ndjson');
+        \\LOAD INTO '/tmp/p.csv' AS SELECT * FROM 'a.csv' x JOIN IDENTIFIER($body) WITH (format = 'csv') y ON x.id = y.id;
+        \\DESCRIBE IDENTIFIER($body) WITH (format = 'parquet');
+    );
+    const rd = prog.stmts[2].output.stages[0];
+    try testing.expectEqualStrings("${body}", rd.node.read.form.path);
+    try testing.expectEqualStrings("format", rd.hints[0].key);
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    try testing.expectError(error.ParseFailed, parseSource(a, "PARAM body STRING;\nLOAD INTO '/tmp/o.csv' AS SELECT * FROM 'a.csv' x JOIN IDENTIFIER($body) y ON x.id = y.id;", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.msg, "literal extension") != null);
 }
 
 test "sql: LOAD INTO IDENTIFIER(expr) -> a computed path write" {

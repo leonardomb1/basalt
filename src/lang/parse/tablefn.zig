@@ -439,6 +439,7 @@ pub fn parseJoinRead(self: *Parser) Error!Derived {
             try (if (to_join) &join_hints else &hints).append(h);
         }
     }
+    try self.settleExt(hints.items);
     const alias: ?[]const u8 = if (scratch.n > 0) scratch.names[0] else null;
     const name = try derivedName(self, alias);
     const stages = try self.arena.alloc(ast.Stage, 1);

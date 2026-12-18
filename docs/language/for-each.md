@@ -61,6 +61,7 @@ or object reference (the precedent is Snowflake / Databricks `IDENTIFIER`).
 |---|---|
 | a per-row source table | `FROM conn.schema.IDENTIFIER($name)` |
 | a per-row file path | `FROM IDENTIFIER('dir/' \|\| $name \|\| '.csv')` (the extension must be literal) |
+| a file path whose name has no extension | `FROM IDENTIFIER($path) WITH (format = 'csv')` (the format hint picks the reader; a `.gz` or `.zst` on the file still decompresses) |
 | a computed sink name | `LOAD INTO conn.IDENTIFIER('pre_' \|\| lower($name))` |
 | a per-row sink file | `LOAD INTO IDENTIFIER('dir/' \|\| $name \|\| '.csv')` (extension literal, as above — it picks the writer) |
 | a raw predicate text | `FROM conn.QUERY($$SELECT * FROM ${name} WHERE ${where}$$)` |

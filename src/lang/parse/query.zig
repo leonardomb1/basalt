@@ -1683,6 +1683,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             try self.parseWithHints(&read_hints);
         } else break;
     }
+    try self.settleExt(read_hints.items);
 
     if (self.tvf == null) if (perRowHint(read_hints.items)) |h| return self.perRowOnly(h);
     var stages = std.array_list.Managed(ast.Stage).init(self.arena);

@@ -126,6 +126,7 @@ pub fn parseDescribe(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
             _ = self.advance();
             try self.parseWithHints(&hints);
         }
+        try self.settleExt(hints.items);
         if (node == .read and (node.read.form == .table or node.read.form == .query)) node.read.where = "1 = 0";
         try stages.append(.{ .node = node, .hints = try hints.toOwnedSlice(), .pos = pos });
     }

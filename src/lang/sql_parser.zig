@@ -400,6 +400,15 @@ fn strayAfterQuery(t: Token) bool {
 
 /// Whether a computed path spells an extension after its last `${...}` hole: the
 /// format is sniffed from it when the read opens.
+/// A dynamic path read with no literal extension reads by its `format` hint;
+/// refused without one, as nothing else names its reader.
+fn settleDynamicExt(self: *Parser, hints: []const ast.Hint) Error!void {
+    const pos = self.ext_pending orelse return;
+    self.ext_pending = null;
+    for (hints) |h| if (std.ascii.eqlIgnoreCase(h.key, "format")) return;
+    return self.fail(pos, "dynamic path needs a literal extension (end it with `|| '.csv'`, `|| '.parquet'`, …) or a `WITH (format = 'csv')`", .{});
+}
+
 pub fn hasLiteralExt(tmpl: []const u8) bool {
     const tail = if (std.mem.lastIndexOfScalar(u8, tmpl, '}')) |i| tmpl[i + 1 ..] else tmpl;
     const dot = std.mem.lastIndexOfScalar(u8, tail, '.') orelse return false;
@@ -561,6 +570,9 @@ pub const Parser = struct {
     scopes: []const scope.Scope = &.{},
     table_fns: std.array_list.Managed(ast.FnDecl) = undefined,
     tvf: ?*TableFrame = null,
+    /// Where a FROM read of `IDENTIFIER(...)` with no literal extension stands,
+    /// until its hints say `format` (`settleExt`).
+    ext_pending: ?Pos = null,
     tvf_depth: usize = 0,
     lambda_names: [24][]const u8 = undefined,
     lambda_n: usize = 0,
@@ -1422,6 +1434,7 @@ pub const Parser = struct {
     pub const groupedOnly = @import("parse/window.zig").groupedOnly;
     pub const groupKeyRefs = @import("parse/window.zig").groupKeyRefs;
     pub const parseFromSource = @import("parse/from.zig").parseFromSource;
+    pub const settleExt = settleDynamicExt;
     pub const parseSubQuery = @import("parse/from.zig").parseSubQuery;
     pub const parseEachTableOf = @import("parse/from.zig").parseEachTableOf;
     pub const parsePaginate = @import("parse/from.zig").parsePaginate;
