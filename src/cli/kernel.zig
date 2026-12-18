@@ -803,6 +803,11 @@ fn reply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, st: Status) !void {
         }
         const s = l.summary;
         try w.print("],\"loads_ok\":{d},\"loads_failed\":{d},\"rows_read\":{d},\"rows_loaded\":{d},\"lanes\":{d}", .{ s.loads, s.loads_failed, s.rows_read, s.rows_loaded orelse 0, s.threads });
+        try w.writeAll(",\"changes\":");
+        try writeObjects(w, l.changes);
+        var changed: u64 = 0;
+        for (l.changes) |c| changed += c.rows orelse 0;
+        try w.print(",\"rows_changed\":{d}", .{changed});
     }
     if (st.scan_cache) |c| try w.print(",\"scan_cache\":{{\"hits\":{d},\"misses\":{d},\"bytes\":{d},\"entries\":{d}}}", .{ c.hits, c.misses, c.bytes, c.entries });
     if (st.complete) |c| {
@@ -931,7 +936,7 @@ fn pump(out: *Out, fd: std.posix.fd_t, id: []const u8) void {
     }
 }
 
-const Loads = struct { list: []const runtime.LoadDone, summary: obs.Summary };
+const Loads = struct { list: []const runtime.LoadDone, changes: []const runtime.ChangeDone = &.{}, summary: obs.Summary };
 
 /// A flat struct as the object std.json.Stringify writes for it, null fields left
 /// out, with its strings through `jsontext` so text that is not UTF-8 stays JSON.
@@ -1000,6 +1005,7 @@ const Capture = struct {
     results: std.array_list.Managed(ResultFrame),
     broken: bool = false,
     loads: std.array_list.Managed(runtime.LoadDone),
+    changes: std.array_list.Managed(runtime.ChangeDone),
     loads_mu: std.Thread.Mutex = .{},
     /// The script as sent, when columns count UTF-16 units of it (`utf16`).
     units: ?[]const u8 = null,
@@ -1080,6 +1086,27 @@ const Capture = struct {
         w.writeByte(',') catch return;
         writeLoadFields(w, l) catch return;
         w.writeAll("}\n") catch return;
+        self.out.line(aw.written());
+    }
+
+    fn onChange(ctx: *anyopaque, done: runtime.ChangeDone) void {
+        const self: *Capture = @ptrCast(@alignCast(ctx));
+        self.loads_mu.lock();
+        defer self.loads_mu.unlock();
+        const a = self.changes.allocator;
+        var c = done;
+        if (self.units) |t| c.col = unitCol(t, done.line, done.col);
+        c.target = a.dupe(u8, done.target) catch "";
+        self.changes.append(c) catch {};
+        var aw = std.Io.Writer.Allocating.init(a);
+        const w = &aw.writer;
+        w.writeAll("{\"type\":\"change\",\"id\":") catch return;
+        jsontext.string(w, clip(self.id)) catch return;
+        w.print(",\"kind\":\"{s}\",\"target\":", .{c.kind}) catch return;
+        jsontext.string(w, c.target) catch return;
+        w.print(",\"line\":{d},\"col\":{d}", .{ c.line, c.col }) catch return;
+        if (c.rows) |n| w.print(",\"rows\":{d}", .{n}) catch return;
+        w.print(",\"elapsed_ms\":{d}}}\n", .{c.elapsed_ms}) catch return;
         self.out.line(aw.written());
     }
 
@@ -1206,7 +1233,7 @@ fn runScript(
     runtime.resetAbort();
     if (!q.start()) return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     defer q.stop();
-    var cap = Capture{ .out = out, .id = id, .results = std.array_list.Managed(ResultFrame).init(a), .loads = std.array_list.Managed(runtime.LoadDone).init(a), .units = if (req.utf16) script else null };
+    var cap = Capture{ .out = out, .id = id, .results = std.array_list.Managed(ResultFrame).init(a), .loads = std.array_list.Managed(runtime.LoadDone).init(a), .changes = std.array_list.Managed(runtime.ChangeDone).init(a), .units = if (req.utf16) script else null };
     var summary: obs.Summary = .{ .run_id = 0, .loads = 0 };
     var ran = false;
     cap.start() catch |e| {
@@ -1260,6 +1287,7 @@ fn runScript(
             .table_store = &decls.tables,
             .fresh_tables = fresh,
             .on_load = .{ .ctx = &cap, .f = Capture.onLoad },
+            .on_change = .{ .ctx = &cap, .f = Capture.onChange },
             .summary_out = &summary,
         }, &rdiag) catch |e| {
             failed = e;
@@ -1277,7 +1305,7 @@ fn runScript(
 
     cap.stop();
     const results = cap.results.items;
-    const loads: ?Loads = if (ran) .{ .list = cap.loads.items, .summary = summary } else null;
+    const loads: ?Loads = if (ran) .{ .list = cap.loads.items, .changes = cap.changes.items, .summary = summary } else null;
 
     const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
     const e = failed orelse return runReply(a, out, req.id, opts, .{ .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });

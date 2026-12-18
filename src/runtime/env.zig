@@ -189,6 +189,7 @@ pub const RunOptions = struct {
     held: []const HeldLet = &.{},
     declarations_only: bool = false,
     on_load: ?LoadHook = null,
+    on_change: ?ChangeHook = null,
     summary_out: ?*obs.Summary = null,
     spill_dir: ?[]const u8 = null,
     spill_cap: u64 = 8 << 30,
@@ -239,6 +240,22 @@ pub const LoadDone = struct {
 pub const LoadHook = struct {
     ctx: *anyopaque,
     f: *const fn (ctx: *anyopaque, done: LoadDone) void,
+};
+
+/// A DELETE or UPDATE that ran: its table, the rows it changed (null when the
+/// database did not say), where the statement stands and how long it took.
+pub const ChangeDone = struct {
+    kind: []const u8,
+    target: []const u8,
+    line: u32 = 0,
+    col: u32 = 0,
+    rows: ?u64 = null,
+    elapsed_ms: u64 = 0,
+};
+
+pub const ChangeHook = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, done: ChangeDone) void,
 };
 
 /// A LET's value as a session holds it: an entry's LET of that name takes it rather
@@ -348,6 +365,9 @@ pub const Env = struct {
     items: bool = false,
     item_reported: bool = false,
     on_load: ?LoadHook = null,
+    on_change: ?ChangeHook = null,
+    /// The rows the running DELETE or UPDATE changed, once it knows them.
+    changed_rows: ?u64 = null,
     loop_row: usize = 0,
     loop_rows: usize = 0,
     now_us: ?i64 = null,

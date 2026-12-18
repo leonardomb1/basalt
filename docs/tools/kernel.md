@@ -257,6 +257,19 @@ run's totals: `loads_ok`, `loads_failed`, `rows_read`, `rows_loaded` and
 9,482,004 rows in 3m 12s (49.3k rows/s, 12 lanes)`). A failed or cancelled
 run carries them too, for the loads that ran before it stopped.
 
+A `DELETE` or `UPDATE` that ran gives a `change` frame as it finishes: its
+`kind`, its `target` as the script spelled it, where it stands, and the `rows`
+it deleted or updated, a file's, a lake table's or what the database said;
+a database that does not say leaves `rows` out.
+
+```json
+{"type":"change","id":"c4","kind":"delete","target":"pg.orders","line":2,"col":1,"rows":1,"elapsed_ms":6}
+```
+
+The status repeats them as `"changes":[…]`, with `rows_changed` their sum,
+so `rows_loaded + rows_changed` is every row a run wrote, deleted or updated.
+`INSERT` and `UPSERT` are loads.
+
 A result's `line`/`col` count in the script as sent, as its Arrow metadata
 does; `truncated` says a row cap cut it, and the status's `truncated` says any
 result was. `declared` lists what the script added to the session — a script's

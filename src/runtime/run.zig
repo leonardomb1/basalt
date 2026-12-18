@@ -92,6 +92,8 @@ pub const ResultHook = @import("env.zig").ResultHook;
 pub const LetHook = @import("env.zig").LetHook;
 pub const LoadDone = @import("env.zig").LoadDone;
 pub const LoadHook = @import("env.zig").LoadHook;
+pub const ChangeDone = @import("env.zig").ChangeDone;
+pub const ChangeHook = @import("env.zig").ChangeHook;
 pub const ResultInfo = arrow.ResultInfo;
 pub const CatalogCache = @import("env.zig").CatalogCache;
 pub const ConnPool = @import("connect/pool.zig").Pool;
@@ -246,7 +248,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
     defer own_pool.deinit();
     var sources = std.array_list.Managed(driver.Source).init(arena);
     defer for (sources.items) |sc| sc.close();
-    var env = Env{ .arena = arena, .shared = shared.allocator(), .gpa = gpa, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = diag, .log = &logger, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows_read, .json_params = &json_params, .stdout_format = opts.stdout_format, .explain = opts.explain, .line_base = opts.line_base, .on_result = opts.on_result, .max_rows = opts.max_rows, .on_let = opts.on_let, .held = opts.held, .on_load = opts.on_load, .fns = &fns };
+    var env = Env{ .arena = arena, .shared = shared.allocator(), .gpa = gpa, .params = &params, .bindings = &bindings, .connections = &connections, .sources = &sources, .diag = diag, .log = &logger, .params_expr = &params_expr, .errctx = &errctx, .rows_read = &rows_read, .json_params = &json_params, .stdout_format = opts.stdout_format, .explain = opts.explain, .line_base = opts.line_base, .on_result = opts.on_result, .max_rows = opts.max_rows, .on_let = opts.on_let, .held = opts.held, .on_load = opts.on_load, .on_change = opts.on_change, .fns = &fns };
 
     var cit = connections.valueIterator();
     while (cit.next()) |c| {
@@ -788,6 +790,19 @@ pub fn noteLoad(env: *Env, pos: ?ast.Pos, err: ?anyerror, f: LoadFacts) void {
         return;
     }
     _ = env.log.item(.{ .target = env.last_target, .rows = f.rows, .elapsed_ms = f.elapsed_ms });
+}
+
+/// A DELETE or UPDATE at `pos` that ran, to the run's change hook.
+pub fn noteChange(env: *Env, pos: ast.Pos, w: ast.Write, t0_ms: i64) void {
+    const h = env.on_change orelse return;
+    h.f(h.ctx, .{
+        .kind = if (w.delete != null) "delete" else "update",
+        .target = targetLabel(env.arena, w) catch w.target,
+        .line = if (pos.line > env.line_base) pos.line - env.line_base else 0,
+        .col = if (pos.line > env.line_base) pos.col else 0,
+        .rows = env.changed_rows,
+        .elapsed_ms = @intCast(@max(0, std.time.milliTimestamp() - t0_ms)),
+    });
 }
 
 pub fn targetLabel(arena: std.mem.Allocator, w: ast.Write) ![]const u8 {

@@ -30,10 +30,12 @@ class Kernel:
         """Reads frames until a status: returns (data bytes, status dict).
 
         The bytes of each finished result, split at its `result` frame, are kept
-        on `self.results` as (frame, bytes), and `load` frames on `self.loads`."""
+        on `self.results` as (frame, bytes), `load` frames on `self.loads` and
+        `change` frames on `self.changes`."""
         data = b""
         self.results = []
         self.loads = []
+        self.changes = []
         pending = b""
         while True:
             line = self.p.stdout.readline()
@@ -49,6 +51,8 @@ class Kernel:
                 pending = b""
             elif h["type"] == "load":
                 self.loads.append(h)
+            elif h["type"] == "change":
+                self.changes.append(h)
             elif h["type"] == "status":
                 return data, h
 
@@ -851,6 +855,25 @@ def main(binary):
     kj.close()
     _, st = k.run("SELECT 1 AS x;")
     report("a run without loads says so", st.get("loads") == [] and st.get("loads_ok") == 0 and not k.loads, st)
+
+    # Each DELETE and UPDATE reports the rows it changed, a file's and a database's.
+    with open(os.path.join(ld, "dml.csv"), "w") as f:
+        f.write("id,qty\n1,5\n2,7\n3,9\n")
+    _, st = k.run(f"DELETE FROM '{ld}/dml.csv' WHERE id = 42;\nDELETE FROM '{ld}/dml.csv' WHERE id = 1;\n"
+                  f"UPDATE '{ld}/dml.csv' SET qty = 0 WHERE id >= 2;")
+    report("a change frame per DELETE and UPDATE on a file, the rows each changed",
+           [(c["kind"], c["rows"], c["line"]) for c in k.changes] == [("delete", 0, 1), ("delete", 1, 2), ("update", 2, 3)]
+           and st.get("changes") == [{k2: v for k2, v in c.items() if k2 not in ("type", "id")} for c in k.changes]
+           and st.get("rows_changed") == 3 and st.get("rows_loaded") == 0, (k.changes, st))
+    _, st = k.run(f"CREATE CONNECTION kd TYPE postgres OPTIONS ({PG});\n"
+                  "CALL execute_on('kd', $$DROP TABLE IF EXISTS it_kdml; CREATE TABLE it_kdml (id int, qty int); INSERT INTO it_kdml VALUES (1, 5), (2, 7), (3, 9)$$);\n"
+                  "DELETE FROM kd.it_kdml WHERE id = 3;\nUPDATE kd.it_kdml SET qty = 1 WHERE id <= 2;")
+    report("a database's DELETE and UPDATE report the rows it says they changed",
+           st["ok"] and [(c["kind"], c.get("rows"), c["target"]) for c in k.changes] == [("delete", 1, "kd.it_kdml"), ("update", 2, "kd.it_kdml")]
+           and st.get("rows_changed") == 3, (k.changes, st))
+    k.run("CALL execute_on('kd', $$DROP TABLE it_kdml$$);")
+    _, st = k.run(f"SELECT count(*) AS n FROM '{ld}/dml.csv';")
+    report("a run with no DELETE or UPDATE lists no changes", st.get("changes") == [] and st.get("rows_changed") == 0 and not k.changes, st)
 
     # `check` reads a cell against the session and the tables other cells hold,
     # lists every problem, and changes nothing.

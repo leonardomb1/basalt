@@ -101,6 +101,7 @@ pub fn runDelete(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const t0 = std.time.milliTimestamp();
     const deleted = try execStmt(env, info, conn, try msgfmt.allocPrint(env.arena, "DELETE FROM {s}", .{w.target}), stmt);
     stats.rows_out += deleted orelse 0;
+    env.changed_rows = deleted;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     if (deleted) |n|
@@ -193,6 +194,7 @@ pub fn runUpdate(env: *Env, out: ast.Pipeline, opts: RunOptions, stats: *Stats, 
     const t0 = std.time.milliTimestamp();
     const changed = try execStmt(env, info, conn, what, stmt);
     stats.rows_out += changed orelse 0;
+    env.changed_rows = changed;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     if (changed) |n|
@@ -308,6 +310,7 @@ fn runDeleteDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     }
     const got = lake_dml.delete(env.gpa, a, &t, hits, try std.mem.join(a, " AND ", texts.items), .{ .space = env.space, .op_memory = env.op_memory, .threads = env.pipe.threads, .err = env.errctx, .warn = .{ .ctx = env.log, .f = warnLog } }) catch |e| return lakeFailed(env, e);
     stats.rows_out += got.rows;
+    env.changed_rows = got.rows;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.removed, if (got.removed == 1) "" else "s", got.added }));
@@ -380,6 +383,7 @@ fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
     if (writer) |wr| {
         const got = wr.finish(hits) catch |e| return lakeFailed(env, e);
         stats.rows_out += got.rows;
+        env.changed_rows = got.rows;
         var took_buf: [32]u8 = undefined;
         const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
         env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} removed, {d} added)", .{ got.rows, if (got.rows == 1) "" else "s", w.target, took, got.removed, if (got.removed == 1) "" else "s", got.added }));
@@ -437,6 +441,7 @@ fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     }
     const got = ice_dml.delete(a, &t, hits) catch |e| return lakeFailed(env, e);
     stats.rows_out += got.rows;
+    env.changed_rows = got.rows;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     env.log.script(try msgfmt.allocPrint(a, "Deleted {d} row{s} from {s} in {s} ({d} delete file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", shown, took, got.files, if (got.files == 1) "" else "s" }));
@@ -484,6 +489,7 @@ fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     if (writer) |wr| {
         const got = wr.finish(a, hits) catch |e| return lakeFailed(env, e);
         stats.rows_out += got.rows;
+        env.changed_rows = got.rows;
         var took_buf: [32]u8 = undefined;
         const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
         env.log.script(try msgfmt.allocPrint(a, "Updated {d} row{s} of {s} in {s} ({d} file{s} added)", .{ got.rows, if (got.rows == 1) "" else "s", shown, took, got.files, if (got.files == 1) "" else "s" }));

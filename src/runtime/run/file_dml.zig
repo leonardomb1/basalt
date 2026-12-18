@@ -156,6 +156,7 @@ pub fn run(env: *Env, w: ast.Write, read: ast.Stage, between_in: []const ast.Sta
         .whole => try rewriteWhole(env, w, format, want, first.array, which, read, data, &hits, guard, what, opts),
     };
     stats.rows_out += n;
+    env.changed_rows = n;
     var took_buf: [32]u8 = undefined;
     const took = obs.durationText(&took_buf, std.time.milliTimestamp() - t0);
     env.log.script(try msgfmt.allocPrint(a, "{s} {d} row{s} {s} {s} in {s}", .{ if (which == .delete) "Deleted" else "Updated", n, if (n == 1) "" else "s", if (which == .delete) "from" else "of", path, took }));

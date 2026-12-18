@@ -42,6 +42,7 @@ const localRead = @import("../connect/source.zig").localRead;
 const mem_connector = @import("../connect.zig").mem_connector;
 const moveLabel = @import("../run.zig").moveLabel;
 const noteLoad = @import("../run.zig").noteLoad;
+const noteChange = @import("../run.zig").noteChange;
 const notePlan = @import("explain.zig").notePlan;
 const op = @import("../../exec/op.zig");
 const openSink = @import("../connect.zig").openSink;
@@ -126,11 +127,14 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
         defer env.endStatement(!env.explain and !opts_in.explain);
         if (!env.explain and !opts_in.explain) catalog.markChanged(env, last.write.connector);
         const dml = @import("dml.zig");
+        env.changed_rows = null;
+        const t0_ms = std.time.milliTimestamp();
         const ran = if (last.write.delete != null) dml.runDelete(env, out, opts_in, stats, lanes_used, batch_arena) else dml.runUpdate(env, out, opts_in, stats, lanes_used, batch_arena);
         ran catch |e| {
             catalog.statementFailed(env);
             return e;
         };
+        if (!env.explain and !opts_in.explain) noteChange(env, out.pos, last.write, t0_ms);
         return;
     }
     env.sink_name = sinkLabel(env, last.write);
