@@ -762,7 +762,9 @@ pub fn runThrow(env: *Env, t: ast.Throw, outer: LoopRow) anyerror!void {
     errdefer env.diag.stamp(t.pos);
     const why = (try analyze.throwVerdict(env.arena, t, .{ .names = sc.names, .values = sc.values })) orelse return;
     env.diag.retryable = false;
-    return planErr(env.diag, why);
+    const err = planErr(env.diag, why);
+    env.diag.markThrown();
+    return err;
 }
 
 /// The top-level THROWs that read only PARAMs and expression LETs, decided before

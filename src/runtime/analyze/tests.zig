@@ -533,6 +533,7 @@ test "check rejects a script whose THROW guard fires, and passes one whose WHEN 
     var fdiag = Diag{};
     try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, fires), &fdiag));
     try std.testing.expectEqualStrings("tbl is required (e.g. -p tbl=SC5)", fdiag.msg);
+    try std.testing.expect(fdiag.thrown);
 
     const holds = try msgfmt.allocPrint(a,
         \\PARAM tbl STRING DEFAULT 'SC5';
@@ -551,6 +552,11 @@ test "check rejects a script whose THROW guard fires, and passes one whose WHEN 
     var bdiag = Diag{};
     try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, bare), &bdiag));
     try std.testing.expectEqualStrings("unreachable branch: zz", bdiag.msg);
+    try std.testing.expect(bdiag.thrown);
+
+    var udiag = Diag{};
+    try std.testing.expectError(error.AnalyzeFailed, analyze(a, try parse(a, "LOAD INTO '/tmp/x.csv' AS SELECT nope FROM RANGE(1);"), &udiag));
+    try std.testing.expect(!udiag.thrown);
 }
 
 test "analyze: an unknown name is underlined where it is written, not at its statement" {

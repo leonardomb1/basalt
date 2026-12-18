@@ -42,15 +42,28 @@ const spill = @import("../exec/spill.zig");
 pub const TableStore = @import("held.zig").TableStore;
 const Profile = @import("../exec/profile.zig").Profile;
 
+/// `thrown` is the hash of the last fired THROW's message, so the run failed on
+/// the script's own guard only while `msg` still reads the same. A hash, as the
+/// diagnostic outlives the run's arena.
 pub const Diag = struct {
     buf: [1024]u8 = undefined,
     msg: []const u8 = "",
     retryable: bool = false,
     pos: ?ast.Pos = null,
     end: ?ast.Pos = null,
+    thrown: ?u64 = null,
 
     pub fn stamp(self: *Diag, pos: ast.Pos) void {
         if (self.pos == null) self.pos = pos;
+    }
+
+    pub fn markThrown(self: *Diag) void {
+        self.thrown = std.hash.Wyhash.hash(0, self.msg);
+    }
+
+    pub fn byThrow(self: *const Diag) bool {
+        const h = self.thrown orelse return false;
+        return self.msg.len > 0 and h == std.hash.Wyhash.hash(0, self.msg);
     }
 };
 
@@ -987,4 +1000,16 @@ test "terminate: the first signal aborts the run, a second exits" {
     try std.testing.expect(terminate());
     try std.testing.expect(driver.aborting());
     try std.testing.expect(!terminate());
+}
+
+test "Diag.byThrow: only while the message still reads as the THROW left it" {
+    var d = Diag{};
+    try std.testing.expect(!d.byThrow());
+    setMsg(&d, "404 not_found: no order 7");
+    d.markThrown();
+    try std.testing.expect(d.byThrow());
+    setMsg(&d, "for-each row 1: 404 not_found: no order 7");
+    try std.testing.expect(!d.byThrow());
+    setMsg(&d, "");
+    try std.testing.expect(!d.byThrow());
 }

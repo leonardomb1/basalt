@@ -744,6 +744,7 @@ const ErrorInfo = struct {
     end_line: ?u32 = null,
     end_col: ?u32 = null,
     transient: bool = false,
+    thrown: ?bool = null,
 };
 
 const Declared = struct { kind: []const u8, name: []const u8, table: ?bool = null, rows: ?u64 = null };
@@ -1187,6 +1188,7 @@ fn runScript(
                 var ei = ErrorInfo{
                     .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
                     .transient = rdiag.retryable or runtime.isTransient(e),
+                    .thrown = if (rdiag.byThrow()) true else null,
                 };
                 locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
                 if (req.utf16) inUnits(a, &ei, script);
@@ -1287,6 +1289,7 @@ fn runScript(
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
         .transient = rdiag.retryable or runtime.isTransient(e),
+        .thrown = if (rdiag.byThrow()) true else null,
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
@@ -1416,6 +1419,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
         .transient = rdiag.retryable or runtime.isTransient(e),
+        .thrown = if (rdiag.byThrow()) true else null,
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);

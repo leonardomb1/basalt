@@ -385,6 +385,7 @@ fn checkFirst(gpa: std.mem.Allocator, program: ast.Program, opts: RunOptions, ta
             const err = planErr(diag, adiag.msg);
             diag.pos = adiag.pos;
             diag.end = adiag.end;
+            if (adiag.thrown) diag.markThrown();
             return err;
         },
     };

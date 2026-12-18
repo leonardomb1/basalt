@@ -797,6 +797,21 @@ def main(binary):
            not st["ok"] and [d["name"] for d in st.get("declared", [])] == ["good"]
            and st2["ok"] and rows(data) == [{"g": 7}] and not st3["ok"] and "unknown `$fails`" in st3["error"]["msg"], (st, data, st2, st3))
 
+    # A fired THROW says so, so a frontend may show the script's own words; nothing else does.
+    _, st = k.run("THROW '404 not_found: no order 7' WHEN 1 = 1;\nSELECT 1 AS x;")
+    report("a fired THROW marks its error thrown, the message verbatim",
+           not st["ok"] and st["error"].get("thrown") is True and st["error"]["msg"] == "404 not_found: no order 7"
+           and st["error"]["transient"] is False, st)
+    _, st = k.run("LET guard_n = (SELECT count(*) AS c FROM RANGE(3));\nTHROW 'late guard' WHEN $guard_n > 2;\nSELECT 1 AS x;")
+    report("a THROW decided when reached is marked too",
+           not st["ok"] and st["error"].get("thrown") is True and st["error"]["msg"] == "late guard", st)
+    _, st = k.run("SELECT CAST('x' AS INT) AS v;")
+    report("an error that is not a THROW carries no thrown field", not st["ok"] and "thrown" not in st["error"], st)
+    _, st = k.run("FOR EACH ROW OF (SELECT 1 AS n) AS (n)\n  THROW 'inner guard';\nEND FOR;")
+    report("a THROW whose message a FOR EACH rewrote is not marked",
+           not st["ok"] and "inner guard" in st["error"]["msg"] and st["error"]["msg"] != "inner guard"
+           and "thrown" not in st["error"], st)
+
     # UTF-16 offsets for a JavaScript editor: an emoji is two units, four bytes.
     k.send(op="complete", id="u16", script="SELECT '😀' AS x, dbl(1) AS y ORDER BY d", pos=40, utf16=True)
     _, st = k.reply()

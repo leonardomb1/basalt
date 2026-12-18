@@ -84,11 +84,13 @@ const translate = @import("pushdown/translate.zig");
 const const_fold = @import("pushdown/fold.zig");
 const update_rules = @import("analyze/update.zig");
 
+/// `thrown`: the failure is a top-level THROW that fired, its message verbatim.
 pub const Diag = struct {
     buf: [512]u8 = undefined,
     msg: []const u8 = "",
     pos: ?ast.Pos = null,
     end: ?ast.Pos = null,
+    thrown: bool = false,
 
     pub fn stamp(self: *Diag, pos: ast.Pos) void {
         if (self.pos == null) self.pos = pos;
@@ -655,8 +657,11 @@ fn foldsHere(arena: std.mem.Allocator, exprs: []const ?*const ast.Expr, sc: Scop
 /// anything runs, judged as the run judges it.
 fn checkScriptStmt(arena: std.mem.Allocator, s: ast.Stmt, program: ast.Program, params: *const ParamMap, sc: Scope, diag: *Diag) Error!void {
     switch (s) {
-        .throw => |t| if (try foldsHere(arena, &.{ t.when, t.message }, sc)) if (try throwVerdict(arena, t, sc)) |why|
-            return failPos(diag, t.pos, "{s}", .{why}),
+        .throw => |t| if (try foldsHere(arena, &.{ t.when, t.message }, sc)) if (try throwVerdict(arena, t, sc)) |why| {
+            const err = failPos(diag, t.pos, "{s}", .{why});
+            diag.thrown = true;
+            return err;
+        },
         .print => |p| if (try foldsHere(arena, &.{p.expr}, sc)) switch (try printed(arena, p.expr, sc)) {
             .problem => |why| return failPos(diag, p.pos, "{s}", .{why}),
             .text => {},

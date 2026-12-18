@@ -266,7 +266,10 @@ script has run its query (`{"kind":"let","name":"t","table":true,"rows":1500}`).
 `script`, an `@include`d file's path, or `session` when the fault lies in a
 declaration an earlier script made. `end_line`/`end_col`, when present, end
 the offending name, as under `--log-format json`. `transient` is the exit-`75`
-class above.
+class above. `"thrown": true` marks an error that is a fired `THROW`, its `msg`
+the script's own message verbatim, so a frontend may show it where it would
+hide what the engine says; any other error leaves the field out, a `THROW`
+inside a `FOR EACH` too, as the loop's message wraps it.
 
 Results written before a failing statement are still delivered. Logs and
 `PRINT` stay on stderr (`--log-level`, `--log-format`); the item lines and
