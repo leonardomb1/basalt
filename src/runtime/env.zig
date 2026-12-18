@@ -294,7 +294,7 @@ pub const ResultHook = struct {
     }
 };
 
-pub const StdoutFormat = enum { table, json, csv, tsv, arrow };
+pub const StdoutFormat = enum { table, json, csv, tsv, arrow, parquet, xlsx };
 
 pub const SqlKind = registry.SqlKind;
 

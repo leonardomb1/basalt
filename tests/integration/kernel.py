@@ -875,6 +875,17 @@ def main(binary):
     _, st = k.run(f"SELECT count(*) AS n FROM '{ld}/dml.csv';")
     report("a run with no DELETE or UPDATE lists no changes", st.get("changes") == [] and st.get("rows_changed") == 0 and not k.changes, st)
 
+    # A result shown as Parquet or Excel is the file LOAD INTO would write, whole.
+    for fmt, magic in (("parquet", b"PAR1"), ("xlsx", b"PK\x03\x04")):
+        data, st = k.run("SELECT range AS id, 'r' || range AS name FROM RANGE(3);", format=fmt)
+        path = os.path.join(ld, f"shown.{fmt}")
+        with open(path, "wb") as f:
+            f.write(data)
+        back = subprocess.run([binary, "run", "-q", "--format", "csv", "-c", f"SELECT * FROM '{path}';"], capture_output=True, text=True)
+        report(f"a result shown as {fmt} is a whole {fmt} file of its rows",
+               st["ok"] and data.startswith(magic) and len(k.results) == 1 and k.results[0][0]["rows"] == 3
+               and back.stdout == "id,name\n0,r0\n1,r1\n2,r2\n", (st, data[:8], back.stdout, back.stderr))
+
     # `check` reads a cell against the session and the tables other cells hold,
     # lists every problem, and changes nothing.
     k.run("PARAM since DATE DEFAULT '2024-01-01';\nCREATE FUNCTION dbl(v) AS v * 2;")

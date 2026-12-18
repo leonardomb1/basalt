@@ -1,13 +1,13 @@
 # Command line
 
 ```text
-basalt run      <script>|-|-c "<inline>" [-p key=value ...] [-j threads] [--format table|json|csv|tsv|arrow] [--max-rows N] [--op-memory SIZE] [--spill-dir DIR] [--spill-cap SIZE] [--trace FILE]
+basalt run      <script>|-|-c "<inline>" [-p key=value ...] [-j threads] [--format table|json|csv|tsv|arrow|parquet|xlsx] [--max-rows N] [--op-memory SIZE] [--spill-dir DIR] [--spill-cap SIZE] [--trace FILE]
 basalt check    <script>|-|-c "<inline>" [-p key=value ...] [--format json] [--known t1,t2] [--pin]
 basalt complete <script>|-|-c "<inline>" [--pos N] [--connect] [--utf16]
 basalt catalog  [--format json]
 basalt fmt      <script>|-|-c "<inline>" [--check] [--known t1,t2]
 basalt repl
-basalt kernel   [--format table|json|csv|tsv|arrow] [-j threads] [--max-rows N] [--catalog-ttl SECONDS] [--scan-cache SIZE]
+basalt kernel   [--format table|json|csv|tsv|arrow|parquet|xlsx] [-j threads] [--max-rows N] [--catalog-ttl SECONDS] [--scan-cache SIZE]
 basalt version
 ```
 
@@ -59,6 +59,13 @@ per engine batch, typed (`DECIMAL` as decimal128, dates as date32, times and
 timestamps in microseconds), readable with `pyarrow.ipc.open_stream`,
 `polars.read_ipc_stream` or Arrow JS `tableFromIPC`. An empty result is still a
 valid stream: the schema followed by the end-of-stream marker.
+
+`--format parquet` and `--format xlsx` emit the `SELECT` as the file `LOAD INTO
+'out.parquet'` or `'out.xlsx'` would write, with the same defaults (Parquet's
+codec, one sheet). Both end in an index, a footer or a zip directory, so the
+file is written in the run's scratch space (`--spill-dir`) and copied to stdout
+whole when the result ends; a script with several results writes one file per
+result, back to back.
 
 A script with several results writes one stream per result, back to back, and
 each describes itself. Its schema carries `custom_metadata`: `basalt.statement`

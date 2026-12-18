@@ -311,7 +311,7 @@ pub fn sharedFlag(args: [][:0]u8, i: *usize, f: *Flags, comptime set: FlagSet, s
         }
         if (eql(u8, a, "--format")) {
             const v = (try nextVal(args, i, a, stderr)) orelse return null;
-            f.format = std.meta.stringToEnum(env.StdoutFormat, v) orelse return badFlag(stderr, "--format must be table|json|csv|tsv|arrow", .{});
+            f.format = std.meta.stringToEnum(env.StdoutFormat, v) orelse return badFlag(stderr, "--format must be table|json|csv|tsv|arrow|parquet|xlsx", .{});
             return true;
         }
         if (eql(u8, a, "--max-rows")) {

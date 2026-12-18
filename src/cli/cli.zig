@@ -299,7 +299,7 @@ fn usage(w: anytype) !void {
         \\                     directory of the run's own, removed when the run ends
         \\  --spill-cap SIZE   disk a run may spill to (default 8GB); past it the
         \\                     run fails cleanly
-        \\  --format FMT       table|json|csv|tsv|arrow — what a SELECT writes to stdout.
+        \\  --format FMT       table|json|csv|tsv|arrow|parquet|xlsx — what a SELECT writes to stdout.
         \\                     table: every row and column, for reading, closed by a
         \\                     `(N rows)` line. json: NDJSON rows (and a summary object
         \\                     for a LOAD run). csv, tsv: a header and the rows, quoted

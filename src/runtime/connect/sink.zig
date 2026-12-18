@@ -255,6 +255,7 @@ fn openStdoutSink(env: *Env, schema: types.Schema, info: arrow.ResultInfo) !driv
                 return planErr(env.diag, "could not open stdout table");
             return writer.sink();
         },
+        else => return @import("stdout_file.zig").open(env, schema),
     }
 }
 

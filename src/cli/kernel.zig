@@ -1150,7 +1150,7 @@ fn runScript(
         return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
-        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow" } });
+        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1374,7 +1374,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
-        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow" } });
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
