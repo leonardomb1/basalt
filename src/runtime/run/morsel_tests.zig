@@ -204,7 +204,7 @@ fn sortedLines(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     var lines = std.array_list.Managed([]const u8).init(a);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| try lines.append(l);
-    std.mem.sort([]const u8, lines.items, {}, struct {
+    std.sort.pdq([]const u8, lines.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
         }

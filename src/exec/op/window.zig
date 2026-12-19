@@ -62,6 +62,7 @@ const floatord = @import("../floatord.zig");
 const Decimal = @import("../../base/decimal.zig").Decimal;
 const decimal = @import("../../base/decimal.zig");
 const rescaleTo = @import("../../base/decimal.zig").rescaleTo;
+const sorting = @import("../../base/sorting.zig");
 const keyhash = @import("../keyhash.zig");
 const aggFuncs = @import("aggregate/funcs.zig");
 const read = @import("aggregate/read.zig");
@@ -1428,7 +1429,7 @@ fn orderNulls(x: ?i64, y: ?i64, d: Dir) std.math.Order {
 /// flipping it, nulls placed as `dir` says), ties in input order.
 fn bruteSort(a: std.mem.Allocator, rows: []const BruteRow, dir: Dir) ![]BruteRow {
     const out = try a.dupe(BruteRow, rows);
-    std.sort.block(BruteRow, out, dir, struct {
+    try sorting.stable(BruteRow, a, out, dir, struct {
         fn lt(d: Dir, l: BruteRow, r: BruteRow) bool {
             const po = orderNulls(l.p, r.p, .{ .desc = false, .nf = false });
             if (po != .eq) return po == .lt;
@@ -1554,7 +1555,7 @@ fn bruteValue(a: std.mem.Allocator, rows: []const BruteRow, k: usize, f: Window.
             },
             .median => if (ys.len == 0) .null else blk: {
                 const zs = try a.dupe(i64, ys);
-                std.mem.sort(i64, zs, {}, std.sort.asc(i64));
+                std.sort.pdq(i64, zs, {}, std.sort.asc(i64));
                 const mid = zs.len / 2;
                 if (zs.len % 2 == 1) break :blk .{ .float = @floatFromInt(zs[mid]) };
                 break :blk .{ .float = @as(f64, @floatFromInt(zs[mid - 1] + zs[mid])) / 2 };

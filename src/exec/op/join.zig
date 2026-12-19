@@ -2632,7 +2632,7 @@ fn runJoin(a: std.mem.Allocator, s: JoinSetup) !JoinOutcome {
             try rows.append(line.items);
         }
     }
-    std.mem.sort([]const u8, rows.items, {}, lessStr);
+    std.sort.pdq([]const u8, rows.items, {}, lessStr);
     return .{ .rows = rows.items, .spilled = jn.grace != null, .deepest = if (jn.grace) |g| g.deepest else 0 };
 }
 

@@ -378,7 +378,7 @@ pub const Store = struct {
 fn publish(arena: std.mem.Allocator, st: *Store, s: *const Session, version: u64, bytes: []const u8) void {
     if (ratified(arena, st.root) catch null) |r| {
         const files = arena.dupe(@TypeOf(r.files[0]), r.files) catch return;
-        std.mem.sort(@TypeOf(files[0]), files, {}, struct {
+        std.sort.pdq(@TypeOf(files[0]), files, {}, struct {
             fn lt(_: void, a: @TypeOf(files[0]), b: @TypeOf(files[0])) bool {
                 return a.version < b.version;
             }

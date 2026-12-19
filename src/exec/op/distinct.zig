@@ -450,7 +450,7 @@ fn runSpillDistinct(a: std.mem.Allocator, input: []const Batch, keys: ?[]const u
             b.columns[2].getValue(r).int,
         }));
     };
-    std.mem.sort([]const u8, rows.items, {}, lessStr);
+    std.sort.pdq([]const u8, rows.items, {}, lessStr);
     return rows.items;
 }
 

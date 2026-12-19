@@ -134,7 +134,7 @@ fn clickhouseSelectList(env: *Env, rd: ast.Read) ![]const u8 {
         var it = f.iterator();
         while (it.next()) |kv| if (storedForm(kv.value_ptr.declared)) try names.append(kv.key_ptr.*);
         if (names.items.len == 0) return "*";
-        std.mem.sort([]const u8, names.items, {}, struct {
+        std.sort.pdq([]const u8, names.items, {}, struct {
             fn lt(_: void, a: []const u8, b: []const u8) bool {
                 return std.mem.lessThan(u8, a, b);
             }

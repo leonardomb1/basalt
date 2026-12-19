@@ -244,7 +244,7 @@ fn runAgg(a: std.mem.Allocator, input: []const Batch, by: []const usize, aggs: [
             try rows.append(line.items);
         }
     }
-    std.mem.sort([]const u8, rows.items, {}, lessStr);
+    std.sort.pdq([]const u8, rows.items, {}, lessStr);
     return rows.items;
 }
 

@@ -8,6 +8,7 @@
 //! version a read of the table takes.
 
 const std = @import("std");
+const sorting = @import("../../base/sorting.zig");
 const types = @import("../../lang/types.zig");
 const column = @import("../../exec/column.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -56,7 +57,7 @@ pub fn open(arena: std.mem.Allocator, gpa: std.mem.Allocator, target_in: []const
         .delta => try deltaRows(arena, target),
         .iceberg => try icebergRows(arena, target),
     };
-    std.mem.sort(Row, rows, {}, struct {
+    try sorting.stable(Row, arena, rows, {}, struct {
         fn lt(_: void, x: Row, y: Row) bool {
             return (x.ms orelse 0) > (y.ms orelse 0) or ((x.ms orelse 0) == (y.ms orelse 0) and (x.version orelse 0) > (y.version orelse 0));
         }

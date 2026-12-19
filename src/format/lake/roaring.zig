@@ -174,7 +174,7 @@ pub fn rowsIn(arena: std.mem.Allocator, b: Bitmap) Error![]u64 {
 /// The rows `xs` names, in any order and repeated or not, as a bitmap: memory
 /// follows the distinct rows, never the span they lie in. Sorts `xs` in place.
 pub fn ofPositions(arena: std.mem.Allocator, xs: []u64) Error!Bitmap {
-    std.mem.sort(u64, xs, {}, std.sort.asc(u64));
+    std.sort.pdq(u64, xs, {}, std.sort.asc(u64));
     var n: usize = 0;
     for (xs, 0..) |x, i| if (i == 0 or x != xs[n - 1]) {
         xs[n] = x;

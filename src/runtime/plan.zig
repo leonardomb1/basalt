@@ -1596,7 +1596,7 @@ test "a WHERE over a join of SQL reads: the FROM table's conjunct reaches its qu
 
 fn sortedNames(names: ?[][]const u8) ![]const []const u8 {
     const n = names orelse return error.TestUnexpectedResult;
-    std.mem.sort([]const u8, n, {}, struct {
+    std.sort.pdq([]const u8, n, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.order(u8, x, y) == .lt;
         }

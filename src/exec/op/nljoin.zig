@@ -550,7 +550,7 @@ fn expected(a: std.mem.Allocator, kind: ast.JoinKind, c: Cond, ls: []const LRow,
     if (kind == .right or kind == .full) for (rs, rhit) |r, h| {
         if (!h) try out.append(try rowText(a, null, r, true));
     };
-    std.mem.sort([]const u8, out.items, {}, lessText);
+    std.sort.pdq([]const u8, out.items, {}, lessText);
     return out.items;
 }
 
@@ -635,7 +635,7 @@ fn runNL(a: std.mem.Allocator, kind: ast.JoinKind, c: Cond, ls: []const LRow, rs
             try out.append(try std.mem.join(a, "|", cells.items));
         }
     }
-    std.mem.sort([]const u8, out.items, {}, lessText);
+    std.sort.pdq([]const u8, out.items, {}, lessText);
     return out.items;
 }
 

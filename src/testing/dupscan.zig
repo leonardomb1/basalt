@@ -438,6 +438,7 @@ pub const plan = [_]Rule{
         "format/output.zig",
     } },
     .{ .home = "table.readPath", .pattern = read_path_pattern, .under = "format/lake/", .exact = true, .allow = &.{"format/lake/table.zig"} },
+    .{ .home = "sorting", .pattern = block_sort_pattern, .exact = true },
 };
 
 pub const civil_pattern = "719_?468|146_?097|719_?16[23]|25_?56[789]|24_?107|2_?440_?588|86_400_000_000|std\\.time\\.epoch\\.";
@@ -527,6 +528,10 @@ pub const output_pattern = "openRemote\\(|[pP]art\\.create\\(|Part\\{\\}";
 /// A lake path below a table's recorded location taken below the folder read: the
 /// one `table.readPath` takes it, and then holds it to the table's own store.
 pub const read_path_pattern = "&\\.\\{ [a-z_.]+, [a-z_]+\\[[a-z_.]+\\.len\\.\\.\\] \\}";
+/// `std.sort.block`, directly or through `std.mem.sort`: each element type and
+/// comparator instances a large copy, so a stable sort is `sorting.stable` and a
+/// total order is `std.sort.pdq`.
+pub const block_sort_pattern = "std\\.mem\\.sort(Context)?\\(|std\\.sort\\.block(Context)?\\(";
 
 fn startsOf(pattern: []const u8, text: []const u8, span: Span) ![]usize {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -843,7 +848,7 @@ test "dupscan minmax pattern" {
     }
 }
 
-test "dupscan format registry and output patterns" {
+test "dupscan format registry, output and block sort patterns" {
     const cases = [_]struct { []const u8, []const u8, bool }{
         .{ format_arm_pattern, ".xlsx => |sheet| {", true },
         .{ format_arm_pattern, ".avro => return openAvro(env, rd.form.path, f.files),", true },
@@ -857,6 +862,12 @@ test "dupscan format registry and output patterns" {
         .{ output_pattern, "var part = Part{};", true },
         .{ output_pattern, "self.out = try Output.open(arena, path, parquet_content_type, .truncate);", false },
         .{ output_pattern, "part: Part = .{},", false },
+        .{ block_sort_pattern, "std.mem.sort(u64, xs, {}, std.sort.asc(u64));", true },
+        .{ block_sort_pattern, "std.sort.block(BruteRow, out, dir, struct {", true },
+        .{ block_sort_pattern, "std.mem.sortContext(0, n, ctx);", true },
+        .{ block_sort_pattern, "std.sort.pdq(u64, xs, {}, std.sort.asc(u64));", false },
+        .{ block_sort_pattern, "try sorting.stable(Row, arena, rows, {}, Row.newer);", false },
+        .{ block_sort_pattern, "std.mem.sortUnstable(u64, xs, {}, std.sort.asc(u64));", false },
     };
     for (cases) |c| {
         const got = try startsOf(c[0], c[1], .line);
