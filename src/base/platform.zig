@@ -20,17 +20,45 @@ pub const mmap = !wasm;
 
 /// `std.Thread.spawn`, or `error.ThreadQuotaExceeded` without threads, which every
 /// caller already meets by doing the work on its own thread. The thread bounds its
-/// recursion to the stack it was given (`stack.enter`).
+/// recursion to the stack it was given (`stack.enter`). `f` and `args` travel as one
+/// `Packed`, so `std.Thread.spawn` is instanced once for every caller; an error `f`
+/// returns is printed as `std.Thread.spawn` prints it.
 pub fn spawn(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytype) std.Thread.SpawnError!std.Thread {
     if (comptime !threads) return error.ThreadQuotaExceeded;
-    const Bounded = struct {
-        fn run(size: usize, a: @TypeOf(args)) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
-            stack.enter(size);
-            return @call(.auto, f, a);
+    const A = @TypeOf(args);
+    if (@sizeOf(A) > Packed.len or @alignOf(A) > Packed.alignment) @compileError("spawn arguments wider than Packed: " ++ @typeName(A));
+    const Thunk = struct {
+        fn call(raw: *const anyopaque) void {
+            const a: *const A = @ptrCast(@alignCast(raw));
+            switch (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?)) {
+                .error_union => @call(.auto, f, a.*) catch |err| {
+                    std.debug.print("error: {s}\n", .{@errorName(err)});
+                    if (@errorReturnTrace()) |trace| std.debug.dumpStackTrace(trace.*);
+                },
+                else => _ = @call(.auto, f, a.*),
+            }
         }
     };
-    return std.Thread.spawn(config, Bounded.run, .{ config.stack_size, args });
+    var p: Packed = .{ .size = config.stack_size, .call = Thunk.call, .args = undefined };
+    @as(*A, @ptrCast(@alignCast(&p.args))).* = args;
+    return std.Thread.spawn(config, Packed.run, .{p});
 }
+
+/// A spawned thread's stack size, the thunk that calls its function, and the
+/// function's arguments as bytes the thunk reads back as their own type.
+const Packed = struct {
+    const len = 64;
+    const alignment = 16;
+
+    size: usize,
+    call: *const fn (*const anyopaque) void,
+    args: [len]u8 align(alignment),
+
+    fn run(p: Packed) void {
+        stack.enter(p.size);
+        p.call(&p.args);
+    }
+};
 
 /// `std.atomic.Value(T)`; where one thread runs and the target has no atomics as
 /// wide as `T` (64 bits on wasm32), a plain cell with the same calls.
@@ -157,6 +185,35 @@ pub fn syncFile(f: std.fs.File) std.fs.File.SyncError!void {
 pub fn syncDir(fd: std.posix.fd_t) std.posix.SyncError!void {
     if (comptime !posix_fs) return;
     return std.posix.fsync(fd);
+}
+
+test "spawn hands the thread its arguments and bounds it to its stack" {
+    const T = struct {
+        fn depth(n: usize) usize {
+            if (stack.exhausted()) return n;
+            var pad: [4096]u8 = undefined;
+            std.mem.doNotOptimizeAway(&pad);
+            return depth(n + 1);
+        }
+        fn run(out: *[3]usize, k: u64, s: []const u8) !void {
+            if (s.len == 0) return error.Empty;
+            out.* = .{ k, s.len, depth(0) };
+        }
+        fn bump(n: *std.atomic.Value(u32), by: u8) void {
+            _ = n.fetchAdd(by, .monotonic);
+        }
+    };
+    var got: [3]usize = .{ 0, 0, 0 };
+    const t = try spawn(.{ .stack_size = 4 << 20 }, T.run, .{ &got, @as(u64, 41), @as([]const u8, "basalt") });
+    t.join();
+    try std.testing.expectEqual(@as(usize, 41), got[0]);
+    try std.testing.expectEqual(@as(usize, 6), got[1]);
+    try std.testing.expect(got[2] > 100 and got[2] < 1024);
+    var n = std.atomic.Value(u32).init(0);
+    var ts: [4]std.Thread = undefined;
+    for (&ts, 1..) |*h, i| h.* = try spawn(.{}, T.bump, .{ &n, @as(u8, @intCast(i)) });
+    for (ts) |h| h.join();
+    try std.testing.expectEqual(@as(u32, 10), n.load(.monotonic));
 }
 
 test "a cell answers each call as std.atomic.Value does" {
