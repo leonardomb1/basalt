@@ -322,7 +322,7 @@ pub fn writeTailOver(env: *Env, snk: driver.Sink, start: op.Op, tail: []const an
     while (i < tail.len) : (i += 1) {
         const r = if (tail[i].plan == .sort and i + 1 < tail.len and tail[i + 1].plan == .limit) blk: {
             i += 1;
-            break :blk try buildTopN(env, tail[i - 1], tail[i].stage.node.limit, cur);
+            break :blk try buildTopN(env, tail[i - 1], tail[i].stage.node.limit, cur, null);
         } else try buildOp(env, tail[i], cur);
         cur = r.op;
         cur.stampNew(profile.keyOf(tail[if (cur == .top_n) i - 1 else i].stage.pos));

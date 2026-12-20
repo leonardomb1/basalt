@@ -123,7 +123,6 @@ fn openSourceOf(
             env.forgetFolder(rd.form.path);
             const pf = try formats_open.openParquetFolder(env, rd.form.path, fr, project);
             pf.bounds = bounds;
-            env.pipe.pq_readers += 1;
             env.pipe.pq_folder = pf;
             return pf.source();
         };
@@ -135,7 +134,6 @@ fn openSourceOf(
             return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` ({s})", .{ rd.form.path, try pathFail(env.arena, rd.form.path, e) }));
         pr.bounds = bounds;
         formats_open.noteParquet(env, pr);
-        env.pipe.pq_readers += 1;
         env.pipe.pq_reader = pr;
         return pr.source();
     }

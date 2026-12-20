@@ -308,15 +308,14 @@ pub const SqlDesc = struct {
 };
 
 /// What planning one output pipeline learns for the drivers that run it: the lanes it
-/// may use, the SQL source its read opened, and the Parquet readers a top-N publishes
-/// its threshold to. Scoped to the pipeline, so a binding read into memory first plans
-/// in its own and leaves the outer's as it was.
+/// may use, the SQL source its read opened, and the Parquet file or folder a read last
+/// opened, so the code that opened it can tell it was its own. Scoped to the pipeline,
+/// so a binding read into memory first plans in its own and leaves the outer's as it was.
 pub const Pipe = struct {
     /// The `-j` lanes: the lane cap, and sort, window, join build and merge threads.
     threads: usize = 1,
     /// The SQL source a read opened, last writer wins (a keyed join's right side too).
     sql_desc: ?SqlDesc = null,
-    pq_readers: usize = 0,
     pq_reader: ?*pqdecode.Reader = null,
     pq_folder: ?*pqdecode.Folder = null,
     /// A single remote Parquet file planning opened to decide its lanes and then read

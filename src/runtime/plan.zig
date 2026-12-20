@@ -871,7 +871,7 @@ fn rightTakesParquet(env: *Env, j: ast.Join, hints: []const ast.Hint) !bool {
     return keypush.parquetSide(env, try inlineHeadBindings(env, try j.rightStages(env.arena, b.stages)));
 }
 
-const Taken = struct { src: @import("../exec/driver.zig").Source, taker: ?keypush.Taker };
+const Taken = struct { src: @import("../exec/driver.zig").Source, taker: ?keypush.Taker, own: OwnParquet = .{} };
 
 /// The pipeline's read opened to take a join's keys: a SQL read late, a Parquet one
 /// as usual with its reader or folder kept. No taker when it did not open as Parquet.
@@ -891,7 +891,7 @@ fn openTaker(env: *Env, stages: []const ast.Stage, want: keypush.Want) !Taken {
             if (env.pipe.pq_reader != r0) pk.reader = env.pipe.pq_reader;
             if (env.pipe.pq_folder != f0) pk.folder = env.pipe.pq_folder;
             if (pk.reader == null and pk.folder == null) return .{ .src = src, .taker = null };
-            return .{ .src = src, .taker = .{ .parquet = pk } };
+            return .{ .src = src, .taker = .{ .parquet = pk }, .own = .{ .reader = pk.reader, .folder = pk.folder } };
         },
     }
 }
@@ -908,12 +908,15 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
     var schema: types.Schema = undefined;
     var take: ?ProbeTake = null;
     var take_at: usize = 0;
+    var own: OwnParquet = .{};
+    var join_lefts = std.array_list.Managed(JoinLeft).init(env.arena);
 
     switch (stages[0].node) {
         .read => |rd| {
             const raw = if (late_req) |lr| blk: {
                 const t = try openTaker(env, stages, lr.want);
                 lr.out.* = t.taker;
+                own = t.own;
                 break :blk t.src;
             } else if (try probeTaker(env, stages)) |pt| blk: {
                 const t = try openTaker(env, stages, pt.want);
@@ -921,14 +924,20 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
                     take = .{ .late = tk, .prefix = stages[1..pt.idx] };
                     take_at = pt.idx;
                 }
+                own = t.own;
                 break :blk t.src;
             } else if (if (late_lead and !changes.asked(stages[0].hints)) keypush.sqlDialect(env, stages[0..1]) else null) |d|
                 (try keypush.LateSql.open(env, rd, stages[0].hints, d)).source()
             else blk: {
                 const before = env.pipe.pq_reader;
+                const before_folder = env.pipe.pq_folder;
                 const s = try openSourceProjected(env, rd, stages[0].hints, try readProjection(env, rd, stages[0].hints, stages[1..]), try filterBounds(env, stages[1..]));
                 if (env.pipe.pq_reader) |pr| if (pr != before) {
                     pr.codes_only = try codesOnlyColumns(env.arena, stages[1..]);
+                    own.reader = pr;
+                };
+                if (env.pipe.pq_folder) |f| if (f != before_folder) {
+                    own.folder = f;
                 };
                 break :blk s;
             };
@@ -974,7 +983,8 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
     while (si < stages.len) : (si += 1) {
         const stage = stages[si];
         if (stage.node == .sort and si + 1 < stages.len and stages[si + 1].node == .limit and op.TopN.fits(stages[si + 1].node.limit)) {
-            const r = try buildTopN(env, try resolveAt(env, schema, stage), stages[si + 1].node.limit, current);
+            const target = try topNTarget(env.arena, own, stages[0..si], join_lefts.items, stage.node.sort);
+            const r = try buildTopN(env, try resolveAt(env, schema, stage), stages[si + 1].node.limit, current, target);
             current = r.op;
             schema = r.schema;
             current.stampNew(profile.keyOf(stage.pos));
@@ -990,6 +1000,7 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
                 break :blk lt;
             } else null;
             const j = try joinorder.buildAt(env, stages, si, current, schema, tk);
+            if (own.reader != null or own.folder != null) try join_lefts.append(.{ .from = si, .to = j.next, .schema = schema });
             current = j.res.op;
             schema = j.res.schema;
             current.stampNew(profile.keyOf(stage.pos));
@@ -1014,23 +1025,75 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
     return .{ .op = current, .schema = schema };
 }
 
-/// Pushes the running K-th-best bound into a single parquet source with one sort
-/// key, so it can skip row groups its statistics rule out.
-/// `srt` is the sort's record.
-pub fn buildTopN(env: *Env, srt: analyze.Resolved, lim: ast.Limit, child: op.Op) anyerror!PipeRes {
+/// The Parquet file or folder a pipeline's own head read opened, the one read whose
+/// row groups a top-N over that pipeline may skip.
+const OwnParquet = struct { reader: ?*pqdecode.Reader = null, folder: ?*pqdecode.Folder = null };
+
+/// Where a top-N publishes its running K-th-best bound: its own read, and the
+/// column the one sort key is there.
+pub const TopNTarget = struct { own: OwnParquet, column: []const u8 };
+
+/// The left input of the join stages `from..to` that planning built at once (a
+/// reordered chain), whose columns pass through those joins under their own names.
+const JoinLeft = struct { from: usize, to: usize, schema: types.Schema };
+
+/// The target for a top-N sorting `s` after `stages` (the pipeline's head read and
+/// what follows it up to the sort), or null. A group's statistics bound a column of
+/// the file, so the key must be one of the head read's columns, carried unchanged
+/// through filters, selects (`keypush.traceKey`) and joins that pass every left row
+/// on as it is (`keepsLeftRows`), the key a column of the join's left input
+/// (`lefts`). Another read of the pipeline, an aggregate, or a key computed or
+/// renamed from another column would skip groups holding rows that still beat the
+/// bound; so would a right or full join, whose unmatched right rows depend on the
+/// left rows skipped.
+fn topNTarget(arena: std.mem.Allocator, own: OwnParquet, stages: []const ast.Stage, lefts: []const JoinLeft, s: ast.Sort) !?TopNTarget {
+    if (own.reader == null and own.folder == null) return null;
+    if (s.keys.len != 1 or s.keys[0].position != 0 or s.keys[0].field.parts.len != 1) return null;
+    var col = s.keys[0].field.last();
+    var i = stages.len;
+    while (i > 1) {
+        i -= 1;
+        switch (stages[i].node) {
+            .filter => {},
+            .select => {
+                const e = (try keypush.traceKey(arena, stages[i .. i + 1], col)) orelse return null;
+                col = (try keypush.plainColumns(arena, &.{e}))[0] orelse return null;
+            },
+            .join => |j| {
+                if (!keepsLeftRows(j.kind)) return null;
+                const left = for (lefts) |l| {
+                    if (i >= l.from and i < l.to) break l.schema;
+                } else return null;
+                if (left.indexOf(col) == null) return null;
+            },
+            else => return null,
+        }
+    }
+    return .{ .own = own, .column = col };
+}
+
+/// Whether a join's output holds each left row's columns as they were, and only
+/// rows made from left rows, so dropping left rows drops only rows made from them.
+fn keepsLeftRows(kind: ast.JoinKind) bool {
+    return switch (kind) {
+        .inner, .left, .semi, .anti, .cross, .asof, .asof_left => true,
+        .right, .full => false,
+    };
+}
+
+/// A top-N over `child`, publishing its running K-th-best bound to `target`'s read,
+/// which then skips row groups its statistics rule out. `srt` is the sort's record.
+pub fn buildTopN(env: *Env, srt: analyze.Resolved, lim: ast.Limit, child: op.Op, target: ?TopNTarget) anyerror!PipeRes {
     const arena = env.arena;
     const s = srt.stage.node.sort;
     const o = try arena.create(op.TopN);
     o.* = .{ .child = child, .in_schema = srt.in, .keys = srt.plan.sort, .count = lim.count, .offset = lim.offset, .state = arena, .gpa = env.gpa };
-
-    if (env.pipe.pq_readers == 1 and s.keys.len == 1 and s.keys[0].position == 0 and s.keys[0].field.parts.len == 1) {
-        if (env.pipe.pq_reader != null or env.pipe.pq_folder != null) {
-            const t = try arena.create(Threshold);
-            t.* = .{ .column = s.keys[0].field.last(), .desc = s.keys[0].desc, .nulls_first = s.keys[0].nulls_first };
-            if (env.pipe.pq_reader) |pr| pr.threshold = t;
-            if (env.pipe.pq_folder) |f| f.threshold = t;
-            o.threshold = t;
-        }
+    if (target) |tg| {
+        const t = try arena.create(Threshold);
+        t.* = .{ .column = tg.column, .desc = s.keys[0].desc, .nulls_first = s.keys[0].nulls_first };
+        if (tg.own.reader) |pr| pr.threshold = t;
+        if (tg.own.folder) |f| f.threshold = t;
+        o.threshold = t;
     }
     return .{ .op = .{ .top_n = o }, .schema = srt.in.* };
 }

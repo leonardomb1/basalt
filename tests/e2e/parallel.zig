@@ -277,6 +277,96 @@ test "a DATE bound skips row groups however its value is written: a literal, a C
     }
 }
 
+test "a top-N hands its running bound only to its own Parquet read, and only through a key that is one of its columns unchanged" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const T = basalt.types.Type;
+    {
+        const schema = basalt.types.Schema{ .fields = &.{
+            .{ .name = "id", .ty = T.init(.int).asNullable() },
+            .{ .name = "dia", .ty = T.init(.date).asNullable() },
+            .{ .name = "ver", .ty = T.init(.int).asNullable() },
+        } };
+        var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "f.parquet" }), schema, .snappy, .truncate);
+        w.group_rows = 100;
+        var ids = basalt.column.Builder.init(a, schema.fields[0].ty);
+        var days = basalt.column.Builder.init(a, schema.fields[1].ty);
+        var vers = basalt.column.Builder.init(a, schema.fields[2].ty);
+        const first: i32 = @intCast(basalt.eval.parseDateText("2025-12-01").?);
+        for (0..1000) |i| {
+            try ids.append(.{ .int = @intCast(i) });
+            try days.append(.{ .date = first + @as(i32, @intCast(i / 100)) });
+            try vers.append(.{ .int = 1 });
+        }
+        var cols = [_]basalt.column.Column{ try ids.finish(), try days.finish(), try vers.finish() };
+        try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 1000 });
+        try w.close();
+    }
+    {
+        const schema = basalt.types.Schema{ .fields = &.{
+            .{ .name = "a", .ty = T.init(.int).asNullable() },
+            .{ .name = "i", .ty = T.init(.int).asNullable() },
+        } };
+        var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "g.parquet" }), schema, .snappy, .truncate);
+        w.group_rows = 100;
+        var as = basalt.column.Builder.init(a, schema.fields[0].ty);
+        var is = basalt.column.Builder.init(a, schema.fields[1].ty);
+        for (0..200) |i| {
+            const v: i64 = switch (i) {
+                0 => 10,
+                1, 100 => 9,
+                2 => 8,
+                else => 0,
+            };
+            try as.append(.{ .int = v });
+            try is.append(.{ .int = @intCast(i) });
+        }
+        var cols = [_]basalt.column.Column{ try as.finish(), try is.finish() };
+        try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 200 });
+        try w.close();
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "one.csv", .data = "tag\nx\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "keys.csv", .data = "id\n5\n995\n2000\n" });
+    const cases = [_]struct { q: []const u8, want: []const u8, skipped: ?u64 = null }{
+        .{
+            .q = "WITH s AS (SELECT dia, ver FROM '$B/f.parquet' WHERE id % 100 = 7), latest AS (SELECT dia, max(ver) AS ver FROM s GROUP BY dia), dates AS (SELECT dia, ver FROM latest ORDER BY dia DESC LIMIT 2) SELECT s.dia FROM s JOIN dates d ON d.dia = s.dia AND d.ver = s.ver ORDER BY s.dia DESC",
+            .want = "dia\n2025-12-10\n2025-12-09\n",
+        },
+        .{ .q = "SELECT a + 1 AS a FROM '$B/g.parquet' ORDER BY a DESC LIMIT 3", .want = "a\n11\n10\n10\n" },
+        .{ .q = "SELECT -a AS a FROM '$B/g.parquet' ORDER BY a LIMIT 3", .want = "a\n-10\n-9\n-9\n" },
+        .{ .q = "SELECT i AS a, a AS b FROM '$B/g.parquet' ORDER BY a DESC LIMIT 1", .want = "a,b\n199,0\n" },
+        .{ .q = "SELECT a FROM '$B/g.parquet' ORDER BY a DESC LIMIT 3", .want = "a\n10\n9\n9\n", .skipped = 0 },
+        .{ .q = "SELECT i FROM '$B/g.parquet' WHERE a >= 0 ORDER BY i LIMIT 3", .want = "i\n0\n1\n2\n", .skipped = 1 },
+        .{ .q = "SELECT i AS n FROM '$B/g.parquet' ORDER BY n LIMIT 3", .want = "n\n0\n1\n2\n", .skipped = 1 },
+        .{ .q = "SELECT f.dia, c.tag FROM '$B/f.parquet' f CROSS JOIN '$B/one.csv' c ORDER BY f.dia LIMIT 3", .want = "dia,tag\n2025-12-01,x\n2025-12-01,x\n2025-12-01,x\n", .skipped = 9 },
+        .{ .q = "SELECT f.dia, k.id FROM '$B/f.parquet' f RIGHT JOIN '$B/keys.csv' k ON k.id = f.id ORDER BY f.dia LIMIT 2", .want = "dia,id\n2025-12-01,5\n2025-12-10,995\n" },
+        .{ .q = "SELECT f.dia, k.id FROM '$B/f.parquet' f RIGHT JOIN '$B/keys.csv' k ON k.id = f.id ORDER BY f.dia DESC LIMIT 2", .want = "dia,id\n,2000\n2025-12-10,995\n" },
+    };
+    for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, a, c.q, "$B", base);
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        for ([_]usize{ 1, 4 }) |threads| {
+            var diag: Diag = .{};
+            var summary: basalt.obs.Summary = .{ .run_id = 0 };
+            _ = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+            const out = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+            std.testing.expectEqualStrings(c.want, out) catch |e| {
+                std.debug.print("{s} at -j {d}\n", .{ c.q, threads });
+                return e;
+            };
+            if (c.skipped) |n| if (threads == 1) std.testing.expectEqual(n, summary.pushdown.row_groups_skipped) catch |e| {
+                std.debug.print("{s}: groups skipped\n", .{c.q});
+                return e;
+            };
+        }
+    }
+}
+
 test "COUNT(col) of a Parquet file is answered from its footer: the rows less the column's NULLs, no row read" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
