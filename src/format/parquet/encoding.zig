@@ -209,38 +209,8 @@ pub fn decodeDeltaBinaryPacked(
     src: []const u8,
     count: usize,
 ) Error![]i64 {
-    var pos: usize = 0;
-    const h = try deltaHeader(src, &pos);
-    const miniblocks = h.miniblocks;
-    const per_mini = h.per_mini;
-    var value: i64 = h.first;
-
-    var out = try deltaOutput(arena, h, src.len - pos, count);
-    if (count == 0) return out.toOwnedSlice(arena);
-    try out.append(arena, value);
-
-    while (out.items.len < count) {
-        const min_delta = try readZigZagAt(src, &pos);
-        if (miniblocks > src.len - pos) return Error.CorruptParquetPage;
-        const widths = src[pos..][0..miniblocks];
-        pos += miniblocks;
-
-        for (widths) |w| {
-            if (out.items.len >= count) break;
-            if (w > 64) return Error.CorruptParquetPage;
-            const width: u7 = @intCast(w);
-            const bytes = (per_mini * @as(usize, width) + 7) / 8;
-            if (pos + bytes > src.len) return Error.CorruptParquetPage;
-            var br = BitReader{ .buf = src[pos..][0..bytes] };
-            for (try out.addManyAsSlice(arena, @min(per_mini, count - out.items.len))) |*o| {
-                const raw: i64 = @bitCast(try br.read(width));
-                value +%= min_delta +% raw;
-                o.* = value;
-            }
-            pos += bytes;
-        }
-    }
-    return out.toOwnedSlice(arena);
+    var end: usize = 0;
+    return decodeDeltaBinaryPackedTracking(arena, src, count, &end);
 }
 
 fn readZigZagAt(src: []const u8, pos: *usize) Error!i64 {
@@ -319,7 +289,10 @@ fn deltaBytesCap(page_len: usize) usize {
 }
 
 /// `decodeDeltaBinaryPacked` that also reports where the stream ended, so a
-/// caller can find the payload that follows it.
+/// caller can find the payload that follows it. It ends with the miniblock that
+/// holds the last value: the last block's miniblocks past that one have no bytes,
+/// whatever their width bytes say, which the spec lets a writer leave arbitrary
+/// (parquet-mr leaves the block before's there).
 fn decodeDeltaBinaryPackedTracking(
     arena: std.mem.Allocator,
     src: []const u8,
@@ -340,17 +313,16 @@ fn decodeDeltaBinaryPackedTracking(
         const widths = src[pos..][0..miniblocks];
         pos += miniblocks;
         for (widths) |w| {
+            if (out.items.len >= count) break;
             if (w > 64) return Error.CorruptParquetPage;
             const width: u7 = @intCast(w);
             const bytes = (per_mini * @as(usize, width) + 7) / 8;
             if (pos + bytes > src.len) return Error.CorruptParquetPage;
-            if (out.items.len < count) {
-                var br = BitReader{ .buf = src[pos..][0..bytes] };
-                for (try out.addManyAsSlice(arena, @min(per_mini, count - out.items.len))) |*o| {
-                    const raw: i64 = @bitCast(try br.read(width));
-                    value +%= min_delta +% raw;
-                    o.* = value;
-                }
+            var br = BitReader{ .buf = src[pos..][0..bytes] };
+            for (try out.addManyAsSlice(arena, @min(per_mini, count - out.items.len))) |*o| {
+                const raw: i64 = @bitCast(try br.read(width));
+                value +%= min_delta +% raw;
+                o.* = value;
             }
             pos += bytes;
         }
@@ -528,6 +500,25 @@ test "decodeDeltaByteArray: values share one buffer, and a page claiming far mor
     }
 
     try testing.expectError(Error.CorruptParquetPage, decodeDeltaByteArray(a, try repeatedValuePage(a, 20_000), 20_000));
+}
+
+test "delta byte arrays end their lengths at the miniblock holding the last one, whatever the unused miniblocks' widths say, as parquet-mr leaves them" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const lengths = [_]u8{ 0x80, 0x01, 0x04, 0x03, 0x04, 0x01, 2, 5, 5, 5, 0x0C } ++ [_]u8{0} ** 7;
+    const dlba = try decodeDeltaLengthByteArray(a, &(lengths ++ "abcdef".*), 3);
+    try testing.expectEqualStrings("ab", dlba[0]);
+    try testing.expectEqualStrings("c", dlba[1]);
+    try testing.expectEqualStrings("def", dlba[2]);
+
+    const shared = [_]u8{ 0x80, 0x01, 0x04, 0x03, 0x00, 0x03, 3, 7, 7, 7, 0x04 } ++ [_]u8{0} ** 11;
+    const rest = [_]u8{ 0x80, 0x01, 0x04, 0x03, 0x06, 0x03, 2, 9, 9, 9, 0x08 } ++ [_]u8{0} ** 7;
+    const dba = try decodeDeltaByteArray(a, &(shared ++ rest ++ "abcdx".*), 3);
+    try testing.expectEqualStrings("abc", dba[0]);
+    try testing.expectEqualStrings("abd", dba[1]);
+    try testing.expectEqualStrings("x", dba[2]);
 }
 
 /// A DELTA_BYTE_ARRAY page of `n` copies of one 4096-byte value: the first
