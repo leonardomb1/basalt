@@ -134,6 +134,10 @@ pub const Output = union(enum) {
     nested: *const Nested,
 };
 
+/// A column a read hands on as dictionary codes only (`Reader.codes_only`), and
+/// whether a filter that reads it may hand it on so too (`Column.keep_codes`).
+pub const Codes = struct { name: []const u8, keep: bool };
+
 pub const Reader = struct {
     arena: std.mem.Allocator,
     src: Bytes,
@@ -161,13 +165,14 @@ pub const Reader = struct {
     deleted: ?roaring.Bitmap = null,
     firsts: []const u64 = &.{},
     /// Top-level string columns read as dictionary codes only, by name: a pipeline
-    /// whose only use of them is to group by them asks for it.
-    codes_only: []const []const u8 = &.{},
+    /// that groups by them, or filters on them per dictionary entry, before any other
+    /// use asks for it (`plan.codesOnlyColumns`).
+    codes_only: []const Codes = &.{},
 
-    fn codesOnly(self: *const Reader, schema_idx: usize) bool {
+    fn codesOnly(self: *const Reader, schema_idx: usize) ?Codes {
         const name = self.md.schema[schema_idx].name;
-        for (self.codes_only) |c| if (std.mem.eql(u8, c, name)) return true;
-        return false;
+        for (self.codes_only) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
     }
 
     pub fn isPath(path: []const u8) bool {
@@ -329,6 +334,7 @@ pub const Reader = struct {
                 .leaf => |li| {
                     const lf = self.leaves[li];
                     const chunk = try self.chunkOf(arena, g, lf);
+                    const codes = self.codesOnly(lf.schema_idx);
                     cols[ci] = readColumnChunkLevels(
                         arena,
                         chunk.bytes,
@@ -337,8 +343,9 @@ pub const Reader = struct {
                         rows,
                         lf.max_def,
                         chunk.start,
-                        self.codesOnly(lf.schema_idx),
+                        codes != null,
                     ) catch |e| return self.named(e);
+                    if (codes) |c| cols[ci].keep_codes = c.keep and cols[ci].codes_only;
                 },
                 .nested => |n| {
                     const entries = try arena.alloc(Entries, n.leaves.len);

@@ -80,7 +80,13 @@ in a file with no such order, or only the older `min`/`max` statistics, a text
 comparison reads every row group. An ungrouped `COUNT(*)`, `MIN(col)` and
 `MAX(col)` alone, straight off a local file, are answered from its footer at any
 `-j`, reading no row, wherever every row group holds the column's statistics; a
-text or float column, or a row group without them, is read. A
+text or float column, or a row group without them, is read. A `WHERE` conjunct
+over one text column against text constants — `=`, `<>`, `<`, `IN`, `NOT IN`,
+`BETWEEN`, `LIKE`, `ILIKE`, `IS [NOT] NULL`, and `NOT`, `AND` and `OR` of them —
+is tested once per value of a dictionary-encoded chunk rather than once per
+row; a column the filters right after the read use only so is read as the
+dictionary's codes, and its text written out only for the rows the filter keeps.
+A chunk of PLAIN pages is tested row by row, with the same answers. A
 remote `.parquet` (`https://...`, `az://...`, `s3://...`) is read the same way, by HTTP
 range request, so a projected query transfers only the chunks it decodes. The
 chunks a row group needs are fetched together, nearby ones in one request, and

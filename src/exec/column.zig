@@ -376,7 +376,7 @@ fn codesOf(arena: std.mem.Allocator, c: Column, codes: []const u32, validity: Bi
     d.* = .{ .values = c.dict.?.values, .codes = codes, .id = c.dict.?.id };
     const offsets = try arena.alloc(i32, codes.len + 1);
     @memset(offsets, 0);
-    return .{ .ty = c.ty, .len = codes.len, .validity = validity, .data = .{ .bytes = .{ .offsets = offsets, .values = &.{} } }, .dict = d, .codes_only = true };
+    return .{ .ty = c.ty, .len = codes.len, .validity = validity, .data = .{ .bytes = .{ .offsets = offsets, .values = &.{} } }, .dict = d, .codes_only = true, .keep_codes = c.keep_codes };
 }
 
 /// `c` with its strings written out, when it holds only codes; else `c` itself.
@@ -401,7 +401,18 @@ pub fn spell(arena: std.mem.Allocator, c: Column) !Column {
     }
     var out = c;
     out.codes_only = false;
+    out.keep_codes = false;
     out.data = .{ .bytes = .{ .offsets = offsets, .values = values } };
+    return out;
+}
+
+/// `c`, holding only codes, with its strings written out as `select` leaves a
+/// gathered column that holds them: its dictionary view carried only when small
+/// (`carryDict`). `c` itself when it holds the strings.
+pub fn spellSelected(arena: std.mem.Allocator, c: Column) !Column {
+    if (!c.codes_only) return c;
+    var out = try spell(arena, c);
+    out.dict = try carryDict(arena, c.dict.?, c.dict.?.codes[0..c.len]);
     return out;
 }
 
@@ -1126,9 +1137,14 @@ pub const Column = struct {
     data: Data,
     dict: ?*const Dict = null,
     /// The strings held only as `dict`'s codes: `data` is every row empty. Made for a
-    /// pipeline whose only reader of the column groups by it (`Encoder` reads codes);
-    /// whatever else meets one has it spelled out first (`spell`).
+    /// pipeline whose readers of the column group by it (`Encoder` reads codes) or
+    /// filter on it per dictionary entry (`op/dict_filter.zig`), the filter spelling
+    /// out the rows it keeps; whatever else meets one has it spelled out first (`spell`).
     codes_only: bool = false,
+    /// With `codes_only`, a filter that reads the column hands it on as codes still:
+    /// its read's plan proved the stage after the filters, a select or aggregate,
+    /// never names it.
+    keep_codes: bool = false,
 
     /// A column's values as codes into `values`; `id`, when not 0, names the
     /// dictionary for the process, so a consumer may remember what it made of it.
@@ -1450,21 +1466,20 @@ pub const Builder = struct {
     pub fn appendDictBytes(self: *Builder, flat: []const u8, offs: []const i32, codes: []const u32, defs: ?[]const u32, max_def: u32) !void {
         if (self.store != .bytes) return error.BulkTypeMismatch;
         const l = &self.store.bytes;
-        var total: usize = 0;
-        for (codes) |c| total += @intCast(offs[c + 1] - offs[c]);
-        _ = try checkSpan(l.values.items.len + total);
-        try l.values.ensureUnusedCapacity(total + 16);
         const rows = if (defs) |d| d.len else codes.len;
         try l.ends.ensureUnusedCapacity(rows);
-        const out = l.values.items.ptr;
-        var w = l.values.items.len;
         if (self.codes_only) {
-            const n = if (defs) |d| d.len else codes.len;
-            for (0..n) |_| l.ends.appendAssumeCapacity(@intCast(w));
+            @memset(l.ends.addManyAsSliceAssumeCapacity(rows), @intCast(l.values.items.len));
             if (defs == null or defs.?.len == codes.len) return self.pushValidRun(codes.len);
             for (defs.?) |lvl| try self.pushValid(lvl == max_def);
             return;
         }
+        var total: usize = 0;
+        for (codes) |c| total += @intCast(offs[c + 1] - offs[c]);
+        _ = try checkSpan(l.values.items.len + total);
+        try l.values.ensureUnusedCapacity(total + 16);
+        const out = l.values.items.ptr;
+        var w = l.values.items.len;
         if (defs == null or defs.?.len == codes.len) {
             for (codes) |c| {
                 w = moveEntry(out, w, flat, offs[c], offs[c + 1]);
@@ -1847,11 +1862,10 @@ pub const Builder = struct {
         self.dict_vals = vals;
         if (defs) |d| {
             var j: usize = 0;
-            for (d) |lvl| {
-                if (lvl == max_def) {
-                    try self.dict_codes.append(self.arena, codes[j]);
-                    j += 1;
-                } else try self.dict_codes.append(self.arena, 0);
+            for (d, try self.dict_codes.addManyAsSlice(self.arena, d.len)) |lvl, *o| {
+                const present = lvl == max_def;
+                o.* = if (present) codes[j] else 0;
+                j += @intFromBool(present);
             }
         } else try self.dict_codes.appendSlice(self.arena, codes);
     }

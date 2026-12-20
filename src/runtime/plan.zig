@@ -34,6 +34,7 @@ const stack = @import("../base/stack.zig");
 const ast = @import("../lang/ast.zig");
 const types = @import("../lang/types.zig");
 const op = @import("../exec/op.zig");
+const dict_filter = @import("../exec/op/dict_filter.zig");
 const profile = @import("../exec/profile.zig");
 const column = @import("../exec/column.zig");
 const csv = @import("../format/csv.zig");
@@ -546,24 +547,55 @@ fn stageReads(arena: std.mem.Allocator, st: ast.Stage, set: *std.StringHashMap(v
     return .passes;
 }
 
-/// The columns a read may hand on as dictionary codes only (`Column.codes_only`): the
-/// stages after it are filters, then a GROUP BY, and the column is a grouping key no
-/// filter and no aggregate argument names. The grouping reads codes; every other use
-/// would want the strings.
-pub fn codesOnlyColumns(arena: std.mem.Allocator, after: []const ast.Stage) ![]const []const u8 {
+/// The columns a read may hand on as dictionary codes only (`Column.codes_only`), of
+/// the filters right after it and a GROUP BY after them. A column those filters read
+/// only in conjuncts a filter answers per dictionary entry (`dict_filter`); the filter
+/// spells out the rows it keeps for what follows, unless the stage after the filters
+/// is a select or aggregate that names it nowhere (`keep`). A grouping key stays
+/// spelled: a selective filter leaves the grouping fewer rows than the entries of
+/// each dictionary it would read. And a grouping key no conjunct and no aggregate
+/// argument names, which the grouping reads as codes. Every other use would want
+/// the strings.
+pub fn codesOnlyColumns(arena: std.mem.Allocator, after: []const ast.Stage) ![]const pqdecode.Codes {
     var i: usize = 0;
     while (i < after.len and after[i].node == .filter) i += 1;
-    if (i >= after.len or after[i].node != .aggregate) return &.{};
-    const ag = after[i].node.aggregate;
+    var conj = std.array_list.Managed(*const ast.Expr).init(arena);
+    for (after[0..i]) |st| try ast.splitAnd(*const ast.Expr, st.node.filter, &conj);
     var used = std.StringHashMap(void).init(arena);
-    for (after[0..i]) |st| if (!try exprNames(arena, st.node.filter, &used)) return &.{};
-    for (ag.aggs) |a| if (a.arg) |e| if (!try exprNames(arena, e, &used)) return &.{};
-    var out = std.array_list.Managed([]const u8).init(arena);
+    var tested = std.array_list.Managed([]const u8).init(arena);
+    for (conj.items) |c| {
+        if (dict_filter.plannedColumn(c)) |q| {
+            if (q.parts.len == 1) try tested.append(q.last()) else try qualNames(q, &used);
+        } else if (!try exprNames(arena, c, &used)) return &.{};
+    }
+    var reads = std.StringHashMap(void).init(arena);
+    const keeps = i < after.len and switch (after[i].node) {
+        .aggregate => |ag| ag.by_rest == null and for (ag.aggs) |a| {
+            if (a.arg) |e| if (!try exprNames(arena, e, &reads)) break false;
+        } else for (ag.by) |q| {
+            try qualNames(q, &reads);
+        } else true,
+        .select => (try stageReads(arena, after[i], &reads)) == .defines,
+        else => false,
+    };
+    var out = std.array_list.Managed(pqdecode.Codes).init(arena);
+    for (tested.items) |name| {
+        if (used.contains(name) or codesNamed(out.items, name)) continue;
+        try out.append(.{ .name = name, .keep = keeps and !reads.contains(name) });
+    }
+    if (i >= after.len or after[i].node != .aggregate) return out.items;
+    const ag = after[i].node.aggregate;
+    for (ag.aggs) |a| if (a.arg) |e| if (!try exprNames(arena, e, &used)) return out.items;
     for (ag.by) |q| {
-        if (q.dollar or q.parts.len != 1 or used.contains(q.last())) continue;
-        try out.append(q.last());
+        if (q.dollar or q.parts.len != 1 or used.contains(q.last()) or ast.nameIn(tested.items, q.last())) continue;
+        try out.append(.{ .name = q.last(), .keep = true });
     }
     return out.items;
+}
+
+fn codesNamed(cs: []const pqdecode.Codes, name: []const u8) bool {
+    for (cs) |c| if (std.mem.eql(u8, c.name, name)) return true;
+    return false;
 }
 
 fn exprNames(arena: std.mem.Allocator, e: *const ast.Expr, set: *std.StringHashMap(void)) !bool {
@@ -937,6 +969,7 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
                     own.reader = pr;
                 };
                 if (env.pipe.pq_folder) |f| if (f != before_folder) {
+                    f.codes_only = try codesOnlyColumns(env.arena, stages[1..]);
                     own.folder = f;
                 };
                 break :blk s;
@@ -2012,4 +2045,36 @@ test "a change-feed read has no descriptor from its stage alone, so no top-N, wh
     try std.testing.expect((try sql_read.sqlDescForStage(&env, leads.items[0])) == null);
     const split_desc = (try sql_read.sqlDescForStage(&env, leads.items[1])).?;
     try std.testing.expect(std.mem.indexOf(u8, split_desc.base_sql, "[t]") != null);
+}
+
+test "codesOnlyColumns: a column the filters after the read test only per dictionary entry, and a GROUP BY key nothing else names, are read as codes, kept so past the filter where nothing after takes its text" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const parser = @import("../lang/sql_parser.zig");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT count(*) AS n FROM 't.parquet' WHERE url LIKE '%g%';", "url:kept" },
+        .{ "SELECT url, k FROM 't.parquet' WHERE url NOT LIKE '%g%' AND k > 1 AND s IN ('a', 'b', 'c');", "url,s:kept" },
+        .{ "SELECT url FROM 't.parquet' WHERE url = 'a' OR k > 1;", "" },
+        .{ "SELECT url FROM 't.parquet' WHERE length(url) > 3 AND url LIKE 'a%';", "" },
+        .{ "SELECT p, min(url) AS m, count(*) AS c FROM 't.parquet' WHERE url LIKE '%g%' AND p <> '' GROUP BY p;", "url,p" },
+        .{ "SELECT g, count(*) AS c FROM 't.parquet' WHERE s IS NOT NULL GROUP BY g;", "s:kept,g:kept" },
+        .{ "SELECT * FROM 't.parquet' WHERE s = 'a';", "s" },
+        .{ "SELECT id FROM 't.parquet' WHERE s = 'a' ORDER BY id;", "s:kept" },
+        .{ "SELECT g, count(*) AS c FROM 't.parquet' WHERE length(g) > 1 GROUP BY g;", "" },
+        .{ "SELECT g, max(g) AS m FROM 't.parquet' GROUP BY g;", "" },
+        .{ "SELECT url FROM 't.parquet' WHERE url = $p OR url IS NULL;", "url" },
+        .{ "SELECT url FROM 't.parquet' WHERE search(*, 'x') AND url LIKE 'a%';", "" },
+    }) |case| {
+        const src, const want = case;
+        errdefer std.debug.print("{s}\n", .{src});
+        var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        const prog = try parser.parseSource(a, src, &pd);
+        const stages = for (prog.stmts) |st| {
+            if (st == .output) break st.output.stages;
+        } else return error.TestUnexpectedResult;
+        var got = std.array_list.Managed(u8).init(a);
+        for (try codesOnlyColumns(a, stages[1..]), 0..) |c, ci| try got.print("{s}{s}{s}", .{ if (ci > 0) "," else "", c.name, if (c.keep) ":kept" else "" });
+        try std.testing.expectEqualStrings(want, got.items);
+    }
 }

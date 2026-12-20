@@ -201,7 +201,9 @@ operators below it. Each node shows:
 - what the operator knows besides: a join's `build rows` and `build size` (its
   shared index counted once, not per lane), `sorted runs spilled`, and
   `spilled, partition levels` for a join, aggregate or distinct past
-  `--op-memory`; and the choice the planner made, such as which side of a join
+  `--op-memory`; a filter's `row tests answered by dictionary entry` (rows times
+  the conjuncts answered per value of a dictionary-encoded Parquet chunk) and
+  `dictionary entries tested`; and the choice the planner made, such as which side of a join
   is held in memory and on what estimates.
 
 Row counts are exact. Times are what the run cost under the profile; reading the

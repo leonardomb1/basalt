@@ -104,7 +104,8 @@
 //!
 //! The operators with more than a page of logic each live in op/: `aggregate.zig`,
 //! `join.zig`, `nljoin.zig`, `asof.zig`, `sort.zig`, `topk.zig`, `topn.zig`, `window.zig`, `distinct.zig` and
-//! `explode.zig`. This file keeps the `Op` union and its dispatch, the simple
+//! `explode.zig`, with `dict_filter.zig` for the conjuncts a filter answers per
+//! dictionary entry. This file keeps the `Op` union and its dispatch, the simple
 //! operators (scan, filter, project, limit, union) and the error labels. Each part
 //! carries the tests of its own code; `testing_util.zig` holds the shared helpers.
 
@@ -114,6 +115,8 @@ const types = @import("../lang/types.zig");
 const column = @import("column.zig");
 pub const Batch = @import("batch.zig").Batch;
 const eval = @import("eval.zig");
+const fieldIndex = @import("eval/support.zig").fieldIndex;
+const dict_filter = @import("op/dict_filter.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const stack = @import("../base/stack.zig");
 pub const Value = @import("value.zig").Value;
@@ -272,6 +275,11 @@ pub const Op = union(enum) {
             .sort => |s| if (s.runs > 0) {
                 buf[0] = .{ .name = "sorted runs spilled", .value = s.runs };
                 n = 1;
+            },
+            .filter => |f| if (f.memo.rows > 0) {
+                buf[0] = .{ .name = "row tests answered by dictionary entry", .value = f.memo.rows };
+                buf[1] = .{ .name = "dictionary entries tested", .value = f.memo.entries };
+                n = 2;
             },
             .runtime_filter => |f| {
                 const t = f.tally();
@@ -557,6 +565,9 @@ pub const Scan = struct {
     }
 };
 
+/// `memo` keeps the answers of conjuncts tested per dictionary entry across the
+/// batches `next` pulls (`dict_filter`); `transform` runs on threads that share the
+/// filter, so it keeps none.
 pub const Filter = struct {
     stats: Stats = .{},
     child: Op,
@@ -565,25 +576,26 @@ pub const Filter = struct {
     back: std.mem.Allocator,
     scratch: ?std.heap.ArenaAllocator = null,
     label: []const u8 = "",
+    memo: dict_filter.Memo = .{},
 
     pub fn next(self: *Filter, arena: std.mem.Allocator) anyerror!?Batch {
         if (self.scratch == null) self.scratch = std.heap.ArenaAllocator.init(self.back);
         while (true) {
             _ = self.scratch.?.reset(.retain_capacity);
             const b = (try self.child.next(self.scratch.?.allocator())) orelse return null;
-            const out = try self.filterInto(arena, self.scratch.?.allocator(), b);
+            const out = try self.filterInto(arena, self.scratch.?.allocator(), b, &self.memo);
             if (out.len > 0) return out;
         }
     }
 
     pub fn transform(self: *Filter, arena: std.mem.Allocator, b: Batch) anyerror!Batch {
-        return self.filterInto(arena, null, b);
+        return self.filterInto(arena, null, b, null);
     }
 
     /// With no `scratch`, the batch and the evaluation live in `out`, so a batch that
     /// keeps every row passes through uncopied.
-    fn filterInto(self: *Filter, out: std.mem.Allocator, scratch: ?std.mem.Allocator, b: Batch) anyerror!Batch {
-        return applyFilter(out, scratch, b, self.pred) catch |e| {
+    fn filterInto(self: *Filter, out: std.mem.Allocator, scratch: ?std.mem.Allocator, b: Batch, memo: ?*dict_filter.Memo) anyerror!Batch {
+        return applyFilter(out, scratch, b, self.pred, memo, self.back) catch |e| {
             const own = self.pred.* == .call and std.mem.startsWith(u8, self.pred.call.name, "__change_");
             if (self.err) |ec| if (own) ec.set("{s}", .{failLabel(e)}) else ec.set("{s}: in filter predicate", .{failLabel(e)});
             return e;
@@ -696,29 +708,52 @@ pub const Limit = struct {
 /// evaluator, then is dropped with the false ones. A conjunct evaluated over rows
 /// already found false (the batch not narrowed) that fails is evaluated again over
 /// the others only, so an error comes from exactly the rows the row evaluator's
-/// short-circuit reaches.
-fn applyFilter(arena: std.mem.Allocator, scratch_opt: ?std.mem.Allocator, b: Batch, pred: *const ast.Expr) anyerror!Batch {
+/// short-circuit reaches. A conjunct over one dictionary-coded column is answered
+/// per entry (`dict_filter`), and a column the read handed on as codes that the
+/// predicate reads leaves spelled out (`spellRead`).
+fn applyFilter(arena: std.mem.Allocator, scratch_opt: ?std.mem.Allocator, b: Batch, pred: *const ast.Expr, memo: ?*dict_filter.Memo, back: std.mem.Allocator) anyerror!Batch {
     const scratch = scratch_opt orelse arena;
     var conj = std.array_list.Managed(*const ast.Expr).init(scratch);
     try ast.splitAnd(*const ast.Expr, pred, &conj);
     var cur = b;
     var m = Mask{};
     for (conj.items, 0..) |c, ci| {
-        const col = eval.evalColumn(scratch, c, cur, types.Type.init(.bool)) catch |e| blk: {
-            if (m.alive == null or m.live == cur.len or e == error.OutOfMemory) return e;
-            cur = try m.narrow(scratch, cur);
-            break :blk try eval.evalColumn(scratch, c, cur, types.Type.init(.bool));
-        };
+        const col = (try dict_filter.tested(scratch, c, cur, memo, back, ci, conj.items.len)) orelse
+            (eval.evalColumn(scratch, c, cur, types.Type.init(.bool)) catch |e| blk: {
+                if (m.alive == null or m.live == cur.len or e == error.OutOfMemory) return e;
+                cur = try m.narrow(scratch, cur);
+                break :blk try eval.evalColumn(scratch, c, cur, types.Type.init(.bool));
+            });
         try m.add(scratch, col, cur.len);
         if (m.live == 0) break;
         if (ci + 1 < conj.items.len and m.live * 2 < cur.len) cur = try m.narrow(scratch, cur);
     }
     const kept = try m.finish(scratch, cur.len);
-    if (m.alive) |k| if (kept < cur.len) return gatherBatch(arena, cur, k, kept);
-    if (scratch_opt == null) return cur;
+    if (m.alive) |k| if (kept < cur.len) return spellRead(arena, try gatherBatch(arena, cur, k, kept), pred, true);
+    if (scratch_opt == null) return spellRead(arena, cur, pred, false);
     const outcols = try arena.alloc(column.Column, cur.columns.len);
     for (cur.columns, outcols) |c, *o| o.* = try column.copy(arena, c);
-    return Batch{ .schema = b.schema, .columns = outcols, .len = cur.len };
+    return spellRead(arena, Batch{ .schema = b.schema, .columns = outcols, .len = cur.len }, pred, true);
+}
+
+/// `out` with each column the read handed on as codes alone and `pred` reads
+/// written out, as the read would have handed it on and the filter left it: after a
+/// gather or copy (`gathered`) its dictionary view carried only when small, else
+/// kept as it was. A column no conjunct reads, or one whose read proved nothing
+/// after takes its text (`keep_codes`), stays codes.
+fn spellRead(arena: std.mem.Allocator, out: Batch, pred: *const ast.Expr, gathered: bool) !Batch {
+    for (out.columns) |c| {
+        if (c.codes_only) break;
+    } else return out;
+    var refs = std.array_list.Managed(ast.QualName).init(arena);
+    try ast.fieldsOf(pred, &refs);
+    const cols = try arena.dupe(column.Column, out.columns);
+    for (refs.items) |q| {
+        const i = fieldIndex(out.schema.*, q) orelse continue;
+        if (!cols[i].codes_only or cols[i].keep_codes) continue;
+        cols[i] = if (gathered) try column.spellSelected(arena, cols[i]) else try column.spell(arena, cols[i]);
+    }
+    return .{ .schema = out.schema, .columns = cols, .len = out.len };
 }
 
 /// A WHERE's progress over the current rows: `alive` marks the rows no conjunct has
@@ -976,6 +1011,7 @@ test {
     _ = @import("op/keyset.zig");
     _ = @import("op/bloom.zig");
     _ = @import("op/runtime_filter.zig");
+    _ = @import("op/dict_filter.zig");
     _ = @import("op/nljoin.zig");
     _ = @import("op/asof.zig");
     _ = @import("op/sort.zig");

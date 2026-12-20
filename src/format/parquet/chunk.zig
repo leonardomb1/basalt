@@ -131,7 +131,7 @@ fn readPages(
         switch (pg.header.ty) {
             .dictionary_page => dict = try readDict(arena, pg, meta, elem, cast),
             .data_page, .data_page_v2 => {
-                produced += try appendDataPage(arena, &b, pg, meta, elem, cast, max_def, dict, max_rep, if (levels) |*l| l else null, entries - produced);
+                produced += try appendDataPage(arena, &b, pg, meta, elem, cast, max_def, if (dict) |*d| d else null, max_rep, if (levels) |*l| l else null, entries - produced);
             },
             .index_page => {},
             else => return Error.CorruptParquetPage,
@@ -262,9 +262,21 @@ const Dict = struct {
     entries: []const []const u8,
     id: u64,
     /// A byte array dictionary's values end to end with 16 bytes to spare, and
-    /// where each starts, for `Builder.appendDictBytes`.
+    /// where each starts, for `Builder.appendDictBytes`: made by the first page
+    /// whose rows are written out, which a column kept as codes never has.
     flat: []const u8 = &.{},
     offs: []const i32 = &.{},
+
+    fn flatFor(d: *Dict, arena: std.mem.Allocator) ![]const u8 {
+        if (d.flat.len > 0) return d.flat;
+        const bs = d.col.data.bytes;
+        const used: usize = @intCast(bs.offsets[d.col.len]);
+        const flat = try arena.alloc(u8, used + 16);
+        @memcpy(flat[0..used], bs.values[0..used]);
+        @memset(flat[used..], 0);
+        d.flat = flat;
+        return flat;
+    }
 };
 
 var dict_ids = platform.Atomic(u64).init(1);
@@ -282,11 +294,6 @@ fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMeta
         const out = try arena.alloc([]const u8, n);
         for (out, 0..) |*o, i| o.* = bs.at(i);
         d.entries = out;
-        const used: usize = @intCast(bs.offsets[n]);
-        const flat = try arena.alloc(u8, used + 16);
-        @memcpy(flat[0..used], bs.values[0..used]);
-        @memset(flat[used..], 0);
-        d.flat = flat;
         d.offs = bs.offsets[0 .. n + 1];
     }
     return d;
@@ -305,7 +312,7 @@ fn appendDataPage(
     elem: parquet.SchemaElement,
     cast: Cast,
     max_def: u32,
-    dict: ?Dict,
+    dict: ?*Dict,
     max_rep: u32,
     levels: ?*Levels,
     room: usize,
@@ -738,14 +745,15 @@ fn fixedByteArrays(arena: std.mem.Allocator, body: []const u8, type_length: i32,
 }
 
 /// Indices are bounds-checked once, then gathered through the typed dictionary.
-fn pushDict(rows: Rows, cast: Cast, d: Dict, idx: []const u32) Error!void {
+fn pushDict(rows: Rows, cast: Cast, d: *Dict, idx: []const u32) Error!void {
     var top: u32 = 0;
     for (idx) |ix| top = @max(top, ix);
     if (idx.len > 0 and top >= d.col.len) return Error.CorruptParquetPage;
     switch (d.col.data) {
         .bytes => {
             if (!rows.b.takesCodes(d.id)) try rows.b.spellSoFar();
-            rows.b.appendDictBytes(d.flat, d.offs, idx, rows.defs, rows.max_def) catch |e| return landed(e);
+            const flat = if (rows.b.codes_only) &.{} else try d.flatFor(rows.arena);
+            rows.b.appendDictBytes(flat, d.offs, idx, rows.defs, rows.max_def) catch |e| return landed(e);
             try rows.b.noteDict(d.id, d.entries, idx, rows.defs, rows.max_def);
         },
         .d64 => {
