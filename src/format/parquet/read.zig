@@ -110,6 +110,7 @@ pub const groupMayHoldKeys = @import("stats.zig").groupMayHoldKeys;
 pub const groupBeatsThreshold = @import("stats.zig").groupBeatsThreshold;
 pub const MinMax = @import("stats.zig").MinMax;
 pub const fileMinMax = @import("stats.zig").fileMinMax;
+pub const mergeMinMax = @import("stats.zig").mergeMinMax;
 pub const fileNonNulls = @import("stats.zig").fileNonNulls;
 const wanted = @import("stats.zig").wanted;
 pub const leafType = @import("stats.zig").leafType;

@@ -12,10 +12,11 @@
 //! `projectedColumns` and `filterBounds` under-report rather than guess (a missed
 //! column fails loudly, a missed bound only skips less), and the Parquet footer
 //! shortcut for `COUNT(*)`/`MIN`/`MAX` applies only to an unfiltered, ungrouped
-//! read of the file itself. A field qualified by a joined right side is that
-//! side's column and is never asked of the read. A CTE, derived table or joined side
-//! is planned with its filters moved toward its read and the select columns its
-//! reader leaves unused dropped (`pruneSelects`), so neither boundary widens the read.
+//! read of the file, or of a local folder's or pattern's plain files, itself. A
+//! field qualified by a joined right side is that side's column and is never asked
+//! of the read. A CTE, derived table or joined side is planned with its filters
+//! moved toward its read and the select columns its reader leaves unused dropped
+//! (`pruneSelects`), so neither boundary widens the read.
 //!
 //! Union branches are reconciled to a canon schema by a synthesized `select` of
 //! casts, widened column by column across every branch with SQL's UNION type
@@ -38,6 +39,7 @@ const profile = @import("../exec/profile.zig");
 const column = @import("../exec/column.zig");
 const csv = @import("../format/csv.zig");
 const pqdecode = @import("../format/parquet/read.zig");
+const folder = @import("../store/folder.zig");
 const analyze = @import("analyze.zig");
 const pushdown = @import("pushdown.zig");
 const fold = @import("pushdown/fold.zig");
@@ -61,6 +63,7 @@ const schemaPtr = @import("env.zig").schemaPtr;
 const ConstSource = @import("connect.zig").ConstSource;
 const OneBatch = @import("connect.zig").OneBatch;
 const openSourceProjected = @import("connect.zig").openSourceProjected;
+const resolveFolder = @import("connect.zig").resolveFolder;
 const projectSqlRead = @import("connect.zig").projectSqlRead;
 const projectJoinedSqlRead = @import("connect/sql_read.zig").projectJoinedSqlRead;
 const sql_read = @import("connect/sql_read.zig");
@@ -717,8 +720,9 @@ fn boundValue(arena: std.mem.Allocator, e: *const ast.Expr) !?Value {
     };
 }
 
-/// The local Parquet file an ungrouped aggregate reads straight off, which its
-/// footer may answer (`metaShortcut`); null for any other pipeline.
+/// The Parquet file, or the local folder or pattern, an ungrouped aggregate reads
+/// straight off, which its footers may answer (`metaShortcut`); null for any other
+/// pipeline.
 fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     if (stages.len != 2) return null;
     if (stages[0].node != .read or stages[1].node != .aggregate) return null;
@@ -728,60 +732,90 @@ fn footerPath(stages: []const ast.Stage) ?[]const u8 {
         .path => |p| p,
         else => return null,
     };
-    if (!pqdecode.Reader.isPath(path) or csv.CsvReader.isUrl(path)) return null;
+    if (folder.isMany(path)) {
+        if (std.mem.indexOf(u8, path, "://") != null) return null;
+    } else if (!pqdecode.Reader.isPath(path) or csv.CsvReader.isUrl(path)) return null;
     const ag = stages[1].node.aggregate;
     if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return null;
     return path;
 }
 
-/// `agg`'s values from `rdr`'s footer: `COUNT(*)` its row count, `COUNT(col)` the
-/// rows less the column's NULLs (`fileNonNulls`), `MIN(col)` and
-/// `MAX(col)` the column's over every row group's statistics (`fileMinMax`); null as
-/// soon as one aggregate is another, or a row group lacks the column's statistics.
-fn footerValues(env: *Env, rdr: *const pqdecode.Reader, agg: ast.Stage) !?FooterAnswer {
-    var ad = analyze.Diag{};
-    const r = analyze.resolve(env.arena, rdr.schema, agg, env.params_expr, &ad) catch return null;
-    const aggs = r.plan.aggregate.aggs;
+/// What one aggregate folds from file to file: a count's rows, a MIN's or MAX's
+/// statistics.
+const FooterFold = union(enum) { rows: i64, range: pqdecode.MinMax };
 
-    const vals = try env.arena.alloc(Value, aggs.len);
-    for (aggs, vals) |ra, *out| {
-        if (ra.distinct) return null;
-        switch (ra.func) {
-            .count => {
-                const arg = ra.arg orelse {
-                    out.* = .{ .int = rdr.md.num_rows };
-                    continue;
-                };
-                if (arg.* != .field) return null;
-                out.* = .{ .int = pqdecode.fileNonNulls(rdr, arg.field.last()) orelse return null };
-            },
-            .min, .max => {
-                const arg = ra.arg orelse return null;
-                if (arg.* != .field) return null;
-                const mm = pqdecode.fileMinMax(rdr, arg.field.last()) orelse return null;
-                out.* = try (if (ra.func == .min) mm.min else mm.max).own(env.arena);
-            },
-            else => return null,
+/// `agg`'s values from the footers of the Parquet `files`: `COUNT(*)` their rows,
+/// `COUNT(col)` the rows less the column's NULLs (`fileNonNulls`), `MIN(col)` and
+/// `MAX(col)` the column's over every row group's statistics (`fileMinMax`), each
+/// file's folded into those before it (`mergeMinMax`); null as soon as one aggregate is
+/// another, or a file cannot be opened, does not match the first one's columns as
+/// its read would require (`schemaMismatch`) or lacks a column's statistics, so the
+/// read then goes on as it would have. `project` is what the read decodes.
+fn footersOf(env: *Env, files: []const []const u8, project: ?[]const []const u8, agg: ast.Stage) !?FooterAnswer {
+    if (files.len == 0) return null;
+    var r: analyze.Resolved = undefined;
+    var first: types.Schema = undefined;
+    var folds: []FooterFold = &.{};
+    for (files, 0..) |f, k| {
+        const rdr = pqdecode.Reader.openProjected(env.arena, f, project) catch return null;
+        defer rdr.close();
+        if (k == 0) {
+            var ad = analyze.Diag{};
+            r = analyze.resolve(env.arena, rdr.schema, agg, env.params_expr, &ad) catch return null;
+            first = rdr.schema;
+            folds = try env.arena.alloc(FooterFold, r.plan.aggregate.aggs.len);
+        } else if (pqdecode.schemaMismatch(env.arena, first, rdr.schema, project) != null) return null;
+        for (r.plan.aggregate.aggs, folds) |ra, *acc| {
+            if (ra.distinct) return null;
+            const here: FooterFold = switch (ra.func) {
+                .count => blk: {
+                    const arg = ra.arg orelse break :blk .{ .rows = rdr.md.num_rows };
+                    if (arg.* != .field) return null;
+                    break :blk .{ .rows = pqdecode.fileNonNulls(rdr, arg.field.last()) orelse return null };
+                },
+                .min, .max => blk: {
+                    const arg = ra.arg orelse return null;
+                    if (arg.* != .field) return null;
+                    const mm = pqdecode.fileMinMax(rdr, arg.field.last()) orelse return null;
+                    break :blk .{ .range = .{ .min = try mm.min.own(env.arena), .max = try mm.max.own(env.arena) } };
+                },
+                else => return null,
+            };
+            acc.* = if (k == 0) here else switch (here) {
+                .rows => |n| .{ .rows = acc.rows + n },
+                .range => |mm| .{ .range = pqdecode.mergeMinMax(acc.range, mm) orelse return null },
+            };
         }
     }
+    const vals = try env.arena.alloc(Value, folds.len);
+    for (r.plan.aggregate.aggs, folds, vals) |ra, acc, *out| out.* = switch (acc) {
+        .rows => |n| .{ .int = n },
+        .range => |mm| if (ra.func == .min) mm.min else mm.max,
+    };
     return .{ .r = r, .vals = vals };
 }
 
-/// `agg`'s values from the footer of the Parquet file `path`, which is opened and
-/// closed here; null when it cannot be opened or does not answer.
-fn readFooter(env: *Env, path: []const u8, agg: ast.Stage) !?FooterAnswer {
-    const rdr = pqdecode.Reader.open(env.arena, path) catch return null;
-    defer rdr.close();
-    return footerValues(env, rdr, agg);
+/// `agg`'s values from the footers `stages` reads: one Parquet file's, or a local
+/// folder's or pattern's plain Parquet files' (not a lake table's, whose files the
+/// log may delete rows of), opened and closed here; null when they do not answer.
+/// A folder answered is listed afresh by a later read (`Env.forgetFolder`).
+fn readFooter(env: *Env, stages: []const ast.Stage, path: []const u8) !?FooterAnswer {
+    if (!folder.isMany(path)) return footersOf(env, (&path)[0..1], null, stages[1]);
+    const rd = stages[0].node.read;
+    const fr = (try resolveFolder(env, path, stages[0].hints)) orelse return null;
+    if (fr.kind != .parquet or fr.table != null) return null;
+    const fa = (try footersOf(env, fr.files, try readProjection(env, rd, stages[0].hints, stages[1..]), stages[1])) orelse return null;
+    env.forgetFolder(path);
+    return fa;
 }
 
-/// Whether the plan answers `stages` (their write left off) from a Parquet footer
+/// Whether the plan answers `stages` (their write left off) from Parquet footers
 /// (`metaShortcut`), each MIN and MAX by statistics every row group holds: the lanes
 /// leave such a read to the serial path, which reads no row and takes the answer
-/// kept here (`Pipe.pq_footer`) rather than read the footer again.
+/// kept here (`Pipe.pq_footer`) rather than read the footers again.
 pub fn footerAnswers(env: *Env, stages: []const ast.Stage) !bool {
     const path = footerPath(stages) orelse return false;
-    const fa = (try readFooter(env, path, stages[1])) orelse return false;
+    const fa = (try readFooter(env, stages, path)) orelse return false;
     env.pipe.pq_footer = .{ .path = path, .aggs = stages[1].node.aggregate.aggs, .answer = fa };
     return true;
 }
@@ -797,7 +831,7 @@ fn heldFooter(env: *Env, path: []const u8, agg: ast.Stage) ?FooterAnswer {
 
 fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
     const path = footerPath(stages) orelse return null;
-    const fa = heldFooter(env, path, stages[1]) orelse (try readFooter(env, path, stages[1])) orelse return null;
+    const fa = heldFooter(env, path, stages[1]) orelse (try readFooter(env, stages, path)) orelse return null;
     const r = fa.r;
     const aggs = r.plan.aggregate.aggs;
     const vals = fa.vals;

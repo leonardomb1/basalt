@@ -2007,10 +2007,14 @@ const Ctx = struct {
                     ph.path = .serial;
                     return ph;
                 }
-                ph.veto = if (pathmod.footerAggregate(head) == .min_max)
-                    "its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group"
-                else
-                    sourceVeto(l.source == .parquet, rd);
+                ph.veto = switch (pathmod.footerAggregate(head)) {
+                    .min_max => "its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group",
+                    .files => if (self.plainParquet(rd.form.path, head[0].hints))
+                        try msgfmt.allocPrint(self.arena, "its files' footers answer the aggregate (then serial, reading no row) or {s}", .{sourceVeto(true, rd)})
+                    else
+                        sourceVeto(l.source == .parquet, rd),
+                    else => sourceVeto(l.source == .parquet, rd),
+                };
                 if (rd.form == .path and !csv.CsvReader.isUrl(rd.form.path)) for (head[1..]) |st| {
                     if (st.node != .join or keypush.disabled(st.hints) or !keypush.rightMayNarrow(st.node.join)) continue;
                     const b = self.bindings.get(st.node.join.binding) orelse continue;
@@ -2029,6 +2033,17 @@ const Ctx = struct {
             else => {},
         }
         return ph;
+    }
+
+    /// Whether a local folder or pattern read with `hints` is of plain Parquet files,
+    /// whose footers the run asks (`plan.readFooter`): no lake table, and Parquet
+    /// files by its listing or its `format`.
+    fn plainParquet(self: *Ctx, path: []const u8, hints: []const ast.Hint) bool {
+        if ((offlineTable(self.arena, path, hints, self.tables) catch null) != null) return false;
+        var d = Diag{};
+        if (formatFromHints(hints, &d) catch return false) |f| return f == .parquet;
+        const all = folder.list(self.arena, path) catch return false;
+        return std.meta.eql(folder.kindOf(all), folder.Verdict{ .kind = .parquet });
     }
 
     /// `stages[0..n]` written into memory, on its own path, ahead of a serial rest.

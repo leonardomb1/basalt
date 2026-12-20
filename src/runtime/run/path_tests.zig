@@ -79,6 +79,10 @@ const cases = [_]Case{
     .{ .q = "SELECT id + 1 AS x FROM '$B/p.parquet'", .into = "never.parquet", .want = "parquet parallel map" },
     .{ .q = "SELECT g, SUM(v) AS s FROM '$B/pf/' GROUP BY g", .want = "parquet parallel aggregate" },
     .{ .q = "SELECT id, v FROM '$B/pf/' WHERE v > 2", .want = "parquet parallel map" },
+    .{ .q = "SELECT COUNT(*) AS n FROM '$B/pf/'", .want = "serial", .static = "parquet parallel aggregate" },
+    .{ .q = "SELECT MIN(id) AS lo, MAX(v) AS hi, COUNT(*) AS n FROM '$B/pf/*.parquet'", .want = "serial", .static = "parquet parallel aggregate" },
+    .{ .q = "SELECT COUNT(*) AS n FROM '$B/pf/*.parquet' WHERE v > 0", .want = "parquet parallel aggregate" },
+    .{ .q = "SELECT g, SUM(v) AS s FROM '$B/pf/?.parquet' GROUP BY g", .want = "parquet parallel aggregate" },
     .{ .q = "SELECT id, v FROM pg.public.t WHERE v > 1", .want = "postgres split-parallel" },
     .{ .q = "SELECT id, x FROM pg.public.t CROSS JOIN UNNEST(SPLIT(g, ',')) AS x", .want = "postgres split-parallel" },
     .{ .q = "SELECT id, v FROM pg.public.t", .want = "serial", .threads = 1 },
@@ -299,6 +303,11 @@ const report_cases = [_]ReportCase{
     .{ .script = "EXPLAIN ANALYZE SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{ "Rows read: 0 ", "Path: serial\n", "footer (#1)" } },
     .{ .script = "EXPLAIN ANALYZE SELECT COUNT(*) AS n, SUM(v) AS s FROM '$B/p.parquet' WHERE 1 = 0 AND v > 3;", .threads = 4, .says = &.{ "Rows read: 0 ", "Rows out: 1 ", "limit (#" } },
     .{ .script = "EXPLAIN SELECT MIN(id) AS lo, MAX(v) AS hi FROM '$B/p.parquet';", .threads = 4, .says = &.{"Path: parquet parallel aggregate, unless its footer's statistics answer each MIN and MAX (then serial, reading no row) or it holds one row group"} },
+    .{ .script = "EXPLAIN ANALYZE SELECT COUNT(*) AS n, MIN(id) AS lo FROM '$B/pf/';", .threads = 4, .says = &.{ "Rows read: 0 ", "Path: serial\n", "footer (#" } },
+    .{ .script = "EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM '$B/pf/*.parquet';", .says = &.{ "Rows read: 0 ", "Path: serial\n", "list (#", "footer (#" } },
+    .{ .script = "EXPLAIN SELECT COUNT(*) AS n FROM '$B/pf/';", .threads = 4, .says = &.{"Path: parquet parallel aggregate, unless its files' footers answer the aggregate (then serial, reading no row) or it holds fewer than two Parquet row groups or files"} },
+    .{ .script = "EXPLAIN SELECT COUNT(*) AS n FROM '$B/d/';", .threads = 4, .says = &.{"unless it holds fewer than two Parquet row groups or files"}, .never = &.{"footers answer"} },
+    .{ .script = "EXPLAIN ANALYZE SELECT COUNT(*) AS n FROM '$B/d/';", .threads = 4, .says = &.{"log replay (#"}, .never = &.{"Rows read: 0 "} },
 };
 
 fn count(hay: []const u8, needle: []const u8) usize {
