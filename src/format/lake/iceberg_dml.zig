@@ -216,6 +216,7 @@ fn positions(arena: std.mem.Allocator, t: *const Target, hits: []const std.Dynam
         if (!@import("../../store/objstore.zig").isUrl(full)) if (std.fs.path.dirname(full)) |dir| try std.fs.cwd().makePath(dir);
         const w = try pqwrite.Writer.openPhysical(arena, full, schema, t.plan.codec, .truncate, &.{ .{}, .{} });
         w.element_ids = &.{ pos_path_id, pos_pos_id };
+        w.encodings = t.plan.encodings;
         w.writeBatch(arena, .{ .schema = &schema, .columns = cols, .len = items.len }) catch |e| {
             w.abort();
             return e;
@@ -312,7 +313,7 @@ pub const Writer = struct {
 
     pub fn begin(gpa: std.mem.Allocator, arena: std.mem.Allocator, t: *const Target) !*Writer {
         const fields = t.layout.schema.fields[0..t.width];
-        const p = try iw.plan(arena, t.plan.target, .append, .{ .codec = t.plan.codec }, .{ .fields = fields[0..t.cols] });
+        const p = try iw.plan(arena, t.plan.target, .append, .{ .codec = t.plan.codec, .encodings = t.plan.encodings }, .{ .fields = fields[0..t.cols] });
         if (t.width > t.cols) p.row_id_src = t.cols;
         const self = try arena.create(Writer);
         self.* = .{ .t = t, .sink = try iw.Sink.open(gpa, arena, p), .schema = .{ .fields = fields } };
@@ -359,7 +360,7 @@ pub const Upsert = struct {
         const cols = try arena.alloc(dw.Col, p.cols.len);
         for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
         const mp = try arena.create(dw.Plan);
-        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = wo.codec, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
+        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = wo.codec, .encodings = wo.encodings, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
         if (t != null and p.format_version == 3) mp.row = .{ .hwm = 0, .mat_id = row_id_column, .mat_version = row_seq_column, .keep = true };
         try dw.upsertCols(mp, arena);
         const none = try arena.create(fit.Layout);
@@ -595,6 +596,7 @@ pub const EqUpsert = struct {
         if (!@import("../../store/objstore.zig").isUrl(full)) if (std.fs.path.dirname(full)) |dir| try std.fs.cwd().makePath(dir);
         const w = try pqwrite.Writer.openPhysical(a, full, schema, p.codec, .truncate, phys);
         w.element_ids = ids;
+        w.encodings = p.encodings;
         w.writeBatch(a, .{ .schema = &schema, .columns = cols, .len = g.keys.items.len }) catch |e| {
             w.abort();
             return e;

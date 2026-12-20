@@ -97,6 +97,27 @@ pages, smaller than Snappy's for somewhat more CPU (a fast DEFLATE level), and
 `compression = 'none'` leaves them uncompressed. `compression` is a Parquet
 sink's option only; any other target refuses it at plan time.
 
+Each column chunk (a column's values in one row group) is encoded the way that
+makes it smallest, judged by its encoded size before the codec. A column whose
+values repeat (any type but BOOLEAN) is written as a dictionary page and indices
+into it. Integers stored as INT32 or INT64 (ints, dates, times, timestamps,
+decimals up to 18 digits) are written DELTA_BINARY_PACKED, each value as its
+difference from the one before, where that is smaller than PLAIN and than a
+dictionary: sorted or clustered keys, ids, timestamps, amounts. Text and bytes
+are written DELTA_LENGTH_BYTE_ARRAY, their lengths delta-packed ahead of their
+bytes, or DELTA_BYTE_ARRAY where neighbouring values share long prefixes (sorted
+keys, URLs), where that is smaller than PLAIN; a dictionary that beats PLAIN is
+kept. A chunk without a dictionary takes the encoding its first page chose for
+all its pages. FLOAT, DOUBLE and decimals of more than 18 digits are written
+PLAIN or as a dictionary, BOOLEAN PLAIN. Data pages are version 1 either way, with the
+same rows per page and the same statistics. basalt, pyarrow and DuckDB read the
+DELTA encodings; for a reader that knows only PLAIN and dictionary pages,
+`LOAD INTO 'orders.parquet' WITH (encodings = 'plain') AS ...` writes those
+alone, as basalt wrote every file before it chose DELTA encodings. `encodings`
+is `'auto'` (the default) or `'plain'`; a Delta or Iceberg table's data files
+take it too, and so does the checkpoint a Delta write makes. Any other target
+refuses it at plan time.
+
 A Parquet file loaded whole into a Parquet file — no `WHERE`, no option on the
 read or the sink, at most a `SELECT` that keeps, drops, reorders or renames
 columns (`*`, `* EXCEPT`, `* RENAME`, `a`, `a AS b`) — has its column chunks
@@ -105,8 +126,8 @@ copy`, several times faster, and the pages keep the source's encodings and
 codec. It applies where every kept column is one the writer would write the
 same way (INT64, DOUBLE, BOOLEAN, strings and bytes, DATE, microsecond TIME and
 TIMESTAMP without UTC, a decimal in its narrowest type); an INT32, FLOAT,
-INT96, unsigned, millisecond, UTC or nested column, or a `compression` option,
-decodes and encodes as before. A NOT NULL column stays NOT NULL, where an
+INT96, unsigned, millisecond, UTC or nested column, or a `compression` or
+`encodings` option, decodes and encodes as before. A NOT NULL column stays NOT NULL, where an
 encoded one is written nullable. Each chunk's page headers are walked before it
 is written, so a truncated chunk fails the load; the pages themselves are not
 decompressed. Page indexes and bloom filters are not carried over, and the

@@ -75,7 +75,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{"format"},
         .write = .{ .gzip_refused = "Parquet compresses its own pages, so it is written without a `.gz`/`.zst` suffix", .append_refused = "a parquet file's footer indexes every row group and is written last, so appending means rewriting the file" },
-        .write_keys = &.{ "format", "compression" },
+        .write_keys = &.{ "format", "compression", "encodings" },
     },
     .{
         .tag = .arrow,
@@ -153,7 +153,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{ "format", "version", "timestamp", "changes_from", "changes_to" },
         .write = .{ .change = .{ .refused = "changes a Delta table named by its folder, ending in `/`" } },
-        .write_keys = &.{ "format", "partition_by", "compression", "merge_schema", "overwrite_schema", "format_version", "table_properties", "sort_by", "equality_deletes" },
+        .write_keys = &.{ "format", "partition_by", "compression", "encodings", "merge_schema", "overwrite_schema", "format_version", "table_properties", "sort_by", "equality_deletes" },
     },
     .{
         .tag = .iceberg,
@@ -166,7 +166,7 @@ pub const table = [_]Format{
         .lanes = .row_groups,
         .read_keys = &.{ "format", "snapshot_id", "timestamp" },
         .write = .{ .change = .{ .refused = "changes an Iceberg table named by its folder, ending in `/`" } },
-        .write_keys = &.{ "format", "partition_by", "compression", "merge_schema", "overwrite_schema", "format_version", "table_properties", "sort_by", "equality_deletes" },
+        .write_keys = &.{ "format", "partition_by", "compression", "encodings", "merge_schema", "overwrite_schema", "format_version", "table_properties", "sort_by", "equality_deletes" },
     },
     .{
         .tag = .avro,

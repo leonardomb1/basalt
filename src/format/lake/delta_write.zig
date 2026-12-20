@@ -663,6 +663,8 @@ pub const Plan = struct {
     root: []const u8,
     mode: Mode,
     codec: codecs.Codec,
+    /// The page encodings its data files and the checkpoint it may write choose from.
+    encodings: pqwrite.Encodings = .auto,
     /// The table as read, null when this write creates it.
     snap: ?*delta.State,
     /// In the table's column order.
@@ -1471,8 +1473,11 @@ pub const Sink = struct {
             self.cdc_phys = cp;
             self.feed = true;
         };
-        if (p.parts.len == 0 and p.mode != .upsert and p.dml == null and p.row == null and self.merging == null and self.rules == null and !self.feed)
-            self.model = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
+        if (p.parts.len == 0 and p.mode != .upsert and p.dml == null and p.row == null and self.merging == null and self.rules == null and !self.feed) {
+            const m = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
+            m.encodings = p.encodings;
+            self.model = m;
+        }
         try self.header();
         return self;
     }
@@ -1998,6 +2003,7 @@ pub const Sink = struct {
         if (!objstore.isUrl(full)) if (std.fs.path.dirname(full)) |d| try std.fs.cwd().makePath(d);
         const writer = try pqwrite.Writer.openPhysical(a, full, if (cdc) self.cdc_schema else self.file_schema, self.plan.codec, .truncate, if (cdc) self.cdc_phys else self.phys);
         writer.field_ids = self.plan.field_ids;
+        writer.encodings = self.plan.encodings;
         if (!cdc) writer.element_ids = self.plan.element_ids;
         try self.begun.append(self.mem.allocator(), try self.mem.allocator().dupe(u8, full));
         const o = try a.create(Open);
@@ -2209,7 +2215,7 @@ pub const Sink = struct {
         var mem = std.heap.ArenaAllocator.init(pagecache.process);
         defer mem.deinit();
         const now = std.time.milliTimestamp();
-        const done = ckpt.write(mem.allocator(), self.plan.root, v, now) catch |e| {
+        const done = ckpt.write(mem.allocator(), self.plan.root, v, now, self.plan.encodings) catch |e| {
             const why = eval.takeFailure(e) orelse @errorName(e);
             const w = self.warn orelse return;
             const msg = msgfmt.allocPrint(mem.allocator(), "{s} committed version {d}, but its checkpoint could not be written ({s}); the table reads as before, from its commits", .{ self.plan.name, v, why }) catch return;
