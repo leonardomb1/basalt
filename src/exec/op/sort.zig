@@ -189,24 +189,35 @@ pub const Sort = struct {
         return null;
     }
 
-    /// Merges consecutive groups of `fan_in` runs into new runs until at most `room`
-    /// remain; on failure every run is deleted and `runs` left empty.
+    /// Merges runs until at most `room` remain, each pass the fewest consecutive runs
+    /// that bring the count down (at most `fan_in`), taken where they hold the fewest
+    /// bytes, so a count just past `room` rewrites a few runs rather than every one
+    /// (the smallest first, as an optimal merge pattern does); consecutive runs keep
+    /// ties in input order. On failure every run is deleted and `runs` left empty.
     fn reduceRuns(self: *Sort, space: Space, paths: std.mem.Allocator, runs: *std.ArrayListUnmanaged(spill.Run), room: usize) !void {
         const fan_in = @max(self.fan_in, 2);
-        while (runs.items.len > room) {
-            var kept: usize = 0;
-            var i: usize = 0;
-            while (i < runs.items.len) : (i += fan_in) {
-                const group = runs.items[i..@min(runs.items.len, i + fan_in)];
-                runs.items[kept] = if (group.len == 1) group[0] else self.mergeRuns(space, paths, group) catch |e| {
-                    deleteRuns(runs.items[0..kept]);
-                    deleteRuns(runs.items[i + group.len ..]);
-                    runs.clearRetainingCapacity();
-                    return e;
-                };
-                kept += 1;
+        while (runs.items.len > @max(room, 1)) {
+            const take = @min(fan_in, runs.items.len - @max(room, 1) + 1);
+            var at: usize = 0;
+            var least: u64 = std.math.maxInt(u64);
+            var sum: u64 = 0;
+            for (runs.items, 0..) |r, i| {
+                sum += r.bytes;
+                if (i >= take) sum -= runs.items[i - take].bytes;
+                if (i + 1 >= take and sum < least) {
+                    least = sum;
+                    at = i + 1 - take;
+                }
             }
-            runs.shrinkRetainingCapacity(kept);
+            const merged = self.mergeRuns(space, paths, runs.items[at..][0..take]) catch |e| {
+                deleteRuns(runs.items[0..at]);
+                deleteRuns(runs.items[at + take ..]);
+                runs.clearRetainingCapacity();
+                return e;
+            };
+            runs.items[at] = merged;
+            std.mem.copyForwards(spill.Run, runs.items[at + 1 ..], runs.items[at + take ..]);
+            runs.shrinkRetainingCapacity(runs.items.len - (take - 1));
         }
     }
 
@@ -2050,6 +2061,30 @@ test "sort spill: a sort holds its rows and what ordering them takes within spil
     for (batches) |b| want += b.len;
     try testing.expectEqual(want, rows);
     try testing.expect(pk.peak < spill_at * 2);
+}
+
+test "sort spill: a run count just past the fan-in merges the fewest runs again, not every one" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5013);
+    const rnd = prng.random();
+    var kept = std.array_list.Managed(Batch).init(a);
+    for (try mixedBatches(a, rnd, 12, 400)) |b| if (b.len > 0) try kept.append(b);
+    const batches = kept.items;
+    const keys = [_]Sort.Key{.{ .idx = 3, .desc = false, .nulls_first = true }};
+    var peaks: [2]u64 = undefined;
+    var rows: [2][]const []const Value = undefined;
+    for ([_]usize{ 64, batches.len - 1 }, &peaks, &rows) |fan_in, *peak, *got| {
+        const td = try SpillDir.init(std.math.maxInt(u64));
+        defer td.deinit();
+        var runs: usize = 0;
+        got.* = try drainSorted(a, batches, &keys, .{ .space = td.ds.space(), .spill_at = 0, .fan_in = fan_in, .runs = &runs });
+        try testing.expectEqual(batches.len, runs);
+        peak.* = td.ds.space().peak();
+    }
+    try expectSameRows(rows[0], rows[1]);
+    try testing.expect(peaks[1] * 10 < peaks[0] * 12);
 }
 
 test "sort spill: many runs merge in passes past the fan-in, ascending and descending" {
