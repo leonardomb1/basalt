@@ -1,11 +1,15 @@
 //! Parquet's page value encodings: the RLE/bit-packed hybrid, the three DELTA
-//! forms and BYTE_STREAM_SPLIT. PLAIN values are read in place by chunk.zig's kernel.
+//! forms and BYTE_STREAM_SPLIT, decoded; the DELTA forms encoded as the writer
+//! chooses them, beside the bit-packing every encoder shares. PLAIN values are
+//! read in place by chunk.zig's kernel.
 
 const Error = @import("read.zig").Error;
 const std = @import("std");
 const civil = @import("../../base/civil.zig");
 const testing = std.testing;
 const varint = @import("../../base/varint.zig");
+
+const List = std.array_list.Managed(u8);
 
 pub const BitReader = struct {
     buf: []const u8,
@@ -331,6 +335,115 @@ fn decodeDeltaBinaryPackedTracking(
     return out.toOwnedSlice(arena);
 }
 
+/// `vals` bit-packed LSB first at `width` bits each, zero-padded to `slots`
+/// values: Parquet's bit-packing of levels, dictionary indices and delta
+/// miniblocks. Every value fits `width`, which may be 64.
+pub fn packLsb(comptime T: type, out: *List, vals: []const T, slots: usize, width: u7) !void {
+    if (width == 0 or slots == 0) return;
+    const dst = try out.addManyAsSlice((slots * width + 7) / 8);
+    var acc: u128 = 0;
+    var bits: u8 = 0;
+    var at: usize = 0;
+    for (0..slots) |k| {
+        const v: u64 = if (k < vals.len) vals[k] else 0;
+        acc |= @as(u128, v) << @intCast(bits);
+        bits += width;
+        if (bits >= 64) {
+            std.mem.writeInt(u64, dst[at..][0..8], @truncate(acc), .little);
+            at += 8;
+            acc >>= 64;
+            bits -= 64;
+        }
+    }
+    for (dst[at..]) |*b| {
+        b.* = @truncate(acc);
+        acc >>= 8;
+    }
+}
+
+/// The block DELTA_BINARY_PACKED is written in: 128 values in four miniblocks of
+/// 32, the spec's own example and the layout Arrow and parquet-mr write.
+pub const delta_block = 128;
+pub const delta_miniblocks = 4;
+const delta_per_mini = delta_block / delta_miniblocks;
+
+/// `vals` as DELTA_BINARY_PACKED: the header, then per block of up to 128 deltas
+/// their least delta and four miniblocks of each delta's distance above it,
+/// bit-packed at the width the miniblock's largest needs. Deltas wrap in `T`, so an
+/// INT32 stream never needs more than 32 bits a value, which Arrow's reader holds it
+/// to; basalt's reader truncates an INT32 column's sums back to 32 bits. The last
+/// block's miniblock that holds its last value is zero-padded to 32 values, and
+/// those past it have width 0 and no bytes, as the spec has a writer leave them.
+pub fn encodeDeltaBinaryPacked(comptime T: type, out: *List, vals: []align(1) const T) !void {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    try varint.write(out, delta_block);
+    try varint.write(out, delta_miniblocks);
+    try varint.write(out, vals.len);
+    try varint.write(out, varint.zigzag(if (vals.len == 0) 0 else vals[0]));
+    var dist: [delta_block]U = undefined;
+    var at: usize = 1;
+    while (at < vals.len) : (at += delta_block) {
+        const n = @min(delta_block, vals.len - at);
+        var least: T = std.math.maxInt(T);
+        for (vals[at..][0..n], vals[at - 1 ..][0..n]) |v, prev| least = @min(least, v -% prev);
+        var tops: [delta_miniblocks]U = @splat(0);
+        for (vals[at..][0..n], vals[at - 1 ..][0..n], dist[0..n], 0..) |v, prev, *d, k| {
+            d.* = @bitCast((v -% prev) -% least);
+            tops[k / delta_per_mini] |= d.*;
+        }
+        try varint.write(out, varint.zigzag(least));
+        var widths: [delta_miniblocks]u8 = undefined;
+        for (&widths, tops) |*w, t| w.* = @bitSizeOf(U) - @as(u8, @clz(t));
+        try out.appendSlice(&widths);
+        var lo: usize = 0;
+        for (widths) |w| {
+            if (lo >= n) break;
+            const hi = @min(n, lo + delta_per_mini);
+            try packLsb(U, out, dist[lo..hi], delta_per_mini, @intCast(w));
+            lo = hi;
+        }
+    }
+}
+
+/// `vals` as DELTA_LENGTH_BYTE_ARRAY: their lengths DELTA_BINARY_PACKED as INT32,
+/// as readers decode them, then their bytes back to back. `a` holds the lengths
+/// while they are encoded.
+pub fn encodeDeltaLengthByteArray(a: std.mem.Allocator, out: *List, vals: []const []const u8) !void {
+    const lens = try a.alloc(i32, vals.len);
+    defer a.free(lens);
+    var total: usize = 0;
+    for (lens, vals) |*l, v| {
+        l.* = @intCast(v.len);
+        total += v.len;
+    }
+    try encodeDeltaBinaryPacked(i32, out, lens);
+    try out.ensureUnusedCapacity(total);
+    for (vals) |v| out.appendSliceAssumeCapacity(v);
+}
+
+/// `vals` as DELTA_BYTE_ARRAY: how many leading bytes each shares with the value
+/// before it and how many follow, each DELTA_BINARY_PACKED as INT32, then the bytes
+/// that follow back to back. `a` holds the lengths while they are encoded.
+pub fn encodeDeltaByteArray(a: std.mem.Allocator, out: *List, vals: []const []const u8) !void {
+    const lens = try a.alloc(i32, 2 * vals.len);
+    defer a.free(lens);
+    const shared = lens[0..vals.len];
+    const rest = lens[vals.len..];
+    var prev: []const u8 = "";
+    var total: usize = 0;
+    for (vals, shared, rest) |v, *s, *r| {
+        const p = std.mem.indexOfDiff(u8, prev, v) orelse v.len;
+        s.* = @intCast(p);
+        r.* = @intCast(v.len - p);
+        total += v.len - p;
+        prev = v;
+    }
+    try encodeDeltaBinaryPacked(i32, out, shared);
+    try encodeDeltaBinaryPacked(i32, out, rest);
+    try out.ensureUnusedCapacity(total);
+    for (vals, shared) |v, s| out.appendSliceAssumeCapacity(v[@intCast(s)..]);
+}
+
 /// BYTE_STREAM_SPLIT: every value's first byte, then every second byte, and so
 /// on; regrouping restores the little-endian values.
 pub fn decodeByteStreamSplit(
@@ -533,33 +646,14 @@ fn repeatedValuePage(a: std.mem.Allocator, n: usize) ![]const u8 {
     return std.mem.concat(a, u8, &.{ try deltaStream(a, 0, prefixes), try deltaStream(a, 4096, suffixes), &([_]u8{'x'} ** 4096) });
 }
 
-/// A DELTA_BINARY_PACKED stream of `first` then the values `deltas` step to, one
-/// 128-value miniblock per block, for tests too long to spell out by hand.
+/// A DELTA_BINARY_PACKED stream of `first` then the values `deltas` step to, for
+/// tests too long to spell out by hand.
 fn deltaStream(a: std.mem.Allocator, first: i64, deltas: []const i64) ![]const u8 {
-    var out = std.array_list.Managed(u8).init(a);
-    try varint.write(&out, 128);
-    try varint.write(&out, 1);
-    try varint.write(&out, deltas.len + 1);
-    try varint.write(&out, varint.zigzag(first));
-    var at: usize = 0;
-    while (at < deltas.len) : (at += 128) {
-        const blk = deltas[at..@min(at + 128, deltas.len)];
-        const min = std.mem.min(i64, blk);
-        var top: u64 = 0;
-        for (blk) |d| top = @max(top, @as(u64, @bitCast(d -% min)));
-        const width: usize = 64 - @clz(top);
-        try varint.write(&out, varint.zigzag(min));
-        try out.append(@intCast(width));
-        const bytes = try out.addManyAsSlice(128 * width / 8);
-        @memset(bytes, 0);
-        for (blk, 0..) |d, i| {
-            const raw: u64 = @bitCast(d -% min);
-            for (0..width) |b| {
-                const bit = i * width + b;
-                if ((raw >> @intCast(b)) & 1 == 1) bytes[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
-            }
-        }
-    }
+    const vals = try a.alloc(i64, deltas.len + 1);
+    vals[0] = first;
+    for (deltas, vals[1..], vals[0..deltas.len]) |d, *v, prev| v.* = prev +% d;
+    var out = List.init(a);
+    try encodeDeltaBinaryPacked(i64, &out, vals);
     return out.items;
 }
 
@@ -618,4 +712,140 @@ test "rleAllEqual: RLE runs of the wanted level answer true; another value, a bi
     try std.testing.expect(!rleAllEqual(&.{ 3, 0xff }, 1, 8, 1));
     try std.testing.expect(!rleAllEqual(&.{ 6, 1 }, 1, 5, 1));
     try std.testing.expect(!rleAllEqual(&.{}, 1, 5, 1));
+}
+
+/// `vals` DELTA_BINARY_PACKED in `T` and read back by the decoder, an INT32
+/// stream's sums truncated to 32 bits as the page reader truncates them.
+fn expectDeltaRoundTrip(comptime T: type, a: std.mem.Allocator, vals: []const T) ![]const u8 {
+    var out = List.init(a);
+    try encodeDeltaBinaryPacked(T, &out, vals);
+    const back = try decodeDeltaBinaryPacked(a, out.items, vals.len);
+    try testing.expectEqual(vals.len, back.len);
+    for (vals, back) |want, got| try testing.expectEqual(want, @as(T, @truncate(got)));
+    var end: usize = 0;
+    _ = try decodeDeltaBinaryPackedTracking(a, out.items, vals.len, &end);
+    try testing.expectEqual(out.items.len, end);
+    return out.items;
+}
+
+/// The width byte of miniblock `mb` of a DELTA_BINARY_PACKED stream's first block.
+fn deltaWidth(stream: []const u8, mb: usize) !u8 {
+    var pos: usize = 0;
+    _ = try deltaHeader(stream, &pos);
+    _ = try readZigZagAt(stream, &pos);
+    return stream[pos + mb];
+}
+
+test "DELTA_BINARY_PACKED encodes what the decoder reads back: no value, one, a block and a part, runs of one value, and deltas across the whole i64 and i32 ranges" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try testing.expectEqualSlices(u8, &.{ 0x80, 0x01, 0x04, 0x00, 0x00 }, try expectDeltaRoundTrip(i64, a, &.{}));
+    try testing.expectEqualSlices(u8, &.{ 0x80, 0x01, 0x04, 0x01, 0x0e }, try expectDeltaRoundTrip(i64, a, &.{7}));
+    const spelled = [_]u8{ 0x80, 0x01, 0x04, 0x05, 0x05, 0x0f, 0x04, 0x00, 0x00, 0x00, 0x96, 0x0c } ++ [_]u8{0} ** 14;
+    try testing.expectEqualSlices(u8, &spelled, try expectDeltaRoundTrip(i64, a, &.{ -3, -5, -4, 0, -8 }));
+    _ = try expectDeltaRoundTrip(i64, a, &.{std.math.minInt(i64)});
+    _ = try expectDeltaRoundTrip(i32, a, &.{std.math.maxInt(i32)});
+
+    var seq: [1000]i64 = undefined;
+    for (&seq, 0..) |*v, i| v.* = 1_000_000 + @as(i64, @intCast(i));
+    const flat = try expectDeltaRoundTrip(i64, a, &seq);
+    try testing.expect(flat.len < 100);
+    for (0..4) |mb| try testing.expectEqual(@as(u8, 0), try deltaWidth(flat, mb));
+
+    var swing: [300]i64 = undefined;
+    swing[0] = 0;
+    for (swing[1..], swing[0..299], 1..) |*v, prev, i| v.* = prev +% if (i % 2 == 1) @as(i64, std.math.minInt(i64)) else std.math.maxInt(i64);
+    const wide = try expectDeltaRoundTrip(i64, a, &swing);
+    try testing.expectEqual(@as(u8, 64), try deltaWidth(wide, 0));
+
+    var swing32: [300]i32 = undefined;
+    swing32[0] = 0;
+    for (swing32[1..], swing32[0..299], 1..) |*v, prev, i| v.* = prev +% if (i % 2 == 1) @as(i32, std.math.minInt(i32)) else std.math.maxInt(i32);
+    const wide32 = try expectDeltaRoundTrip(i32, a, &swing32);
+    try testing.expectEqual(@as(u8, 32), try deltaWidth(wide32, 0));
+
+    var x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for ([_]usize{ 2, 33, 127, 128, 129, 130, 257, 1000, 4099 }) |n| {
+        const r64 = try a.alloc(i64, n);
+        const r32 = try a.alloc(i32, n);
+        const small = try a.alloc(i64, n);
+        for (r64, r32, small) |*v, *w, *s| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.* = @bitCast(x);
+            w.* = @truncate(v.*);
+            s.* = @as(i64, @intCast(x % 1000)) - 500;
+        }
+        _ = try expectDeltaRoundTrip(i64, a, r64);
+        _ = try expectDeltaRoundTrip(i32, a, r32);
+        const narrow = try expectDeltaRoundTrip(i64, a, small);
+        if (n >= 1000) try testing.expect(narrow.len < n * 2);
+    }
+}
+
+test "packLsb packs values LSB first across bytes and words at any width up to 64, padding with zeros" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var out = List.init(a);
+    try packLsb(u32, &out, &.{ 1, 2, 3 }, 8, 3);
+    try testing.expectEqualSlices(u8, &.{ 0b11_010_001, 0, 0 }, out.items);
+
+    out.clearRetainingCapacity();
+    const big = [_]u64{ std.math.maxInt(u64), 0x0123_4567_89AB_CDEF, 1 };
+    try packLsb(u64, &out, &big, 4, 64);
+    try testing.expectEqual(@as(usize, 32), out.items.len);
+    for (big, 0..) |v, i| try testing.expectEqual(v, std.mem.readInt(u64, out.items[i * 8 ..][0..8], .little));
+    try testing.expect(std.mem.allEqual(u8, out.items[24..], 0));
+
+    out.clearRetainingCapacity();
+    try packLsb(u64, &out, &.{ 0x1F_FFFF_FFFF, 0 }, 3, 37);
+    var br = BitReader{ .buf = out.items };
+    try testing.expectEqual(@as(u64, 0x1F_FFFF_FFFF), try br.read(37));
+    try testing.expectEqual(@as(u64, 0), try br.read(37));
+    try testing.expectEqual(@as(usize, 14), out.items.len);
+
+    out.clearRetainingCapacity();
+    try packLsb(u8, &out, &.{ 0, 0 }, 8, 0);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+test "DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY encode what the decoders read back: no value, empty and long values, non-ASCII text, values that prefix the next" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    const long = try a.alloc(u8, 200_000);
+    for (long, 0..) |*c, i| c.* = @intCast(i % 251);
+    var keys: [700][]const u8 = undefined;
+    for (&keys, 0..) |*k, i| k.* = try std.fmt.allocPrint(a, "https://example.com/catalog/item-{d:0>8}", .{i * 7});
+    const cases = [_][]const []const u8{
+        &.{},
+        &.{""},
+        &.{ "", "", "" },
+        &.{"a"},
+        &.{ "ab", "abc", "ab", "", "abd", "abd" },
+        &.{ "ação", "açúcar", "日本語", "日本", "", "naïve café" },
+        &.{ long, "x", long[0..1000], long },
+        &keys,
+    };
+    for (cases) |vals| {
+        var dlba = List.init(a);
+        try encodeDeltaLengthByteArray(a, &dlba, vals);
+        var dba = List.init(a);
+        try encodeDeltaByteArray(a, &dba, vals);
+        for ([_][]const []const u8{ try decodeDeltaLengthByteArray(a, dlba.items, vals.len), try decodeDeltaByteArray(a, dba.items, vals.len) }) |back| {
+            try testing.expectEqual(vals.len, back.len);
+            for (vals, back) |want, got| try testing.expectEqualSlices(u8, want, got);
+        }
+    }
+
+    var dlba = List.init(a);
+    try encodeDeltaLengthByteArray(a, &dlba, &keys);
+    var dba = List.init(a);
+    try encodeDeltaByteArray(a, &dba, &keys);
+    try testing.expect(dba.items.len * 4 < dlba.items.len);
 }

@@ -83,6 +83,7 @@ const Batch = @import("../../exec/batch.zig").Batch;
 const column = @import("../../exec/column.zig");
 const keyhash = @import("../../exec/keyhash.zig");
 const minmax = @import("../../exec/minmax.zig");
+const encoding = @import("encoding.zig");
 const Decimal = @import("../../exec/value.zig").Decimal;
 const Value = @import("../../exec/value.zig").Value;
 
@@ -1427,19 +1428,7 @@ fn runLen(comptime T: type, vals: []const T, at: usize) usize {
 fn packBits(comptime T: type, out: *List(u8), vals: []const T, width: u8) !void {
     const groups = (vals.len + 7) / 8;
     try varint.write(out, (@as(u64, groups) << 1) | 1);
-    var bit_buf: u64 = 0;
-    var bit_n: u7 = 0;
-    for (0..groups * 8) |k| {
-        const v: u64 = if (k < vals.len) vals[k] else 0;
-        bit_buf |= v << @intCast(bit_n);
-        bit_n += @intCast(width);
-        while (bit_n >= 8) {
-            try out.append(@intCast(bit_buf & 0xFF));
-            bit_buf >>= 8;
-            bit_n -= 8;
-        }
-    }
-    if (bit_n > 0) try out.append(@intCast(bit_buf & 0xFF));
+    try encoding.packLsb(T, out, vals, groups * 8, @intCast(width));
 }
 
 const slice_rows = 1024;
