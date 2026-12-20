@@ -3085,3 +3085,106 @@ test "execute_on is refused before it runs for a connection the script does not 
     try expectRefusedAlike(alloc, &tmp, "CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', port = 1, user = 'u', password = 'p', database = 'd');\nCALL execute_on('pg');", "`execute_on` takes 2 arguments, not 1");
     try expectRunRefuses(alloc, &tmp, "CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', port = 1, user = 'u', password = 'p', database = 'd');\nCALL execute_on('pg', 42);", 1, "takes the SQL to run as text");
 }
+
+test "a WHERE over Parquet string columns read as dictionary codes keeps the rows an NDJSON copy keeps, dictionary and PLAIN chunks alike, serial and on lanes, and EXPLAIN ANALYZE counts the rows answered per entry" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const spill_dir = try std.fs.path.join(a, &.{ base, "spill" });
+    const T = basalt.types.Type;
+    const st = T.init(.string).asNullable();
+    const schema = basalt.types.Schema{ .fields = &.{
+        .{ .name = "id", .ty = T.init(.int).asNullable() },
+        .{ .name = "s", .ty = st },
+        .{ .name = "u", .ty = st },
+        .{ .name = "g", .ty = st },
+        .{ .name = "v", .ty = T.init(.int).asNullable() },
+    } };
+    const pool = [_]?[]const u8{ null, "", "a", "ab", "abc", "b", "%", "_", "a%c", "a_c", "\\", "a\\b", "é", "ÉA", "日本", "google.com", "x.google.y", "zz", "a ", " a" };
+    {
+        var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), schema, .snappy, .truncate);
+        w.group_rows = 3000;
+        var cols: [5]basalt.column.Builder = undefined;
+        for (&cols, schema.fields) |*c, f| c.* = basalt.column.Builder.init(a, f.ty);
+        var prng = std.Random.DefaultPrng.init(0x5eed);
+        const r = prng.random();
+        const n = 24_000;
+        for (0..n) |i| {
+            try cols[0].append(.{ .int = @intCast(i) });
+            try cols[1].append(if (pool[r.uintLessThan(usize, pool.len)]) |x| .{ .string = x } else .null);
+            const u: basalt.op.Value = if (i % 41 == 0) .null else if (i < n / 2) .{ .string = try std.fmt.allocPrint(a, "u{d}", .{r.uintLessThan(usize, 50)}) } else .{ .string = try std.fmt.allocPrint(a, "w-{d}", .{i}) };
+            try cols[2].append(u);
+            try cols[3].append(.{ .string = ([_][]const u8{ "p", "q", "r", "é" })[i % 4] });
+            try cols[4].append(.{ .int = @intCast(i % 7) });
+        }
+        var done: [5]basalt.column.Column = undefined;
+        for (&done, &cols) |*d, *c| d.* = try c.finish();
+        try w.writeBatch(a, .{ .schema = &schema, .columns = &done, .len = n });
+        try w.close();
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "dim.csv", .data = "s,n\na,1\nab,2\nabc,3\na%c,4\nb,5\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "dim2.csv", .data = "g,m\np,10\né,20\n" });
+    var ldiag: Diag = .{};
+    _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{0s}/in.jsonl' AS SELECT * FROM '{0s}/in.parquet';", .{base}), .{ .log = .{ .quiet = true, .summary = .none } }, &ldiag);
+
+    const queries = [_][]const u8{
+        "SELECT id, s FROM '$F' WHERE s = 'a' ORDER BY id",
+        "SELECT id FROM '$F' WHERE s <> '' ORDER BY id",
+        "SELECT id, s FROM '$F' WHERE s IN ('a', 'é', '', 'zz') ORDER BY id",
+        "SELECT id, s, v FROM '$F' WHERE s NOT IN ('a', 'b', '%') ORDER BY id",
+        "SELECT id, s FROM '$F' WHERE s LIKE '%a%' ORDER BY id",
+        "SELECT id, s FROM '$F' WHERE s LIKE 'a_c' OR s LIKE '%\\%' OR s LIKE '\\%' ORDER BY id",
+        "SELECT id, s FROM '$F' WHERE s LIKE '_' OR s LIKE '__' ORDER BY id",
+        "SELECT id FROM '$F' WHERE s NOT LIKE '%google%' ORDER BY id",
+        "SELECT id, s FROM '$F' WHERE s IS NULL OR s ILIKE 'é%' ORDER BY id",
+        "SELECT id FROM '$F' WHERE s IS NOT NULL AND s < 'b' ORDER BY id",
+        "SELECT count(*) AS n FROM '$F' WHERE u LIKE '%7%'",
+        "SELECT count(*) AS n, min(id) AS lo FROM '$F' WHERE u IS NULL OR u >= 'w-2'",
+        "SELECT g, count(*) AS c, min(u) AS lo, max(s) AS hi FROM '$F' WHERE u LIKE 'u1%' AND s IS NOT NULL GROUP BY g ORDER BY g",
+        "SELECT s, count(*) AS c FROM '$F' WHERE s <> '' AND NOT (s = 'zz' OR s IS NULL) GROUP BY s ORDER BY s",
+        "SELECT g, s, count(*) AS c FROM '$F' WHERE g <> 'q' GROUP BY g, s ORDER BY g, s",
+        "SELECT id FROM '$F' WHERE s BETWEEN 'a' AND 'b' AND v > 3 ORDER BY id",
+        "SELECT id FROM '$F' WHERE s LIKE 'a%' OR u = 'u3' ORDER BY id",
+        "SELECT id, u FROM '$F' WHERE u IN ('u1', 'u2', 'w-12000', 'w-23999', 'none') ORDER BY id",
+        "SELECT id FROM '$F' WHERE length(s) = 1 AND s LIKE '_' ORDER BY id",
+        "SELECT f.id, d.n FROM '$F' f JOIN '$B/dim.csv' d ON f.s = d.s WHERE f.s LIKE 'a%' ORDER BY f.id",
+        "SELECT f.id, d.n, e.m FROM '$F' f JOIN '$B/dim.csv' d ON f.s = d.s JOIN '$B/dim2.csv' e ON f.g = e.g WHERE f.s LIKE 'a%' AND f.g <> 'q' ORDER BY f.id",
+        "SELECT id, s FROM '$F' WHERE s = NULL OR s = 'x.google.y' ORDER BY id",
+    };
+    for (queries) |tmpl| {
+        const t = try std.mem.replaceOwned(u8, a, tmpl, "$B", base);
+        const qj = try std.mem.replaceOwned(u8, a, t, "$F", try std.fmt.allocPrint(a, "{s}/in.jsonl", .{base}));
+        const qp = try std.mem.replaceOwned(u8, a, t, "$F", try std.fmt.allocPrint(a, "{s}/in.parquet", .{base}));
+        errdefer std.debug.print("{s}\n", .{tmpl});
+        const want = try runScriptOpts(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, qj }), .{ .threads = 1 });
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.count(u8, want, "\n") > 1);
+        for ([_]basalt.env.RunOptions{
+            .{ .threads = 1 },
+            .{ .threads = 4 },
+            .{ .threads = 4, .op_memory = 1, .spill_dir = spill_dir },
+        }) |o| {
+            errdefer std.debug.print("at -j {any}, op_memory {d}\n", .{ o.threads, o.op_memory });
+            const got = try runScriptOpts(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, qp }), o);
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(a, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{0s}/never.csv' AS SELECT count(*) AS n FROM '{0s}/in.parquet' WHERE s LIKE '%a%';", .{base});
+        var rdiag: Diag = .{};
+        var cap = try StderrCapture.begin(tmp.dir);
+        const res = exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+        const prof = try cap.end(alloc);
+        defer alloc.free(prof);
+        _ = try res;
+        errdefer std.debug.print("{s}\n", .{prof});
+        try std.testing.expect(std.mem.indexOf(u8, prof, "row tests answered by dictionary entry") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prof, "24,000") != null or std.mem.indexOf(u8, prof, "24000") != null);
+    }
+}

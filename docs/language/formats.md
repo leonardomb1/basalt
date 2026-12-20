@@ -85,7 +85,13 @@ without them, is read. So are they off a local folder or
 [pattern](sources.md#folders) of plain Parquet files, summed and folded over every
 file's footer, where each file answers and holds the first one's columns as its
 read would require; a Delta or Iceberg table, a remote folder, or a file that does
-not answer reads the rows as before. A
+not answer reads the rows as before. A `WHERE` conjunct
+over one text column against text constants — `=`, `<>`, `<`, `IN`, `NOT IN`,
+`BETWEEN`, `LIKE`, `ILIKE`, `IS [NOT] NULL`, and `NOT`, `AND` and `OR` of them —
+is tested once per value of a dictionary-encoded chunk rather than once per
+row; a column the filters right after the read use only so is read as the
+dictionary's codes, and its text written out only for the rows the filter keeps.
+A chunk of PLAIN pages is tested row by row, with the same answers. A
 remote `.parquet` (`https://...`, `az://...`, `s3://...`) is read the same way, by HTTP
 range request, so a projected query transfers only the chunks it decodes. The
 chunks a row group needs are fetched together, nearby ones in one request, and

@@ -126,7 +126,8 @@ pub fn evalVecNode(arena: std.mem.Allocator, expr: *const ast.Expr, batch: Batch
         .dec_lit => |d| return .{ .scalar = .{ .decimal = .{ .unscaled = d.unscaled, .scale = d.scale } } },
         .str_lit => |s| return .{ .scalar = .{ .string = s } },
         .field => |q| {
-            return .{ .col = fieldColumn(batch, q) orelse return error.TypeMismatch };
+            const c = fieldColumn(batch, q) orelse return error.TypeMismatch;
+            return .{ .col = if (c.codes_only) try column.spell(arena, c) else c };
         },
         .unary => |u| return unaryVec(arena, u, batch),
         .is_null => |n| return isNullVec(arena, n, batch),

@@ -10,6 +10,7 @@ const Error = @import("read.zig").Error;
 const Layout = @import("fit.zig").Layout;
 const View = @import("fit.zig").View;
 const Reader = @import("read.zig").Reader;
+const Codes = @import("read.zig").Codes;
 const Threshold = @import("../../exec/value.zig").Threshold;
 const driver = @import("../../exec/driver.zig");
 const eval = @import("../../exec/eval.zig");
@@ -31,6 +32,8 @@ pub const Folder = struct {
     keys: []const KeyBound = &.{},
     threshold: ?*const Threshold = null,
     tally: ?*driver.ScanTally = null,
+    /// What each file's reader hands on as dictionary codes only (`Reader.codes_only`).
+    codes_only: []const Codes = &.{},
     cur: ?*Reader = null,
     i: usize = 0,
     layout: ?*const Layout = null,
@@ -67,6 +70,7 @@ pub const Folder = struct {
                 r.keys = self.keys;
                 r.threshold = self.threshold;
                 r.tally = self.tally;
+                r.codes_only = self.codes_only;
                 if (try r.next(arena)) |b| {
                     var out = b;
                     out.schema = &self.schema;

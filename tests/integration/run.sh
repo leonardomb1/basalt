@@ -3252,6 +3252,14 @@ PY
     report "parquet: whole-chunk pages match pyarrow cell for cell" bad
     tail -8 "$out/pages.log"
   fi
+  # WHERE over string chunks tested per dictionary entry, whole-dictionary chunks
+  # and ones falling back to PLAIN pages, against the same rows written PLAIN.
+  if command -v uv >/dev/null && uv run --quiet --with pyarrow python tests/integration/parquet_dict_filter.py "$B" "$out" >"$out/dictf.log" 2>&1; then
+    report "parquet: a WHERE over dictionary chunks keeps the rows it keeps over PLAIN ones" ok
+  else
+    report "parquet: a WHERE over dictionary chunks keeps the rows it keeps over PLAIN ones" bad
+    tail -8 "$out/dictf.log"
+  fi
   if command -v uv >/dev/null &&
      brun run -c "LOAD INTO '$out/seed.arrow' AS SELECT * FROM 'tests/integration/seed.csv' ORDER BY id;" &&
      uv run --quiet --with pyarrow python - "$out/seed.arrow" "$out/arrow_sink_rt.csv" <<'PY' 2>>"$out/arrow.log"
