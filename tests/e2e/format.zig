@@ -411,6 +411,61 @@ test "a parquet folder mixing a UINT64 and an INT64 file is refused naming the r
     };
 }
 
+test "a local path with `*`, `?` or `[...]` reads the files it matches as one table, sorted by path, as a folder read does: row groups skipped by a WHERE, a join's side, none matching refused naming the pattern" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{
+        "LOAD INTO '$B/p/hits_0.parquet' AS SELECT range AS id, 0 AS v FROM range(10);",
+        "LOAD INTO '$B/p/hits_1.parquet' AS SELECT range + 10 AS id, 1 AS v FROM range(10);",
+        "LOAD INTO '$B/p/hits_2.parquet' AS SELECT range + 20 AS id, 2 AS v FROM range(10);",
+        "LOAD INTO '$B/p/.hits_9.parquet' AS SELECT 99 AS id, 9 AS v;",
+        "LOAD INTO '$B/p/notes.csv' AS SELECT 1 AS id;",
+        "LOAD INTO '$B/c/x1.csv' AS SELECT 1 AS id UNION ALL SELECT 2;",
+        "LOAD INTO '$B/c/x2.csv' AS SELECT 3 AS id;",
+        "LOAD INTO '$B/k.csv' AS SELECT 0 AS v, 'zero' AS name UNION ALL SELECT 2, 'two';",
+    }) |mk| {
+        var diag: Diag = .{};
+        _ = try exec(alloc, try std.mem.replaceOwned(u8, a, mk, "$B", base), .{ .log = .{ .quiet = true } }, &diag);
+    }
+    const Case = struct { q: []const u8, want: []const u8, skipped: ?u64 = null };
+    const cases = [_]Case{
+        .{ .q = "SELECT COUNT(*) AS n, SUM(id) AS s FROM '$B/p/hits_1*.parquet'", .want = "n,s\n10,145\n" },
+        .{ .q = "SELECT COUNT(*) AS n, SUM(id) AS s, MIN(v) AS lo, MAX(v) AS hi FROM '$B/p/*.parquet'", .want = "n,s,lo,hi\n30,435,0,2\n" },
+        .{ .q = "SELECT v, COUNT(*) AS n FROM '$B/p/hits_[!1].parquet' GROUP BY v ORDER BY v", .want = "v,n\n0,10\n2,10\n" },
+        .{ .q = "SELECT string_agg(CAST(id AS VARCHAR), '-') AS ids FROM '$B/p/hits_?.parquet' WHERE id % 5 = 0", .want = "ids\n0-5-10-15-20-25\n" },
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/p/hits_*.parquet' WHERE id >= 25", .want = "n\n5\n", .skipped = 2 },
+        .{ .q = "SELECT k.name, COUNT(*) AS n FROM '$B/p/hits_*.parquet' h JOIN '$B/k.csv' k ON h.v = k.v GROUP BY k.name ORDER BY k.name", .want = "name,n\ntwo,10\nzero,10\n" },
+        .{ .q = "SELECT k.name, SUM(h.id) AS s FROM '$B/k.csv' k JOIN '$B/p/hits_*.parquet' h ON h.v = k.v GROUP BY k.name ORDER BY k.name", .want = "name,s\ntwo,245\nzero,45\n" },
+        .{ .q = "SELECT string_agg(CAST(id AS VARCHAR), '-') AS ids FROM '$B/c/x*.csv'", .want = "ids\n1-2-3\n" },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const q = try std.mem.replaceOwned(u8, a, c.q, "$B", base);
+        try checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/out.csv' AS {s};", .{q}), threads, &.{});
+        std.testing.expectEqualStrings(c.want, try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16)) catch |e| {
+            std.debug.print("{s} at -j {d}\n", .{ c.q, threads });
+            return e;
+        };
+        if (c.skipped) |n| if (threads == 1) {
+            var diag: Diag = .{};
+            var summary: basalt.obs.Summary = .{ .run_id = 0 };
+            _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q }), .{ .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+            try std.testing.expectEqual(n, summary.pushdown.row_groups_skipped);
+        };
+    };
+    for ([_]usize{ 1, 4 }) |threads| {
+        try expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n FROM '$B/p/none_*.parquet';", threads, try std.fmt.allocPrint(a, "no file matches `{s}/p/none_*.parquet`", .{base}));
+        try expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n FROM '$B/p/*';", threads, try std.fmt.allocPrint(a, "pattern `{s}/p/*` holds both", .{base}));
+    }
+    try expectRefusedAlike(alloc, &tmp, "DELETE FROM '$B/p/hits_*.parquet' WHERE id = 1;", "`DELETE FROM` writes one file again, and `");
+    try expectRefusedAlike(alloc, &tmp, "UPDATE '$B/p/hits_?.parquet' SET v = 7 WHERE id = 1;", "is a pattern, read as the files it matches; name the file");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access("p/hits_*.parquet", .{}));
+}
+
 test "LogicalType-only parquet timestamps and times read back as wall-clock values" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

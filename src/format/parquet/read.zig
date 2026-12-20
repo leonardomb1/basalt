@@ -557,7 +557,7 @@ pub fn mismatchMessage(arena: std.mem.Allocator, root: []const u8, path: []const
             return if (std.mem.startsWith(u8, x, r)) x[r.len..] else x;
         }
     }.f;
-    return msgfmt.allocPrint(arena, "`{s}` in folder `{s}` does not match `{s}`, its first file: {s}", .{ rel(root, path), root, rel(root, first), why }) catch why;
+    return msgfmt.allocPrint(arena, "`{s}` in {s} `{s}` does not match `{s}`, its first file: {s}", .{ rel(root, path), @import("../../store/folder.zig").noun(root), root, rel(root, first), why }) catch why;
 }
 
 const testing = std.testing;

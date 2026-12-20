@@ -20,6 +20,7 @@ const driver = @import("../../exec/driver.zig");
 const eval = @import("../../exec/eval.zig");
 const obs = @import("../../exec/obs.zig");
 const azure = @import("../../store/azure.zig");
+const folder = @import("../../store/folder.zig");
 const s3 = @import("../../store/s3.zig");
 const formats = @import("../../format/formats.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
@@ -432,7 +433,7 @@ pub fn openParquetFolder(env: *Env, path: []const u8, fr: FolderRead, project: ?
     }
     const files = fr.files;
     const pf = pqdecode.Folder.open(env.arena, path, files, project) catch |e|
-        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` in folder `{s}` ({s})", .{ files[0], path, try pathFail(env.arena, files[0], e) }));
+        return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` in {s} `{s}` ({s})", .{ files[0], folder.noun(path), path, try pathFail(env.arena, files[0], e) }));
     if (pf.firstReader()) |first| {
         noteParquet(env, first);
         pf.tally = first.tally;

@@ -2612,8 +2612,9 @@ fn exprText(arena: std.mem.Allocator, e: *const ast.Expr) ![]const u8 {
 }
 
 /// Why a DELETE, UPDATE or INSERT cannot rewrite the file `w.target`, read with `hints`: one
-/// that is only read (a URL, a member of an archive), one basalt cannot write back
-/// (zstd), or one whose rewrite would not keep what it holds beyond its rows.
+/// that is only read (a URL, a member of an archive), a local pattern a DELETE or
+/// UPDATE would read as many files, one basalt cannot write back (zstd), or one whose
+/// rewrite would not keep what it holds beyond its rows.
 pub fn fileDmlProblem(arena: std.mem.Allocator, w: ast.Write, hints: []const ast.Hint) !?[]const u8 {
     const verb: []const u8 = if (w.delete != null) "`DELETE FROM`" else if (w.update != null) "`UPDATE`" else "`INSERT INTO`";
     const path = w.target;
@@ -2621,6 +2622,7 @@ pub fn fileDmlProblem(arena: std.mem.Allocator, w: ast.Write, hints: []const ast
     if (where.has(.http)) return try msgfmt.allocPrint(arena, "{s} writes the file again, and a URL is only read", .{verb});
     if (where.has(.remote) and !where.has(.replaced_on_write)) return try msgfmt.allocPrint(arena, "{s} writes the file again, and basalt does not write to {s}", .{ verb, where.layer() });
     if (csv.splitArchive(path) != null) return try msgfmt.allocPrint(arena, "{s} writes the file again, and a file inside an archive is only read", .{verb});
+    if (w.insert == null and folder.isPattern(path)) return try msgfmt.allocPrint(arena, "{s} writes one file again, and `{s}` is a pattern, read as the files it matches; name the file", .{ verb, path });
     if (csv.splitCodec(path).codec == .zstd) return try msgfmt.allocPrint(arena, "{s} writes the file again, and basalt writes no zstd", .{verb});
     var d = Diag{};
     const want = formatFromHints(hints, &d) catch return d.msg;

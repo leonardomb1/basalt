@@ -439,6 +439,7 @@ pub const plan = [_]Rule{
     } },
     .{ .home = "table.readPath", .pattern = read_path_pattern, .under = "format/lake/", .exact = true, .allow = &.{"format/lake/table.zig"} },
     .{ .home = "sorting", .pattern = block_sort_pattern, .exact = true },
+    .{ .home = "glob", .pattern = glob_pattern, .exact = true, .allow = &.{"store/glob.zig"} },
 };
 
 pub const civil_pattern = "719_?468|146_?097|719_?16[23]|25_?56[789]|24_?107|2_?440_?588|86_400_000_000|std\\.time\\.epoch\\.";
@@ -532,6 +533,10 @@ pub const read_path_pattern = "&\\.\\{ [a-z_.]+, [a-z_]+\\[[a-z_.]+\\.len\\.\\.\
 /// comparator instances a large copy, so a stable sort is `sorting.stable` and a
 /// total order is `std.sort.pdq`.
 pub const block_sort_pattern = "std\\.mem\\.sort(Context)?\\(|std\\.sort\\.block(Context)?\\(";
+/// A path's wildcards looked for by hand: whether a path is a pattern, and the
+/// files it matches, are `glob.zig`'s, and whether a read takes it as many files
+/// `folder.isPattern`'s.
+pub const glob_pattern = "\"\\*\\?\\[\"";
 
 fn startsOf(pattern: []const u8, text: []const u8, span: Span) ![]usize {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -868,6 +873,8 @@ test "dupscan format registry, output and block sort patterns" {
         .{ block_sort_pattern, "std.sort.pdq(u64, xs, {}, std.sort.asc(u64));", false },
         .{ block_sort_pattern, "try sorting.stable(Row, arena, rows, {}, Row.newer);", false },
         .{ block_sort_pattern, "std.mem.sortUnstable(u64, xs, {}, std.sort.asc(u64));", false },
+        .{ glob_pattern, "return std.mem.indexOfAny(u8, path, \"*?[\") != null;", true },
+        .{ glob_pattern, "if (folder.isPattern(path)) return null;", false },
     };
     for (cases) |c| {
         const got = try startsOf(c[0], c[1], .line);

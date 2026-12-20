@@ -216,7 +216,8 @@ const parquet = db.readFile("sales.parquet");
 | **HTTP APIs** — paginated REST, with bearer, basic, OAuth2 and login flows; an endpoint called per row, in ordered batches (embeddings, geocoding, enrichment) | ✓ | |
 | **Standard input and output** — `FROM STDIN` reads CSV, JSON, NDJSON or XML; a final `SELECT` prints a table, CSV, TSV, JSON or Arrow | ✓ | ✓ |
 
-A folder — local, remote or a storage prefix — reads as one table. Parquet is
+A folder — local, remote or a storage prefix — reads as one table, and so does a
+local pattern (`'data/hits_*.parquet'`). Parquet is
 read by column and row group, over the network too, so a narrow query fetches
 only what it needs. A connection named `erp` takes its login from `ERP_USER` and
 `ERP_PASS`, so scripts carry no secrets.
