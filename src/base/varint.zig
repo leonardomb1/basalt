@@ -56,6 +56,14 @@ pub fn write(out: *std.array_list.Managed(u8), v_in: u64) !void {
     }
 }
 
+/// The bytes `write` takes for `v`.
+pub fn len(v: u64) usize {
+    var n: usize = 1;
+    var x = v >> 7;
+    while (x != 0) : (x >>= 7) n += 1;
+    return n;
+}
+
 pub fn unzigzag(u: u64) i64 {
     return @as(i64, @bitCast(u >> 1)) ^ -@as(i64, @intCast(u & 1));
 }

@@ -405,6 +405,38 @@ pub fn encodeDeltaBinaryPacked(comptime T: type, out: *List, vals: []align(1) co
     }
 }
 
+/// The bytes `encodeDeltaBinaryPacked` writes for the `n` values `ctx.at(i)` gives,
+/// counted without writing them, so a writer sizes the encoding before it chooses it.
+pub fn deltaBinaryPackedLen(comptime T: type, n: usize, ctx: anytype) usize {
+    const U = std.meta.Int(.unsigned, @bitSizeOf(T));
+    const first: T = if (n == 0) 0 else ctx.at(0);
+    var size = varint.len(delta_block) + varint.len(delta_miniblocks) + varint.len(n) + varint.len(varint.zigzag(first));
+    var dist: [delta_block]T = undefined;
+    var prev = first;
+    var at: usize = 1;
+    while (at < n) : (at += delta_block) {
+        const m = @min(delta_block, n - at);
+        var least: T = std.math.maxInt(T);
+        for (dist[0..m], 0..) |*d, k| {
+            const v = ctx.at(at + k);
+            d.* = v -% prev;
+            prev = v;
+            least = @min(least, d.*);
+        }
+        var tops: [delta_miniblocks]U = @splat(0);
+        for (dist[0..m], 0..) |d, k| tops[k / delta_per_mini] |= @bitCast(d -% least);
+        size += varint.len(varint.zigzag(least)) + delta_miniblocks;
+        var lo: usize = 0;
+        for (tops) |t| {
+            if (lo >= m) break;
+            const w: usize = @bitSizeOf(U) - @as(usize, @clz(t));
+            size += (delta_per_mini * w + 7) / 8;
+            lo += delta_per_mini;
+        }
+    }
+    return size;
+}
+
 /// `vals` as DELTA_LENGTH_BYTE_ARRAY: their lengths DELTA_BINARY_PACKED as INT32,
 /// as readers decode them, then their bytes back to back. `a` holds the lengths
 /// while they are encoded.
@@ -848,4 +880,33 @@ test "DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY encode what the decoders read
     var dba = List.init(a);
     try encodeDeltaByteArray(a, &dba, &keys);
     try testing.expect(dba.items.len * 4 < dlba.items.len);
+}
+
+test "deltaBinaryPackedLen counts the bytes encodeDeltaBinaryPacked writes, at every block and miniblock edge" {
+    var prng = std.Random.DefaultPrng.init(0xde17a);
+    const r = prng.random();
+    inline for (.{ i32, i64 }) |T| {
+        const Slice = struct {
+            vals: []const T,
+            pub fn at(self: @This(), i: usize) T {
+                return self.vals[i];
+            }
+        };
+        for ([_]usize{ 0, 1, 2, 31, 32, 33, 127, 128, 129, 130, 255, 256, 1000, 4097 }) |n| for (0..8) |round| {
+            const vals = try testing.allocator.alloc(T, n);
+            defer testing.allocator.free(vals);
+            for (vals, 0..) |*v, i| v.* = switch (round) {
+                0 => @intCast(i),
+                1 => r.int(T),
+                2 => if (i % 2 == 0) std.math.minInt(T) else std.math.maxInt(T),
+                3 => 7,
+                4 => @intCast(i * 1000 + r.uintLessThan(u16, 50)),
+                else => r.intRangeAtMost(T, -1000, 1000),
+            };
+            var out = List.init(testing.allocator);
+            defer out.deinit();
+            try encodeDeltaBinaryPacked(T, &out, vals);
+            try testing.expectEqual(out.items.len, deltaBinaryPackedLen(T, n, Slice{ .vals = vals }));
+        };
+    }
 }

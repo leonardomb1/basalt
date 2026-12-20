@@ -851,8 +851,8 @@ pub const Writer = struct {
         const dict = dictSize(cb, m);
         if (self.encodings == .auto and (m.phys == .int32 or m.phys == .int64)) {
             const delta = switch (m.phys) {
-                .int32 => try dictDeltaLen(i32, cb),
-                else => try dictDeltaLen(i64, cb),
+                .int32 => dictDeltaLen(i32, cb),
+                else => dictDeltaLen(i64, cb),
             };
             if (delta < @min(dict, cb.plain)) return .delta_binary_packed;
             return if (dict < cb.plain) .rle_dictionary else .plain;
@@ -2375,15 +2375,15 @@ fn dictSize(cb: *const ColBuf, m: Mapping) usize {
 /// The bytes a dictionary-held chunk of `T`s takes DELTA_BINARY_PACKED, its values
 /// read back through the dictionary in row order; the trial's buffers are freed
 /// at once, as a lane may hold several such chunks.
-fn dictDeltaLen(comptime T: type, cb: *const ColBuf) !usize {
-    const vals = try platform.gpa.alloc(T, cb.dict_idx.items.len);
-    defer platform.gpa.free(vals);
-    const raw = cb.fixed_raw.items;
-    for (vals, cb.dict_idx.items) |*v, ix| v.* = std.mem.readInt(T, raw[ix * @sizeOf(T) ..][0..@sizeOf(T)], .little);
-    var out = List(u8).init(platform.gpa);
-    defer out.deinit();
-    try encoding.encodeDeltaBinaryPacked(T, &out, vals);
-    return out.items.len;
+fn dictDeltaLen(comptime T: type, cb: *const ColBuf) usize {
+    const Through = struct {
+        raw: []const u8,
+        idx: []const u32,
+        pub fn at(self: @This(), i: usize) T {
+            return std.mem.readInt(T, self.raw[self.idx[i] * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+        }
+    };
+    return encoding.deltaBinaryPackedLen(T, cb.dict_idx.items.len, Through{ .raw = cb.fixed_raw.items, .idx = cb.dict_idx.items });
 }
 
 /// A chunk's data page encoding, and its first page's values already in it.
