@@ -149,8 +149,7 @@ fn minMaxOf(schema: []const parquet.SchemaElement, leaves: []const Leaf, groups:
     if (groups.len == 0) return null;
     const lf = findLeaf(leaves, name) orelse return null;
     const elem = schema[lf.schema_idx];
-    var lo: ?Value = null;
-    var hi: ?Value = null;
+    var acc: ?MinMax = null;
     for (groups) |g| {
         if (lf.chunk_idx >= g.columns.len) return null;
         const meta = g.columns[lf.chunk_idx].meta orelse return null;
@@ -161,10 +160,19 @@ fn minMaxOf(schema: []const parquet.SchemaElement, leaves: []const Leaf, groups:
         const mn = bound(elem, meta, .min) orelse return null;
         const mx = bound(elem, meta, .max) orelse return null;
         if (mx == .float) return null;
-        if (lo == null) lo = mn else lo = if ((cmp(mn, lo.?) orelse return null) == .lt) mn else lo;
-        if (hi == null) hi = mx else hi = if ((cmp(mx, hi.?) orelse return null) == .gt) mx else hi;
+        const here = MinMax{ .min = mn, .max = mx };
+        acc = if (acc) |a| mergeMinMax(a, here) orelse return null else here;
     }
-    return .{ .min = lo orelse return null, .max = hi orelse return null };
+    return acc;
+}
+
+/// The MIN and MAX of two sets of statistics taken as one: the lesser MIN and the
+/// greater MAX; null when they do not order (`cmp`).
+pub fn mergeMinMax(a: MinMax, b: MinMax) ?MinMax {
+    return .{
+        .min = if ((cmp(b.min, a.min) orelse return null) == .lt) b.min else a.min,
+        .max = if ((cmp(b.max, a.max) orelse return null) == .gt) b.max else a.max,
+    };
 }
 
 /// The rows of column `name` that are not NULL, from the footer: every row when no
@@ -273,6 +281,16 @@ pub fn cmp(a: Value, b: Value) ?std.math.Order {
 
 fn isNumV(v: Value) bool {
     return v == .int or v == .float or v == .decimal;
+}
+
+test "mergeMinMax: the lesser MIN and the greater MAX, nothing for an unorderable pair" {
+    const m = mergeMinMax(.{ .min = .{ .int = 3 }, .max = .{ .int = 9 } }, .{ .min = .{ .int = -1 }, .max = .{ .int = 4 } }).?;
+    try testing.expectEqual(@as(i64, -1), m.min.int);
+    try testing.expectEqual(@as(i64, 9), m.max.int);
+    const d = mergeMinMax(.{ .min = .{ .date = 10 }, .max = .{ .date = 20 } }, .{ .min = .{ .date = 15 }, .max = .{ .date = 30 } }).?;
+    try testing.expectEqual(@as(i32, 10), d.min.date);
+    try testing.expectEqual(@as(i32, 30), d.max.date);
+    try testing.expect(mergeMinMax(.{ .min = .{ .int = 1 }, .max = .{ .int = 2 } }, .{ .min = .{ .string = "a" }, .max = .{ .string = "b" } }) == null);
 }
 
 test "cmp: an unorderable pair is unknown, never a fabricated equality" {

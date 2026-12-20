@@ -15,6 +15,7 @@ A query reads from one source, named after `FROM`, and joins may read more
 | compressed file | `FROM 'path.csv.gz'` / `.csv.zst` / `.ndjson.gz` — the inner name picks the reader |
 | file inside a zip | `FROM 'archive.zip :: inner.csv'`, or just `FROM 'archive.zip'` when it holds one file |
 | folder | `FROM 'sales/'` — a trailing `/`, local or remote, reads every Parquet file under it (subfolders too, as Spark's `year=2026/` layout) as one table, or every `.csv`/`.tsv`/`.txt` when it holds CSVs; see below |
+| local file pattern | `FROM 'sales/2026-*/part-*.parquet'` — a local path with `*`, `?` or `[...]` reads the files it matches as one table, as a folder does; see [Folders](#folders) |
 | object storage | `FROM 'az://account/container/path.parquet'` (or `az://name/…` through a `CREATE CONNECTION name TYPE azure`, [Connections](connections.md#credentials)) or `FROM 's3://bucket/key.parquet'`; a trailing `/` reads the prefix as a folder |
 | SFTP | `FROM 'sftp://bank/retorno/2026-10.csv'` — `bank` a `CREATE CONNECTION bank TYPE sftp` (below), or `sftp://user@host[:port]/path`; any file format, a trailing `/` a folder; `LOAD INTO 'sftp://…'` writes |
 | FTP | `FROM 'ftp://ftp.example.org/dados/arquivo.csv'` — anonymous, `ftp://user:pass@host/path`, or `ftp://name/path` through a `CREATE CONNECTION name TYPE ftp`; downloaded once per run, then read like a local file in any format; a trailing `/` a folder; read only ([FTP](../connectors/ftp.md)) |
@@ -57,6 +58,27 @@ since changed — not as its files ([Delta Lake](formats.md#delta-lake)). One ho
 `metadata/*.metadata.json` is read as the Iceberg table it is, `WITH (snapshot_id
 = N)` or `timestamp` for an earlier snapshot ([Apache Iceberg](formats.md#apache-iceberg));
 `WITH (format = 'parquet')` reads either kind's files plain.
+
+A local path with `*`, `?` or `[...]` in it is a pattern, read as a folder is:
+its files are the ones it matches, sorted by path, of the kinds a folder reads
+(a mix refused the same way, `WITH (format = ...)` picking one by extension),
+each Parquet file held to the first one's columns and still skipping the columns
+and row groups the query does not need. The syntax is the one
+[raw records](#raw-records) take: a wildcard matches within one path segment —
+`*` any run of a name's characters, `?` one, `[abc]`, `[a-z]` or `[!a]` one of a
+set, so `**` is two `*` and does not descend into subfolders — and, as in a
+shell, not a name starting with `.` unless the pattern's segment does; `[[]`
+matches a `[` itself. Folders are not matched, and no file matching is an error
+naming the pattern. A pattern is never a Delta or Iceberg table. A URL (`s3://`,
+`az://`, SFTP, SMB, HTTPS) and an archive or its member (`a.zip :: x*.csv`) are
+read as written, never as a pattern, and a path with none of the three
+characters is the one file it names.
+
+```sql
+SELECT count(*) AS hits, max(EventDate) AS last_day
+FROM 'clickbench/hits_*.parquet'
+WHERE CounterID = 62;
+```
 
 ## JSON and NDJSON
 

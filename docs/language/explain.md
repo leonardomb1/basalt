@@ -275,7 +275,8 @@ outside the plan (actuals)
 
 `log replay` is a Delta table's log read into its state, with the `list` and the
 `log read` of its files below it; a table resolved before the run started reports
-the replay it took. `list` is a folder or prefix listed, `footer` the Parquet footers
+the replay it took. `list` is a folder or prefix listed, or a local pattern's files
+found, `footer` the Parquet footers
 read, on any lane, one node under the folder they share rather than a line per file;
 a file read at planning and again on a lane counts twice, as it cost twice.
 `stat` is the modification times asked for, `download` an `ftp://` file fetched to

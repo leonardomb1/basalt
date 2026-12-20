@@ -20,6 +20,7 @@ const std = @import("std");
 const aggregates = @import("../lang/aggregates.zig");
 const ast = @import("../lang/ast.zig");
 const connect = @import("connect.zig");
+const folder = @import("../store/folder.zig");
 const lanes = @import("lanes.zig");
 const isMap = @import("analyze/schema.zig").isMap;
 const laneHints = @import("analyze/targets.zig").laneHints;
@@ -132,13 +133,16 @@ fn foldsInInputOrder(stages: []const ast.Stage) bool {
 /// `count` when it counts alone, which the footer always answers, so it runs serially
 /// (on lanes it decoded a column); `min_max` when it takes a MIN or MAX, answered only
 /// where every row group holds the column's statistics, which only the run learns
-/// from the footer: it then leaves the lanes it chose for the serial path.
-pub const Footer = enum { none, count, min_max };
+/// from the footer: it then leaves the lanes it chose for the serial path. `files`
+/// for either off a local folder or pattern, which only the run learns is of plain
+/// Parquet files whose footers all answer, and leaves the lanes alike.
+pub const Footer = enum { none, count, min_max, files };
 
 pub fn footerAggregate(head: []const ast.Stage) Footer {
     if (head.len != 3 or head[0].node != .read or head[1].node != .aggregate) return .none;
     const rd = head[0].node.read;
-    if (!connect.isParquetFileRead(rd) or std.mem.indexOf(u8, rd.form.path, "://") != null) return .none;
+    const many = connect.isFolderRead(rd) and folder.isMany(rd.form.path);
+    if (!(connect.isParquetFileRead(rd) or many) or std.mem.indexOf(u8, rd.form.path, "://") != null) return .none;
     const ag = head[1].node.aggregate;
     if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return .none;
     var out: Footer = .count;
@@ -154,7 +158,7 @@ pub fn footerAggregate(head: []const ast.Stage) Footer {
             else => return .none,
         }
     }
-    return out;
+    return if (many) .files else out;
 }
 
 /// At one lane, a file aggregate over joins whose head is filtered: its first join

@@ -443,6 +443,53 @@ test "COUNT(col) of a Parquet file is answered from its footer: the rows less th
     }
 }
 
+test "a local Parquet folder's or pattern's ungrouped COUNT(*), COUNT(col), MIN and MAX come from its files' footers; a footer without the column's statistics, a lake table or an empty folder read as before" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("empty");
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{
+        "LOAD INTO '$B/d/a.parquet' AS SELECT range AS id, CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS v FROM range(10);",
+        "LOAD INTO '$B/d/b.parquet' AS SELECT range + 10 AS id, range + 100 AS v FROM range(5);",
+        "LOAD INTO '$B/e/a.parquet' AS SELECT range AS id, CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS v FROM range(10);",
+        "LOAD INTO '$B/e/b.parquet' AS SELECT range + 10 AS id, CAST(NULL AS INT) AS v FROM range(5);",
+        "LOAD INTO '$B/t/' WITH (format = 'delta') AS SELECT range AS id FROM range(10);",
+        "DELETE FROM '$B/t/' WHERE id < 3;",
+    }) |mk| {
+        var diag: Diag = .{};
+        _ = try exec(alloc, try std.mem.replaceOwned(u8, a, mk, "$B", base), .{ .log = .{ .quiet = true } }, &diag);
+    }
+    const Case = struct { q: []const u8, want: []const u8, footers: bool };
+    const cases = [_]Case{
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/d/'", .want = "n\n15\n", .footers = true },
+        .{ .q = "SELECT COUNT(*) AS n, COUNT(v) AS cv, MIN(id) AS lo, MAX(v) AS hi FROM '$B/d/'", .want = "n,cv,lo,hi\n15,11,0,104\n", .footers = true },
+        .{ .q = "SELECT COUNT(*) AS n, MAX(id) AS hi FROM '$B/d/*.parquet'", .want = "n,hi\n15,14\n", .footers = true },
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/e/'", .want = "n\n15\n", .footers = true },
+        .{ .q = "SELECT COUNT(*) AS n, MIN(v) AS lo FROM '$B/e/'", .want = "n,lo\n15,1\n", .footers = false },
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/t/'", .want = "n\n7\n", .footers = false },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, try std.mem.replaceOwned(u8, a, c.q, "$B", base) });
+        var diag: Diag = .{};
+        var summary: basalt.obs.Summary = .{ .run_id = 0 };
+        _ = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+        std.testing.expectEqualStrings(c.want, try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16)) catch |e| {
+            std.debug.print("{s} at -j {d}\n", .{ c.q, threads });
+            return e;
+        };
+        std.testing.expectEqual(c.footers, summary.rows_read == 0) catch |e| {
+            std.debug.print("{s} at -j {d}: {d} rows read\n", .{ c.q, threads, summary.rows_read });
+            return e;
+        };
+    };
+    for ([_]usize{ 1, 4 }) |threads|
+        try @import("harness.zig").expectRunRefuses(alloc, &tmp, "LOAD INTO '$B/out.csv' AS SELECT COUNT(*) AS n FROM '$B/empty/';", threads, "no files in folder");
+}
+
 test "parallel parquet aggregate: a join then an ungrouped agg (threads>1)" {
     const alloc = std.testing.allocator;
     const q = "WITH d AS (SELECT id AS did FROM '$IN' WHERE id <= 50) " ++

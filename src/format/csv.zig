@@ -216,7 +216,7 @@ pub const CsvReader = struct {
             .join_buf = std.array_list.Managed(u8).init(arena),
             .long_buf = std.array_list.Managed(u8).init(arena),
         };
-        if (folder.isFolder(path)) {
+        if (folder.isMany(path)) {
             const all = try folder.list(arena, path);
             if (all.len == 0) return error.EmptyFolder;
             const urls = try folder.only(arena, all, .csv);

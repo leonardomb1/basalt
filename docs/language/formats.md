@@ -77,10 +77,15 @@ call to call (`random()`) skips nothing. A text column's statistics skip row
 groups where the footer orders the column by its type, as basalt and
 Arrow-based writers record it, comparing as basalt compares text, byte by byte;
 in a file with no such order, or only the older `min`/`max` statistics, a text
-comparison reads every row group. An ungrouped `COUNT(*)`, `MIN(col)` and
-`MAX(col)` alone, straight off a local file, are answered from its footer at any
-`-j`, reading no row, wherever every row group holds the column's statistics; a
-text or float column, or a row group without them, is read. A
+comparison reads every row group. An ungrouped `COUNT(*)`, `COUNT(col)`,
+`MIN(col)` and `MAX(col)` alone, straight off a local file, are answered from its
+footer at any `-j`, reading no row, wherever every row group holds the column's
+statistics (a null count for `COUNT(col)`); a text or float column, or a row group
+without them, is read. So are they off a local folder or
+[pattern](sources.md#folders) of plain Parquet files, summed and folded over every
+file's footer, where each file answers and holds the first one's columns as its
+read would require; a Delta or Iceberg table, a remote folder, or a file that does
+not answer reads the rows as before. A
 remote `.parquet` (`https://...`, `az://...`, `s3://...`) is read the same way, by HTTP
 range request, so a projected query transfers only the chunks it decodes. The
 chunks a row group needs are fetched together, nearby ones in one request, and

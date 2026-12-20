@@ -576,8 +576,10 @@ pub fn targetProblem(path: []const u8, explicit: ?FileFormat) ?[]const u8 {
 }
 
 /// Why `path` cannot be read as a table, or null: `targetProblem`, or a URL naming a
-/// format read only from a local file.
+/// format read only from a local file. A local pattern's files, as a folder's, are
+/// judged once listed.
 pub fn unreadableTarget(path: []const u8, explicit: ?FileFormat) ?[]const u8 {
+    if (folder.isPattern(path) and explicit != .delta) return null;
     if (targetProblem(path, explicit)) |why| return why;
     if (std.mem.endsWith(u8, path, "/") or csv.splitArchive(path) != null) return null;
     const tag = explicit orelse formatOfPath(path) orelse return null;
@@ -634,7 +636,7 @@ pub fn laneHints(st: ast.Stage) bool {
             var d = Diag{};
             const f = (formatFromHints(st.hints, &d) catch return false) orelse return false;
             const p = st.node.read.form.path;
-            const in_folder = (folder.isFolder(p) and f == .parquet) or (lake.Kind.of(f) != null and lake.isTablePath(p));
+            const in_folder = (folder.isMany(p) and f == .parquet) or (lake.Kind.of(f) != null and lake.isTablePath(p));
             if (!in_folder and f != readFormat(p, null)) return false;
             continue;
         }
@@ -704,7 +706,7 @@ pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.
     if (rd.form == .builtin) return .{ .fields = arena.dupe(types.Schema.Field, table_builtins.schemaOf(rd.form.builtin).fields) catch return null };
     if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) {
         if (csv.CsvReader.isUrl(rd.form.path) or ftp.isUrl(rd.form.path)) return null;
-        if (folder.isFolder(rd.form.path)) {
+        if (folder.isMany(rd.form.path)) {
             if (offlineTable(arena, rd.form.path, hints, tables) catch null) |t| return t.layout.schema;
             var fdiag = Diag{};
             const explicit = formatFromHints(hints, &fdiag) catch return null;
@@ -769,14 +771,15 @@ pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.
 }
 
 /// A local lake table resolved as a run would, for `check` to type and to refuse
-/// what a run refuses; null for a plain folder, a remote one, or one not there yet.
-/// With `tables` the run's, it is resolved there, once for the statement reading it.
+/// what a run refuses; null for a plain folder, a pattern's files, a remote one, or
+/// one not there yet. With `tables` the run's, it is resolved there, once for the
+/// statement reading it.
 pub fn offlineTable(arena: std.mem.Allocator, path: []const u8, hints: []const ast.Hint, tables: ?*lake.Memo) !?*const lake.Resolved {
     var d = Diag{};
     const explicit = formatFromHints(hints, &d) catch return null;
     const named = lake.Kind.of(explicit);
     if (explicit != null and named == null) return null;
-    if (!lake.isTablePath(path) or std.mem.indexOf(u8, path, "://") != null) return null;
+    if (!lake.isTablePath(path) or folder.isPattern(path) or std.mem.indexOf(u8, path, "://") != null) return null;
     std.fs.cwd().access(path, .{}) catch return null;
     const at = lakeAt(hints, &d) catch return null;
     if (tables) |m| if (m.find(path, named, at)) |t| return t;

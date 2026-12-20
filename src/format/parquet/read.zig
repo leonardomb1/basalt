@@ -110,6 +110,7 @@ pub const groupMayHoldKeys = @import("stats.zig").groupMayHoldKeys;
 pub const groupBeatsThreshold = @import("stats.zig").groupBeatsThreshold;
 pub const MinMax = @import("stats.zig").MinMax;
 pub const fileMinMax = @import("stats.zig").fileMinMax;
+pub const mergeMinMax = @import("stats.zig").mergeMinMax;
 pub const fileNonNulls = @import("stats.zig").fileNonNulls;
 const wanted = @import("stats.zig").wanted;
 pub const leafType = @import("stats.zig").leafType;
@@ -557,7 +558,7 @@ pub fn mismatchMessage(arena: std.mem.Allocator, root: []const u8, path: []const
             return if (std.mem.startsWith(u8, x, r)) x[r.len..] else x;
         }
     }.f;
-    return msgfmt.allocPrint(arena, "`{s}` in folder `{s}` does not match `{s}`, its first file: {s}", .{ rel(root, path), root, rel(root, first), why }) catch why;
+    return msgfmt.allocPrint(arena, "`{s}` in {s} `{s}` does not match `{s}`, its first file: {s}", .{ rel(root, path), @import("../../store/folder.zig").noun(root), root, rel(root, first), why }) catch why;
 }
 
 const testing = std.testing;

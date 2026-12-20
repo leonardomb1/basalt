@@ -128,7 +128,7 @@ fn openSourceOf(
         };
     }
     const is_pq = std.mem.eql(u8, rd.connector, "csv") and rd.form == .path and
-        pqdecode.Reader.isPath(rd.form.path);
+        pqdecode.Reader.isPath(rd.form.path) and !folder.isMany(rd.form.path);
     if (is_pq) {
         const pr = formats_open.openParquetFile(env, rd.form.path, project) catch |e|
             return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` ({s})", .{ rd.form.path, try pathFail(env.arena, rd.form.path, e) }));
@@ -140,15 +140,16 @@ fn openSourceOf(
     if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path and project != null) {
         var fdiag = analyze.Diag{};
         const want = analyze.formatFromHints(hints, &fdiag) catch null;
-        if (analyze.readFormat(rd.form.path, want) == .arrow and analyze.unreadableTarget(rd.form.path, want) == null)
+        if (analyze.readFormat(rd.form.path, want) == .arrow and !folder.isMany(rd.form.path) and analyze.unreadableTarget(rd.form.path, want) == null)
             return formats_open.openArrow(env, rd.form.path, project);
     }
     return openSourceCols(env, rd, hints, project);
 }
 
-/// A folder's format and files, or null when `path` is not a folder. Without
-/// `format` the listing decides; a mix of Parquet and CSV is refused. Remembered
-/// until the source opens, since the read is resolved twice and listing is a round trip.
+/// A folder's or a local pattern's format and files, or null when `path` is
+/// neither. Without `format` the listing decides; a mix of Parquet and CSV is
+/// refused. Remembered until the source opens, since the read is resolved twice and
+/// listing is a round trip.
 pub fn resolveFolder(env: *Env, path: []const u8, hints: []const ast.Hint) !?FolderRead {
     if (!lake.isTablePath(path)) return null;
     var fdiag = analyze.Diag{};
@@ -169,7 +170,7 @@ pub fn resolveFolderFmt(env: *Env, path: []const u8, want: ?analyze.FileFormat, 
 }
 
 fn resolveTable(env: *Env, path: []const u8, want: ?analyze.FileFormat, at: lake.At) !?FolderRead {
-    if (want != null and lake.Kind.of(want) == null) return null;
+    if (folder.isPattern(path) or (want != null and lake.Kind.of(want) == null)) return null;
     if (env.tables) |m| if (m.find(path, lake.Kind.of(want), at)) |t|
         return .{ .kind = .parquet, .files = try t.layout.paths(env.arena), .table = t };
     const found: lake.Found = if (lake.Kind.of(want)) |k| .{ .kind = k } else (lake.detect(env.arena, path) catch |e|
@@ -197,15 +198,19 @@ fn resolvePlain(env: *Env, path: []const u8, want: ?analyze.FileFormat, at: lake
         return planErrT(env.diag, e, try env.arena.dupe(u8, eval.takeFailure(e).?));
     }
     const all = folder.list(env.arena, path) catch |e| return listFailed(env, path, e);
-    if (all.len == 0) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "no files in folder `{s}`", .{path}));
-    const kind: folder.Kind = if (want) |w| (if (formats.of(w).folder_exts.len > 0) w else return planErr(env.diag, try msgfmt.allocPrint(env.arena, "folder `{s}`: a folder reads " ++ formats.folder_labels ++ " files", .{path}))) else switch (folder.kindOf(all)) {
+    const noun = folder.noun(path);
+    if (all.len == 0) return planErr(env.diag, try (if (folder.isPattern(path))
+        msgfmt.allocPrint(env.arena, "no file matches `{s}`", .{path})
+    else
+        msgfmt.allocPrint(env.arena, "no files in folder `{s}`", .{path})));
+    const kind: folder.Kind = if (want) |w| (if (formats.of(w).folder_exts.len > 0) w else return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} `{s}`: a {s} reads " ++ formats.folder_labels ++ " files", .{ noun, path, noun }))) else switch (folder.kindOf(all)) {
         .kind => |k| k,
-        .mixed => |m| return planErr(env.diag, try msgfmt.allocPrint(env.arena, "folder `{s}` holds both {s} (`{s}`) and {s} (`{s}`) files; one table reads one format — name it with WITH (format = '{s}') or '{s}'", .{ path, folder.label(m.a.kind), folder.below(m.a.file, path), folder.label(m.b.kind), folder.below(m.b.file, path), @tagName(m.a.kind), @tagName(m.b.kind) })),
+        .mixed => |m| return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s} `{s}` holds both {s} (`{s}`) and {s} (`{s}`) files; one table reads one format — name it with WITH (format = '{s}') or '{s}'", .{ noun, path, folder.label(m.a.kind), folder.below(m.a.file, path), folder.label(m.b.kind), folder.below(m.b.file, path), @tagName(m.a.kind), @tagName(m.b.kind) })),
         .empty => unreachable,
-        .neither => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "no " ++ formats.folder_exts_list ++ " file in folder `{s}`", .{path})),
+        .neither => return planErr(env.diag, try msgfmt.allocPrint(env.arena, "no " ++ formats.folder_exts_list ++ " file in {s} `{s}`", .{ noun, path })),
     };
     const files = try folder.only(env.arena, all, kind);
-    if (files.len == 0) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "no {s} file in folder `{s}`", .{ formats.folder_exts_of[@intFromEnum(kind)], path }));
+    if (files.len == 0) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "no {s} file in {s} `{s}`", .{ formats.folder_exts_of[@intFromEnum(kind)], noun, path }));
     return .{ .kind = kind, .files = files };
 }
 

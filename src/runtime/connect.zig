@@ -290,7 +290,7 @@ pub const registerSmb = @import("connect/register.zig").registerSmb;
 pub fn isLocalCsvRead(rd: ast.Read) bool {
     if (!std.mem.eql(u8, rd.connector, "csv")) return false;
     return switch (rd.form) {
-        .path => |p| !csv.CsvReader.isUrl(p) and !folder.isFolder(p) and switch (analyze.readFormat(p, null)) {
+        .path => |p| !csv.CsvReader.isUrl(p) and !folder.isMany(p) and switch (analyze.readFormat(p, null)) {
             .csv, .json => true,
             else => false,
         },
@@ -303,6 +303,8 @@ pub fn isRecordRead(rd: ast.Read) bool {
     return rd.form == .builtin and table_builtins.of(rd.form.builtin).mode != null;
 }
 
+/// A read of a folder, a local pattern's files or an Iceberg metadata file
+/// (`lake.isTablePath`), resolved through `resolveFolder`.
 pub fn isFolderRead(rd: ast.Read) bool {
     if (!std.mem.eql(u8, rd.connector, "csv")) return false;
     return rd.form == .path and lake.isTablePath(rd.form.path);
@@ -312,7 +314,7 @@ pub fn isFolderRead(rd: ast.Read) bool {
 pub fn isParquetFileRead(rd: ast.Read) bool {
     if (!std.mem.eql(u8, rd.connector, "csv")) return false;
     return switch (rd.form) {
-        .path => |p| pqdecode.Reader.isPath(p) and !folder.isFolder(p),
+        .path => |p| pqdecode.Reader.isPath(p) and !folder.isMany(p),
         else => false,
     };
 }

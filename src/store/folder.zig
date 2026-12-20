@@ -6,22 +6,48 @@
 //! rows arrive in do not depend on how a server lists. With no `format`, a
 //! folder must hold one kind of file (`formats.zig` says which a folder reads); two kinds are
 //! refused, as one table cannot be read from both, and `Verdict.mixed` names one
-//! file of each.
+//! file of each. A local pattern (`isPattern`) is read the same way, its files
+//! the ones `glob.zig` matches, in the same order.
 
 const std = @import("std");
 const msgfmt = @import("../base/msgfmt.zig");
 const formats = @import("../format/formats.zig");
+const glob = @import("glob.zig");
 const http_client = @import("../net/http_client.zig");
 const objstore = @import("objstore.zig");
 const sftp = @import("sftp.zig");
 const smb = @import("smb.zig");
+const splitArchive = @import("../format/stream.zig").splitArchive;
 const trace = @import("../base/iotrace.zig");
 
 pub fn isFolder(path: []const u8) bool {
     return path.len > 0 and path[path.len - 1] == '/';
 }
 
+/// Whether a read of `path` is of the local files a pattern matches (`glob.zig`):
+/// not a URL, and not an archive or one of its members, which name one file.
+pub fn isPattern(path: []const u8) bool {
+    return glob.hasGlob(path) and splitArchive(path) == null;
+}
+
+/// Whether a read of `path` is of many files as one table: a folder or a pattern.
+pub fn isMany(path: []const u8) bool {
+    return isFolder(path) or isPattern(path);
+}
+
+/// What a message calls `path`, read as many files.
+pub fn noun(path: []const u8) []const u8 {
+    return if (isPattern(path)) "pattern" else "folder";
+}
+
 pub fn list(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    if (isPattern(path)) {
+        var span = trace.begin(.list, path);
+        defer span.finish();
+        const got = try glob.expand(arena, path);
+        span.items = got.len;
+        return got;
+    }
     var out = std.array_list.Managed([]const u8).init(arena);
     for (try listRaw(arena, path)) |f| if (!hidden(below(f, path))) try out.append(f);
     std.sort.pdq([]const u8, out.items, {}, struct {
@@ -144,4 +170,27 @@ test "folder: hidden parts, kinds, a local walk sorted" {
     try std.testing.expectEqual(@as(usize, 2), got.len);
     try std.testing.expect(std.mem.endsWith(u8, got[0], "year=2026/a.parquet"));
     try std.testing.expect(std.mem.endsWith(u8, got[1], "year=2026/month=10/b.parquet"));
+}
+
+test "folder: a local pattern reads as many files, listed by what it matches, sorted; a URL or an archive is one" {
+    try std.testing.expect(isPattern("/d/hits_*.parquet") and isMany("/d/hits_*.parquet"));
+    try std.testing.expect(isMany("/d/") and !isPattern("/d/"));
+    try std.testing.expect(!isMany("/d/hits_1.parquet"));
+    try std.testing.expect(!isPattern("s3://b/hits_*.parquet"));
+    try std.testing.expect(!isPattern("/d/a.zip :: x*.csv") and !isPattern("/d/*.zip"));
+    try std.testing.expectEqualStrings("pattern", noun("/d/[ab].parquet"));
+    try std.testing.expectEqualStrings("folder", noun("/d/"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h_2.parquet", "h_10.parquet", "h_1.parquet", ".h_3.parquet", "x.parquet" }) |f|
+        try tmp.dir.writeFile(.{ .sub_path = f, .data = "" });
+    try tmp.dir.makePath("h_dir.parquet");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const root = try tmp.dir.realpathAlloc(ar.allocator(), ".");
+    const got = try list(ar.allocator(), try msgfmt.allocPrint(ar.allocator(), "{s}/h_*.parquet", .{root}));
+    try std.testing.expectEqual(@as(usize, 3), got.len);
+    for (got, [_][]const u8{ "/h_1.parquet", "/h_10.parquet", "/h_2.parquet" }) |g, want| try std.testing.expect(std.mem.endsWith(u8, g, want));
+    try std.testing.expectEqual(@as(usize, 0), (try list(ar.allocator(), try msgfmt.allocPrint(ar.allocator(), "{s}/none_*", .{root}))).len);
 }
