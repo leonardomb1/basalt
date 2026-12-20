@@ -92,7 +92,9 @@ the answer.
 
 An `ORDER BY` whose input passes `--op-memory` sorts it in pieces: each piece is
 written as a sorted run to the scratch directory and the runs are merged as rows
-are read out. Over a local file at `-j` above 1 every lane holds the rows it reads
+are read out. A piece counts its rows and what ordering them takes (the sort keys
+laid end to end and their radix records, often as much again as short rows), so a
+sort keeps to about `--op-memory` and the last piece is merged from where it is held. Over a local file at `-j` above 1 every lane holds the rows it reads
 and spills past its share of `--op-memory`. The result is the same, ties included
 and in input order at every `-j`, and the disk it takes is bounded by
 `--spill-cap` ([Spilling to disk](../tools/cli.md#spilling-to-disk)).

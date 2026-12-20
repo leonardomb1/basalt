@@ -99,7 +99,10 @@ trailer, and in a kernel status. A `LOAD` is never capped.
 
 A blocking operator — a join's build side, a sort, a window, an aggregate — holds its
 input in memory up to `--op-memory` (default `2GB`) and spills the rest to
-disk. Spill files go in a directory of the run's own under `--spill-dir`
+disk; a sort counts the memory ordering its rows takes as well. The process
+takes some hundreds of MB more than `--op-memory` for reading and writing
+(about 450 MB for a sort of a wide Parquet file at `-j 3`), so in a container
+leave that room above it. Spill files go in a directory of the run's own under `--spill-dir`
 (default `$TMPDIR`, else `/tmp`), made only when something first spills and
 removed with everything in it when the run ends, however it ends. `--spill-cap`
 (default `8GB`) bounds the disk a run's spills hold at once — a file counts until

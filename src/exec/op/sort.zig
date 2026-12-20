@@ -129,15 +129,6 @@ pub const Sort = struct {
         return b;
     }
 
-    fn sorted(self: *Sort, arena: std.mem.Allocator, all: Batch) !Sorted {
-        const idx = try arena.alloc(usize, all.len);
-        for (idx, 0..) |*x, i| x.* = i;
-        const arrs = try arena.alloc(KeyArr, self.keys.len);
-        for (self.keys, arrs) |k, *a| a.* = try KeyArr.prepareThreads(arena, all.columns[k.idx], k, self.threads);
-        try sortIdxThreads(arena, idx, arrs, self.threads);
-        return .{ .idx = idx, .arrs = arrs };
-    }
-
     /// The input sorted in memory when it never passed `spill_at`, else the merge of its
     /// runs, handed out a batch at a time.
     fn external(self: *Sort, arena: std.mem.Allocator, space: Space) !?Batch {
@@ -147,7 +138,8 @@ pub const Sort = struct {
         return null;
     }
 
-    /// Drains the child, writing a sorted run whenever the bytes held pass `spill_at`.
+    /// Drains the child, writing a sorted run whenever the bytes held and what ordering
+    /// them takes (`OrderCost`) pass `spill_at`.
     /// With no run written, the input held, unordered, which the caller takes;
     /// otherwise the remainder stays in memory as the last run, groups of runs are
     /// merged into new ones until `fan_in` sources remain, and the final merge is left
@@ -163,14 +155,18 @@ pub const Sort = struct {
         var runs_owned = true;
         errdefer if (runs_owned) deleteRuns(runs.items);
 
+        var cost = try OrderCost.init(self.gpa, self.keys, self.in_schema);
+        defer cost.deinit(self.gpa);
         while (try self.child.next(h.pull())) |b| {
             try h.takeIn(b, self.adopt_input);
-            if (h.bytes <= self.spill_at) continue;
+            cost.note(b);
+            if (h.bytes + cost.bytes(h.rows, self.threads) <= self.spill_at) continue;
             try h.order(self.keys, self.threads);
             try runs.ensureUnusedCapacity(self.gpa, 1);
             runs.appendAssumeCapacity(try self.writeSorted(space, paths.allocator(), h));
             self.runs += 1;
             h.reset();
+            cost.reset();
         }
 
         if (runs.items.len == 0) {
@@ -178,24 +174,18 @@ pub const Sort = struct {
             return h;
         }
 
-        var mem: ?Merge.Mem = null;
         if (h.rows > 0) {
-            const last = try Held.create(self.gpa);
-            const all = concatChunks(last.allocator(), self.in_schema, h.chunks.items, h.rows, self.threads) catch |e| {
-                last.destroy();
-                return e;
-            };
-            h.destroy();
-            h = last;
-            const s = try self.sorted(h.allocator(), all);
-            mem = .{ .cols = all.columns, .arrs = s.arrs, .idx = s.idx };
+            try h.order(self.keys, self.threads);
+            h.donePulling();
         }
-        try self.reduceRuns(space, paths.allocator(), &runs, @max(self.fan_in, 2) - @intFromBool(mem != null));
+        try self.reduceRuns(space, paths.allocator(), &runs, @max(self.fan_in, 2) - @intFromBool(h.rows > 0));
 
         runs_owned = false;
-        const give: ?*Held = if (mem != null) h else null;
-        if (give != null) h_owned = false;
-        self.merge = try Merge.init(self.gpa, self.in_schema, self.keys, runs.items, mem, give);
+        const give: ?*Held = if (h.rows > 0) h else null;
+        const held_rows = self.runRows(h.bytes, h.rows);
+        h_owned = false;
+        if (give == null) h.destroy();
+        self.merge = try Merge.init(self.gpa, self.in_schema, self.keys, runs.items, give, held_rows);
         return null;
     }
 
@@ -254,7 +244,7 @@ pub const Sort = struct {
     /// Merges `group`, consecutive runs in input order, into one new run and deletes
     /// the group's files whatever happens.
     fn mergeRuns(self: *Sort, space: Space, paths: std.mem.Allocator, group: []const spill.Run) !spill.Run {
-        const m = try Merge.init(self.gpa, self.in_schema, self.keys, group, null, null);
+        const m = try Merge.init(self.gpa, self.in_schema, self.keys, group, null, 0);
         defer m.deinit();
         var tmp = std.heap.ArenaAllocator.init(self.gpa);
         defer tmp.deinit();
@@ -280,8 +270,6 @@ pub const Sort = struct {
         return run;
     }
 };
-
-const Sorted = struct { idx: []usize, arrs: []KeyArr };
 
 /// A sort whose input several workers take at once (`runtime/lanes/sort.zig`), each
 /// into its own `Part`, then pulled from `sort` as one. A part that passes `spill_at`
@@ -368,7 +356,7 @@ pub const Shared = struct {
         try by_seq.reduceRuns(space, paths.allocator(), &runs, @max(s.fan_in, 2));
         const taken = runs.items;
         runs.items.len = 0;
-        s.merge = try Merge.init(gpa, s.in_schema, self.seq_keys, taken, null, null);
+        s.merge = try Merge.init(gpa, s.in_schema, self.seq_keys, taken, null, 0);
     }
 };
 
@@ -378,6 +366,7 @@ pub const Shared = struct {
 /// ordered, as a run.
 pub const Part = struct {
     held: *Held,
+    cost: ?OrderCost = null,
     seqs: std.ArrayListUnmanaged(u64) = .empty,
     runs: std.ArrayListUnmanaged(spill.Run) = .empty,
     paths: std.heap.ArenaAllocator,
@@ -393,6 +382,7 @@ pub const Part = struct {
     /// Frees the rows and deletes the runs not taken by `Shared.finish`.
     pub fn destroy(self: *Part) void {
         const gpa = self.held.gpa;
+        if (self.cost) |*c| c.deinit(gpa);
         deleteRuns(self.runs.items);
         self.runs.deinit(gpa);
         self.paths.deinit();
@@ -401,20 +391,25 @@ pub const Part = struct {
     }
 
     /// Keeps a copy of `b`, whose first row is at `seq` in the input, writing the
-    /// rows held as a run once they pass the sort's `spill_at`.
+    /// rows held as a run once they and what ordering them takes pass the sort's
+    /// `spill_at`.
     pub fn add(self: *Part, sh: *const Shared, b: Batch, seq: u64) !void {
         if (b.len == 0) return;
         const h = self.held;
+        const s = &sh.sort;
+        if (self.cost == null) self.cost = try OrderCost.init(h.gpa, s.keys, s.in_schema);
         try self.seqs.append(h.allocator(), seq);
         try h.add(b);
-        const s = &sh.sort;
-        if (h.bytes <= s.spill_at) return;
+        const cost = &self.cost.?;
+        cost.note(b);
+        if (h.bytes + cost.bytes(h.rows, 1) <= s.spill_at) return;
         const space = s.space orelse return;
         try h.order(s.keys, 1);
         const gpa = h.gpa;
         try self.runs.ensureUnusedCapacity(gpa, 1);
         self.runs.appendAssumeCapacity(try writeSeqRun(s, space, self.paths.allocator(), h, self.seqs.items, sh.seq_schema));
         h.reset();
+        cost.reset();
         self.seqs = .empty;
     }
 };
@@ -675,22 +670,81 @@ pub const Held = struct {
     }
 };
 
+/// What `Held.orderMarked` allocates beyond the rows it orders, kept as batches
+/// arrive so a sort spills before ordering would pass its memory: each row's index,
+/// ref and chunk number (and a word more for a sort on threads), the key columns
+/// laid end to end (`Held.whole`), the arrays `KeyArr.prepare` builds for dates,
+/// bools, decimals and text, and the radix records with their copy (`sortRows`),
+/// a word for the row and each key word, one more per key that holds nulls.
+const OrderCost = struct {
+    keys: []const Sort.Key,
+    schema: *const types.Schema,
+    seen: []Seen,
+    keyed: usize = 0,
+
+    const Seen = struct { longest: usize = 0, nulls: bool = false };
+
+    fn init(gpa: std.mem.Allocator, keys: []const Sort.Key, schema: *const types.Schema) !OrderCost {
+        const seen = try gpa.alloc(Seen, keys.len);
+        @memset(seen, .{});
+        return .{ .keys = keys, .schema = schema, .seen = seen };
+    }
+
+    fn deinit(self: *OrderCost, gpa: std.mem.Allocator) void {
+        gpa.free(self.seen);
+    }
+
+    fn note(self: *OrderCost, b: Batch) void {
+        for (self.keys, self.seen) |k, *s| {
+            const col = b.columns[k.idx];
+            self.keyed += column.heapBytes(col);
+            if (!s.nulls and !col.validity.allSet(b.len)) s.nulls = true;
+            if ((col.ty.kind == .string or col.ty.kind == .bytes) and s.longest <= KeyPlan.max_exact_str and b.len > 0) {
+                if (col.codes_only) if (col.dict) |d| {
+                    for (d.values) |v| s.longest = @max(s.longest, v.len);
+                    continue;
+                };
+                const offs = col.data.bytes.offsets[0 .. b.len + 1];
+                var longest: i32 = 0;
+                for (offs[1..], offs[0..b.len]) |hi, lo| longest = @max(longest, hi - lo);
+                s.longest = @max(s.longest, @as(usize, @intCast(longest)));
+            }
+        }
+    }
+
+    fn bytes(self: *const OrderCost, rows: usize, threads: usize) usize {
+        var stride: usize = 1;
+        var per_row: usize = @sizeOf(usize) + @sizeOf(Ref) + @sizeOf(u32) + @as(usize, if (threads > 1) @sizeOf(u64) else 0);
+        for (self.keys, self.seen) |k, s| {
+            const kind = self.schema.fields[k.idx].ty.kind;
+            const words: usize = switch (kind) {
+                .string, .bytes => if (s.longest > KeyPlan.max_exact_str) KeyPlan.prefix_words else s.longest / 8 + 1,
+                .decimal => 2,
+                else => 1,
+            };
+            stride += words + @intFromBool(s.nulls);
+            per_row += switch (kind) {
+                .string, .bytes, .decimal => 16,
+                .date, .bool => @sizeOf(i64),
+                else => 0,
+            };
+        }
+        return self.keyed + rows * (per_row + 2 * stride * @sizeOf(u64));
+    }
+
+    fn reset(self: *OrderCost) void {
+        self.keyed = 0;
+        @memset(self.seen, .{});
+    }
+};
+
 fn deleteRuns(runs: []const spill.Run) void {
     for (runs) |r| spill.discard(r);
 }
 
-fn concatChunks(arena: std.mem.Allocator, schema: *const types.Schema, chunks: []const Batch, total: usize, threads: usize) !Batch {
-    const cols = try arena.alloc(column.Column, schema.fields.len);
-    const per = try arena.alloc(column.Column, chunks.len);
-    for (cols, 0..) |*out, ci| {
-        for (chunks, per) |b, *p| p.* = b.columns[ci];
-        out.* = try column.concatThreads(arena, per, total, threads);
-    }
-    return .{ .schema = schema, .columns = cols, .len = total };
-}
-
 /// A k-way merge of sorted sources: spilled runs in input order, then optionally the
-/// in-memory remainder `mem`, whose rows are `cols` in the order of `idx`. A binary
+/// in-memory remainder `held`, ordered in place and read `held_rows` rows at a time
+/// as a run's batches are, so it is never held a second time laid end to end. A binary
 /// heap of source indices orders heads by `KeyArr.orderAcross` and, on equal keys,
 /// by source index, so ties keep input order. Each output batch gathers its rows from
 /// the source batches at once (`takeAcross`); a source is closed, its file
@@ -703,8 +757,10 @@ pub const Merge = struct {
     heap: []u32,
     live: usize = 0,
     held: ?*Held,
-
-    pub const Mem = struct { cols: []const column.Column, arrs: []const KeyArr, idx: []const usize };
+    /// The rows of each batch read from `held`; a `next` takes no more, so a source
+    /// moves to a new batch at most once per call and the batch before stays valid
+    /// (`Cursor.back`) until the call gathers from it.
+    held_rows: usize = 0,
 
     const Cursor = struct {
         reader: ?spill.Reader = null,
@@ -712,20 +768,36 @@ pub const Merge = struct {
         space: ?Space = null,
         bytes: u64 = 0,
         ar: std.heap.ArenaAllocator,
+        back: std.heap.ArenaAllocator,
+        held: ?*Held = null,
+        held_rows: usize = 0,
         cols: []const column.Column = &.{},
         arrs: []const KeyArr = &.{},
-        idx: ?[]const usize = null,
         pos: usize = 0,
         len: usize = 0,
         seg: ?u32 = null,
         exhausted: bool = false,
 
         fn row(self: *const Cursor) usize {
-            return if (self.idx) |o| o[self.pos] else self.pos;
+            return self.pos;
         }
 
-        fn load(self: *Cursor, keys: []const Sort.Key) !bool {
+        fn load(self: *Cursor, keys: []const Sort.Key, schema: *const types.Schema) !bool {
             self.seg = null;
+            if (self.held) |h| if (h.pos < h.refs.len) {
+                std.mem.swap(std.heap.ArenaAllocator, &self.ar, &self.back);
+                _ = self.ar.reset(.retain_capacity);
+                const a = self.ar.allocator();
+                if (try h.take(a, schema, self.held_rows)) |b| {
+                    const arrs = try a.alloc(KeyArr, keys.len);
+                    for (keys, arrs) |k, *x| x.* = try KeyArr.prepare(a, b.columns[k.idx], k);
+                    self.cols = b.columns;
+                    self.arrs = arrs;
+                    self.pos = 0;
+                    self.len = b.len;
+                    return true;
+                }
+            };
             if (self.reader) |*r| {
                 while (true) {
                     _ = self.ar.reset(.retain_capacity);
@@ -757,22 +829,22 @@ pub const Merge = struct {
         }
     };
 
-    /// Takes ownership of `runs`' files and of `held`, which backs `mem`; both are
-    /// released by `deinit`, or here on failure.
-    pub fn init(gpa: std.mem.Allocator, schema: *const types.Schema, keys: []const Sort.Key, runs: []const spill.Run, mem: ?Mem, held: ?*Held) !*Merge {
+    /// Takes ownership of `runs`' files and of `held`, its rows already ordered
+    /// (`Held.order`); both are released by `deinit`, or here on failure.
+    pub fn init(gpa: std.mem.Allocator, schema: *const types.Schema, keys: []const Sort.Key, runs: []const spill.Run, held: ?*Held, held_rows: usize) !*Merge {
         const self = gpa.create(Merge) catch |e| {
             deleteRuns(runs);
             if (held) |h| h.destroy();
             return e;
         };
-        self.* = .{ .gpa = gpa, .schema = schema, .keys = keys, .cursors = &.{}, .heap = &.{}, .held = held };
-        const n = runs.len + @intFromBool(mem != null);
+        self.* = .{ .gpa = gpa, .schema = schema, .keys = keys, .cursors = &.{}, .heap = &.{}, .held = held, .held_rows = @max(held_rows, 1) };
+        const n = runs.len + @intFromBool(held != null);
         self.cursors = gpa.alloc(Cursor, n) catch |e| {
             deleteRuns(runs);
             self.deinit();
             return e;
         };
-        for (self.cursors) |*c| c.* = .{ .ar = .init(gpa) };
+        for (self.cursors) |*c| c.* = .{ .ar = .init(gpa), .back = .init(gpa) };
         for (self.cursors[0..runs.len], runs) |*c, r| {
             c.path = gpa.dupe(u8, r.path) catch |e| {
                 deleteRuns(runs);
@@ -786,12 +858,13 @@ pub const Merge = struct {
             c.space = r.space;
             c.bytes = r.bytes;
             c.reader = try spill.Reader.open(r);
-            if (try c.load(keys)) self.push(c);
+            if (try c.load(keys, schema)) self.push(c);
         }
-        if (mem) |m| {
+        if (held) |h| {
             const c = &self.cursors[runs.len];
-            c.* = .{ .ar = c.ar, .cols = m.cols, .arrs = m.arrs, .idx = m.idx, .len = m.idx.len, .exhausted = m.idx.len == 0 };
-            if (!c.exhausted) self.push(c);
+            c.held = h;
+            c.held_rows = self.held_rows;
+            if (try c.load(keys, schema)) self.push(c);
         }
         var i = self.live / 2;
         while (i > 0) {
@@ -805,6 +878,7 @@ pub const Merge = struct {
         for (self.cursors) |*c| {
             c.close(self.gpa);
             c.ar.deinit();
+            c.back.deinit();
         }
         self.gpa.free(self.cursors);
         self.gpa.free(self.heap);
@@ -844,8 +918,9 @@ pub const Merge = struct {
 
     /// Up to `max_rows` of the merged rows, copied into `arena`; null once every
     /// source is drained.
-    pub fn next(self: *Merge, arena: std.mem.Allocator, max_rows: usize) !?Batch {
+    pub fn next(self: *Merge, arena: std.mem.Allocator, most: usize) !?Batch {
         if (self.live == 0) return null;
+        const max_rows = if (self.held != null) @min(most, self.held_rows) else most;
         for (self.cursors) |*c| c.seg = null;
         var segs: std.ArrayListUnmanaged([]const column.Column) = .empty;
         const refs = try arena.alloc(Ref, max_rows);
@@ -862,7 +937,7 @@ pub const Merge = struct {
             rows[n] = c.row();
             refs[n] = .{ .chunk = s, .row = @intCast(rows[n]) };
             c.pos += 1;
-            if (c.pos == c.len and !try c.load(self.keys)) {
+            if (c.pos == c.len and !try c.load(self.keys, self.schema)) {
                 self.live -= 1;
                 self.heap[0] = self.heap[self.live];
             }
@@ -1915,6 +1990,66 @@ test "sort spill: merged runs give the in-memory order row for row on mixed keys
         };
         try testing.expectEqual(@as(usize, 0), try td.count());
     }
+}
+
+test "sort spill: a sort holds its rows and what ordering them takes within spill_at, and merges the last run from where it is held" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5012);
+    const batches = try mixedBatches(a, prng.random(), 600, 60);
+    var total: usize = 0;
+    for (batches) |b| total += b.heapBytes();
+    const Peak = struct {
+        live: usize = 0,
+        peak: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn note(self: *@This(), grew: usize, shrank: usize) void {
+            self.live = self.live + grew - shrank;
+            self.peak = @max(self.peak, self.live);
+        }
+        fn alloc(p: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            const r = testing.allocator.rawAlloc(n, al, ra) orelse return null;
+            self.note(n, 0);
+            return r;
+        }
+        fn resize(p: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            if (!testing.allocator.rawResize(m, al, n, ra)) return false;
+            self.note(n, m.len);
+            return true;
+        }
+        fn remap(p: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            const r = testing.allocator.rawRemap(m, al, n, ra) orelse return null;
+            self.note(n, m.len);
+            return r;
+        }
+        fn free(p: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            testing.allocator.rawFree(m, al, ra);
+            self.note(0, m.len);
+        }
+    };
+    const keys = [_]Sort.Key{ .{ .idx = 3, .desc = false, .nulls_first = true }, .{ .idx = 6, .desc = true, .nulls_first = false } };
+    const td = try SpillDir.init(std.math.maxInt(u64));
+    defer td.deinit();
+    var pk = Peak{};
+    const spill_at = total * 11 / 20;
+    var ts = TestSource{ .schema_ = mixed_schema, .batches = batches };
+    var scan = Scan{ .src = ts.src() };
+    var srt = Sort{ .child = .{ .scan = &scan }, .in_schema = &mixed_schema, .keys = &keys, .space = td.ds.space(), .spill_at = spill_at, .gpa = pk.allocator() };
+    errdefer srt.dropMerge();
+    var rows: usize = 0;
+    while (try srt.next(a)) |b| rows += b.len;
+    try testing.expect(srt.runs > 1);
+    var want: usize = 0;
+    for (batches) |b| want += b.len;
+    try testing.expectEqual(want, rows);
+    try testing.expect(pk.peak < spill_at * 2);
 }
 
 test "sort spill: many runs merge in passes past the fan-in, ascending and descending" {
