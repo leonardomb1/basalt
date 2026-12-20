@@ -91,6 +91,20 @@ test "aggregate: the same expression twice still shares one accumulator" {
     try std.testing.expectEqualStrings("d,c\n240,63\n", out);
 }
 
+test "aggregate: an aggregate inside an expression before the same aggregate alone" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try runToString(
+        alloc,
+        &tmp,
+        "a\n1\n\n3\n",
+        "SELECT count(*) - count(a) AS missing, count(*) AS total, sum(a) * 10 AS s10, sum(a) AS s FROM '$IN'",
+    );
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("missing,total,s10,s\n1,3,40,4\n", out);
+}
+
 test "aggregate: count and sum by group (nulls skipped)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

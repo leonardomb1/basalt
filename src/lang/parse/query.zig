@@ -2327,7 +2327,11 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     }
                     if (stripped.* == .call) {
                         if (aggregates.lookup(stripped.call.name)) |f| {
-                            try aggs.append(.{ .name = c.name, .func = f, .arg = aggregates.itemArg(f, stripped.call.distinct, stripped.call.args), .distinct = stripped.call.distinct });
+                            const lifted_already = for (aggs.items) |have| {
+                                if (std.mem.eql(u8, have.name, c.name) and have.func == f and have.distinct == stripped.call.distinct) break true;
+                            } else false;
+                            if (!lifted_already)
+                                try aggs.append(.{ .name = c.name, .func = f, .arg = aggregates.itemArg(f, stripped.call.distinct, stripped.call.args), .distinct = stripped.call.distinct });
                             try post.append(.{ .field = try self.singleName(c.name) });
                             continue;
                         }

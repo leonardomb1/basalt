@@ -873,7 +873,7 @@ test "sql: an aggregate inside a scalar expression lifts to the aggregate stage"
     try testing.expectEqualStrings("__a1", arg0.field.last());
 }
 
-test "sql: one aggregate mentioned twice becomes a single output column" {
+test "sql: one aggregate mentioned twice becomes a single output column, whichever item comes first" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -883,6 +883,12 @@ test "sql: one aggregate mentioned twice becomes a single output column" {
     const agg = st[aggStageIndex(st)].node.aggregate;
     try testing.expectEqual(@as(usize, 1), agg.aggs.len);
     try testing.expectEqualStrings("s", agg.aggs[0].name);
+
+    const later = try parseTest(a, "SELECT SUM(v) * 2 AS d, SUM(v) AS s FROM 'x.csv';");
+    const lst = firstPipelineStages(later);
+    const lagg = lst[aggStageIndex(lst)].node.aggregate;
+    try testing.expectEqual(@as(usize, 1), lagg.aggs.len);
+    try testing.expectEqualStrings("s", lagg.aggs[0].name);
 }
 
 test "sql: HAVING may name an aggregate the SELECT list omits" {
