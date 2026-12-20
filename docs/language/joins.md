@@ -396,10 +396,11 @@ indexed. A Parquet left side skips under `-j` too, in every lane; a Parquet righ
 side only on a serial run. It reads no less of a row group it reads, but skips
 each row group whose min/max statistics hold none of the key values (or, past
 1,000 of them, no part of their range); a remote file's skipped row groups are
-never fetched. Only a number,
-decimal, date or timestamp key that is one of the file's columns as it is counts:
-a key computed from them, a text key (whose statistics' byte order the file does
-not pin down), or a row group without statistics never skips.
+never fetched. Only a key that is one of the file's columns as it is counts: a
+key computed from them, or a row group without statistics, never skips. A text
+key counts where the file's footer orders the column by its type, as basalt and
+Arrow-based writers record it; a file with no such order, or only the older
+`min`/`max` statistics, keeps every row group for a text key.
 
 ```sql
 SELECT o.id, o.amount, c.name

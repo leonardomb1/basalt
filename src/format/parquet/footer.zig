@@ -114,6 +114,10 @@ pub const Statistics = struct {
     min: ?[]const u8 = null,
     max: ?[]const u8 = null,
     legacy: bool = false,
+    /// The footer orders the chunk's column by its type (`column_orders`, a
+    /// TypeDefinedOrder), under which `min_value`/`max_value` of a byte array
+    /// compare as unsigned bytes.
+    type_order: bool = false,
 };
 
 pub const ColumnMetaData = struct {
@@ -191,6 +195,7 @@ pub fn parseFile(arena: std.mem.Allocator, bytes: []const u8) Error!FileMetaData
 pub fn parseFooter(arena: std.mem.Allocator, footer: []const u8) Error!FileMetaData {
     var r = thrift.Reader.init(footer);
     var md = FileMetaData{ .raw = footer };
+    var typed: []const bool = &.{};
 
     try r.structBegin();
     while (true) {
@@ -203,15 +208,35 @@ pub fn parseFooter(arena: std.mem.Allocator, footer: []const u8) Error!FileMetaD
             4 => md.row_groups = try readList(RowGroup, arena, &r, readRowGroup),
             6 => md.created_by = try r.readBinary(),
             7 => {
-                const h = try r.readListHeader();
-                for (0..h.size) |_| try r.skip(h.elem);
-                md.column_orders = h.size;
+                typed = try readList(bool, arena, &r, readColumnOrder);
+                md.column_orders = typed.len;
             },
             else => try r.skip(f.ty),
         }
     }
     try r.structEnd();
+    for (md.row_groups) |g| {
+        const n = @min(g.columns.len, typed.len);
+        for (g.columns[0..n], typed[0..n]) |*c, ordered| if (c.meta) |*m| {
+            m.stats.type_order = ordered;
+        };
+    }
     return md;
+}
+
+/// Whether one `ColumnOrder` is the type-defined order, its only member the format
+/// defines; any other leaves the column's statistics unordered.
+fn readColumnOrder(_: std.mem.Allocator, r: *thrift.Reader) Error!bool {
+    var typed = false;
+    try r.structBegin();
+    while (true) {
+        const f = try r.readField();
+        if (f.ty == .stop) break;
+        if (f.id == 1 and f.ty == .@"struct") typed = true;
+        try r.skip(f.ty);
+    }
+    try r.structEnd();
+    return typed;
 }
 
 fn readList(

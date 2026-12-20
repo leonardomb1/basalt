@@ -38,9 +38,10 @@
 //! on the same terms (`ParquetKeys`), but nothing is re-read: its row groups whose
 //! min/max statistics hold no key value (or, past the cap, no part of the keys'
 //! range) are skipped, and over a network never fetched.
-//! Only a key that is one of the file's columns as is counts; a computed one, a
-//! text one (`groupMayHoldKeys`), or a group without statistics of the key's own
-//! kind, keeps every group. A SQL side
+//! Only a key that is one of the file's columns as is counts; a computed one, or a
+//! group without statistics of the key's own kind (a text one's count only where
+//! the footer orders the column by its type, `groupMayHoldKeys`), keeps every
+//! group. A SQL side
 //! takes before a Parquet one, so two sides never wait on each other's keys.
 
 const Env = @import("../env.zig").Env;

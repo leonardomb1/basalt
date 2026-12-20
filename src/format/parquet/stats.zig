@@ -68,8 +68,8 @@ pub const KeyBound = struct {
 /// Whether a row group could hold a row whose key equals one of the other side's.
 /// A group is dropped only when its statistics are present, of the key's own kind,
 /// and no key value (or, past the list, no part of the keys' range) falls within
-/// its min/max. Text statistics are never read (`statValue`), so text keys skip
-/// nothing: without the footer's column orders a writer's byte order is unknown.
+/// its min/max. Text statistics count only where the footer orders the column by
+/// its type (`statValue`).
 pub fn groupMayHoldKeys(
     schema: []const parquet.SchemaElement,
     leaves: []const Leaf,
@@ -205,8 +205,12 @@ pub fn leafType(e: parquet.SchemaElement) Error!types.Type {
     return (try basaltType(e)).asNullable();
 }
 
-/// A text or binary bound is unknown: legacy writers ordered byte arrays as signed
-/// bytes, so it is not trusted to prune. An unsigned bound reads as its unsigned
+/// A text or binary bound counts only from `min_value`/`max_value` of a column the
+/// footer orders by its type (`Statistics.type_order`): those compare as unsigned
+/// bytes, as the engine compares text; the deprecated `min`/`max`, which legacy
+/// writers ordered as signed bytes, and a file with no column orders bound nothing.
+/// A bound may be a truncated prefix or a raised one, still a bound, so text bounds
+/// prune but are never a column's exact MIN or MAX (`minMaxOf`). An unsigned bound reads as its unsigned
 /// value, a UINT64's as DECIMAL(20,0); one only the deprecated signed-order
 /// `min`/`max` gave is unknown. An INT96 bound is unknown:
 /// the format leaves its order undefined, and writers that kept one compared the
@@ -216,7 +220,7 @@ fn statValue(elem: parquet.SchemaElement, meta: parquet.ColumnMetaData, raw: ?[]
     const b = raw orelse return null;
     if (meta.ty == .int96 or elem.ty != meta.ty) return null;
     const v = plainValue(elem, meta.ty, b) catch return null;
-    if (v == .string or v == .bytes) return null;
+    if (v == .string or v == .bytes) return if (meta.stats.type_order and !meta.stats.legacy) v else null;
     if (unsignedBits(elem)) |bits| {
         if (meta.stats.legacy) return null;
         if (v == .int) return .{ .int = types.unsignedOf(bits, v.int) };
@@ -344,6 +348,69 @@ test "a BYTE_ARRAY statistic is the value's bytes, not a length-prefixed PLAIN v
     try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "d", .op = .gt, .value = .{ .int = 100 } }}));
     try testing.expect(!groupMayMatch(&schema, &leaves, g, &.{.{ .column = "d", .op = .gt, .value = .{ .int = 4_294_967_301 } }}));
     try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "s", .op = .eq, .value = .{ .string = "zz" } }}));
+}
+
+test "text bounds prune as unsigned bytes only from min_value/max_value of a column the footer orders by type" {
+    const schema = [_]parquet.SchemaElement{
+        .{ .name = "root", .num_children = 1 },
+        .{ .name = "s", .ty = .byte_array, .repetition = .optional, .converted_type = 0 },
+    };
+    const leaves = [_]Leaf{.{ .schema_idx = 1, .chunk_idx = 0, .name = "s", .max_def = 1, .max_rep = 0 }};
+    const stat: parquet.Statistics = .{ .min = "apple", .max = "mango", .type_order = true };
+    var chunks = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .byte_array, .stats = stat } }};
+    const g = parquet.RowGroup{ .columns = &chunks, .num_rows = 2 };
+    const eq = struct {
+        fn b(v: []const u8) [1]Bound {
+            return .{.{ .column = "s", .op = .eq, .value = .{ .string = v } }};
+        }
+    }.b;
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &eq("banana")));
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &eq("mango")));
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &eq("zebra")));
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &eq("Apple")));
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &eq("évora")));
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &.{.{ .column = "s", .op = .gt, .value = .{ .string = "mango" } }}));
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "s", .op = .ge, .value = .{ .string = "mango" } }}));
+    try testing.expect(!groupMayHoldKeys(&schema, &leaves, g, &.{.{ .column = "s", .values = &.{ .{ .string = "zebra" }, .{ .string = "aardvark" } } }}));
+    try testing.expect(groupMayHoldKeys(&schema, &leaves, g, &.{.{ .column = "s", .values = &.{ .{ .string = "zebra" }, .{ .string = "kiwi" } } }}));
+    try testing.expect(!groupBeatsThreshold(&schema, &leaves, g, .{ .column = "s", .desc = true, .full = true, .value = .{ .string = "pear" } }));
+    try testing.expect(groupBeatsThreshold(&schema, &leaves, g, .{ .column = "s", .desc = false, .full = true, .value = .{ .string = "pear" } }));
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &.{.{ .column = "s", .op = .eq, .value = .{ .date = 0 } }}));
+
+    var unordered = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .byte_array, .stats = .{ .min = "apple", .max = "mango" } } }};
+    try testing.expect(groupMayMatch(&schema, &leaves, .{ .columns = &unordered, .num_rows = 2 }, &eq("zebra")));
+    var legacy = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .byte_array, .stats = .{ .min = "apple", .max = "mango", .legacy = true, .type_order = true } } }};
+    try testing.expect(groupMayMatch(&schema, &leaves, .{ .columns = &legacy, .num_rows = 2 }, &eq("zebra")));
+    try testing.expect(minMaxOf(&schema, &leaves, &.{g}, "s") == null);
+}
+
+test "a footer's column orders mark the chunks of each column ordered by type" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const path = try std.fs.path.join(a, &.{ dir, "t.parquet" });
+    const schema = types.Schema{ .fields = &.{
+        .{ .name = "s", .ty = types.Type.init(.string).asNullable() },
+        .{ .name = "n", .ty = types.Type.init(.int).asNullable() },
+    } };
+    var w = try @import("write.zig").Writer.open(a, path, schema, .snappy, .truncate);
+    var ss = column.Builder.init(a, schema.fields[0].ty);
+    var ns = column.Builder.init(a, schema.fields[1].ty);
+    for ([_][]const u8{ "b", "a", "c" }, 0..) |s, i| {
+        try ss.append(.{ .string = s });
+        try ns.append(.{ .int = @intCast(i) });
+    }
+    var cols = [_]column.Column{ try ss.finish(), try ns.finish() };
+    try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 3 });
+    try w.close();
+    const r = try Reader.open(a, path);
+    defer r.close();
+    for (r.md.row_groups) |g| for (g.columns) |c| try testing.expect(c.meta.?.stats.type_order);
+    const no = [_]Bound{.{ .column = "s", .op = .gt, .value = .{ .string = "c" } }};
+    try testing.expect(!groupMayMatch(r.md.schema, r.leaves, r.md.row_groups[0], &no));
 }
 
 test "a statistic of a chunk stored as another physical type than its column's never prunes" {

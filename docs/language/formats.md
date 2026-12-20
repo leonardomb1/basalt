@@ -73,7 +73,11 @@ its column stands on and whatever constant it meets: a literal, a `$param` or
 `LET` of any type, a scalar subquery, or an expression of them
 (`dia >= CAST('2025-12-11' AS DATE)`, `date_add('day', -7, $since) <= dia`),
 folded once as a `WHERE` sent to a database is; one whose value changes from
-call to call (`random()`) skips nothing. An ungrouped `COUNT(*)`, `MIN(col)` and
+call to call (`random()`) skips nothing. A text column's statistics skip row
+groups where the footer orders the column by its type, as basalt and
+Arrow-based writers record it, comparing as basalt compares text, byte by byte;
+in a file with no such order, or only the older `min`/`max` statistics, a text
+comparison reads every row group. An ungrouped `COUNT(*)`, `MIN(col)` and
 `MAX(col)` alone, straight off a local file, are answered from its footer at any
 `-j`, reading no row, wherever every row group holds the column's statistics; a
 text or float column, or a row group without them, is read. A

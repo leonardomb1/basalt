@@ -367,6 +367,59 @@ test "a top-N hands its running bound only to its own Parquet read, and only thr
     }
 }
 
+test "a text column's min and max skip row groups for a filter and a join key, as an integer's do, and order a top-N byte by byte" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const T = basalt.types.Type;
+    const schema = basalt.types.Schema{ .fields = &.{
+        .{ .name = "id", .ty = T.init(.int).asNullable() },
+        .{ .name = "s", .ty = T.init(.string).asNullable() },
+    } };
+    var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "f.parquet" }), schema, .snappy, .truncate);
+    w.group_rows = 100;
+    var ids = basalt.column.Builder.init(a, schema.fields[0].ty);
+    var ss = basalt.column.Builder.init(a, schema.fields[1].ty);
+    for (0..1000) |i| {
+        try ids.append(.{ .int = @intCast(i) });
+        try ss.append(.{ .string = try std.fmt.allocPrint(a, "{s}{d:0>7}", .{ if (i >= 900) "é-" else "id-", i }) });
+    }
+    var cols = [_]basalt.column.Column{ try ids.finish(), try ss.finish() };
+    try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 1000 });
+    try w.close();
+    try tmp.dir.writeFile(.{ .sub_path = "keys.csv", .data = "s\nid-0000123\n" });
+    const cases = [_]struct { q: []const u8, want: []const u8, skipped: ?u64 = null }{
+        .{ .q = "SELECT COUNT(*) AS n, MIN(id) AS lo FROM '$B/f.parquet' WHERE s = 'id-0000123'", .want = "n,lo\n1,123\n", .skipped = 9 },
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/f.parquet' WHERE s >= 'é'", .want = "n\n100\n", .skipped = 9 },
+        .{ .q = "SELECT COUNT(*) AS n FROM '$B/f.parquet' WHERE s < 'id-0000100'", .want = "n\n100\n", .skipped = 9 },
+        .{ .q = "SELECT f.id FROM '$B/f.parquet' f JOIN '$B/keys.csv' k ON k.s = f.s", .want = "id\n123\n", .skipped = 9 },
+        .{ .q = "SELECT s FROM '$B/f.parquet' ORDER BY s LIMIT 2", .want = "s\nid-0000000\nid-0000001\n" },
+        .{ .q = "SELECT s FROM '$B/f.parquet' ORDER BY s DESC LIMIT 1", .want = "s\né-0000999\n" },
+    };
+    for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, a, c.q, "$B", base);
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        for ([_]usize{ 1, 4 }) |threads| {
+            var diag: Diag = .{};
+            var summary: basalt.obs.Summary = .{ .run_id = 0 };
+            _ = try exec(alloc, script, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+            const out = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+            std.testing.expectEqualStrings(c.want, out) catch |e| {
+                std.debug.print("{s} at -j {d}\n", .{ c.q, threads });
+                return e;
+            };
+            if (c.skipped) |n| if (threads == 1) std.testing.expectEqual(n, summary.pushdown.row_groups_skipped) catch |e| {
+                std.debug.print("{s}: groups skipped\n", .{c.q});
+                return e;
+            };
+        }
+    }
+}
+
 test "COUNT(col) of a Parquet file is answered from its footer: the rows less the column's NULLs, no row read" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
