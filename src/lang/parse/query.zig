@@ -2483,9 +2483,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 if (a.arg) |arg| try ast.fieldsOf(arg, &needed);
             }
             try needed.appendSlice(real_keys);
-            for (needed.items) |q0| {
-                if (q0.dollar) continue;
-                const q = stripQual(q0, &aliases);
+            for (needed.items) |q| {
+                if (q.dollar) continue;
                 const have = for (kept.items) |it| {
                     if (it == .field and qualEql(it.field, q)) break true;
                     if (q.parts.len == 1 and std.mem.eql(u8, itemLabel(it), q.last())) break true;
