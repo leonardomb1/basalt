@@ -34,6 +34,17 @@
 //! of the PLAIN size for that comparison; giving it up rebuilds PLAIN from them,
 //! which the byte cap bounds.
 //!
+//! Under `encodings = 'auto'`, the default, a chunk without a dictionary may take a
+//! DELTA encoding instead of PLAIN (`dictChoice`, `pagesChoice`): INT32 and INT64
+//! values (ints, dates, times, timestamps, decimals stored in them)
+//! DELTA_BINARY_PACKED, which also competes with an integer chunk's dictionary;
+//! BYTE_ARRAY values DELTA_LENGTH_BYTE_ARRAY, or DELTA_BYTE_ARRAY where neighbours
+//! share long prefixes. The pages are still built PLAIN and sealed at
+//! `page_target_bytes` of PLAIN values, and each is encoded at the flush, so rows per
+//! page, levels, statistics and the byte cap are what PLAIN gives. Data pages stay
+//! V1. `encodings = 'plain'` writes PLAIN and dictionary pages alone, byte for byte
+//! what the writer wrote before, for a reader that knows no DELTA encoding.
+//!
 //! The footer gives every leaf column its sort order (`column_orders`, each the
 //! type-defined order): Arrow-based readers trust a chunk's min and max only when
 //! it is given, and without it ignored every statistic basalt wrote.
@@ -83,6 +94,7 @@ const Batch = @import("../../exec/batch.zig").Batch;
 const column = @import("../../exec/column.zig");
 const keyhash = @import("../../exec/keyhash.zig");
 const minmax = @import("../../exec/minmax.zig");
+const encoding = @import("encoding.zig");
 const Decimal = @import("../../exec/value.zig").Decimal;
 const Value = @import("../../exec/value.zig").Value;
 
@@ -169,6 +181,15 @@ pub const row_group_rows = 100_000;
 pub const row_group_bytes = 128 << 20;
 
 pub const page_target_bytes = 1 << 20;
+
+/// Which page encodings a writer may choose: `auto` a DELTA encoding where it is
+/// smaller, `plain` PLAIN and dictionary pages alone.
+pub const Encodings = enum { auto, plain };
+
+comptime {
+    if (@import("builtin").cpu.arch.endian() != .little)
+        @compileError("the parquet writer reads its PLAIN pages' integers in host order");
+}
 
 const Mapping = struct {
     phys: parquet.PhysicalType,
@@ -543,6 +564,8 @@ const ChunkMeta = struct {
     offset: i64,
     dict_offset: i64 = 0,
     dict: bool = false,
+    /// A chunk's data pages' encoding when it has no dictionary.
+    encoding: parquet.Encoding = .plain,
     num_values: i64,
     uncompressed: i64,
     compressed: i64,
@@ -574,6 +597,8 @@ pub const Writer = struct {
     lays: []const Lay,
     paths: []const []const []const u8,
     compression: codec.Codec,
+    /// Set after `open`, as `field_ids` is; an encoder `openEncoder` opens takes it.
+    encodings: Encodings = .auto,
     cols: []ColBuf,
     rows: usize = 0,
     total_rows: i64 = 0,
@@ -755,8 +780,8 @@ pub const Writer = struct {
         var group_bytes: i64 = 0;
 
         for (self.cols, chunks, self.maps) |*cb, *cm, m| {
-            const use_dict = cb.dict_ok and cb.entries() > 0 and dictSmaller(cb, m);
-            if (use_dict) {
+            const held = try self.dictChoice(cb, m);
+            if (held == .rle_dictionary) {
                 cm.* = try self.writeDictChunk(cb, m);
                 group_bytes += cm.uncompressed;
                 cb.reset();
@@ -764,22 +789,26 @@ pub const Writer = struct {
             }
             if (cb.dict_ok) try cb.rebuildPlain(sa);
             try cb.sealPage(sa);
+            const pick = if (held) |e| Pick{ .encoding = e } else try self.pagesChoice(sa, cb, m);
 
             const start = self.offset;
             var values: i64 = 0;
             var uncompressed: i64 = 0;
             var compressed: i64 = 0;
 
-            for (cb.pages.items) |pgm| {
+            for (cb.pages.items, 0..) |pgm, i| {
                 var body = List(u8).init(sa);
                 try appendLevels(&body, pgm.reps, cb.rep_width);
                 try appendLevels(&body, pgm.defs, cb.def_width);
-                try body.appendSlice(pgm.values);
+                if (i == 0 and pick.first != null)
+                    try body.appendSlice(pick.first.?)
+                else
+                    try appendValues(sa, &body, pick.encoding, m.phys, pgm.values);
 
                 const raw = body.items;
                 const packed_body = try codec.compress(sa, self.compression, raw);
                 var hdr = List(u8).init(sa);
-                try writePageHeader(&hdr, raw.len, packed_body.len, pgm.rows, std.hash.Crc32.hash(packed_body));
+                try writePageHeader(&hdr, pick.encoding, raw.len, packed_body.len, pgm.rows, std.hash.Crc32.hash(packed_body));
                 try self.emit(hdr.items);
                 try self.emit(packed_body);
 
@@ -796,6 +825,7 @@ pub const Writer = struct {
                 .nulls = cb.nulls,
                 .min = try ownOpt(self.arena, cb.bounds.min),
                 .max = try ownOpt(self.arena, cb.bounds.max),
+                .encoding = pick.encoding,
             };
             group_bytes += uncompressed;
             cb.reset();
@@ -808,6 +838,57 @@ pub const Writer = struct {
         });
         self.rows = 0;
         _ = self.scratch.reset(.retain_capacity);
+    }
+
+    /// How a chunk still holding its dictionary is written, by encoded size before
+    /// the page codec over the whole chunk: as that dictionary where it is smaller
+    /// than PLAIN; but an INT32 or INT64 chunk under `encodings = 'auto'` also has its
+    /// values, read back through the dictionary in row order, DELTA_BINARY_PACKED,
+    /// which wins where it is smaller than both (sorted or clustered keys), and PLAIN
+    /// where neither is. Null leaves the choice to `pagesChoice`.
+    fn dictChoice(self: *const Writer, cb: *const ColBuf, m: Mapping) !?parquet.Encoding {
+        if (!cb.dict_ok or cb.entries() == 0) return null;
+        const dict = dictSize(cb, m);
+        if (self.encodings == .auto and (m.phys == .int32 or m.phys == .int64)) {
+            const delta = switch (m.phys) {
+                .int32 => try dictDeltaLen(i32, cb),
+                else => try dictDeltaLen(i64, cb),
+            };
+            if (delta < @min(dict, cb.plain)) return .delta_binary_packed;
+            return if (dict < cb.plain) .rle_dictionary else .plain;
+        }
+        return if (dict < cb.plain) .rle_dictionary else null;
+    }
+
+    /// How a chunk of PLAIN pages is written under `encodings = 'auto'`, chosen once
+    /// from its first page by encoded size before the page codec: INT32 and INT64
+    /// values DELTA_BINARY_PACKED where that is smaller than PLAIN; BYTE_ARRAY values
+    /// DELTA_LENGTH_BYTE_ARRAY where that is, or DELTA_BYTE_ARRAY where shared
+    /// prefixes take it to three quarters of that or less, as rebuilding each value
+    /// from the one before costs a reader more than slicing it out. Any other type,
+    /// and `encodings = 'plain'`, stays PLAIN. The first page's values come encoded
+    /// with the choice, so they are not encoded twice.
+    fn pagesChoice(self: *const Writer, sa: std.mem.Allocator, cb: *const ColBuf, m: Mapping) !Pick {
+        if (self.encodings == .plain or cb.pages.items.len == 0) return .{};
+        const page = cb.pages.items[0].values;
+        switch (m.phys) {
+            .int32, .int64 => {
+                var d = List(u8).init(sa);
+                try appendValues(sa, &d, .delta_binary_packed, m.phys, page);
+                return if (d.items.len < page.len) .{ .encoding = .delta_binary_packed, .first = d.items } else .{};
+            },
+            .byte_array => {
+                const vals = try plainByteArrays(sa, page);
+                var lens = List(u8).init(sa);
+                try encoding.encodeDeltaLengthByteArray(sa, &lens, vals);
+                var prefixed = List(u8).init(sa);
+                try encoding.encodeDeltaByteArray(sa, &prefixed, vals);
+                if (prefixed.items.len < page.len and prefixed.items.len * 4 <= lens.items.len * 3)
+                    return .{ .encoding = .delta_byte_array, .first = prefixed.items };
+                return if (lens.items.len < page.len) .{ .encoding = .delta_length_byte_array, .first = lens.items } else .{};
+            },
+            else => return .{},
+        }
     }
 
     fn writeDictChunk(self: *Writer, cb: *ColBuf, m: Mapping) !ChunkMeta {
@@ -844,7 +925,7 @@ pub const Writer = struct {
 
         const packed_body = try codec.compress(sa, self.compression, body.items);
         var hdr = List(u8).init(sa);
-        try writeDictDataPageHeader(&hdr, body.items.len, packed_body.len, cb.defs.items.len, std.hash.Crc32.hash(packed_body));
+        try writePageHeader(&hdr, .rle_dictionary, body.items.len, packed_body.len, cb.defs.items.len, std.hash.Crc32.hash(packed_body));
         try self.emit(hdr.items);
         try self.emit(packed_body);
         uncompressed += @intCast(hdr.items.len + body.items.len);
@@ -1046,7 +1127,7 @@ pub const Writer = struct {
             try w.structBegin();
             try w.writeI32(1, @intFromEnum(m.phys));
             try w.listBegin(2, .i32, 1);
-            try w.writeZigZag(@intFromEnum(if (c.dict) parquet.Encoding.rle_dictionary else parquet.Encoding.plain));
+            try w.writeZigZag(@intFromEnum(if (c.dict) parquet.Encoding.rle_dictionary else c.encoding));
             try w.listBegin(3, .binary, path.len);
             for (path) |part| {
                 try w.writeVarint(part.len);
@@ -1096,6 +1177,7 @@ pub const Writer = struct {
             .lays = self.lays,
             .paths = self.paths,
             .compression = self.compression,
+            .encodings = self.encodings,
             .cols = cols,
             .groups = List(RowGroupMeta).init(arena),
             .group_rows = unit_group_rows,
@@ -1332,8 +1414,10 @@ fn timeVariant(w: *thrift.Writer, id: i16, utc: bool) !void {
     try w.structEnd();
 }
 
+/// A V1 data page's header, its values in `enc` and its levels RLE.
 fn writePageHeader(
     out: *List(u8),
+    enc: parquet.Encoding,
     uncompressed: usize,
     compressed: usize,
     values: usize,
@@ -1348,7 +1432,7 @@ fn writePageHeader(
     try w.fieldBegin(.@"struct", 5);
     try w.structBegin();
     try w.writeI32(1, @intCast(values));
-    try w.writeI32(2, @intFromEnum(parquet.Encoding.plain));
+    try w.writeI32(2, @intFromEnum(enc));
     try w.writeI32(3, @intFromEnum(parquet.Encoding.rle));
     try w.writeI32(4, @intFromEnum(parquet.Encoding.rle));
     try w.structEnd();
@@ -1427,19 +1511,7 @@ fn runLen(comptime T: type, vals: []const T, at: usize) usize {
 fn packBits(comptime T: type, out: *List(u8), vals: []const T, width: u8) !void {
     const groups = (vals.len + 7) / 8;
     try varint.write(out, (@as(u64, groups) << 1) | 1);
-    var bit_buf: u64 = 0;
-    var bit_n: u7 = 0;
-    for (0..groups * 8) |k| {
-        const v: u64 = if (k < vals.len) vals[k] else 0;
-        bit_buf |= v << @intCast(bit_n);
-        bit_n += @intCast(width);
-        while (bit_n >= 8) {
-            try out.append(@intCast(bit_buf & 0xFF));
-            bit_buf >>= 8;
-            bit_n -= 8;
-        }
-    }
-    if (bit_n > 0) try out.append(@intCast(bit_buf & 0xFF));
+    try encoding.packLsb(T, out, vals, groups * 8, @intCast(width));
 }
 
 const slice_rows = 1024;
@@ -2291,13 +2363,56 @@ fn readStats(arena: std.mem.Allocator, bytes: []const u8, md: parquet.FileMetaDa
     return out.toOwnedSlice();
 }
 
-/// Whether the chunk is smaller as a dictionary plus bit-packed indices than as
-/// PLAIN values, before compression. Unique ids and timestamps stay PLAIN.
-fn dictSmaller(cb: *const ColBuf, m: Mapping) bool {
+/// The chunk's size as a dictionary plus bit-packed indices, before compression,
+/// which `dictChoice` holds against PLAIN's. Unique ids and timestamps stay PLAIN.
+fn dictSize(cb: *const ColBuf, m: Mapping) usize {
     const entries = cb.entries();
     const dict = cb.dict_bytes + if (m.phys == .byte_array) 4 * entries else 0;
     const indices = (cb.dict_idx.items.len * indexWidth(entries) + 7) / 8;
-    return dict + indices < cb.plain;
+    return dict + indices;
+}
+
+/// The bytes a dictionary-held chunk of `T`s takes DELTA_BINARY_PACKED, its values
+/// read back through the dictionary in row order; the trial's buffers are freed
+/// at once, as a lane may hold several such chunks.
+fn dictDeltaLen(comptime T: type, cb: *const ColBuf) !usize {
+    const vals = try platform.gpa.alloc(T, cb.dict_idx.items.len);
+    defer platform.gpa.free(vals);
+    const raw = cb.fixed_raw.items;
+    for (vals, cb.dict_idx.items) |*v, ix| v.* = std.mem.readInt(T, raw[ix * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+    var out = List(u8).init(platform.gpa);
+    defer out.deinit();
+    try encoding.encodeDeltaBinaryPacked(T, &out, vals);
+    return out.items.len;
+}
+
+/// A chunk's data page encoding, and its first page's values already in it.
+const Pick = struct { encoding: parquet.Encoding = .plain, first: ?[]const u8 = null };
+
+/// A page's PLAIN values `plain` appended to `body` in `enc`: PLAIN, or a DELTA
+/// encoding `dictChoice` or `pagesChoice` chose for its physical type `phys`.
+fn appendValues(sa: std.mem.Allocator, body: *List(u8), enc: parquet.Encoding, phys: parquet.PhysicalType, plain: []const u8) !void {
+    switch (enc) {
+        .delta_binary_packed => switch (phys) {
+            .int32 => try encoding.encodeDeltaBinaryPacked(i32, body, std.mem.bytesAsSlice(i32, plain)),
+            else => try encoding.encodeDeltaBinaryPacked(i64, body, std.mem.bytesAsSlice(i64, plain)),
+        },
+        .delta_length_byte_array => try encoding.encodeDeltaLengthByteArray(sa, body, try plainByteArrays(sa, plain)),
+        .delta_byte_array => try encoding.encodeDeltaByteArray(sa, body, try plainByteArrays(sa, plain)),
+        else => try body.appendSlice(plain),
+    }
+}
+
+/// A PLAIN BYTE_ARRAY page's values, each written as its 4-byte length and bytes.
+fn plainByteArrays(sa: std.mem.Allocator, plain: []const u8) ![]const []const u8 {
+    var out = std.ArrayList([]const u8).empty;
+    var at: usize = 0;
+    while (at < plain.len) {
+        const n = std.mem.readInt(u32, plain[at..][0..4], .little);
+        try out.append(sa, plain[at + 4 ..][0..n]);
+        at += 4 + n;
+    }
+    return out.items;
 }
 
 /// At least 1: a one-entry dictionary with width 0 is legal, but not every reader
@@ -2324,23 +2439,6 @@ fn writeDictPageHeader(out: *List(u8), uncompressed: usize, compressed: usize, v
     try w.structBegin();
     try w.writeI32(1, @intCast(values));
     try w.writeI32(2, @intFromEnum(parquet.Encoding.plain));
-    try w.structEnd();
-    try w.structEnd();
-}
-
-fn writeDictDataPageHeader(out: *List(u8), uncompressed: usize, compressed: usize, values: usize, crc: u32) !void {
-    var w = thrift.Writer.init(out);
-    try w.structBegin();
-    try w.writeI32(1, @intFromEnum(parquet.PageType.data_page));
-    try w.writeI32(2, @intCast(uncompressed));
-    try w.writeI32(3, @intCast(compressed));
-    try w.writeI32(4, @bitCast(crc));
-    try w.fieldBegin(.@"struct", 5);
-    try w.structBegin();
-    try w.writeI32(1, @intCast(values));
-    try w.writeI32(2, @intFromEnum(parquet.Encoding.rle_dictionary));
-    try w.writeI32(3, @intFromEnum(parquet.Encoding.rle));
-    try w.writeI32(4, @intFromEnum(parquet.Encoding.rle));
     try w.structEnd();
     try w.structEnd();
 }
@@ -2721,6 +2819,113 @@ test "a moderate write is one row group, whether written directly or through a u
         const md = try parquet.parseFile(a, bytes);
         try testing.expectEqual(@as(usize, 1), md.row_groups.len);
         try testing.expectEqual(@as(i64, n), md.row_groups[0].num_rows);
+    }
+}
+
+/// Test rows: column `c` of row `i` for the encoding-choice test, `rnd` a
+/// full-range 64-bit value of the row.
+fn encValue(a: std.mem.Allocator, c: usize, i: usize, rnd: u64) !Value {
+    const n: i64 = @intCast(i);
+    return switch (c) {
+        0 => .{ .int = n },
+        1 => if (i % 10 == 9) .null else .{ .int = @divTrunc(n, 4) },
+        2 => .{ .int = @mod(n, 5) * 100 },
+        3 => .{ .int = @bitCast(rnd) },
+        4 => .{ .date = @intCast(20_000 + @divTrunc(n, 10)) },
+        5 => .{ .decimal = .{ .unscaled = @mod(n * 37, 1_000_003) - 500_000, .scale = 2 } },
+        6 => .{ .string = try msgfmt.allocPrint(a, "https://example.com/catalog/item-{d:0>8}", .{i}) },
+        7 => .{ .string = try msgfmt.allocPrint(a, "{x:0>16}", .{rnd}) },
+        8 => if (i % 7 == 0) .null else .{ .string = ([_][]const u8{ "red", "green", "blue" })[i % 3] },
+        9 => .{ .float = @as(f64, @floatFromInt(i)) * 0.5 },
+        10 => .{ .bool = i % 3 == 0 },
+        11 => .{ .decimal = .{ .unscaled = @as(i128, n) * 1_000_000_007, .scale = 2 } },
+        else => unreachable,
+    };
+}
+
+const enc_schema = types.Schema{ .fields = &.{
+    .{ .name = "id", .ty = types.Type.init(.int) },
+    .{ .name = "key", .ty = types.Type.init(.int).asNullable() },
+    .{ .name = "code", .ty = types.Type.init(.int) },
+    .{ .name = "rnd", .ty = types.Type.init(.int) },
+    .{ .name = "day", .ty = types.Type.init(.date) },
+    .{ .name = "amt", .ty = types.Type.decimal(9, 2) },
+    .{ .name = "url", .ty = types.Type.init(.string) },
+    .{ .name = "hex", .ty = types.Type.init(.string) },
+    .{ .name = "cat", .ty = types.Type.init(.string).asNullable() },
+    .{ .name = "f", .ty = types.Type.init(.float) },
+    .{ .name = "ok", .ty = types.Type.init(.bool) },
+    .{ .name = "wide", .ty = types.Type.decimal(30, 2) },
+} };
+
+test "under `encodings = 'auto'` each chunk takes the DELTA encoding smaller than its dictionary and PLAIN, its pages saying so, written directly or through a unit encoder; `plain` keeps PLAIN and dictionary pages; every value reads back" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+
+    const n = 30_000;
+    const rnds = try a.alloc(u64, n);
+    var x: u64 = 0x9E37_79B9_7F4A_7C15;
+    for (rnds) |*r| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        r.* = x;
+    }
+    const cols = try a.alloc(column.Column, enc_schema.fields.len);
+    for (cols, enc_schema.fields, 0..) |*c, f, ci| {
+        var b = try column.Builder.initCapacity(a, f.ty, n);
+        for (0..n) |i| try b.append(try encValue(a, ci, i, rnds[i]));
+        c.* = try b.finish();
+    }
+    const batch = Batch{ .schema = &enc_schema, .columns = cols, .len = n };
+
+    const D = parquet.Encoding;
+    const auto = [_]D{ .delta_binary_packed, .delta_binary_packed, .rle_dictionary, .plain, .delta_binary_packed, .delta_binary_packed, .delta_byte_array, .delta_length_byte_array, .rle_dictionary, .plain, .plain, .plain };
+    const plain = [_]D{ .plain, .rle_dictionary, .rle_dictionary, .plain, .rle_dictionary, .plain, .plain, .plain, .rle_dictionary, .plain, .plain, .plain };
+    for ([_]struct { e: Encodings, unit: bool, want: []const D }{
+        .{ .e = .auto, .unit = false, .want = &auto },
+        .{ .e = .auto, .unit = true, .want = &auto },
+        .{ .e = .plain, .unit = false, .want = &plain },
+        .{ .e = .plain, .unit = true, .want = &plain },
+    }, 0..) |tc, k| {
+        const name = try msgfmt.allocPrint(a, "e{d}.parquet", .{k});
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        var w = try Writer.open(a, path, enc_schema, .snappy, .truncate);
+        w.encodings = tc.e;
+        if (tc.unit) {
+            const u = try w.openUnit(a);
+            try u.vtable.write(u.ptr, a, batch);
+            try u.vtable.seal(u.ptr);
+            try u.vtable.commit(u.ptr);
+        } else try w.writeBatch(a, batch);
+        try w.close();
+
+        const bytes = try tmp.dir.readFileAlloc(a, name, 1 << 24);
+        const md = try parquet.parseFile(a, bytes);
+        try testing.expectEqual(@as(usize, 1), md.row_groups.len);
+        for (md.row_groups[0].columns, tc.want, 0..) |c, want, ci| {
+            const meta = c.meta.?;
+            errdefer std.debug.print("{s} column {s}: {any}\n", .{ @tagName(tc.e), enc_schema.fields[ci].name, meta.encodings });
+            try testing.expectEqualSlices(D, &.{want}, meta.encodings);
+            const page = try parquet.parsePageHeader(bytes[@intCast(meta.data_page_offset)..]);
+            try testing.expectEqual(want, page.encoding);
+        }
+
+        const r = try pqdecode.Reader.open(a, path);
+        var seen: usize = 0;
+        while (try r.next(a)) |back| {
+            for (0..back.len) |j| for (back.columns, 0..) |col, ci| {
+                const want = try encValue(a, ci, seen + j, rnds[seen + j]);
+                const got = col.getValue(j);
+                if (want == .null) try testing.expect(got.isNull()) else try testing.expectEqual(std.math.Order.eq, eval.compareValues(want, got).?);
+            };
+            seen += back.len;
+        }
+        try testing.expectEqual(@as(usize, n), seen);
     }
 }
 

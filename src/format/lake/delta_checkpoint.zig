@@ -224,9 +224,10 @@ fn commitTime(arena: std.mem.Allocator, url: []const u8) ?i64 {
 
 pub const Written = struct { version: u64, rows: u64, bytes: u64, adds: u64, keep_log_ms: ?i64 = null };
 
-/// The checkpoint of `root`'s table at `version`, written, and `_last_checkpoint`
-/// pointed at it; `now_ms` decides which tombstones have expired.
-pub fn write(arena: std.mem.Allocator, root: []const u8, version: u64, now_ms: i64) !Written {
+/// The checkpoint of `root`'s table at `version`, written with the page encodings
+/// of the write that committed it, and `_last_checkpoint` pointed at it; `now_ms`
+/// decides which tombstones have expired.
+pub fn write(arena: std.mem.Allocator, root: []const u8, version: u64, now_ms: i64, encodings: pqwrite.Encodings) !Written {
     const s = try delta.snapshotWhole(arena, root, version);
     const whole = s.whole.?;
     const v2 = usesV2(s);
@@ -235,6 +236,7 @@ pub fn write(arena: std.mem.Allocator, root: []const u8, version: u64, now_ms: i
     const local = !objstore.isRemote(final);
     const path = if (local) try msgfmt.allocPrint(arena, "{s}{s}.{d:0>20}.checkpoint.parquet.{s}.tmp", .{ root, delta.log_dir, version, &dlog.uuid() }) else final;
     const w = try pqwrite.Writer.openPhysical(arena, path, schema.schema, .snappy, .truncate, schema.phys);
+    w.encodings = encodings;
     var done = false;
     defer if (!done) {
         w.abort();

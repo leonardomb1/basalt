@@ -571,6 +571,48 @@ test "a set operation writes a NULL from any branch into parquet, the column nul
     }
 }
 
+/// The encodings `name`'s footer gives column `col` across its row groups, each once.
+fn parquetEncodings(a: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8, col: usize) ![]const basalt.parquet.Encoding {
+    const md = try basalt.parquet.parseFile(a, try tmp.dir.readFileAlloc(a, name, 1 << 26));
+    var out = std.array_list.Managed(basalt.parquet.Encoding).init(a);
+    for (md.row_groups) |g| for (g.columns[col].meta.?.encodings) |e| {
+        if (std.mem.indexOfScalar(basalt.parquet.Encoding, out.items, e) == null) try out.append(e);
+    };
+    return out.items;
+}
+
+test "a parquet write takes a DELTA encoding where a column chunk is smaller with it, on lanes or not, and `encodings = 'plain'` keeps PLAIN and dictionary pages; both read back as the same rows" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const script =
+        \\LOAD INTO '$B/src.parquet' AS SELECT range AS id, range % 5 AS k,
+        \\  'https://example.com/item-' || lpad(CAST(range AS STRING), 8, '0') AS url, md5(CAST(range AS STRING)) AS hex,
+        \\  CASE WHEN range % 3 = 0 THEN NULL ELSE date_add('day', CAST(range / 100 AS INT), DATE '2000-01-01') END AS day,
+        \\  CAST(range % 1000 AS DOUBLE) / 8 AS f
+        \\  FROM range(250000);
+        \\LOAD INTO '$B/auto.parquet' AS SELECT * FROM '$B/src.parquet' WHERE id >= 0;
+        \\LOAD INTO '$B/plain.parquet' WITH (encodings = 'plain') AS SELECT * FROM '$B/src.parquet' WHERE id >= 0;
+        \\LOAD INTO '$B/auto.csv' AS SELECT * FROM '$B/auto.parquet' ORDER BY id;
+        \\LOAD INTO '$B/plain.csv' AS SELECT * FROM '$B/plain.parquet' ORDER BY id;
+    ;
+    const D = basalt.parquet.Encoding;
+    for ([_]usize{ 1, 4 }) |threads| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try checkAndRun(alloc, &tmp, script, threads, &.{});
+        const want = [_][]const D{ &.{.delta_binary_packed}, &.{.rle_dictionary}, &.{.delta_byte_array}, &.{.delta_length_byte_array}, &.{.delta_binary_packed}, &.{.rle_dictionary} };
+        for (want, 0..) |w, col| {
+            try std.testing.expectEqualSlices(D, w, try parquetEncodings(a, &tmp, "auto.parquet", col));
+            for (try parquetEncodings(a, &tmp, "plain.parquet", col)) |e| try std.testing.expect(e == .plain or e == .rle_dictionary);
+        }
+        const auto = try tmp.dir.readFileAlloc(a, "auto.csv", 1 << 26);
+        try std.testing.expect(std.mem.count(u8, auto, "\n") == 250_001);
+        try std.testing.expectEqualStrings(try tmp.dir.readFileAlloc(a, "plain.csv", 1 << 26), auto);
+    }
+}
+
 /// A stored zip whose one member, `p.parquet`, holds `x`: the refusal comes from the
 /// member's name, before anything reads it.
 const parquet_member_zip = "\x50\x4b\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x21\x5c\x83\x16\xdc\x8c\x01\x00\x00\x00\x01\x00\x00\x00\x09\x00\x00\x00\x70\x2e\x70\x61\x72\x71\x75\x65\x74\x78\x50\x4b\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00\x21\x5c\x83\x16\xdc\x8c\x01\x00\x00\x00\x01\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00\x70\x2e\x70\x61\x72\x71\x75\x65\x74\x50\x4b\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x37\x00\x00\x00\x28\x00\x00\x00\x00\x00";

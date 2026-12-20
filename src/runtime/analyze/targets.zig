@@ -20,6 +20,7 @@ const fail = @import("../analyze.zig").fail;
 const folder = @import("../../store/folder.zig");
 const ftp = @import("../../store/ftp.zig");
 const pqdecode = @import("../../format/parquet/read.zig");
+const pqwrite = @import("../../format/parquet/write.zig");
 const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const table_builtins = @import("../connect/table_builtins.zig");
@@ -237,6 +238,30 @@ pub fn parquetCodecFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag)
     return fail(diag, "unknown Parquet compression `{s}` (snappy, gzip, none)", .{s});
 }
 
+/// A Parquet sink's page encodings, `encodings = 'auto' | 'plain'`, auto when unset:
+/// auto lets each column chunk take a DELTA encoding where that is smaller
+/// (`parquet/write.zig`), plain keeps PLAIN and dictionary pages, for a reader that
+/// knows no DELTA encoding. A Delta or Iceberg table's data files take it too; any
+/// other target refuses it, as `parquetCodecFromHints` refuses `compression`. A
+/// value known only when the statement runs is checked then.
+pub fn parquetEncodingsFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!pqwrite.Encodings {
+    const h = for (hints) |h| {
+        if (std.mem.eql(u8, h.key, "encodings")) break h;
+    } else return .auto;
+    const file = std.mem.eql(u8, w.connector, "csv") and w.target.len > 0;
+    const fmt = if (file) try writeFormat(w, hints, diag) else null;
+    if (fmt != .parquet and fmt != .delta and fmt != .iceberg)
+        return fail(diag, "`encodings` applies to a Parquet file target only, or a Delta or Iceberg table's data files: it says which page encodings the Parquet writer may choose", .{});
+    const s = switch (h.value) {
+        .str, .ident => |x| x,
+        .later, .expr => return .auto,
+        .flag, .int => return fail(diag, "`encodings` is a quoted name: 'auto' (the default, a DELTA encoding where a column chunk is smaller with it) or 'plain' (PLAIN and dictionary pages only)", .{}),
+    };
+    if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+    if (std.ascii.eqlIgnoreCase(s, "plain")) return .plain;
+    return fail(diag, "unknown Parquet `encodings = '{s}'` ('auto', the default, takes a DELTA encoding where a column chunk is smaller with it; 'plain' keeps PLAIN and dictionary pages only)", .{s});
+}
+
 /// An Avro sink's block codec, `compression = 'deflate' | 'snappy' | 'none'`,
 /// deflate when unset, the one codec besides none that every Avro reader must read.
 /// Only an Avro target reads this; `parquetCodecFromHints` refuses the key elsewhere.
@@ -345,7 +370,7 @@ pub fn jsonShapeFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Er
 /// is `.csv`, its keys still checked by each format's parser so it refuses theirs.
 pub const WriteOptions = union(FileFormat) {
     csv: void,
-    parquet: pqcodec.Codec,
+    parquet: ParquetOptions,
     arrow: void,
     xlsx: []const u8,
     json: jsonwrite.Shape,
@@ -356,6 +381,9 @@ pub const WriteOptions = union(FileFormat) {
     avro: avrowrite.Codec,
 };
 
+/// A Parquet file write's page codec and the page encodings it may choose.
+pub const ParquetOptions = struct { codec: pqcodec.Codec = .snappy, encodings: pqwrite.Encodings = .auto };
+
 /// An Iceberg write's options: its data file codec, the table's partitioning and
 /// sort order, a schema change the rows may make, and the format version.
 pub const IcebergOptions = @import("../../format/lake/iceberg_write.zig").Options;
@@ -364,6 +392,7 @@ pub const IcebergOptions = @import("../../format/lake/iceberg_write.zig").Option
 pub fn icebergOptions(in: WriteOptionsIn) Error!IcebergOptions {
     return .{
         .codec = in.codec,
+        .encodings = in.encodings,
         .partition_by = try partitionBy(in.arena, in.hints, in.diag),
         .sort_by = try listHint(in.arena, in.hints, "sort_by", in.diag),
         .evolve = try evolveOf(in.hints, in.diag),
@@ -393,6 +422,7 @@ pub fn formatVersion(hints: []const ast.Hint, diag: *Diag) Error!?i64 {
 /// columns.
 pub const DeltaOptions = struct {
     codec: pqcodec.Codec = .snappy,
+    encodings: pqwrite.Encodings = .auto,
     partition_by: ?[]const []const u8 = null,
     evolve: @import("../../format/lake/delta_write.zig").Evolve = .keep,
     /// An Iceberg table's options, for a folder that turns out to hold one; a
@@ -449,6 +479,7 @@ pub const WriteOptionsIn = struct {
     hints: []const ast.Hint,
     diag: *Diag,
     codec: pqcodec.Codec,
+    encodings: pqwrite.Encodings,
     shape: jsonwrite.Shape,
     names: xmlwrite.Names,
     sheet: []const u8,
@@ -460,6 +491,7 @@ pub fn writeOptions(arena: std.mem.Allocator, w: ast.Write, hints: []const ast.H
         .hints = hints,
         .diag = diag,
         .codec = try parquetCodecFromHints(w, hints, diag),
+        .encodings = try parquetEncodingsFromHints(w, hints, diag),
         .shape = try jsonShapeFromHints(w, hints, diag),
         .names = try xmlNamesFromHints(w, hints, diag),
         .sheet = try xlsxSheetFromHints(hints, diag),

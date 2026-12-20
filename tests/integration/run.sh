@@ -3087,6 +3087,20 @@ SELECT name, COUNT(*) AS n, SUM(val) AS s FROM '$out/vol.parquet' GROUP BY name 
     echo "SKIP parquet-chunk-sizes (no duckdb)"
   fi
 
+  # The DELTA encodings basalt writes by default, and `encodings = 'plain'`, must
+  # read back in another implementation: pyarrow, cell for cell against basalt's
+  # own reading. Skipped rather than failed when uv is absent, as above.
+  if command -v uv >/dev/null 2>&1; then
+    if uv run --quiet --with pyarrow python tests/integration/parquet_delta.py "$B" "$out" >"$out/delta.log" 2>&1; then
+      report parquet-delta-pyarrow ok
+    else
+      report parquet-delta-pyarrow bad
+      tail -8 "$out/delta.log"
+    fi
+  else
+    echo "SKIP parquet-delta-pyarrow (no uv)"
+  fi
+
   # Parquet over plain HTTP. This used to hit `std.fs.cwd().openFile("http://…")`
   # and fail with FileNotFound — documented as supported, never implemented. The
   # same fixture read locally is the oracle: identical rows, or the range

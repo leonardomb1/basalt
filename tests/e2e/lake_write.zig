@@ -282,6 +282,61 @@ test "Delta checkpoint: a commit at the table's interval writes one, carrying an
     try testing.expectEqualStrings("a,t,n,d\napp,1,4,d\n", try rows(a, &tmp, try std.fmt.allocPrint(a, "SELECT max(txn.appId) AS a, max(add.tags['t']) AS t, count(add.path) AS n, max(domainMetadata.domain) AS d FROM {s}", .{cp4})));
 }
 
+/// Whether a column chunk of a `.parquet` file under `dir` is DELTA-encoded: of
+/// the table's data files, or of its `_delta_log` checkpoints when `log`.
+fn anyDelta(a: std.mem.Allocator, tmp: *testing.TmpDir, dir: []const u8, log: bool) !bool {
+    var d = try tmp.dir.openDir(dir, .{ .iterate = true });
+    defer d.close();
+    var walk = try d.walk(a);
+    defer walk.deinit();
+    var files: usize = 0;
+    var delta = false;
+    while (try walk.next()) |e| {
+        if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".parquet")) continue;
+        if (log != std.mem.startsWith(u8, e.path, "_delta_log")) continue;
+        files += 1;
+        const md = try basalt.parquet.parseFile(a, try d.readFileAlloc(a, e.path, 1 << 26));
+        for (md.row_groups) |g| for (g.columns) |c| for (c.meta.?.encodings) |x| switch (x) {
+            .delta_binary_packed, .delta_length_byte_array, .delta_byte_array => delta = true,
+            else => {},
+        };
+    }
+    try testing.expect(files > 0);
+    return delta;
+}
+
+test "Parquet page encodings in lakes: a Delta table's data files and checkpoint and an Iceberg table's data files take DELTA encodings where smaller; `encodings = 'plain'` keeps them, the checkpoint its write makes too, to PLAIN and dictionary pages" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try load(&tmp, "LOAD INTO '$B/src.parquet' AS SELECT range AS id, md5(CAST(range AS STRING)) AS h, range % 3 AS k, range % 150 AS g FROM range(120000);", 1);
+    const from = "SELECT * FROM '$B/src.parquet' WHERE id >= 0";
+    for ([_][]const u8{ "d", "p" }) |t| {
+        const plain = std.mem.eql(u8, t, "p");
+        const opt = if (plain) ", encodings = 'plain'" else "";
+        try load(&tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/{s}/' WITH (format = 'delta', partition_by = 'g', table_properties = 'delta.checkpointInterval=1'{s}) AS {s};", .{ t, opt, from }), 1);
+        try load(&tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/{s}/' {s}AS {s};", .{ t, if (plain) "WITH (encodings = 'plain') " else "", from }), 4);
+        try testing.expect(exists(&tmp, try std.fmt.allocPrint(a, "{s}/_delta_log/00000000000000000001.checkpoint.parquet", .{t})));
+        try testing.expectEqual(!plain, try anyDelta(a, &tmp, t, false));
+        try testing.expectEqual(!plain, try anyDelta(a, &tmp, t, true));
+    }
+    for ([_][]const u8{ "i", "q" }) |t| {
+        const plain = std.mem.eql(u8, t, "q");
+        try load(&tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/{s}/' WITH (format = 'iceberg'{s}) AS {s};", .{ t, if (plain) ", encodings = 'plain'" else "", from }), 4);
+        try testing.expectEqual(!plain, try anyDelta(a, &tmp, t, false));
+    }
+    const q = "SELECT count(*) AS n, sum(id) AS s, count(DISTINCT h) AS h, sum(k) AS k FROM";
+    const want = "n,s,h,k\n240000,14399880000,120000,240000\n";
+    try testing.expectEqualStrings(want, try rows(a, &tmp, q ++ " '$B/d/'"));
+    try testing.expectEqualStrings(want, try rows(a, &tmp, q ++ " '$B/p/'"));
+    const once = "n,s,h,k\n120000,7199940000,120000,120000\n";
+    try testing.expectEqualStrings(once, try rows(a, &tmp, q ++ " '$B/i/'"));
+    try testing.expectEqualStrings(once, try rows(a, &tmp, q ++ " '$B/q/'"));
+}
+
 test "Delta file skipping: a filter on a column or a struct's field leaves out the files whose statistics rule it out, unopened, on one lane or four" {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
@@ -1034,7 +1089,7 @@ test "Delta deletion vectors: an UPSERT with no change data feed reads only the 
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const marker = "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
-    try load(&tmp, "LOAD INTO '$B/t/' WITH (format = 'delta', compression = 'none', table_properties = 'delta.enableDeletionVectors=true') AS SELECT id, amt, '" ++ marker ++ "' || CAST(id AS VARCHAR) AS note FROM '$B/a.csv';", 1);
+    try load(&tmp, "LOAD INTO '$B/t/' WITH (format = 'delta', compression = 'none', encodings = 'plain', table_properties = 'delta.enableDeletionVectors=true') AS SELECT id, amt, '" ++ marker ++ "' || CAST(id AS VARCHAR) AS note FROM '$B/a.csv';", 1);
     var dir = try tmp.dir.openDir("t", .{ .iterate = true });
     defer dir.close();
     var it = dir.iterate();

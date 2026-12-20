@@ -168,13 +168,15 @@ const impls = struct {
         }
 
         pub fn write(env: *Env, w: ast.Write, schema: types.Schema, mode: driver.FileMode) anyerror!driver.Sink {
-            const pw = pqwrite.Writer.open(env.arena, w.target, schema, env.write_opts.parquet, mode) catch |e|
+            const o = env.write_opts.parquet;
+            const pw = pqwrite.Writer.open(env.arena, w.target, schema, o.codec, mode) catch |e|
                 return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not open output parquet `{s}` ({s})", .{ w.target, try pathFail(env.arena, w.target, e) }));
+            pw.encodings = o.encodings;
             return pw.sink();
         }
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
-            return .{ .parquet = in.codec };
+            return .{ .parquet = .{ .codec = in.codec, .encodings = in.encodings } };
         }
     };
 
@@ -351,7 +353,7 @@ const impls = struct {
             _ = mode;
             const o = env.write_opts.delta;
             if (env.fmt_out == null) if (lake.detect(env.arena, w.target) catch null) |found| if (found.kind == .iceberg)
-                return writeIceberg(env, w, schema, .{ .codec = o.codec, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties, .equality = o.equality });
+                return writeIceberg(env, w, schema, .{ .codec = o.codec, .encodings = o.encodings, .partition_by = o.partition_by, .sort_by = o.sort_by, .evolve = o.evolve, .format_version = o.format_version, .properties = o.properties, .equality = o.equality });
             if (o.sort_by != null or o.format_version != null or o.equality)
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}` is an Iceberg table's option; `{s}` is a Delta table", .{ if (o.sort_by != null) "sort_by" else if (o.format_version != null) "format_version" else "equality_deletes", w.target }));
             if (w.mode == .upsert and w.mode.upsert.keys.len == 0)
@@ -359,6 +361,7 @@ const impls = struct {
             const evolve = if (w.insert != null and o.evolve == .keep) delta_write.Evolve.fill else o.evolve;
             const p = delta_write.planEvolving(env.arena, w.target, delta_write.modeOf(w.mode), env.fmt_out == .delta, o.partition_by, o.codec, schema, evolve) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
+            p.encodings = o.encodings;
             if (o.properties) |entries| delta_write.applyProperties(env.arena, p, try delta_write.propertiesOf(env.arena, entries)) catch |e|
                 return planErrT(env.diag, e, try pathFail(env.arena, w.target, e));
             if (w.changes) |ch| if (w.mode == .upsert) if (schema.indexOf(ch.position)) |i| if (schema.fields[i].ty.kind == .int) {
@@ -371,7 +374,7 @@ const impls = struct {
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
             const ice = try targets.icebergOptions(in);
-            return .{ .delta = .{ .codec = in.codec, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version, .properties = ice.properties, .equality = ice.equality } };
+            return .{ .delta = .{ .codec = in.codec, .encodings = in.encodings, .partition_by = ice.partition_by, .evolve = ice.evolve, .sort_by = ice.sort_by, .format_version = ice.format_version, .properties = ice.properties, .equality = ice.equality } };
         }
     };
 

@@ -65,6 +65,7 @@ pub const Options = struct {
     partition_by: ?[]const []const u8 = null,
     sort_by: ?[]const []const u8 = null,
     codec: codecs.Codec = .snappy,
+    encodings: pqwrite.Encodings = .auto,
     evolve: Evolve = .keep,
     format_version: ?i64 = null,
     /// Table properties the write sets, `key=value` each.
@@ -327,6 +328,7 @@ pub const Plan = struct {
     parts: []const PartField,
     mode: Mode,
     codec: codecs.Codec,
+    encodings: pqwrite.Encodings = .auto,
     by_catalog: bool,
     evolution: Evolution = .{},
     /// The sort order the write's data files are sorted by, as `sort-order-id`.
@@ -455,6 +457,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             .parts = parts,
             .mode = mode,
             .codec = codec,
+            .encodings = o.encodings,
             .by_catalog = by_catalog,
             .created = made_now,
             .order_id = if (order != null) order_id else 0,
@@ -490,6 +493,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         .parts = parts,
         .mode = mode,
         .codec = codec,
+        .encodings = o.encodings,
         .by_catalog = false,
     };
     return p;
@@ -1479,8 +1483,11 @@ pub const Sink = struct {
             self.sorter = try Sorter.init(gpa, p, &self.file_schema, so);
             self.sorted = true;
         }
-        if (p.parts.len == 0 and self.sorter == null and p.row_id_src == null)
-            self.model = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
+        if (p.parts.len == 0 and self.sorter == null and p.row_id_src == null) {
+            const m = try pqwrite.Writer.openModel(a, self.file_schema, p.codec, self.phys);
+            m.encodings = p.encodings;
+            self.model = m;
+        }
         return self;
     }
 
@@ -1700,6 +1707,7 @@ pub const Sink = struct {
         if (!objstore.isUrl(full)) if (std.fs.path.dirname(full)) |d| try std.fs.cwd().makePath(d);
         const writer = try pqwrite.Writer.openPhysical(a, full, self.file_schema, self.plan.codec, .truncate, self.phys);
         writer.element_ids = self.ids;
+        writer.encodings = self.plan.encodings;
         try self.begun.append(self.mem.allocator(), try self.mem.allocator().dupe(u8, full));
         const kept = try a.alloc(Value, part.len);
         for (kept, part) |*k, v| k.* = try v.own(a);

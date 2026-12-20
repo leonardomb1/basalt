@@ -45,7 +45,10 @@ AS
 - `WITH (...)` on a `LOAD INTO` takes `delimiter` (or `delim`) and `format`
   (a file), `sheet` (an Excel file), `compression` (a Parquet file or a Delta
   table's data files: `snappy`, `gzip` or `none`; an Avro file's blocks:
-  `deflate`, `snappy` or `none`), `partition_by` (a Delta or Iceberg table
+  `deflate`, `snappy` or `none`), `encodings` (a Parquet file or a Delta or
+  Iceberg table's data files: `auto`, the default, lets a column chunk take a
+  DELTA encoding where it is smaller, `plain` keeps PLAIN and dictionary pages,
+  [Parquet](formats.md#parquet)), `partition_by` (a Delta or Iceberg table
   a write creates, or an Iceberg table's partitioning changed; for Iceberg a column or `year(c)`, `month(c)`, `day(c)`,
   `hour(c)`, `bucket(N, c)`, `truncate(N, c)`), `merge_schema` and `overwrite_schema` (a Delta or Iceberg table's
   schema changed by the write, [Writing Delta](formats.md#writing-delta),
