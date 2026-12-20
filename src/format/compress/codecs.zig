@@ -533,11 +533,15 @@ const snappy_hash_bits = 14;
 const snappy_window = (1 << 16) - 1;
 const snappy_min_match = 4;
 
-/// Greedy LZ77 over a hash table of 4-byte sequences. Not the tightest possible, but
-/// the stream any Snappy decoder accepts. Offsets stop at 65535, since 65536
-/// would encode as offset 0.
+/// Greedy LZ77 over a hash table of 4-byte sequences, as Google's Snappy does it:
+/// matches extended 8 bytes at a time, the step through bytes that find no match
+/// growing by one every 32 of them (`skip`) so incompressible input is crossed
+/// quickly, and the position before each match's end hashed so a match right after
+/// it is found. Offsets stop at 65535, since 65536 would encode as offset 0. The
+/// output is sized up front to Snappy's worst case, 32 + n + n/6 bytes.
 fn snappyCompress(arena: std.mem.Allocator, src: []const u8) Error![]u8 {
     var out = std.array_list.Managed(u8).init(arena);
+    try out.ensureTotalCapacity(32 + src.len + src.len / 6);
     try varint.write(&out, src.len);
     if (src.len == 0) return out.toOwnedSlice();
 
@@ -547,63 +551,101 @@ fn snappyCompress(arena: std.mem.Allocator, src: []const u8) Error![]u8 {
 
     var pos: usize = 0;
     var lit_start: usize = 0;
+    var skip: usize = 32;
     while (pos + snappy_min_match <= src.len) {
-        const h = snappyHash(src[pos..][0..4]);
+        const cur = read32(src, pos);
+        const h = snappyHash(cur);
         const cand = table[h];
         table[h] = @intCast(pos);
 
-        const hit = cand != std.math.maxInt(u32) and
-            pos - cand <= snappy_window and
-            std.mem.eql(u8, src[cand..][0..snappy_min_match], src[pos..][0..snappy_min_match]);
-        if (!hit) {
-            pos += 1;
+        if (cand == std.math.maxInt(u32) or pos - cand > snappy_window or read32(src, cand) != cur) {
+            pos += skip >> 5;
+            skip += 1;
             continue;
         }
-
-        var len: usize = snappy_min_match;
-        while (pos + len < src.len and src[cand + len] == src[pos + len]) len += 1;
-
-        try emitLiteral(&out, src[lit_start..pos]);
-        try emitCopy(&out, pos - cand, len);
+        skip = 32;
+        const len = snappy_min_match + matchLen(src, cand + snappy_min_match, pos + snappy_min_match);
+        emitLiteral(&out, src[lit_start..pos]);
+        emitCopy(&out, pos - cand, len);
         pos += len;
         lit_start = pos;
+        if (pos + snappy_min_match <= src.len) table[snappyHash(read32(src, pos - 1))] = @intCast(pos - 1);
     }
-    try emitLiteral(&out, src[lit_start..]);
+    emitLiteral(&out, src[lit_start..]);
     return out.toOwnedSlice();
 }
 
-fn snappyHash(b: *const [4]u8) usize {
-    const v = std.mem.readInt(u32, b, .little);
+fn read32(src: []const u8, at: usize) u32 {
+    return std.mem.readInt(u32, src[at..][0..4], .little);
+}
+
+/// How many bytes from `b` equal those from `a` (`a < b`), 8 at a time.
+fn matchLen(src: []const u8, a: usize, b: usize) usize {
+    var n: usize = 0;
+    while (b + n + 8 <= src.len) : (n += 8) {
+        const x = std.mem.readInt(u64, src[a + n ..][0..8], .little) ^ std.mem.readInt(u64, src[b + n ..][0..8], .little);
+        if (x != 0) return n + @ctz(x) / 8;
+    }
+    while (b + n < src.len and src[a + n] == src[b + n]) n += 1;
+    return n;
+}
+
+fn snappyHash(v: u32) usize {
     return (v *% 0x1e35a7bd) >> (32 - snappy_hash_bits);
 }
 
-fn emitLiteral(out: *std.array_list.Managed(u8), data: []const u8) Error!void {
+fn emitLiteral(out: *std.array_list.Managed(u8), data: []const u8) void {
     if (data.len == 0) return;
     const n = data.len - 1;
     if (n < 60) {
-        try out.append(@intCast(n << 2));
+        out.appendAssumeCapacity(@intCast(n << 2));
     } else {
         var extra: u8 = 0;
         var v = n;
         while (v > 0) : (v >>= 8) extra += 1;
-        try out.append(@intCast((@as(usize, 59 + extra) << 2)));
+        out.appendAssumeCapacity(@intCast((@as(usize, 59 + extra) << 2)));
         var k: u8 = 0;
-        while (k < extra) : (k += 1) try out.append(@intCast((n >> @intCast(8 * k)) & 0xFF));
+        while (k < extra) : (k += 1) out.appendAssumeCapacity(@intCast((n >> @intCast(8 * k)) & 0xFF));
     }
-    try out.appendSlice(data);
+    out.appendSliceAssumeCapacity(data);
 }
 
-/// The 2-byte-offset form encodes a length of 1..64, so longer matches split across
-/// copies. `take` is explicitly usize: `@min` against a comptime bound narrowed it to
-/// u7, and the tag shift then truncated silently.
-fn emitCopy(out: *std.array_list.Managed(u8), offset: usize, len_in: usize) Error!void {
+/// A match as Snappy's copies, as Google's encoder splits it: 64 bytes at a time
+/// while 68 or more remain, then 60 if more than 64 do, so no piece is shorter than
+/// 4; the last as the 2-byte form (lengths 4..11, offsets under 2048) where it fits,
+/// else the 3-byte one (lengths 1..64). `take` and the remainder are usize, as a
+/// comptime bound in `@min` narrowed them once and the tag shift truncated.
+fn emitCopy(out: *std.array_list.Managed(u8), offset: usize, len_in: usize) void {
     var len = len_in;
-    while (len > 0) {
-        const take: usize = @min(len, 64);
-        try out.append(@intCast(((take - 1) << 2) | 2));
-        try out.append(@intCast(offset & 0xFF));
-        try out.append(@intCast((offset >> 8) & 0xFF));
-        len -= take;
+    while (len >= 68) : (len -= 64) copy2(out, offset, 64);
+    if (len > 64) {
+        copy2(out, offset, 60);
+        len -= 60;
+    }
+    if (len < 12 and offset < 2048) {
+        out.appendAssumeCapacity(@intCast(1 | ((len - 4) << 2) | ((offset >> 8) << 5)));
+        out.appendAssumeCapacity(@intCast(offset & 0xFF));
+    } else copy2(out, offset, len);
+}
+
+fn copy2(out: *std.array_list.Managed(u8), offset: usize, len: usize) void {
+    out.appendAssumeCapacity(@intCast(((len - 1) << 2) | 2));
+    out.appendAssumeCapacity(@intCast(offset & 0xFF));
+    out.appendAssumeCapacity(@intCast((offset >> 8) & 0xFF));
+}
+
+test "snappy compressor writes a short near match as the 2-byte copy and splits a long one as Google's encoder does, no piece under 4" {
+    var ar = std.heap.ArenaAllocator.init(t.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try t.expectEqualSlices(u8, "\x10\x1cabcdefgh\x11\x08", try compress(a, .snappy, "abcdefghabcdefgh"));
+    const run200 = try a.alloc(u8, 200);
+    @memset(run200, 'a');
+    try t.expectEqualSlices(u8, "\xc8\x01\x00a\xfe\x01\x00\xfe\x01\x00\xfe\x01\x00\x0d\x01", try compress(a, .snappy, run200));
+    const run66 = run200[0..66];
+    try t.expectEqualSlices(u8, "\x42\x00a\xee\x01\x00\x05\x01", try compress(a, .snappy, run66));
+    for ([_][]const u8{ run200, run66, run200[0..69], run200[0..5] }) |src| {
+        try t.expectEqualSlices(u8, src, try decompress(a, .snappy, try compress(a, .snappy, src), src.len));
     }
 }
 
