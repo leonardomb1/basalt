@@ -27,6 +27,7 @@ const aErr = @import("../env.zig").aErr;
 const planErr = @import("../env.zig").planErr;
 const planErrT = @import("../env.zig").planErrT;
 const pqdecode = @import("../../format/parquet/read.zig");
+const pqheld = @import("pqheld.zig");
 const queryParams = @import("../connect.zig").queryParams;
 const readReport = @import("../connect.zig").readReport;
 const readSql = @import("sql_read.zig").readSql;
@@ -130,7 +131,7 @@ fn openSourceOf(
     const is_pq = std.mem.eql(u8, rd.connector, "csv") and rd.form == .path and
         pqdecode.Reader.isPath(rd.form.path) and !folder.isMany(rd.form.path);
     if (is_pq) {
-        const pr = formats_open.openParquetFile(env, rd.form.path, project) catch |e|
+        const pr = pqheld.open(env, rd.form.path, project) catch |e|
             return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` ({s})", .{ rd.form.path, try pathFail(env.arena, rd.form.path, e) }));
         pr.bounds = bounds;
         formats_open.noteParquet(env, pr);

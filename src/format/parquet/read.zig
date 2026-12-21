@@ -193,21 +193,16 @@ pub const Reader = struct {
     /// `openProjected` with the file's size when a table's log already gave it, which
     /// spares a remote file the request asking for it.
     pub fn openSized(arena: std.mem.Allocator, path: []const u8, size: ?u64, want: ?[]const []const u8) !*Reader {
-        return openProjectedOn(arena, try Bytes.openSized(arena, path, size), path, want);
-    }
-
-    /// `openProjected` over bytes already open, which the reader then owns (closing
-    /// them if it fails): a file planning opened and did not split, read on.
-    pub fn openProjectedOn(arena: std.mem.Allocator, src: Bytes, path: []const u8, want: ?[]const []const u8) !*Reader {
+        const src = try Bytes.openSized(arena, path, size);
         errdefer src.close();
         var footer_start: u64 = 0;
         const md = try parseFooterOf(arena, src, path, &footer_start);
         return openParsed(arena, src, md, footer_start, path, want);
     }
 
-    /// `openProjectedOn` over a footer already parsed (`parseFooterOf`), which a
-    /// table's file may have renamed its columns in (`fit.zig`). The reader owns
-    /// `src` once it is returned.
+    /// `openProjected` over bytes already open and a footer already parsed
+    /// (`parseFooterOf`), which a table's file may have renamed its columns in
+    /// (`fit.zig`). The reader owns `src` once it is returned.
     pub fn openParsed(arena: std.mem.Allocator, src: Bytes, md: parquet.FileMetaData, footer_start: u64, path: []const u8, want: ?[]const []const u8) !*Reader {
         const all = try collectLeaves(arena, md.schema);
         var keep = std.array_list.Managed(Leaf).init(arena);

@@ -28,6 +28,7 @@ const stream = @import("../../format/stream.zig");
 const bytes = @import("../../format/bytes.zig");
 const csvfmt = @import("../../format/csv.zig");
 const pqdecode = @import("../../format/parquet/read.zig");
+const pqheld = @import("pqheld.zig");
 const pqwrite = @import("../../format/parquet/write.zig");
 const arrowread = @import("../../format/arrow/read.zig");
 const arrowwrite = @import("../../format/arrow/write.zig");
@@ -159,7 +160,7 @@ const impls = struct {
         /// opens in `source.openSourceOf`.
         pub fn read(env: *Env, r: Read) anyerror!driver.Source {
             if (r.folder) |f| return (try openParquetFolder(env, r.path, f, null)).source();
-            const pr = openParquetFile(env, r.path, null) catch |e|
+            const pr = pqheld.open(env, r.path, null) catch |e|
                 return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not read parquet `{s}` ({s})", .{ r.path, try pathFail(env.arena, r.path, e) }));
             noteParquet(env, pr);
             return pr.source();
@@ -415,16 +416,6 @@ const impls = struct {
         }
     };
 };
-
-/// A Parquet file's reader, over the bytes planning kept open for it when it
-/// opened this file and chose not to split it (`Env.pq_held`).
-pub fn openParquetFile(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecode.Reader {
-    if (env.pipe.pq_held) |h| if (std.mem.eql(u8, h.path, path)) {
-        env.pipe.pq_held = null;
-        return pqdecode.Reader.openProjectedOn(env.arena, h.src, path, project);
-    };
-    return pqdecode.Reader.openProjected(env.arena, path, project);
-}
 
 pub fn openParquetFolder(env: *Env, path: []const u8, fr: FolderRead, project: ?[][]const u8) !*pqdecode.Folder {
     if (fr.table) |t| {

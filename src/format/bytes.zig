@@ -21,6 +21,11 @@ pub fn isRemote(path: []const u8) bool {
     return scheme.of(path).has(.http_ranged);
 }
 
+/// Whether `Bytes.open` reads `path` by ranged requests over a network.
+pub fn overNetwork(path: []const u8) bool {
+    return sftp.isUrl(path) or smb.isUrl(path) or isRemote(path);
+}
+
 /// Whether `len` bytes at `off` lie within `total`, without the sum that a huge
 /// offset from a file's own header would wrap.
 pub fn fits(off: u64, len: u64, total: u64) bool {
@@ -66,7 +71,7 @@ pub const Bytes = union(enum) {
     /// `open`, with the size already known from an earlier open: a remote file is
     /// then not asked for it again.
     pub fn openSized(arena: std.mem.Allocator, path: []const u8, known: ?u64) !Bytes {
-        if (sftp.isUrl(path) or smb.isUrl(path) or isRemote(path)) {
+        if (overNetwork(path)) {
             if (comptime !platform.net) return error.NetworkNotBuiltIn;
             if (sftp.isUrl(path)) return .{ .sftp = try sftp.File.open(arena, path) };
             if (smb.isUrl(path)) return .{ .smb = try smb.File.open(arena, path) };

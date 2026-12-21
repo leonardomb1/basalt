@@ -349,10 +349,9 @@ pub const Pipe = struct {
     sql_desc: ?SqlDesc = null,
     pq_reader: ?*pqdecode.Reader = null,
     pq_folder: ?*pqdecode.Folder = null,
-    /// A single remote Parquet file planning opened to decide its lanes and then read
-    /// serially: its bytes, kept open for the serial read, so the size is not asked
-    /// again and a body a server sent whole is not downloaded twice.
-    pq_held: ?struct { path: []const u8, src: pqdecode.Bytes } = null,
+    /// The Parquet files the statement reads over a network (`connect/pqheld.zig`),
+    /// the outermost pipeline's; null outside one.
+    pq_files: ?*@import("connect/pqheld.zig").Files = null,
     /// The answer a local Parquet file's footer gave the ungrouped aggregate `aggs`
     /// when the lanes asked whether it answers (`plan.footerAnswers`), taken by the
     /// serial plan that then answers from it (`plan.metaShortcut`), so the footer is

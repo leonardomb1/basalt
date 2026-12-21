@@ -3,8 +3,9 @@
 //! anything not known comes back as unknown, and an unknown side keeps the join
 //! as written.
 //!
-//! A side is estimated from its head read once its bindings are inlined: a local
-//! Parquet file by its footer's row count, a local line-per-row text file (CSV,
+//! A side is estimated from its head read once its bindings are inlined: a Parquet
+//! file by its footer's row count (over a network the footer its read then goes on
+//! from, `connect/pqheld.zig`), a local line-per-row text file (CSV,
 //! TSV, JSON lines) by its size and the newlines in its first 64 KiB, any other
 //! local file by its size alone, a Delta or Iceberg table by the row counts and
 //! sizes its log records for its live files, a SQL table by its catalog's statistics
@@ -12,8 +13,8 @@
 //! and a materialized binding by its rows. Between the read and the join only
 //! filters, selects and a limit may stand: a filter keeps the raw estimate (its
 //! selectivity is not modelled), a limit caps it, and anything else (a join, an
-//! aggregate, a union) makes the side unknown. A remote file, a SQL query, a REST
-//! read or a plain folder is unknown too.
+//! aggregate, a union) makes the side unknown. A remote file of another format, a SQL
+//! query, a REST read or a plain folder is unknown too.
 //!
 //! A catalog answer is a statistic, not a count: a table never analyzed reports
 //! nothing or a negative or zero count, all read as unknown. Each table is asked
@@ -36,6 +37,7 @@ const resolveFolder = @import("../connect/source.zig").resolveFolder;
 const observe = @import("../connect/observe.zig");
 const footerOf = @import("../../format/parquet/folder.zig").parseFooterOf;
 const inlineHeadBindings = @import("../plan.zig").inlineHeadBindings;
+const pqheld = @import("../connect/pqheld.zig");
 const pqread = @import("../../format/parquet/read.zig");
 const resolveDbConfig = @import("../connect/dbconfig.zig").resolveDbConfig;
 const split = @import("../connect/split.zig");
@@ -91,7 +93,7 @@ pub fn ofSide(env: *Env, stages_in: []const ast.Stage) Estimate {
 
 pub fn ofRead(env: *Env, rd: ast.Read, hints: []const ast.Hint) Estimate {
     return switch (rd.form) {
-        .path => |p| if (!std.mem.eql(u8, rd.connector, "csv")) .{} else if (lake.isTablePath(p)) ofTable(env, p, hints) else ofFile(p),
+        .path => |p| if (!std.mem.eql(u8, rd.connector, "csv")) .{} else if (lake.isTablePath(p)) ofTable(env, p, hints) else if (pqheld.counts(env, p)) |c| .{ .rows = c.rows, .bytes = c.bytes } else ofFile(p),
         .table => .{ .rows = sqlRows(env, rd) },
         else => .{},
     };
@@ -128,7 +130,8 @@ pub fn recordsOf(stats: ?[]const u8) ?u64 {
     return std.fmt.parseInt(u64, text[start..i], 10) catch null;
 }
 
-/// A local file's size, and its rows where the format tells them cheaply.
+/// A local file's size, and its rows where the format tells them cheaply; a remote
+/// one is unknown here.
 pub fn ofFile(path: []const u8) Estimate {
     if (std.mem.indexOf(u8, path, "://") != null) return .{};
     const st = std.fs.cwd().statFile(path) catch return .{};

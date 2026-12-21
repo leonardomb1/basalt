@@ -1220,6 +1220,69 @@ test "a join's keys skip a remote Parquet file's row groups, which are then neve
     }
 }
 
+test "a small file joined to a remote Parquet one is the side held, by the rows its footer counts, and the file is sized, its footer read and each kept row group fetched once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, 'v' || CAST(range % 13 AS VARCHAR) AS s FROM RANGE(350000);", 1, &.{});
+    try tmp.dir.writeFile(.{ .sub_path = "k.csv", .data = "id,tag\n200007,a\n250001,b\n299999,c\n" });
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+
+    const queries = [_][]const u8{
+        "SELECT count(*) AS n, sum(t.id) AS i, max(t.s) AS m FROM '$B/k.csv' AS k JOIN {s} AS t ON t.id = k.id",
+        "SELECT count(*) AS n, sum(t.id) AS i, max(t.s) AS m FROM {s} AS t JOIN '$B/k.csv' AS k ON t.id = k.id",
+        "SELECT k.tag, t.id, t.s FROM '$B/k.csv' AS k JOIN {s} AS t ON t.id = k.id ORDER BY t.id",
+    };
+    for (queries) |q| for ([_]usize{ 1, 4 }) |threads| for ([_]bool{ false, true }) |ignore| {
+        var parena = std.heap.ArenaAllocator.init(alloc);
+        defer parena.deinit();
+        const a = parena.allocator();
+        const local = try std.mem.replaceOwned(u8, a, q, "{s}", "'$B/t.parquet'");
+        try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/want.csv' AS {s};", .{local}), 1, &.{});
+        const want = try tmp.dir.readFileAlloc(a, "want.csv", 1 << 16);
+        var srv: basalt.http_fake.RangeServer = undefined;
+        try srv.start(data, ignore);
+        defer srv.stop();
+        const remote = try std.mem.replaceOwned(u8, a, q, "{s}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
+        try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote}), threads, &.{});
+        try harness.expectFile(&tmp, "got.csv", want);
+        try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, if (ignore) 1 else 0), srv.whole.load(.seq_cst));
+        if (!ignore) try std.testing.expectEqual(@as(usize, 2), srv.partial.load(.seq_cst));
+    };
+}
+
+test "a remote Parquet file a statement reads twice is sized and its footer read once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, range % 7 AS g FROM RANGE(350000);", 1, &.{});
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+    const q = "SELECT a.g, count(*) AS n, sum(b.id) AS t FROM {s} AS a JOIN {s} AS b ON a.id = b.id WHERE a.id % 1000 = 3 GROUP BY a.g ORDER BY a.g";
+    for ([_]usize{ 1, 4 }) |threads| {
+        var parena = std.heap.ArenaAllocator.init(alloc);
+        defer parena.deinit();
+        const a = parena.allocator();
+        const local = try std.mem.replaceOwned(u8, a, q, "{s}", "'$B/t.parquet'");
+        try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/want.csv' AS {s};", .{local}), 1, &.{});
+        const want = try tmp.dir.readFileAlloc(a, "want.csv", 1 << 16);
+        var srv: basalt.http_fake.RangeServer = undefined;
+        try srv.start(data, false);
+        defer srv.stop();
+        const remote = try std.mem.replaceOwned(u8, a, q, "{s}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote});
+        try harness.checkAndRun(alloc, &tmp, script, threads, &.{});
+        try harness.expectFile(&tmp, "got.csv", want);
+        try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
+        try harness.checkAndRun(alloc, &tmp, script, threads, &.{});
+        try std.testing.expectEqual(@as(usize, 2), srv.heads.load(.seq_cst));
+    }
+}
+
 test "parallel parquet: row groups handed on in slices give the serial answer, nulls, strings and ties included" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

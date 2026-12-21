@@ -19,6 +19,7 @@ const buildProject = @import("../plan.zig").buildProject;
 const buildStage = @import("../plan.zig").buildStage;
 const catalog = @import("../connect/catalog_cache.zig");
 const driver = @import("../../exec/driver.zig");
+const pqheld = @import("../connect/pqheld.zig");
 const prefetch = @import("../connect/prefetch.zig");
 const scan_cache = @import("scan_cache.zig");
 const descendLeadingWhere = @import("../plan.zig").descendLeadingWhere;
@@ -912,7 +913,7 @@ fn flipName(env: *Env) !?[]const u8 {
 /// A lane aggregate's join run the other way round, decided on the sizes the run
 /// meets: the joins before it can leave few rows (q03's customers and orders, 147K)
 /// while its right side is a large file (3.2M filtered lineitem rows, indexed to be
-/// probed 147K times). The last join, its right side a local CSV or Parquet file, or
+/// probed 147K times). The last join, its right side a local CSV or a Parquet file, or
 /// an earlier one of more rows whose later joins all index sides estimated under its
 /// cap (q05's lineitem, then supplier, nation and region): a later join whose side is
 /// unknown or large could have cut the head with its runtime filter (q18's IN), and
@@ -1092,7 +1093,7 @@ fn holdBeforeSemis(env: *Env, stages: []const ast.Stage, shape: SinkShape, w: as
 const Pick = struct { at: usize, rows: u64 };
 
 /// The join of `shape` a turn takes, with its right side's estimated rows: of the joins
-/// whose right side is a local CSV or Parquet file read through map stages, the one of
+/// whose right side is a local CSV or a Parquet file read through map stages, the one of
 /// the most rows whose later joins all index sides of known rows under its cap and
 /// key on the turned side or a join after it (`cutsHead`).
 fn turnedJoin(env: *Env, shape: Turn) !?Pick {
@@ -1138,7 +1139,7 @@ fn cutsHead(span: []const ast.Stage) bool {
     return false;
 }
 
-/// Whether `rst` is a local CSV or Parquet file, or a folder (a Delta or Iceberg
+/// Whether `rst` is a local CSV or a Parquet file, or a folder (a Delta or Iceberg
 /// table's estimate comes from its log), read through map stages alone.
 fn fileSide(rst: []const ast.Stage) bool {
     if (rst.len == 0 or rst[0].node != .read or rst[0].hints.len > 0) return false;
@@ -1253,11 +1254,10 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     const arena = env.arena;
     var stages = try analyze.limitFalseFilters(arena, stages_in, env.params_expr);
     const outer_pipe = env.pipe;
-    env.pipe = .{ .threads = opts.lanes() };
-    defer {
-        if (env.pipe.pq_held) |h| h.src.close();
-        env.pipe = outer_pipe;
-    }
+    var pq_files: pqheld.Files = .{};
+    defer pq_files.close();
+    env.pipe = .{ .threads = opts.lanes(), .pq_files = outer_pipe.pq_files orelse &pq_files };
+    defer env.pipe = outer_pipe;
     const outer_stop = env.stop;
     defer env.stop = outer_stop;
     env.stop = if (env.union_sink != null) outer_stop else if ((env.max_rows != null or env.max_bytes != null) and last == .write and std.mem.eql(u8, last.write.connector, "stdout")) blk: {

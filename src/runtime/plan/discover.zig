@@ -13,6 +13,7 @@ const jsonToStr = @import("../plan.zig").jsonToStr;
 const openSource = @import("../connect.zig").openSource;
 const planErr = @import("../env.zig").planErr;
 const planErrT = @import("../env.zig").planErrT;
+const pqheld = @import("../connect/pqheld.zig");
 const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const noteStep = @import("../run/explain.zig").noteStep;
@@ -72,6 +73,9 @@ pub fn discoverRowsPipeline(env: *Env, pipe: ast.Pipeline, ncols: usize) anyerro
         env.pipe = saved_pipe;
     }
 
+    var pq_files: pqheld.Files = .{};
+    defer pq_files.close();
+    if (env.pipe.pq_files == null) env.pipe.pq_files = &pq_files;
     const stages = try ownClock(env, pipe.stages);
     const outer_scope = if (env.profile) |p| p.scope else 0;
     defer if (env.profile) |p| {

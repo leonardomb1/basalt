@@ -20,6 +20,7 @@ const lake = @import("../../format/lake/table.zig");
 const planErr = @import("../env.zig").planErr;
 const planErrT = @import("../env.zig").planErrT;
 const pqdecode = @import("../../format/parquet/read.zig");
+const pqheld = @import("../connect/pqheld.zig");
 const projectedColumns = @import("../plan.zig").projectedColumns;
 const schemaPtr = @import("../env.zig").schemaPtr;
 const sftp = @import("../../store/sftp.zig");
@@ -99,7 +100,9 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
 
     const project = try readColumns(env, rd, hints, push_stages);
     const bounds = try filterBounds(env, push_stages);
-    const probe = pqdecode.Reader.openProjected(arena, files[0], project) catch return null;
+    const single = remote and root == null;
+    if (single and pqheld.failed(env, path)) return null;
+    const probe = (if (single) pqheld.open(env, path, project) else pqdecode.Reader.openProjected(arena, files[0], project)) catch return null;
     var hold = false;
     defer if (!hold) probe.close();
     var schema = probe.schema;
@@ -111,11 +114,9 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
 
     var items = std.array_list.Managed(PqItem).init(arena);
     var like: ?*const pqdecode.Reader = null;
-    if (remote and root == null) {
+    if (single) {
         if (!probe.src.rangesHonoured() or probe.md.row_groups.len < 2) {
-            if (env.pipe.pq_held) |h| h.src.close();
-            env.pipe.pq_held = .{ .path = files[0], .src = probe.src };
-            hold = true;
+            hold = pqheld.giveBack(env, probe);
             return null;
         }
         for (0..probe.md.row_groups.len) |g| try items.append(.{ .file = 0, .rg = @intCast(g), .rg_end = @intCast(g + 1) });
