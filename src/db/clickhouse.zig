@@ -84,6 +84,7 @@ pub const Conn = struct {
         errdefer self.close();
         self.client.tls_verify = opts.tls != .insecure;
         self.client.io_timeout_s = opts.timeouts.connect_s;
+        self.client.connect_timeout_s = null;
         self.base = try std.fmt.allocPrint(gpa, "{s}://{s}:{d}/", .{ if (opts.tls == .off) "http" else "https", opts.host, opts.port });
         self.opts.host = try gpa.dupe(u8, opts.host);
         self.opts.user = try gpa.dupe(u8, opts.user);

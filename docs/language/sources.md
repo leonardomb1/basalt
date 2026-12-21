@@ -420,7 +420,7 @@ matched in any case; a value holding a loop's `${...}` is checked once filled in
 | `batch`, `concurrency` | none, `4` | of a table function called per row only: rows per request, and requests in flight ([HTTP APIs](../connectors/http.md#calling-a-function-per-row)) |
 | `retry_statuses` | none | extra HTTP codes treated as transient, as `'404,501'`, on top of 408, 429 and every 5xx but 501, 505 and 511 (`RETRY n ON (...)`) |
 | `retry_base_ms` | `500` | the first retry's back-off, doubled each time (six times at most), plus up to 50% jitter |
-| `timeout_ms` | `300000` | the limit on one page's fetch or one login, retries included |
+| `timeout_ms` | `300000` | the limit on one page's fetch or one login, retries included; a connect that gets no answer in 10 seconds is one of those failures, retried on a new connection, here and for a file read over HTTP or from an object store |
 | `progress_ms` | `30000` | how often a long fetch logs its progress |
 
 ### Option values

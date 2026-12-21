@@ -3,8 +3,9 @@
 //!
 //! - HTTPS runs through `tls_client.zig`, so an object store or REST source checks
 //!   that every issuer in a chain is a CA, which std's TLS client does not.
-//! - A connection opens through `netconn.dial`, so its connect, reads and writes
-//!   fail after `io_timeout_s` of silence instead of hanging a lane forever.
+//! - A connection opens through `netconn.dial`, so its reads and writes fail after
+//!   `io_timeout_s` of silence instead of hanging a lane forever, and its connect
+//!   after `connect_timeout_s`.
 //! - `privileged_headers` are sent, which std never did, and survive a redirect
 //!   only to the same scheme, host and port, as `objstore.exchange` decides its
 //!   own; std kept them for a subdomain.
@@ -58,9 +59,12 @@ tls_buffer_size: if (disable_tls) u0 else usize = if (disable_tls) 0 else TlsCli
 /// If non-null, ssl secrets are logged to a stream. Creating such a stream
 /// allows other processes with access to that stream to decrypt all
 /// traffic over connections created with this `Client`.
-/// Seconds a connect, read or write may wait on a silent server before it fails;
-/// 0 for none. A REST source's own `timeout_ms` still bounds each request.
+/// Seconds a read or write may wait on a silent server before it fails; 0 for none. A
+/// REST source's own `timeout_ms` still bounds each request.
 io_timeout_s: u32 = @intCast(@divTrunc(netconn.request_timeout_ms, 1000)),
+
+/// Seconds a connect may wait; null waits `io_timeout_s`.
+connect_timeout_s: ?u32 = netconn.http_connect_s,
 
 /// When this is `true`, the next time this client performs an HTTPS request,
 /// it will first rescan the system for root certificates.
@@ -1681,7 +1685,7 @@ pub fn connectTcpOptions(client: *Client, options: ConnectTcpOptions) ConnectTcp
         .protocol = protocol,
     })) |conn| return conn;
 
-    const stream = netconn.dial(client.allocator, host, port, .{ .io_timeout_s = if (client.io_timeout_s > 0) client.io_timeout_s else null }) catch |err| switch (err) {
+    const stream = netconn.dial(client.allocator, host, port, .{ .io_timeout_s = if (client.io_timeout_s > 0) client.io_timeout_s else null, .connect_s = client.connect_timeout_s }) catch |err| switch (err) {
         error.ConnectionRefused => return error.ConnectionRefused,
         error.NetworkUnreachable => return error.NetworkUnreachable,
         error.ConnectionTimedOut => return error.ConnectionTimedOut,
