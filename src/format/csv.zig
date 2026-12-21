@@ -1394,6 +1394,18 @@ pub const CsvWriter = struct {
         self.out.writer().writeAll(bytes) catch |e| return self.out.specific(e);
     }
 
+    pub fn bytesWritten(self: *CsvWriter) ?u64 {
+        return self.out.bytesWritten();
+    }
+
+    pub fn measure(self: *CsvWriter, arena: std.mem.Allocator, batch: Batch) !u64 {
+        if (self.order != null or self.dialect.encoding != .utf8) return (try self.renderBatch(arena, batch)).len;
+        var buf: [4096]u8 = undefined;
+        var d = std.Io.Writer.Discarding.init(&buf);
+        try self.renderRows(&d.writer, batch);
+        return d.fullCount();
+    }
+
     pub fn close(self: *CsvWriter) !void {
         return self.out.finish();
     }
@@ -2544,6 +2556,25 @@ test "csv writer: renderBatch produces exactly what writeBatch writes" {
     try std.testing.expectEqualStrings("1,2.5,ok\n-7,,\n0,-0.125,\"has,comma\"\n", bytes);
 
     try std.testing.expect(ws.sink().canRender());
+}
+
+test "csv writer: measure is the bytes writeBatch then writes, and bytesWritten counts them with the header" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var names = [_][]const u8{ "i", "f", "s" };
+    var kinds = [_]types.TypeKind{ .int, .float, .string };
+    const schema = try typedSchema(a, &names, &kinds);
+    for ([_]Dialect{ .{}, .{ .delim = '\t' }, .{ .encoding = .latin1 } }) |d| {
+        var w = CsvWriter{ .out = try Output.openMemory(a), .dialect = d };
+        try CsvWriter.writeHeader(w.out.writer(), schema, d);
+        const head = w.bytesWritten().?;
+        const batch = try parseSlice(a, &schema, "1,2.5,ok\n-7,,\n0,-0.125,\"has,comma\"\n");
+        const n = try w.measure(a, batch);
+        try w.writeBatch(a, batch);
+        try std.testing.expectEqual(head + n, w.bytesWritten().?);
+        try std.testing.expectEqual(w.out.written().len, w.bytesWritten().?);
+    }
 }
 
 fn goldenCsv(a: std.mem.Allocator, d: u8) ![]const []const u8 {

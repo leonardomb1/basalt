@@ -462,6 +462,42 @@ def memory_limits(binary):
     k.close()
 
 
+def byte_cap(binary):
+    """`max_bytes` stops a result at the last row that keeps its output within that many
+    bytes, as `max_rows` stops it by rows; `--max-bytes` sets it for every run."""
+    endless = "SELECT range FROM RANGE(100000000000);"
+    k = Kernel(binary, "--format", "csv", "-j", "4")
+    data, st = k.run(endless, max_bytes=1000)
+    n = st["results"][0]["rows"] if st.get("results") else -1
+    report("max_bytes: an endless CSV result keeps the rows that fit in 1000 bytes, and says it was cut",
+           st["ok"] and st.get("truncated") is True and k.results[0][0]["truncated"] is True
+           and len(data) <= 1000 < len(data) + len(f"{n}\n") and len(data.splitlines()) == n + 1, (len(data), st))
+    for fmt, slack in (("json", 0), ("arrow", 512)):
+        t0 = time.time()
+        data, st = k.run(endless, format=fmt, max_bytes=1000)
+        report(f"max_bytes: an endless {fmt} result stops within 1000 bytes and says it was cut",
+               st["ok"] and st.get("truncated") is True and k.results and k.results[0][0]["truncated"] is True
+               and 0 < len(data) <= 1000 + slack and st["results"][0]["rows"] > 0 and time.time() - t0 < 10, (len(data), st))
+    data, st = k.run("SELECT range FROM RANGE(3);", max_bytes="1KB")
+    report("max_bytes: a result that fits is whole and not cut", st["ok"] and st.get("truncated") is False and data == b"range\n0\n1\n2\n", (data, st))
+    data, st = k.run("SELECT range FROM RANGE(3);", max_bytes=0)
+    report("max_bytes: 0 keeps no row of a result", st["ok"] and st.get("truncated") is True and data == b"range\n", (data, st))
+    _, st = k.run("SELECT 1 AS x;", format="table", max_bytes=1000)
+    report("max_bytes: a table result, laid out when it closes, is refused before running",
+           not st["ok"] and "laid out whole when it closes" in st["error"]["msg"], st)
+    k.close()
+
+    k = Kernel(binary, "--format", "json", "-j", "1", "--max-bytes", "2KB")
+    data, st = k.run("SELECT range FROM RANGE(50000);")
+    report("--max-bytes: every run's results stop within it", st["ok"] and st.get("truncated") is True and 2000 < len(data) <= 2048, (len(data), st))
+    data, st = k.run("SELECT range FROM RANGE(50000);", max_bytes="8MB")
+    report("--max-bytes: a request's max_bytes overrides it", st["ok"] and st.get("truncated") is False and len(rows(data)) == 50000, st)
+    k.close()
+    p = subprocess.run([binary, "kernel", "--format", "parquet", "--max-bytes", "1KB"], capture_output=True, text=True, input="")
+    report("--max-bytes: a kernel whose results are laid out when they close refuses it",
+           p.returncode == 2 and "--max-bytes counts a result's bytes as they are written" in p.stderr, p.stderr)
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 

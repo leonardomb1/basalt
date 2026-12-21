@@ -183,7 +183,20 @@ left as it was: a `check`ed script's declarations are checked, not kept.
 run — those its `@include`s export to it too, a library's as `"st.name"`
 ([Scripts](../language/scripts.md)) — and a key that names no `PARAM` of the script or the session is refused
 (`check` lists it); `format` overrides `--format` (default `arrow`) and `max_rows` overrides
-`--max-rows` for that script. `op_memory` and `spill_cap` give that script's run
+`--max-rows` for that script. `max_bytes` caps each result of that script by its
+bytes as `max_rows` caps it by rows, overriding the kernel's `--max-bytes` (no cap
+unless given), each a byte count or a size as the flags take one: a result's rows
+are written while they keep its bytes within the cap, the batch that would pass it
+is cut at the last row that fits, the result's `truncated` and the status's say
+so, `result cut at --max-bytes N` is logged (level `warn`), and its statement
+stops reading as a row cap stops it (`0` keeps no row). The
+bytes are those of the result's `data` frames. What a format writes before any row
+— a CSV header, Arrow's schema message — counts, and is written even when it alone
+passes the cap; Arrow's closing message, which carries the row count, follows the
+rows and is not counted. Only a format written as its rows come takes a byte cap,
+`arrow`, `csv`, `tsv` or `json`: one with `table`, `parquet` or `xlsx`, laid out
+whole when the result closes, is refused before it runs, and so is `--max-bytes`
+beside such a `--format`. `op_memory` and `spill_cap` give that script's run
 less operator memory or spill disk than the kernel's `--op-memory` and
 `--spill-cap` (2 GB and 8 GB unless the kernel was started with others; [Spilling
 to disk](cli.md#spilling-to-disk)), each a byte count or a size as the flags take
@@ -303,7 +316,7 @@ so `rows_loaded + rows_changed` is every row a run wrote, deleted or updated.
 `INSERT` and `UPSERT` are loads.
 
 A result's `line`/`col` count in the script as sent, as its Arrow metadata
-does; `truncated` says a row cap cut it, and the status's `truncated` says any
+does; `truncated` says a row or byte cap cut it, and the status's `truncated` says any
 result was. `declared` lists what the script added to the session — a script's
 declarations join the session once it parses, whether or not it then runs
 cleanly; a table LET's entry adds `"table": true` and the `rows` it holds once the

@@ -137,12 +137,16 @@ pub const ScanTally = struct {
 /// `stop`, the flag its own statement's sources carry, so they report end of
 /// stream at their next pull and the statement finishes as if the data ran out;
 /// blocking operators have by then read all they needed, and no other statement
-/// sees it.
+/// sees it. `max_bytes` cuts it the same way by its bytes: a batch is written only
+/// as far as its rows keep the result's bytes (`Sink.bytesWritten`, what the rows
+/// would add by `Sink.measure`) within `max_bytes`; `by_bytes` says that cap cut it.
 pub const RowCap = struct {
     max: u64,
     kept: u64 = 0,
     truncated: bool = false,
     stop: ?*std.atomic.Value(bool) = null,
+    max_bytes: ?u64 = null,
+    by_bytes: bool = false,
 };
 
 test "stop flag: a source reports end of stream once its statement's flag is set; others read on" {
@@ -252,6 +256,13 @@ pub const Sink = struct {
         /// rows allocates from too, so it is written on that thread, never handed to
         /// a writer thread (`parallel.PipelinedSink`).
         same_thread: bool = false,
+        /// The bytes the sink has written so far, those it still buffers included:
+        /// null when it cannot tell, and no function for a sink that lays its output
+        /// out only when it closes.
+        bytesWritten: ?*const fn (*anyopaque) ?u64 = null,
+        /// The bytes `writeBatch` would add for a batch, nothing written: what lets a
+        /// byte cap (`RowCap.max_bytes`) cut a result at a row.
+        measure: ?*const fn (*anyopaque, std.mem.Allocator, Batch) anyerror!u64 = null,
     };
 
     /// The rows a unit should hold when the sink encodes an ordered unit on the lane
@@ -280,6 +291,16 @@ pub const Sink = struct {
 
     pub fn canRender(self: Sink) bool {
         return self.vtable.renderBatch != null and self.vtable.writeRendered != null;
+    }
+
+    pub fn bytesWritten(self: Sink) ?u64 {
+        const f = self.vtable.bytesWritten orelse return null;
+        return f(self.ptr);
+    }
+
+    pub fn measure(self: Sink, arena: std.mem.Allocator, b: Batch) ?anyerror!u64 {
+        const f = self.vtable.measure orelse return null;
+        return f(self.ptr, arena, b);
     }
     pub fn close(self: Sink) anyerror!void {
         return self.vtable.close(self.ptr);
@@ -357,6 +378,16 @@ pub fn sinkVTable(comptime T: type) Sink.VTable {
             }
         }.f else null,
         .unit_rows = if (@hasDecl(T, "unit_rows")) T.unit_rows else 0,
+        .bytesWritten = if (@hasDecl(T, "bytesWritten")) struct {
+            fn f(p: *anyopaque) ?u64 {
+                return @as(*T, @ptrCast(@alignCast(p))).bytesWritten();
+            }
+        }.f else null,
+        .measure = if (@hasDecl(T, "measure")) struct {
+            fn f(p: *anyopaque, arena: std.mem.Allocator, b: Batch) anyerror!u64 {
+                return @as(*T, @ptrCast(@alignCast(p))).measure(arena, b);
+            }
+        }.f else null,
         .writeBatch = struct {
             fn f(p: *anyopaque, arena: std.mem.Allocator, b: Batch) anyerror!void {
                 return @as(*T, @ptrCast(@alignCast(p))).writeBatch(arena, b);

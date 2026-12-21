@@ -132,6 +132,18 @@ pub const Writer = struct {
         self.started = true;
     }
 
+    pub fn bytesWritten(self: *Writer) ?u64 {
+        return self.out.bytesWritten();
+    }
+
+    pub fn measure(self: *Writer, _: std.mem.Allocator, batch: Batch) !u64 {
+        if (batch.len == 0) return 0;
+        var buf: [4096]u8 = undefined;
+        var d = std.Io.Writer.Discarding.init(&buf);
+        try self.renderRows(&d.writer, batch);
+        return d.fullCount() + @as(u64, if (self.shape == .array) 2 else 0);
+    }
+
     pub fn close(self: *Writer) !void {
         if (self.shape == .array)
             self.out.writer().writeAll(if (self.started) "\n]\n" else "[]\n") catch |e| return self.out.specific(e);
@@ -269,6 +281,23 @@ test "JSON rows of every kind, NDJSON and as one array" {
         "{\"c\":[\"a b\",null]}\n{\"c\":null}\n",
         "{\"i\":1,\"s\":\"a b\",\"d\":\"2.50\"}\n{\"i\":null,\"s\":null,\"d\":null}\n{\"i\":-2,\"s\":\"\",\"d\":\"-0.1\"}\n",
     }, json);
+}
+
+test "measure is the bytes writeBatch then writes, NDJSON and as one array" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const batches = try celltext.goldenBatches(a);
+    for ([_]Shape{ .ndjson, .array }) |shape| for (batches) |b| {
+        const w = try Writer.init(a, try Output.openMemory(a), b.schema.*, shape);
+        for (0..2) |_| {
+            const before = w.bytesWritten().?;
+            const n = try w.measure(a, b);
+            try w.writeBatch(a, b);
+            try std.testing.expectEqual(before + n, w.bytesWritten().?);
+        }
+        try std.testing.expectEqual(w.out.written().len, w.bytesWritten().?);
+    };
 }
 
 test "an array joins batches with commas and closes, an empty one is []" {

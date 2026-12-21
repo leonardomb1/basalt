@@ -166,6 +166,9 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     const shown_as = if (moving) env.progress.?.begin(try moveLabel(arena, stages[0], last.write)) else obs.Progress.untracked;
     const load_t0 = std.time.milliTimestamp();
     const load_rows0 = stats.rows_out;
+    const outer_cap = env.shown_cap;
+    env.shown_cap = null;
+    defer env.shown_cap = outer_cap;
     const read0 = env.rows_read.load(.monotonic);
     const lanes0 = lanes_used.*;
     lanes_used.* = 1;
@@ -205,8 +208,8 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
         };
         if (env.loop_report) |lr| try lr.take(env.report_row, &prof, facts) else try printProfile(env, &prof, facts);
     }
-    if (!is_load and !env.explain) if (env.max_rows) |cap| {
-        stats.rows_out = load_rows0 + @min(stats.rows_out - load_rows0, cap);
+    if (!is_load and !env.explain) if (env.shown_cap) |c| {
+        stats.rows_out = load_rows0 + @min(stats.rows_out - load_rows0, c.kept);
     };
 }
 
@@ -1257,7 +1260,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     }
     const outer_stop = env.stop;
     defer env.stop = outer_stop;
-    env.stop = if (env.union_sink != null) outer_stop else if (env.max_rows != null and last == .write and std.mem.eql(u8, last.write.connector, "stdout")) blk: {
+    env.stop = if (env.union_sink != null) outer_stop else if ((env.max_rows != null or env.max_bytes != null) and last == .write and std.mem.eql(u8, last.write.connector, "stdout")) blk: {
         const f = try arena.create(std.atomic.Value(bool));
         f.* = .init(false);
         break :blk f;

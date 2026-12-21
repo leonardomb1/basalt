@@ -36,8 +36,11 @@
 //!   {"op":"close"}              exit (as does EOF on stdin)
 //!
 //! `id` is echoed on every frame the request produces; `params` binds PARAMs for
-//! that script only; `format` and `max_rows` override `--format` and
-//! `--max-rows` for that script; `op_memory` and `spill_cap` (a byte count or a
+//! that script only; `format`, `max_rows` and `max_bytes` override `--format`,
+//! `--max-rows` and `--max-bytes` for that script, `max_bytes` cutting each result
+//! at the last row that keeps its bytes within it (`driver.RowCap`), for a format
+//! written as its rows come (arrow, csv, tsv, json) and refused for any other;
+//! `op_memory` and `spill_cap` (a byte count or a
 //! size, `"256MB"`) hold that run under the kernel's `--op-memory` and
 //! `--spill-cap`, and a request asking more than those is refused before it runs.
 //! SIGINT also cancels the running script rather than killing the process.
@@ -141,6 +144,7 @@ const Request = struct {
     params: ?std.json.Value = null,
     format: ?[]const u8 = null,
     max_rows: ?u64 = null,
+    max_bytes: ?std.json.Value = null,
     op_memory: ?std.json.Value = null,
     spill_cap: ?std.json.Value = null,
     pos: ?usize = null,
@@ -310,6 +314,7 @@ fn onInterrupt(_: i32) callconv(.c) void {
 const Opts = struct {
     format: runtime.StdoutFormat = .arrow,
     max_rows: ?u64 = null,
+    max_bytes: ?u64 = null,
     threads: ?usize = null,
     /// `--op-memory` and `--spill-cap`: a run's, and the most a request may ask.
     op_memory: usize = (runtime.RunOptions{}).op_memory,
@@ -337,6 +342,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     defer conn_pool.deinit();
     var scan_cache: ?runtime.ScanCache = null;
     defer if (scan_cache) |*c| c.deinit();
+    var max_bytes: ?u64 = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
@@ -355,12 +361,22 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             scan_cache = runtime.ScanCache.init(alloc, n);
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--max-bytes")) {
+            const v = (try args_mod.nextVal(args, &i, "--max-bytes", stderr)) orelse return 2;
+            max_bytes = (try args_mod.sizeFlag(v, "--max-bytes", stderr)) orelse return 2;
+            continue;
+        }
         if (!((try sharedFlag(args, &i, &fl, .{ .output = true, .memory = true }, stderr)) orelse return 2)) {
             try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{args[i]});
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
+    const format: runtime.StdoutFormat = fl.format orelse .arrow;
+    if (max_bytes != null and !format.streams()) {
+        try stderr.print("error: " ++ env_mod.max_bytes_format_fmt ++ "\n", .{ "--max-bytes", @tagName(format) });
+        return 2;
+    }
+    const opts = Opts{ .format = format, .max_rows = fl.max_rows, .max_bytes = max_bytes, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -927,6 +943,7 @@ fn paramArgs(a: std.mem.Allocator, v: ?std.json.Value) ![]runtime.ParamArg {
 /// What a `run` request's run may use: the kernel's flags, or less where the request
 /// asks for less (`limitsFor`).
 const Limits = struct {
+    max_bytes: ?u64,
     op_memory: usize,
     spill_cap: u64,
 };
@@ -934,8 +951,11 @@ const Limits = struct {
 /// A request's limits, or why they are refused before anything runs.
 const Asked = union(enum) { ok: Limits, refused: []const u8 };
 
-fn limitsFor(a: std.mem.Allocator, req: Request, opts: Opts) !Asked {
-    var l = Limits{ .op_memory = opts.op_memory, .spill_cap = opts.spill_cap };
+fn limitsFor(a: std.mem.Allocator, req: Request, opts: Opts, format: runtime.StdoutFormat) !Asked {
+    var l = Limits{ .max_bytes = opts.max_bytes, .op_memory = opts.op_memory, .spill_cap = opts.spill_cap };
+    l.max_bytes = (sizeField(req.max_bytes) catch return .{ .refused = "`max_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB" }) orelse opts.max_bytes;
+    if (l.max_bytes != null and !format.streams())
+        return .{ .refused = try msgfmt.allocPrint(a, env_mod.max_bytes_format_fmt, .{ "`max_bytes`", @tagName(format) }) };
     var mem: u64 = opts.op_memory;
     if (try sizeWithin(a, req.op_memory, "op_memory", "--op-memory", &mem)) |why| return .{ .refused = why };
     l.op_memory = @intCast(mem);
@@ -1260,7 +1280,7 @@ fn runScript(
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
-    const lim = switch (try limitsFor(a, req, opts)) {
+    const lim = switch (try limitsFor(a, req, opts, format)) {
         .ok => |l| l,
         .refused => |why| return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = why } }),
     };
@@ -1397,6 +1417,7 @@ fn runScript(
             .on_result = cap.hook(),
             .progress_hook = .{ .ctx = &cap, .f = Capture.onProgress },
             .max_rows = req.max_rows orelse opts.max_rows,
+            .max_bytes = lim.max_bytes,
             .op_memory = lim.op_memory,
             .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
@@ -1492,7 +1513,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
-    const lim = switch (try limitsFor(a, req, opts)) {
+    const lim = switch (try limitsFor(a, req, opts, format)) {
         .ok => |l| l,
         .refused => |why| return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } }),
     };
@@ -1549,6 +1570,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
             .items = false,
             .line_base = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n")),
             .max_rows = req.max_rows orelse opts.max_rows,
+            .max_bytes = lim.max_bytes,
             .op_memory = lim.op_memory,
             .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
@@ -1641,19 +1663,37 @@ test "limitsFor: a run's op_memory and spill_cap are the request's, never above 
             return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
         }
     }.f;
-    const own = (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"256MB\",\"spill_cap\":1048576}"), opts)).ok;
+    const own = (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"256MB\",\"spill_cap\":1048576}"), opts, .arrow)).ok;
     try std.testing.expectEqual(@as(usize, 256 << 20), own.op_memory);
     try std.testing.expectEqual(@as(u64, 1 << 20), own.spill_cap);
-    const flags = (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), opts)).ok;
+    const flags = (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), opts, .arrow)).ok;
     try std.testing.expectEqual(opts.op_memory, flags.op_memory);
     try std.testing.expectEqual(opts.spill_cap, flags.spill_cap);
-    try std.testing.expectEqual(opts.op_memory, (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"2GB\"}"), opts)).ok.op_memory);
-    try std.testing.expectEqualStrings("`op_memory` 4 GB is above this kernel's --op-memory 2 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"4GB\"}"), opts)).refused);
-    try std.testing.expectEqualStrings("`spill_cap` 8589934593 bytes is above this kernel's --spill-cap 8 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"spill_cap\":8589934593}"), opts)).refused);
+    try std.testing.expectEqual(opts.op_memory, (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"2GB\"}"), opts, .arrow)).ok.op_memory);
+    try std.testing.expectEqualStrings("`op_memory` 4 GB is above this kernel's --op-memory 2 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"4GB\"}"), opts, .arrow)).refused);
+    try std.testing.expectEqualStrings("`spill_cap` 8589934593 bytes is above this kernel's --spill-cap 8 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"spill_cap\":8589934593}"), opts, .arrow)).refused);
     for ([_][]const u8{ "\"lots\"", "-1", "1.5", "[1]" }) |bad| {
         const line = try std.fmt.allocPrint(a, "{{\"op\":\"run\",\"spill_cap\":{s}}}", .{bad});
-        try std.testing.expectEqualStrings("`spill_cap` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, line), opts)).refused);
+        try std.testing.expectEqualStrings("`spill_cap` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, line), opts, .arrow)).refused);
     }
+}
+
+test "limitsFor: a request's max_bytes overrides --max-bytes, and only a result written as it goes takes one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, line: []const u8) !Request {
+            return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
+        }
+    }.f;
+    const flag = Opts{ .max_bytes = 1 << 20 };
+    try std.testing.expectEqual(@as(?u64, 1 << 20), (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), flag, .csv)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, 4096), (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":\"4KB\"}"), flag, .json)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, 0), (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":0}"), .{}, .arrow)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, null), (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), .{}, .table)).ok.max_bytes);
+    try std.testing.expectEqualStrings("`max_bytes` counts a result's bytes as they are written, and a parquet result is laid out whole when it closes: show it as arrow, csv, tsv or json", (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), flag, .parquet)).refused);
+    try std.testing.expectEqualStrings("`max_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":true}"), .{}, .csv)).refused);
 }
 
 test "sizeText: a size exactly, in the largest unit that holds it whole" {

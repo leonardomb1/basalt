@@ -104,6 +104,16 @@ pub const Output = struct {
         return self.backend.memory.written();
     }
 
+    /// The bytes written through it so far, those still buffered included (a `.gz`'s
+    /// as compressed so far); null for an upload, whose writer does not count them.
+    pub fn bytesWritten(self: *Output) ?u64 {
+        return switch (self.backend) {
+            .file => self.fw.pos - self.end + self.fw.interface.end,
+            .memory => |m| m.written().len,
+            .object => null,
+        };
+    }
+
     /// Gzips everything written from here on, for a `.gz` name; zstd is refused.
     pub fn compress(self: *Output, path: []const u8) !void {
         switch (stream.splitCodec(path).codec) {
