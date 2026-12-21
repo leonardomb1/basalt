@@ -573,13 +573,13 @@ pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Res
             if (env.profile) |p| p.dropSince(mark);
             return false;
         };
-        const got = try arena.alloc(u64, set.len);
-        for (got, 0..) |*x, g| x.* = @intCast((try set.finish(g, cut.count_at)).int);
-        const last = try kthLargest(arena, got, cut.keep);
+        const groups = try emit(arena, plan, set);
+        const counts: []const u64 = @ptrCast(groups.columns[plan.by.len + cut.count_at].data.i64[0..groups.len]);
+        const last = try kthLargest(arena, counts, cut.keep);
         const t2 = std.time.Instant.now() catch unreachable;
         if (last > pick.left_max or pick.left_max == 0) {
             if (env.profile) |p| if (cs.top) |top| if (cs.below) |below| try p.graftPulled(top, below);
-            try write(env, plan, set, after, w, stats);
+            try write(env, plan, groups, after, w, stats);
             var picked: usize = 0;
             for (pick.bits) |x| picked += @popCount(x);
             env.log.log(.info, "top-{d} groups by count: {d} rows of {d} key hash cells of {d} folded, {d} groups", .{ cut.keep, pick.rows, picked, cell_count, set.len });
@@ -601,13 +601,16 @@ pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Res
     }
 }
 
-/// `set`'s groups by hash partition through the tail into `w`.
-fn write(env: *Env, plan: op.Aggregate, set: op.Aggregate.GroupSet, after: analyze.Chain, w: ast.Write, stats: *Stats) !void {
-    const arena = env.arena;
+/// `set`'s groups as rows, by hash partition.
+fn emit(arena: std.mem.Allocator, plan: op.Aggregate, set: op.Aggregate.GroupSet) !Batch {
     const order = try partitionOrder(arena, &set);
     var em = plan;
     em.state = arena;
-    const batch = try em.emitSets(arena, &.{set}, &.{order});
+    return em.emitSets(arena, &.{set}, &.{order});
+}
+
+/// The groups `batch` holds through the tail into `w`.
+fn write(env: *Env, plan: op.Aggregate, batch: Batch, after: analyze.Chain, w: ast.Write, stats: *Stats) !void {
     const snk = try openTailSink(env, w, after.out.*);
     var guard = SinkGuard.init(snk);
     defer guard.abort();
