@@ -265,7 +265,6 @@ fn openSourceCols(env: *Env, rd: ast.Read, hints: []const ast.Hint, project: ?[]
             .folder = if (fr) |f| (if (f.kind == kind) f else null) else null,
             .want = want,
             .hints = hints,
-            .text = rd.text_cols,
             .project = project,
         });
     }

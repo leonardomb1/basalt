@@ -49,7 +49,8 @@ pub const Options = struct {
     sample: usize = 1024,
     batch_rows: usize = 2048,
     schema: ?types.Schema = null,
-    text: []const []const u8 = &.{},
+    /// Every column as its text, none sniffed (`WITH (all_varchar = true)`).
+    all_varchar: bool = false,
     source_name: []const u8 = "",
     /// The columns the query takes, when it names them (a projection, perhaps of
     /// none): only those are read (`driver.narrowed`), and a name past the sample is
@@ -216,7 +217,7 @@ pub const Reader = struct {
             },
             .ty = undefined,
         };
-        texttype.settle(fields, sniff.items, whole, self.opts.text);
+        texttype.settle(fields, sniff.items, whole, self.opts.all_varchar);
         return .{ .fields = fields };
     }
 
@@ -310,7 +311,7 @@ pub const Reader = struct {
     }
 
     fn mismatch(self: *Reader, name: []const u8, v: []const u8, kind: types.TypeKind, what: []const u8) anyerror {
-        return eval.explain(error.TextTypeMismatch, msgfmt.allocPrint(self.arena, "{s}{s}XML row {d}: `{s}` holds {s} (`{s}`) that is not {s}, as its first rows typed it; read it with `CAST({s} AS VARCHAR)` to keep it as text", .{ self.opts.source_name, if (self.opts.source_name.len > 0) ": " else "", self.rows_seen, name, what, eval.clip(v), @tagName(kind), name }) catch "XML row holds a value its column cannot read");
+        return eval.explain(error.TextTypeMismatch, msgfmt.allocPrint(self.arena, "{s}{s}XML row {d}: `{s}` holds {s} (`{s}`) that is not {s}, as its first rows typed it; read it WITH (all_varchar = true), which takes every column as its text, and CAST the columns that need a type", .{ self.opts.source_name, if (self.opts.source_name.len > 0) ": " else "", self.rows_seen, name, what, eval.clip(v), @tagName(kind) }) catch "XML row holds a value its column cannot read");
     }
 
     /// The next row's cells, the document read up to it. A document that ends before
@@ -756,7 +757,7 @@ fn fuzzXml(_: void, input: []const u8) anyerror!void {
         .sample = if (ctl & 8 != 0) 1 else 1024,
         .batch_rows = if (ctl & 16 != 0) 2 else 2048,
         .project = if (ctl & 32 != 0) &.{ "a", "@id" } else null,
-        .text = if (ctl & 64 != 0) &.{"a"} else &.{},
+        .all_varchar = ctl & 64 != 0,
     };
     var in = std.Io.Reader.fixed(body);
     const r = Reader.open(a, testing.allocator, &in, opts) catch return;

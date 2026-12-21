@@ -2160,7 +2160,7 @@ const Ctx = struct {
                     if (archiveProblem(self.arena, rd.form.path, fmt, false)) |why|
                         return fail(self.diag, "cannot read `{s}`: {s}", .{ rd.form.path, why });
                     if (readFormat(rd.form.path, fmt) == .xlsx) _ = try xlsxOptions(lead.hints, self.diag);
-                    if (readFormat(rd.form.path, fmt) == .xml) _ = try xmlOptions(lead.hints, &.{}, self.diag);
+                    if (readFormat(rd.form.path, fmt) == .xml) _ = try xmlOptions(lead.hints, self.diag);
                     _ = if (readFormat(rd.form.path, fmt) == .csv) try csvReadDialect(lead.hints, self.diag) else try dialectFromHints(lead.hints, self.diag);
                     _ = try lakeAt(lead.hints, self.diag);
                 }

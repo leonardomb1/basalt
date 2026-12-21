@@ -41,16 +41,21 @@ silent coercion, in a column the query reads: one it never names is not
 converted, so `count(*)` reads no cell at all. Timestamps are not sniffed;
 `CAST(ts AS TIMESTAMP)` as before.
 
-A column the query reads only through `CAST` is not sniffed: the cast converts the
-cell as written. `SELECT CAST(cep AS STRING) AS cep FROM 'clientes.csv'` keeps
-`01310100` even where the first rows made `cep` look like an INT, and
-`CAST(valor AS DECIMAL(18,2))` parses the digits exactly instead of through a
-float. This holds when every use of the column in that query is a cast — a bare
-`cep` anywhere (a `WHERE cep > 0`, a `SELECT *`) reads the sniffed type again, and
-the error on a mismatched cell says so. A `*` reads every column but those it leaves
-out, so `SELECT * REPLACE (CAST(cep AS STRING) AS cep)` and `SELECT * EXCEPT (cep),
-CAST(cep AS STRING) AS cep` keep the text while the star passes the rest. It applies to the CSV a query reads in its
-own FROM, not to one joined to it or read through a CTE defined elsewhere.
+A column has that one type wherever the query reads it, as a table's column does,
+so a cast converts the typed value: a file's `1.200` in a FLOAT column is `1.2`
+under `CAST(homes AS STRING)`, in a filter, a subquery or a view alike. Text a type
+would change is kept as text instead: a code with a `+` or a leading zero
+(`01310100`), and a number of 16 or more digits before its point that a FLOAT would
+turn into another (`12345678901234567.12`, a 44-digit key). One first met past the
+sample is an error. `WITH (all_varchar = true)` reads every column as the file's
+text, to cast the columns that need a type:
+
+```sql
+SELECT cep, CAST(valor AS DECIMAL(18,2)) AS valor,
+       CAST(replace(casas, '.', '') AS INT) AS casas   -- `1.200` is 1200 homes
+FROM 'clientes.csv' WITH (all_varchar = true);
+```
+
 A column with no value at all — a header-only file, or one whose every cell is
 empty — is all NULL, and when the sample covered the whole file it is of unknown
 type, as SQL types a NULL: it compares and unifies with any type (`id NOT IN
@@ -970,7 +975,7 @@ query names its columns; a larger `sample` reaches it. Values are typed as a
 CSV's cells are (INT, FLOAT, DATE, else text, a leading zero keeping a code
 text), and a later value its typed column cannot read is an error naming the
 row, not a NULL, in a column the query reads (a query that names its columns
-reads only those); read the column with `CAST(col AS VARCHAR)` to keep it text. An empty element (`<a/>`)
+reads only those); `WITH (all_varchar = true)` takes every column as its text. An empty element (`<a/>`)
 is the empty string in a text column and NULL in a typed one; an absent element
 or `xsi:nil="true"` is NULL. Namespace prefixes are dropped, and names encoded as
 SQL Server's `FOR XML` writes them (`Valor_x0020_Total`) are decoded. The

@@ -163,9 +163,6 @@ pub fn parseDeleteFrom(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Er
         return self.fail(pos, "queries nest more than {d} levels deep", .{max_query_depth});
     self.query_depth += 1;
     defer self.query_depth -= 1;
-    var uses = @import("textcols.zig").ColUses{ .parent = self.col_uses };
-    self.col_uses = &uses;
-    defer self.col_uses = uses.parent;
     self.top_names = .load;
     const core = try self.parseSelectCore();
     if (self.pending_bindings.items.len > 0) {
@@ -293,9 +290,6 @@ pub fn parseUpdate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
         return self.fail(pos, "queries nest more than {d} levels deep", .{max_query_depth});
     self.query_depth += 1;
     defer self.query_depth -= 1;
-    var uses = @import("textcols.zig").ColUses{ .parent = self.col_uses };
-    self.col_uses = &uses;
-    defer self.col_uses = uses.parent;
     self.top_names = .load;
     const core = try self.parseSelectCore();
     if (self.pending_bindings.items.len > 0) {
@@ -770,9 +764,6 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
             if (!self.eat(.comma)) break;
         }
     }
-    var uses = @import("textcols.zig").ColUses{ .parent = self.col_uses };
-    self.col_uses = &uses;
-    defer self.col_uses = uses.parent;
     defer if (self.pending_bindings.items.len > 0) {
         out.appendSlice(self.pending_bindings.items) catch {};
         self.pending_bindings.clearRetainingCapacity();
@@ -827,8 +818,6 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                         return self.fail(kpos, "a window function in ORDER BY must repeat one the SELECT list computes — or give that one an alias and order by it", .{});
                 } else if (e.* == .field and !structish(e.field, &first.aliases)) {
                     const f = e.field;
-                    if (f.parts.len == 1 and first.out_keys != null and namesOutput(first.out_keys, f.parts[0]))
-                        if (self.col_uses) |u| u.outputUse(f);
                     if (f.parts.len == 1) try unambiguous(self, first.dups, f.parts[0], "ORDER BY", kpos);
                     q = try distinctSortKey(self, stages.items, f, stripQual(f, &first.aliases), kpos);
                     was_qual = q.parts.len < f.parts.len;
@@ -962,10 +951,6 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
         try stages.append(.{ .node = .{ .select = fin }, .pos = self.curPos() });
     self.query_where_end = if (set_op) null else first.where_end;
     self.query_out_names = if (first.final_names != null) null else first.out_keys;
-    if (stages.items.len > 0 and stages.items[0].node == .read) {
-        const rd = &stages.items[0].node.read;
-        if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) rd.text_cols = try uses.textCols(self.arena);
-    }
 }
 
 /// A `(a, b)` column list after a CTE's name or a derived table's alias.
@@ -1554,10 +1539,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     defer self.win_sink = outer_sink;
     self.corr = &scope;
     while (true) {
-        if (self.at(.ident) and self.peekTag() == .dot and self.i + 2 < self.toks.len and self.toks[self.i + 2].tag == .star)
-            if (self.col_uses) |u| u.opaqueUse(false);
         if (self.eat(.star)) {
-            const replaced_from = replaces.items.len;
             if (self.eatKw("except") or self.eatKw("exclude")) {
                 _ = try self.expect(.lparen);
                 var names = std.array_list.Managed([]const u8).init(self.arena);
@@ -1615,12 +1597,6 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     if (!self.eat(.comma)) break;
                 }
                 _ = try self.expect(.rparen);
-            }
-            if (self.col_uses) |u| {
-                var spared = std.array_list.Managed([]const u8).init(self.arena);
-                if (star_item == .star_except) try spared.appendSlice(star_item.star_except);
-                for (replaces.items[replaced_from..]) |r| try spared.append(r.to);
-                try u.starUse(self.arena, spared.items);
             }
         } else if (self.at(.ident) and self.peekTag() == .dot and
             self.i + 2 < self.toks.len and self.toks[self.i + 2].tag == .star)
@@ -1759,7 +1735,6 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 col = e.field;
             };
             col = stripQual(col, &aliases);
-            if (self.col_uses) |u| try u.bareUse(self.arena, col);
             _ = try self.expect(.rparen);
             const as_name = try unnestAlias(self, &aliases);
             try stages.append(.{
@@ -3408,7 +3383,6 @@ pub fn parseUsing(
     var keys = std.array_list.Managed(AliasSet.UsingKey).init(self.arena);
     while (true) {
         const k = try self.expectIdent();
-        if (self.col_uses) |u| try u.bareUse(self.arena, try self.singleName(k));
         const rk = try self.freshName("__uk{d}");
         const lk = try msgfmt.allocPrint(self.arena, "__ul{d}", .{self.derived_n});
         try renames.append(.{ .from = k, .to = rk });

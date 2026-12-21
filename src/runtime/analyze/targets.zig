@@ -75,11 +75,13 @@ pub fn dialectFromHints(hints: []const ast.Hint, diag: *Diag) Error!csv.Dialect 
 
 /// A CSV file read's dialect: `dialectFromHints`, and the options only a CSV read
 /// takes, which another connector's read names otherwise (a REST read's `header` is
-/// an HTTP header): `header = false` reads every record as data, and `comment` is the
-/// one byte that starts a line to pass over, neither the delimiter nor a quote.
+/// an HTTP header): `header = false` reads every record as data, `all_varchar = true`
+/// every column as its text, and `comment` is the one byte that starts a line to pass
+/// over, neither the delimiter nor a quote.
 pub fn csvReadDialect(hints: []const ast.Hint, diag: *Diag) Error!csv.Dialect {
     var d = try dialectFromHints(hints, diag);
     if (try hintBool(hints, "header", diag)) |b| d.header = b;
+    if (try hintBool(hints, "all_varchar", diag)) |b| d.all_varchar = b;
     if (hintText(hints, "comment")) |c| {
         if (c.len != 1 or c[0] == d.delim or c[0] == '"' or c[0] == '\n' or c[0] == '\r')
             return fail(diag, "`comment` is the one character that starts a line to pass over (`'#'`), not the delimiter or a quote; got `{s}`", .{c});
@@ -546,9 +548,10 @@ pub fn xlsxSheetFromHints(hints: []const ast.Hint, diag: *Diag) Error![]const u8
 }
 
 /// An XML read's options: `row` names the row element, `encoding` overrides the
-/// declared one; validated here so `check` refuses a bad one before a run.
-pub fn xmlOptions(hints: []const ast.Hint, text: []const []const u8, diag: *Diag) Error!xmlread.Options {
-    var o = xmlread.Options{ .row = hintText(hints, "row"), .text = text };
+/// declared one, `all_varchar` takes every column as its text; validated here so `check` refuses a bad one before a run.
+pub fn xmlOptions(hints: []const ast.Hint, diag: *Diag) Error!xmlread.Options {
+    var o = xmlread.Options{ .row = hintText(hints, "row") };
+    if (try hintBool(hints, "all_varchar", diag)) |b| o.all_varchar = b;
     if (try encodingFromHints(hints, diag)) |e| o.encoding = e;
     if (sampleHint(hints)) |n| o.sample = n;
     return o;
@@ -662,7 +665,7 @@ fn joinNames(arena: std.mem.Allocator, items: []const []const u8) []const u8 {
 /// agreeing with the extension. `lanes.laneEligible` and EXPLAIN both ask this.
 pub fn laneHints(st: ast.Stage) bool {
     for (st.hints) |h| {
-        if (ast.nameIn(&.{ "delimiter", "delim", "encoding", "header", "comment" }, h.key)) continue;
+        if (ast.nameIn(&.{ "delimiter", "delim", "encoding", "header", "comment", "all_varchar" }, h.key)) continue;
         if (std.mem.eql(u8, h.key, "format")) {
             if (st.node != .read or st.node.read.form != .path) return false;
             var d = Diag{};
@@ -752,7 +755,7 @@ pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.
             if (explicit == .xml or (explicit == null and std.meta.eql(folder.kindOf(all), folder.Verdict{ .kind = .xml }))) {
                 const files = folder.only(arena, all, .xml) catch return null;
                 if (files.len == 0) return null;
-                return xmlSchema(arena, files, hints, rd.text_cols);
+                return xmlSchema(arena, files, hints);
             }
             if (explicit == .avro or (explicit == null and std.meta.eql(folder.kindOf(all), folder.Verdict{ .kind = .avro }))) {
                 const files = folder.only(arena, all, .avro) catch return null;
@@ -789,11 +792,10 @@ pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.
             return xr.schema;
         }
         if (readFormat(rd.form.path, explicit) == .json) return jsonSchema(arena, &.{rd.form.path}, hints);
-        if (readFormat(rd.form.path, explicit) == .xml) return xmlSchema(arena, &.{rd.form.path}, hints, rd.text_cols);
+        if (readFormat(rd.form.path, explicit) == .xml) return xmlSchema(arena, &.{rd.form.path}, hints);
         if (readFormat(rd.form.path, explicit) == .avro) return avroSchema(arena, &.{rd.form.path});
         var hdiag = Diag{};
-        var d = csvReadDialect(hints, &hdiag) catch return null;
-        d.text = rd.text_cols;
+        const d = csvReadDialect(hints, &hdiag) catch return null;
         const reader = csv.CsvReader.open(arena, rd.form.path, d) catch return null;
         const schema = reader.schema;
         reader.close();
@@ -821,9 +823,9 @@ pub fn offlineTable(arena: std.mem.Allocator, path: []const u8, hints: []const a
     return got catch |e| if (e == lake.Error.LakeTableRefused) e else null;
 }
 
-fn xmlSchema(arena: std.mem.Allocator, files: []const []const u8, hints: []const ast.Hint, text: []const []const u8) ?types.Schema {
+fn xmlSchema(arena: std.mem.Allocator, files: []const []const u8, hints: []const ast.Hint) ?types.Schema {
     var d = Diag{};
-    const f = xmlread.Files.open(arena, arena, files, xmlOptions(hints, text, &d) catch return null) catch return null;
+    const f = xmlread.Files.open(arena, arena, files, xmlOptions(hints, &d) catch return null) catch return null;
     defer f.close();
     return f.schema;
 }

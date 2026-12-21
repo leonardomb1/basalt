@@ -33,7 +33,8 @@ pub const Error = error{ TextTypeMismatch, UnparseableNumber, OutOfMemory };
 pub const Rules = struct {
     typed: []const types.TypeKind,
     /// A `+` or a leading zero (`007`, `-01`) marks a code, not a number, as a
-    /// sniffer types it: `01310100` is never read silently as 1310100.
+    /// sniffer types it: `01310100` is never read silently as 1310100, nor a number
+    /// whose FLOAT is another one (`floatLoses`) as that.
     codes: bool = false,
     /// Numbers past the fast paths: `strict` takes no `_` or hex, as CAST reads
     /// text; `std` takes what `std.fmt` does, for a database's own output.
@@ -186,6 +187,31 @@ pub fn codeLooking(raw: []const u8) bool {
     return raw.len > 0 and (raw[0] == '+' or (raw.len > 1 and (raw[0] == '0' or (raw[0] == '-' and raw[1] == '0')) and std.mem.indexOfScalar(u8, raw, '.') == null));
 }
 
+/// Whether `raw` is a plain number of 16 digits or more before its point, an ID or a
+/// large amount, whose FLOAT is another number: `12345678901234567.12` reads back as
+/// `12345678901234568`. One that a double was written out as reads back, and so does
+/// one in `e` notation; the digits a long fraction has past a double's
+/// (`3.3333333333333333`) are none of its business.
+pub fn floatLoses(raw: []const u8) bool {
+    const s = if (raw.len > 0 and raw[0] == '-') raw[1..] else raw;
+    const dot = std.mem.indexOfScalar(u8, s, '.') orelse s.len;
+    const whole = std.mem.trimLeft(u8, s[0..dot], "0");
+    if (whole.len < 16) return false;
+    const frac = std.mem.trimRight(u8, s[@min(dot + 1, s.len)..], "0");
+    for (whole) |c| if (!std.ascii.isDigit(c)) return false;
+    for (frac) |c| if (!std.ascii.isDigit(c)) return false;
+    if (whole.len > 38) return true;
+    const v = std.fmt.parseFloat(f64, s) catch return true;
+    if ((std.fmt.parseInt(u128, whole, 10) catch return true) != @as(u128, @intFromFloat(@trunc(v)))) return true;
+    var f: f64 = 0;
+    var unit: f64 = 1;
+    for (frac) |c| {
+        unit /= 10;
+        f += @as(f64, @floatFromInt(c - '0')) * unit;
+    }
+    return @abs(f - (v - @trunc(v))) > unit / 2 and frac.len > 0;
+}
+
 pub fn int(comptime rules: Rules, raw: []const u8) ?i64 {
     if (rules.codes and codeLooking(raw)) return null;
     const s = if (rules.trim_ints) std.mem.trim(u8, raw, " ") else raw;
@@ -199,6 +225,7 @@ pub fn int(comptime rules: Rules, raw: []const u8) ?i64 {
 pub fn float(comptime rules: Rules, raw: []const u8) ?f64 {
     if (rules.codes and codeLooking(raw)) return null;
     if (floatFast(raw)) |v| return v;
+    if (rules.codes and floatLoses(raw)) return null;
     return switch (rules.numbers) {
         .strict => cast.parseFloatStrict(raw),
         .std => std.fmt.parseFloat(f64, raw) catch null,
@@ -286,6 +313,19 @@ test "floatFast agrees with std on plain decimals and declines the rest" {
     }
     for ([_][]const u8{ "", "-", ".", "1e5", "+1", "1.2.3", "abc", "1234567890123456", "nan" }) |s| {
         try testing.expect(floatFast(s) == null);
+    }
+}
+
+test "floatLoses: a whole part past a double's digits, but not a double written out, e notation or a long fraction" {
+    for ([_][]const u8{ "12345678901234567.12", "-12345678901234567", "9007199254740993", "12345678901234567890", "1234567890123456.99", "1234567890123456.6", "35200714200166000187550010000000046550010463" }) |s| {
+        errdefer std.debug.print("{s}\n", .{s});
+        try testing.expect(floatLoses(s));
+        try testing.expectEqual(@as(?f64, null), float(sniffed, s));
+        try testing.expectEqual(try std.fmt.parseFloat(f64, s), float(wire, s).?);
+    }
+    for ([_][]const u8{ "", "-", "nan", "infinity", "1.5", "3.3333333333333333", "0.3333333333333333333333333333333333333333", "12.3400000000000000", "-23.550519999999999", "123456789012345.67", "1234567890123456", "1234567890123456.5", "12345678901234568", "12345678901234567168.000000", "9223372036854775808", "100000000000000000000", "0000000000000001234.5", "1e300", "1.2345678901234567e+19", "12345678901234567e3" }) |s| {
+        errdefer std.debug.print("{s}\n", .{s});
+        try testing.expect(!floatLoses(s));
     }
 }
 

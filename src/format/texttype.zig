@@ -3,7 +3,8 @@
 //! number, DATE if an ISO date, else STRING, and every later cell is read as that
 //! type by the same rules (`appendCell`), a cell that no longer reads being an error
 //! with its location rather than a NULL or a guess. A `+` or a leading zero marks a
-//! code, not a number, and a quoted cell is text.
+//! code, not a number, as does a whole part of 16 digits or more that a FLOAT would
+//! not give back (`cell.floatLoses`), and a quoted cell is text.
 
 const std = @import("std");
 const types = @import("../lang/types.zig");
@@ -67,14 +68,15 @@ pub const Column = struct {
     }
 };
 
-/// Each sniffed field's type, a field the query reads only through `CAST` (named in
-/// `text`) left as its text for the cast to convert.
-pub fn settle(fields: []types.Schema.Field, cols: []const Column, whole: bool, text: []const []const u8) void {
+/// Each field's type: the one its sampled cells give it, or text for them all where
+/// the read asked for it (`all_varchar`), keeping the scale `SUM` types its result by.
+pub fn settle(fields: []types.Schema.Field, cols: []const Column, whole: bool, all_varchar: bool) void {
     for (fields, cols) |*f, c| {
         f.ty = c.resolve(whole);
-        for (text) |t| if (std.mem.eql(u8, t, f.name)) {
+        if (all_varchar) {
             f.ty = types.Type.init(.string).asNullable();
-        };
+            f.ty.scale = c.scale;
+        }
     }
 }
 
@@ -102,7 +104,7 @@ test "a sniffed cell types as it did before the sniffer read it through cell.par
                 c.all_float = false;
             } else {
                 if (c.all_int and eval.parseIntStrict(raw) == null) c.all_int = false;
-                if (c.all_float and eval.parseFloatStrict(raw) == null) c.all_float = false;
+                if (c.all_float and (eval.parseFloatStrict(raw) == null or cell.floatLoses(raw))) c.all_float = false;
             }
         }
     }.f;

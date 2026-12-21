@@ -210,8 +210,7 @@ fn openRead(env: *Env, read: ast.Stage, format: analyze.FileFormat, kind: *Kind,
     switch (kind.*) {
         .csv => {
             var ddiag = analyze.Diag{};
-            var d = analyze.csvReadDialect(read.hints, &ddiag) catch |e| return env_mod.aErr(env, &ddiag, e);
-            d.text = rd.text_cols;
+            const d = analyze.csvReadDialect(read.hints, &ddiag) catch |e| return env_mod.aErr(env, &ddiag, e);
             const r = csvfmt.CsvReader.open(a, path, d) catch |e|
                 return planErrT(env.diag, e, try msgfmt.allocPrint(a, "could not read `{s}` ({s})", .{ path, @errorName(e) }));
             const data = r.schema;

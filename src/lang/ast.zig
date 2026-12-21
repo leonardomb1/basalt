@@ -342,7 +342,6 @@ pub const Read = struct {
     /// at all (a `count(*)`): the query names its columns, so a reader may pass over
     /// one it never sampled. False when nothing narrowed the read.
     projected: bool = false,
-    text_cols: []const []const u8 = &.{},
     /// Set by the runtime on a SQL query read that stands for engine stages the source
     /// now runs (a join, an aggregate over one): the schema those stages would have
     /// output, which the read's rows take in place of the source's own.

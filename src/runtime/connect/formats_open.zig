@@ -55,7 +55,6 @@ pub const Read = struct {
     folder: ?FolderRead,
     want: ?FileFormat,
     hints: []const ast.Hint,
-    text: []const []const u8,
     project: ?[][]const u8,
 };
 
@@ -112,8 +111,7 @@ const impls = struct {
     pub const csv = struct {
         pub fn read(env: *Env, r: Read) anyerror!driver.Source {
             var ddiag = analyze.Diag{};
-            var d = analyze.csvReadDialect(r.hints, &ddiag) catch |e| return aErr(env, &ddiag, e);
-            d.text = r.text;
+            const d = analyze.csvReadDialect(r.hints, &ddiag) catch |e| return aErr(env, &ddiag, e);
             if (analyze.archiveProblem(env.arena, r.path, r.want, true)) |why|
                 return planErr(env.diag, try msgfmt.allocPrint(env.arena, "cannot read `{s}`: {s}", .{ r.path, why }));
             const opened = if (r.folder) |f| csvfmt.CsvReader.openList(env.arena, f.files, d) else csvfmt.CsvReader.open(env.arena, r.path, d);
@@ -309,7 +307,7 @@ const impls = struct {
         /// XML files as one table, `path` naming them in messages.
         pub fn read(env: *Env, r: Read) anyerror!driver.Source {
             var odiag = analyze.Diag{};
-            var opts = analyze.xmlOptions(r.hints, r.text, &odiag) catch |e| return aErr(env, &odiag, e);
+            var opts = analyze.xmlOptions(r.hints, &odiag) catch |e| return aErr(env, &odiag, e);
             opts.project = r.project;
             const f = xmlread.Files.open(env.arena, env.gpa, filesOf(&r), opts) catch |e| return xmlOpenFailed(env, r.path, e);
             return f.source();
@@ -317,7 +315,7 @@ const impls = struct {
 
         pub fn stdin(env: *Env, s: *stream.Stream, hints: []const ast.Hint, project: ?[][]const u8) anyerror!driver.Source {
             var odiag = analyze.Diag{};
-            var opts = analyze.xmlOptions(hints, &.{}, &odiag) catch |e| return aErr(env, &odiag, e);
+            var opts = analyze.xmlOptions(hints, &odiag) catch |e| return aErr(env, &odiag, e);
             opts.project = project;
             const f = xmlread.Files.on(env.arena, env.gpa, s, &.{}, opts) catch |e| return xmlOpenFailed(env, "stdin", e);
             return f.source();

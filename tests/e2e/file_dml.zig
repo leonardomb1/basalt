@@ -43,7 +43,7 @@ test "UPDATE of a CSV file writes only the fields its SET names: a FLOAT keeps a
     try tmp.dir.writeFile(.{ .sub_path = "u.csv", .data = "id,status,f,big,note\r\n1,a,0.1234567890123456789,12345678901234567890,\"x, y\"\r\n2,b,21168.20,1,\"\"\r\n3,c,1e5,2,plain" });
     try load(&tmp, "UPDATE '$B/u.csv' SET status = 'x, z' WHERE id <= 2;");
     try harness.expectFile(&tmp, "u.csv", "id,status,f,big,note\r\n1,\"x, z\",0.1234567890123456789,12345678901234567890,\"x, y\"\r\n2,\"x, z\",21168.20,1,\"\"\r\n3,c,1e5,2,plain");
-    try load(&tmp, "UPDATE '$B/u.csv' SET big = big + 1, status = 'q' WHERE id = 3;");
+    try load(&tmp, "UPDATE '$B/u.csv' SET big = CAST(big AS INT) + 1, status = 'q' WHERE id = 3;");
     try harness.expectFile(&tmp, "u.csv", "id,status,f,big,note\r\n1,\"x, z\",0.1234567890123456789,12345678901234567890,\"x, y\"\r\n2,\"x, z\",21168.20,1,\"\"\r\n3,q,1e5,3,plain");
 }
 

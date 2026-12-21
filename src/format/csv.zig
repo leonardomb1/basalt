@@ -59,6 +59,7 @@ const driver = @import("../exec/driver.zig");
 const http_fake = @import("../testing/http_fake.zig");
 const Output = @import("output.zig").Output;
 const texttype = @import("texttype.zig");
+const cell = @import("../exec/cell.zig");
 const stream = @import("stream.zig");
 const Stream = stream.Stream;
 const json = @import("json/read.zig");
@@ -95,7 +96,9 @@ pub const dataName = stream.dataName;
 pub const Dialect = struct {
     delim: u8 = ',',
     encoding: Encoding = .utf8,
-    text: []const []const u8 = &.{},
+    /// Whether a read hands on every column as its text, sniffing none
+    /// (`WITH (all_varchar = true)`).
+    all_varchar: bool = false,
     /// A writer's line ending: `\r\n` where true, else `\n`.
     crlf: bool = false,
     /// Whether a read's first record names the columns; else every record is data and
@@ -292,7 +295,7 @@ pub const CsvReader = struct {
             try pending.append(.{ .text = own, .line_no = self.rec_line, .path = self.path, .start = self.rec_start, .end = self.rec_end });
         }
         sniff.whole = self.stream_eof;
-        texttype.settle(fields.items, sniff.cols, sniff.whole, self.dialect.text);
+        texttype.settle(fields.items, sniff.cols, sniff.whole, self.dialect.all_varchar);
 
         self.pending = try pending.toOwnedSlice();
         self.schema = .{ .fields = try fields.toOwnedSlice() };
@@ -614,7 +617,7 @@ pub const MappedCsv = struct {
             pos = rec.next;
         }
         sniff.whole = pos >= body.len;
-        texttype.settle(fields.items, sniff.cols, sniff.whole, dialect.text);
+        texttype.settle(fields.items, sniff.cols, sniff.whole, dialect.all_varchar);
 
         self.* = .{
             .data = data,
@@ -998,11 +1001,11 @@ fn rowFailure(e: anyerror, path: []const u8, line_no: u64, line: []const u8, sch
         if (e != error.TextTypeMismatch or texttype.cellParses(f.ty.kind, raw)) continue;
         const want: []const u8 = switch (f.ty.kind) {
             .int => "an INT",
-            .float => "a FLOAT",
+            .float => if (cell.floatLoses(raw)) "a number a FLOAT keeps every digit of" else "a FLOAT",
             .date => "a DATE",
             else => @tagName(f.ty.kind),
         };
-        return explainf(e, "{s}, column `{s}`: '{s}' is not {s}, the type sniffed from the first {d} rows — to read the column as written, use CAST({s} AS STRING) (or the type it holds) everywhere the query reads it, under a `*` as `* REPLACE (CAST({s} AS STRING) AS {s})`", .{ where, f.name, clip(raw), want, SAMPLE_ROWS, f.name, f.name, f.name });
+        return explainf(e, "{s}, column `{s}`: '{s}' is not {s}, the type sniffed from the first {d} rows — read the file WITH (all_varchar = true), which takes every column as its text, and CAST the columns that need a type", .{ where, f.name, clip(raw), want, SAMPLE_ROWS });
     }
     if (e == error.CsvRaggedRow)
         return explainf(e, "{s} has {d} fields, the header {d} — a row must have one field per column", .{ where, n, ncols });
@@ -1776,7 +1779,7 @@ test "serial and mapped readers infer the same schema; mismatch past the sample 
     try std.testing.expectEqual(@as(?anyerror, error.TextTypeMismatch), err);
     const why = eval.takeFailure(error.TextTypeMismatch).?;
     try std.testing.expect(std.mem.indexOf(u8, why, "bad.csv` line 1036, column `id`: 'oops' is not an INT, the type sniffed from the first 1024 rows") != null);
-    try std.testing.expect(std.mem.endsWith(u8, why, "use CAST(id AS STRING) (or the type it holds) everywhere the query reads it, under a `*` as `* REPLACE (CAST(id AS STRING) AS id)`"));
+    try std.testing.expect(std.mem.endsWith(u8, why, "read the file WITH (all_varchar = true), which takes every column as its text, and CAST the columns that need a type"));
 
     const mb = try MappedCsv.open(a, bad_path, .{}, 4);
     defer mb.close();

@@ -67,7 +67,6 @@ const token = @import("token.zig");
 const lexer = @import("sql_lexer.zig");
 const scope = @import("scope.zig");
 const ast = @import("ast.zig");
-pub const ColUses = @import("parse/textcols.zig").ColUses;
 const quote = @import("quote.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const types = @import("types.zig");
@@ -597,7 +596,6 @@ pub const Parser = struct {
     win_sink: ?*std.array_list.Managed(WinCall) = null,
     qual_sink: ?*std.array_list.Managed(QualRef) = null,
     notes: std.ArrayListUnmanaged(ast.Note) = .empty,
-    col_uses: ?*ColUses = null,
     query_depth: usize = 0,
     stmt_depth: usize = 0,
     /// The token after a SELECT's last clause while that SELECT is checked: a check
@@ -623,7 +621,6 @@ pub const Parser = struct {
     /// paths (refused when checked) and a table function's own markers are not
     /// columns of a table.
     pub fn noteQual(self: *Parser, q: ast.QualName, pos: Pos) Error!void {
-        if (self.col_uses) |u| if (!q.dollar and self.lambdaParam(q.parts[0]) == null) try u.bareUse(self.arena, q);
         const sink = self.qual_sink orelse return;
         if (q.dollar or q.safe.len > 0 or q.parts.len < 2 or q.parts[0].len == 0 or q.parts[0][0] == 0) return;
         if (self.lambdaParam(q.parts[0]) != null) return;
@@ -1518,7 +1515,6 @@ test {
     _ = @import("parse/rewrite.zig");
     _ = @import("parse/stmt.zig");
     _ = @import("parse/tablefn.zig");
-    _ = @import("parse/textcols.zig");
     _ = @import("parse/window.zig");
     _ = @import("parse/tests/expr.zig");
     _ = @import("parse/tests/query.zig");

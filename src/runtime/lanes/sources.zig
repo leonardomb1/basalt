@@ -242,8 +242,7 @@ pub fn csvSplitFile(env: *Env, rd: ast.Read, hints: []const ast.Hint, w: ast.Wri
     }
 
     var ddiag = analyze.Diag{};
-    var d = analyze.csvReadDialect(hints, &ddiag) catch return null;
-    d.text = rd.text_cols;
+    const d = analyze.csvReadDialect(hints, &ddiag) catch return null;
     const mapped = csv.MappedCsv.open(env.arena, path, d, env.pipe.threads) catch return null;
     if (mapped.quoted_newlines) {
         mapped.close();

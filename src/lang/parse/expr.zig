@@ -527,10 +527,7 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                 _ = self.advance();
                 return self.existsSubquery(false, .{ .line = t.line, .col = t.col, .file = t.file });
             }
-            if (eqlNoCase(t.text, "search") and self.peekTag() == .lparen) {
-                if (self.col_uses) |u| u.opaqueUse(true);
-                return self.parseSearch();
-            }
+            if (eqlNoCase(t.text, "search") and self.peekTag() == .lparen) return self.parseSearch();
             if (eqlNoCase(t.text, "interval") and self.i + 1 < self.toks.len) switch (self.toks[self.i + 1].tag) {
                 .string, .int, .float, .lparen => return parseInterval(self),
                 else => {},
@@ -553,16 +550,12 @@ pub fn parsePrimary(self: *Parser) Error!*ast.Expr {
                 _ = self.advance();
                 _ = self.advance();
                 const e = try self.parseExpr();
-                if (e.* == .field and !e.field.dollar) if (self.col_uses) |u| try u.castUse(self.arena, e.field);
                 try self.expectKw("as");
                 const ty = try self.parseTypeName();
                 _ = try self.expect(.rparen);
                 return self.mk(.{ .cast = .{ .e = e, .ty = ty, .safe = safe } });
             }
-            if (eqlNoCase(t.text, "identifier") and self.peekTag() == .lparen) {
-                if (self.col_uses) |u| u.opaqueUse(true);
-                return self.mk(.{ .field = try self.parseColRef() });
-            }
+            if (eqlNoCase(t.text, "identifier") and self.peekTag() == .lparen) return self.mk(.{ .field = try self.parseColRef() });
             if (eqlNoCase(t.text, "if") and self.peekTag() == .lparen) {
                 _ = self.advance();
                 _ = self.advance();
@@ -694,10 +687,7 @@ pub fn qualRest(self: *Parser, start: Pos, first: []const u8, comptime checked: 
     while ((self.at(.dot) or self.at(.qdot)) and (!checked or self.peekTag() == .ident or self.peekTag() == .qident)) {
         const safe = self.at(.qdot);
         _ = self.advance();
-        if (self.isKw("identifier") and self.peekTag() == .lparen) {
-            if (self.col_uses) |u| u.opaqueUse(true);
-            try parts.append(try self.parseNameSegment());
-        } else try parts.append(try self.expectIdent());
+        try parts.append(if (self.isKw("identifier") and self.peekTag() == .lparen) try self.parseNameSegment() else try self.expectIdent());
         try safes.append(safe);
     }
     var any_safe = false;

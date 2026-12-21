@@ -81,7 +81,39 @@ test "a shown result, CTE or derived table repeats a name as SQL does; a referen
     try std.testing.expectEqualStrings("LOAD INTO writes each column under its own name, and two columns are named `a` — alias one apart in the SELECT list", rdiag.msg);
 }
 
-test "a CSV column read only through CAST keeps its text past the sample, on one lane or many; a bare use still fails" {
+test "a CSV column has one type whatever else the query does with it, a cast of it one answer, and all_varchar reads the file's text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "h.csv", .data = "id,homes\n1,1.200\n2,520.140\n3,3\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    for ([_]struct { with: []const u8, want: []const u8 }{
+        .{ .with = "", .want = "c\n1.2\n520.14\n3\n" },
+        .{ .with = " WITH (all_varchar = true)", .want = "c\n1.200\n520.140\n3\n" },
+    }) |k| for ([_][]const u8{
+        "SELECT CAST(homes AS STRING) AS c FROM $T ORDER BY id;",
+        "SELECT CAST(homes AS STRING) AS c FROM $T WHERE CAST(homes AS DOUBLE) > 1 AND homes IS NOT NULL ORDER BY id;",
+        "SELECT CAST(homes AS STRING) AS c FROM (SELECT * FROM $T) s ORDER BY id;",
+        "SELECT CAST(homes AS STRING) AS c FROM (SELECT id, homes FROM $T WHERE CAST(id AS INT) < 9) s ORDER BY id;",
+        "WITH s AS (SELECT * FROM $T) SELECT CAST(homes AS STRING) AS c FROM s ORDER BY id;",
+        "WITH s AS (SELECT id, homes FROM $T) SELECT CAST(s.homes AS STRING) AS c FROM s JOIN s t ON s.id = t.id ORDER BY s.id;",
+        "CREATE VIEW v AS SELECT * FROM $T;\nSELECT CAST(homes AS STRING) AS c FROM v ORDER BY id;",
+        "LET t = TABLE (SELECT * FROM $T);\nSELECT CAST(homes AS STRING) AS c FROM t ORDER BY id;",
+        "SELECT CAST(homes AS STRING) AS c FROM (SELECT id, homes, count(*) AS n FROM $T GROUP BY id, homes) s ORDER BY id;",
+    }) |tmpl| for ([_]usize{ 1, 4 }) |lanes| {
+        errdefer std.debug.print("{s}{s}, {d} lanes\n", .{ tmpl, k.with, lanes });
+        const table = try std.fmt.allocPrint(alloc, "'{s}/h.csv'{s}", .{ base, k.with });
+        defer alloc.free(table);
+        const q = try std.mem.replaceOwned(u8, alloc, tmpl, "$T", table);
+        defer alloc.free(q);
+        const got = try runToStdout(alloc, tmp.dir, q, .{ .threads = lanes, .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(k.want, got);
+    };
+}
+
+test "a CSV code or amount its sniffed type would change fails the read past the sample, naming all_varchar, which keeps it on one lane or many" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -93,41 +125,24 @@ test "a CSV column read only through CAST keeps its text past the sample, on one
     try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = buf.items });
     const base = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(base);
-    const script = try std.fmt.allocPrint(alloc,
-        \\SELECT CAST(cep AS STRING) AS cep, CAST(v AS DECIMAL(20,2)) AS v FROM '{s}/c.csv' WHERE id = 3000;
-        \\SELECT count(*) AS n FROM '{s}/c.csv' WHERE CAST(cep AS STRING) LIKE '0%';
-    , .{ base, base });
-    defer alloc.free(script);
     for ([_]usize{ 1, 4 }) |lanes| {
-        const printed = try runToStdout(alloc, tmp.dir, script, .{ .threads = lanes, .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } });
-        defer alloc.free(printed);
-        try std.testing.expectEqualStrings("cep,v\n01310100,12345678901234567.12\nn\n1\n", printed);
-    }
-    const bare = try std.fmt.allocPrint(alloc, "SELECT CAST(cep AS STRING) AS c FROM '{s}/c.csv' WHERE cep > 0;", .{base});
-    defer alloc.free(bare);
-    var rdiag: Diag = .{};
-    try std.testing.expectError(error.TextTypeMismatch, exec(alloc, bare, .{ .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } }, &rdiag));
-
-    const starred = try std.fmt.allocPrint(alloc,
-        \\SELECT * REPLACE (CAST(cep AS STRING) AS cep, CAST(v AS DECIMAL(20,2)) AS v) FROM '{s}/c.csv' WHERE id = 3000;
-        \\SELECT * EXCLUDE (cep, v), CAST(cep AS STRING) AS cep FROM '{s}/c.csv' WHERE id = 3000;
-        \\SELECT * EXCEPT (v) REPLACE (CAST(cep AS STRING) AS cep) FROM '{s}/c.csv' WHERE id = 3000;
-    , .{ base, base, base });
-    defer alloc.free(starred);
-    for ([_]usize{ 1, 4 }) |lanes| {
-        const printed = try runToStdout(alloc, tmp.dir, starred, .{ .threads = lanes, .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } });
-        defer alloc.free(printed);
-        try std.testing.expectEqualStrings("id,cep,v\n3000,01310100,12345678901234567.12\nid,cep\n3000,01310100\nid,cep\n3000,01310100\n", printed);
-    }
-    for ([_][]const u8{
-        "SELECT * FROM '{s}/c.csv' WHERE id = 3000;",
-        "SELECT *, CAST(cep AS STRING) AS c FROM '{s}/c.csv' WHERE id = 3000;",
-        "SELECT * EXCLUDE (v) FROM '{s}/c.csv' WHERE id = 3000;",
-    }) |tmpl| {
-        const q = try std.mem.replaceOwned(u8, alloc, tmpl, "{s}", base);
-        defer alloc.free(q);
-        var sdiag: Diag = .{};
-        try std.testing.expectError(error.TextTypeMismatch, exec(alloc, q, .{ .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } }, &sdiag));
+        const opts = basalt.env.RunOptions{ .threads = lanes, .stdout_format = .csv, .log = .{ .quiet = true, .summary = .none } };
+        for ([_][2][]const u8{
+            .{ "cep", "'01310100' is not an INT, the type sniffed from the first 1024 rows — read the file WITH (all_varchar = true)" },
+            .{ "v", "'12345678901234567.12' is not a number a FLOAT keeps every digit of, the type sniffed" },
+        }) |c| {
+            const q = try std.fmt.allocPrint(alloc, "SELECT CAST({s} AS STRING) AS c FROM '{s}/c.csv' WHERE id = 3000;", .{ c[0], base });
+            defer alloc.free(q);
+            var rdiag: Diag = .{};
+            try std.testing.expectError(error.TextTypeMismatch, exec(alloc, q, opts, &rdiag));
+            errdefer std.debug.print("{s}\n", .{rdiag.msg});
+            try std.testing.expect(std.mem.indexOf(u8, rdiag.msg, c[1]) != null);
+        }
+        const text = try std.fmt.allocPrint(alloc, "SELECT cep, CAST(v AS DECIMAL(20,2)) AS v FROM '{s}/c.csv' WITH (all_varchar = true) WHERE CAST(id AS INT) = 3000;", .{base});
+        defer alloc.free(text);
+        const got = try runToStdout(alloc, tmp.dir, text, opts);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("cep,v\n01310100,12345678901234567.12\n", got);
     }
 }
 
