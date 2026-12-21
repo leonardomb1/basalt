@@ -28,13 +28,13 @@ const dupeSchema = @import("../connect.zig").dupeSchema;
 const op = @import("../../exec/op.zig");
 const openSink = @import("../connect.zig").openSink;
 const parallel = @import("../parallel.zig");
-const pqdecode = @import("../../format/parquet/read.zig");
 const planSplit = @import("../connect.zig").planSplit;
 const resolveLaneJoin = @import("join.zig").resolveLaneJoin;
 const resolveLaneJoins = @import("join.zig").resolveLaneJoins;
 const MapJoinShape = @import("shape.zig").MapJoinShape;
 const flipFirstJoin = @import("join.zig").flipFirstJoin;
 const narrowHead = @import("join.zig").narrowHead;
+const narrowMorsels = @import("join.zig").narrowMorsels;
 const keyExprs = @import("../plan.zig").keyExprs;
 const keypush = @import("../plan/keypush.zig");
 const resolveUpsertKeys = @import("../connect.zig").resolveUpsertKeys;
@@ -504,7 +504,9 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
                 joins = try std.mem.concat(env.arena, LaneJoin, &.{ joins, chain.joins });
                 out_schema = chain.out_schema;
             }
-            try mapDrive(env, &f.m, f.pre, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, f.read_at);
+            var turned = f.m;
+            try narrowMorsels(env, &turned, f.pre, joins);
+            try mapDrive(env, &turned, f.pre, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, f.read_at);
             return true;
         }
     }
@@ -525,7 +527,7 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
             joins = chain.joins;
             out_schema = chain.out_schema;
         }
-        if (m == .parquet and joins[0].spill == null) m.parquet.keys = try laneParquetKeys(env, js, joins[0], map_stages);
+        try narrowMorsels(env, &m, map.recs, joins);
     }
     try mapDrive(env, &m, map.recs, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, 0);
     return true;
@@ -591,19 +593,6 @@ fn writeLaneJoinDrain(env: *Env, lj: LaneJoin, sink_mode: parallel.SinkMode, mtx
     const rows = try pourLane(sink_mode, mtx, env.gpa, lane_idx, chain, &batch_arena, null);
     if (env.profile) |p| _ = try p.absorb(chain);
     return rows;
-}
-
-/// The indexed right side's keys as row-group tests for the Parquet morsels of the
-/// left side, on the terms of the serial plan (`keypush.ParquetKeys`).
-fn laneParquetKeys(env: *Env, js: MapJoinShape, lane: LaneJoin, map_stages: []const ast.Stage) ![]const pqdecode.KeyBound {
-    const arena = env.arena;
-    const exprs = (try narrowingKeyExprs(arena, js, lane, map_stages)) orelse return &.{};
-    const cols = try keypush.plainColumns(arena, exprs);
-    for (cols) |c| {
-        if (c != null) break;
-    } else return &.{};
-    const keys = try op.collectKeys(arena, &.{lane.index.build_batch}, lane.right_keys, op.default_push_cap, false);
-    return keypush.keyBounds(arena, cols, keys);
 }
 
 /// The probe side's key expressions, traced back through `map_stages`, when the

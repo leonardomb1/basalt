@@ -110,8 +110,14 @@ pub fn rightMayNarrow(j: ast.Join) bool {
 /// The join kinds whose left side may lose rows that match nothing on the right;
 /// never a join with no key.
 pub fn leftMayNarrow(j: ast.Join) bool {
-    if (j.null_aware or j.keyless()) return false;
-    return switch (j.kind) {
+    return !j.keyless() and dropsLeft(j.kind, j.null_aware);
+}
+
+/// Whether a join of `kind` over equality keys emits nothing for a left row that
+/// matches no right one.
+pub fn dropsLeft(kind: ast.JoinKind, null_aware: bool) bool {
+    if (null_aware) return false;
+    return switch (kind) {
         .inner, .right, .semi => true,
         else => false,
     };

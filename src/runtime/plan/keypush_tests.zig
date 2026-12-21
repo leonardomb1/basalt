@@ -209,6 +209,39 @@ const pq_schema = types.Schema{ .fields = &.{
     .{ .name = "v", .ty = types.Type.init(.string).asNullable() },
 } };
 
+/// `body` (its `$B` the folder `base`) run on `threads` lanes: its rows, and the row
+/// groups its reads skipped.
+fn skipping(a: std.mem.Allocator, tmp: *std.testing.TmpDir, body: []const u8, threads: usize) !struct { out: []const u8, skipped: u64, lanes: usize } {
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const q = try std.mem.replaceOwned(u8, a, body, "$B", base);
+    const script = try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+    var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const prog = parser.parseSource(a, script, &pd) catch |e| {
+        std.debug.print("{s}: {s}\n", .{ q, pd.msg });
+        return e;
+    };
+    var diag = env_mod.Diag{};
+    var summary = obs.Summary{ .run_id = 0 };
+    _ = run(testing.allocator, prog, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag) catch |e| {
+        std.debug.print("{s}: {s}\n", .{ q, diag.msg });
+        return e;
+    };
+    return .{ .out = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20), .skipped = summary.pushdown.row_groups_skipped, .lanes = summary.threads };
+}
+
+const Skip = struct { q: []const u8, out: []const u8, skipped: u64 };
+
+/// Each case serial and on lanes: the same rows, in the same order, and exactly the
+/// row groups it may skip.
+fn expectSkips(a: std.mem.Allocator, tmp: *std.testing.TmpDir, cases: []const Skip) !void {
+    for (cases) |c| for ([_]usize{ 1, 8 }) |threads| {
+        const r = try skipping(a, tmp, c.q, threads);
+        errdefer std.debug.print("-j {d}: {s}\n", .{ threads, c.q });
+        try testing.expectEqualStrings(c.out, r.out);
+        try testing.expectEqual(c.skipped, r.skipped);
+    };
+}
+
 /// A Parquet file of ids `first`, `first + 1`, …, one row group each.
 fn writeGroups(a: std.mem.Allocator, path: []const u8, first: i64, groups: usize) !void {
     var w = try pqwrite.Writer.open(a, path, pq_schema, .snappy, .truncate);
@@ -345,4 +378,59 @@ test "past the cap, clustered integer keys go as a few ranges, not one min/max s
     const last = qs[qs.len - 1];
     try testing.expect(std.mem.indexOf(u8, last, " OR \"id\" >= ") != null);
     try testing.expect(std.mem.indexOf(u8, last, " IN (") == null);
+}
+
+test "a Parquet head under an aggregate over joins skips the row groups no join's keys fall in, serial or on lanes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeGroups(a, try std.fs.path.join(a, &.{ base, "t.parquet" }), 1, 8);
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = "k,q\n2,a\n7,b\n7,c\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "none.csv", .data = "k,q\n" });
+
+    try expectSkips(a, &tmp, &.{
+        .{ .q = "SELECT count(t.v) AS n FROM '$B/t.parquet' t WHERE t.id IN (SELECT k FROM '$B/s.csv')", .out = "n\n2\n", .skipped = 6 },
+        .{ .q = "SELECT count(t.v) AS n FROM '$B/t.parquet' t WHERE t.v IN (SELECT r FROM (VALUES ('v2'), ('v7'), ('zz')) x(r))", .out = "n\n2\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n, count(DISTINCT t.v) AS d FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.k = t.id", .out = "n,d\n3,2\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM (SELECT id + 0 AS c, id AS i FROM '$B/t.parquet') t JOIN '$B/s.csv' s ON s.k = t.i", .out = "n\n3\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM (SELECT id + 0 AS id FROM '$B/t.parquet') t JOIN '$B/s.csv' s ON s.k = t.id", .out = "n\n3\n", .skipped = 0 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.k = t.id WITH (key_pushdown = false)", .out = "n\n3\n", .skipped = 0 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t LEFT JOIN '$B/s.csv' s ON s.k = t.id", .out = "n\n9\n", .skipped = 0 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t WHERE t.id NOT IN (SELECT k FROM '$B/s.csv')", .out = "n\n6\n", .skipped = 0 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t WHERE NOT EXISTS (SELECT 1 FROM '$B/s.csv' s WHERE s.k = t.id)", .out = "n\n6\n", .skipped = 0 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t WHERE t.id IN (SELECT CAST(k AS bigint) FROM '$B/none.csv')", .out = "n\n0\n", .skipped = 8 },
+    });
+}
+
+test "on lanes a Parquet head takes every join's keys, past a join that keeps its rows too, but none that name another side's column" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeGroups(a, try std.fs.path.join(a, &.{ base, "t.parquet" }), 1, 8);
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = "id,q\n2,5\n6,1\n7,1\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "e.csv", .data = "x\n7\n8\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "f.csv", .data = "x\n1\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "c.csv", .data = "k,id\n2,7\n3,1\n" });
+
+    for ([_]Skip{
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.id = t.id JOIN '$B/e.csv' e ON e.x = t.id", .out = "n\n1\n", .skipped = 7 },
+        .{ .q = "SELECT t.v FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.id = t.id JOIN '$B/e.csv' e ON e.x = t.id", .out = "v\nv7\n", .skipped = 7 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t LEFT JOIN '$B/s.csv' s ON s.id = t.id JOIN '$B/e.csv' e ON e.x = t.id", .out = "n\n2\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.id = t.id JOIN '$B/f.csv' f ON f.x = s.q", .out = "n\n2\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM (SELECT t.v, s.id AS sid FROM '$B/t.parquet' t JOIN '$B/c.csv' s ON s.k = t.id) j JOIN '$B/e.csv' e ON e.x = j.sid", .out = "n\n1\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM (SELECT s.q, t.id AS tid FROM '$B/t.parquet' t JOIN '$B/s.csv' s ON s.id = t.id) j JOIN '$B/e.csv' e ON e.x = j.tid", .out = "n\n1\n", .skipped = 7 },
+    }) |c| {
+        const r = try skipping(a, &tmp, c.q, 8);
+        errdefer std.debug.print("{s}\n", .{c.q});
+        try testing.expectEqualStrings(c.out, r.out);
+        try testing.expectEqual(c.skipped, r.skipped);
+        try testing.expect(r.lanes > 1);
+        try testing.expectEqualStrings(c.out, (try skipping(a, &tmp, c.q, 1)).out);
+    }
 }

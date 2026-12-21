@@ -72,6 +72,7 @@ const agg_cut = @import("agg_cut.zig");
 const Flip = @import("join.zig").Flip;
 const flipFirstJoin = @import("join.zig").flipFirstJoin;
 const narrowHead = @import("join.zig").narrowHead;
+const narrowMorsels = @import("join.zig").narrowMorsels;
 const drainChain = @import("join.zig").drainChain;
 const obs = @import("../../exec/obs.zig");
 
@@ -815,7 +816,8 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
         if (flip != null) rest = shape.joins[k..];
     };
     defer if (flip) |f| if (f.mapped) |mc| mc.close();
-    const m: *const Morsels = if (flip) |*f| &f.m else m_in orelse return false;
+    var narrowed = if (flip) |f| f.m else (m_in orelse return false).*;
+    const m: *const Morsels = &narrowed;
     var pre_recs: []const analyze.Resolved = undefined;
     var agg_in: types.Schema = undefined;
     var joins: []const LaneJoin = &.{};
@@ -835,6 +837,7 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
         joins = try std.mem.concat(env.arena, LaneJoin, &.{ joins, chain.joins });
         agg_in = chain.out_schema;
     }
+    if (joins.len > 0) try narrowMorsels(env, &narrowed, pre_recs, joins);
     var strs = op.Aggregate.StrTable.init(pagecache.process);
     defer strs.deinit();
     const la = LaneAgg.of(env, try resolveAt(env, agg_in, shape.agg), &strs);

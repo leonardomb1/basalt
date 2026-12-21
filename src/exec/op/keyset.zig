@@ -5,6 +5,7 @@
 //! them over without knowing what reads them.
 
 const Batch = @import("../batch.zig").Batch;
+const Column = @import("../column.zig").Column;
 const Value = @import("../value.zig").Value;
 const keyhash = @import("../keyhash.zig");
 const minmax = @import("../minmax.zig");
@@ -80,47 +81,70 @@ pub const KeyPush = struct {
     ranges: bool = false,
 };
 
+const Bounds = minmax.MinMax(minmax.ValueOrder, .apart);
+
 /// The distinct non-null values of each column in `cols` across `batches`, distinct
 /// as `keyhash.valueEq` tells them; past the cap, integer keys as ranges when
 /// `ranges` asks for them.
 pub fn collect(arena: std.mem.Allocator, batches: []const Batch, cols: []const usize, cap: usize, ranges: bool) ![]KeyValues {
     const out = try arena.alloc(KeyValues, cols.len);
+    var rows: usize = 0;
+    for (batches) |b| rows += b.len;
+    const room: u32 = @intCast(@min(cap, rows, std.math.maxInt(u16)));
     for (cols, out) |ci, *kv| {
         var seen = std.HashMap(Value, void, keyhash.SingleKeyCtx, std.hash_map.default_max_load_percentage).init(arena);
-        var vals = std.array_list.Managed(Value).init(arena);
+        try seen.ensureTotalCapacity(room);
+        var vals = try std.array_list.Managed(Value).initCapacity(arena, room);
         var overflow = false;
-        var bounds = minmax.MinMax(minmax.ValueOrder, .apart){};
+        var bounds = Bounds{};
         var past = std.array_list.Managed(i64).init(arena);
         var ints = ranges;
         for (batches) |b| {
             const col = b.columns[ci];
-            for (0..b.len) |i| {
-                const v = col.getValue(i);
-                if (v == .null) continue;
-                try bounds.fold(arena, v);
+            var at: usize = 0;
+            while (!overflow and at < b.len) : (at += 1) {
+                const v = col.getValue(at);
+                if (v == .null or seen.contains(v)) continue;
                 if (v != .int) ints = false;
-                if (overflow) {
-                    if (ints and past.items.len < range_values) try past.append(v.int);
-                    continue;
-                }
-                if (seen.contains(v)) continue;
                 if (vals.items.len == cap) {
                     overflow = true;
-                    if (ints) {
-                        for (vals.items) |x| try past.append(x.int);
-                        try past.append(v.int);
-                    }
-                    continue;
+                    if (ints) for (vals.items) |x| try past.append(x.int);
+                    break;
                 }
                 const o = try v.own(arena);
                 try seen.put(o, {});
                 try vals.append(o);
+                try bounds.fold(arena, o);
             }
+            if (at == b.len) continue;
+            try foldRows(arena, &bounds, col, at, b.len);
+            if (ints) for (at..b.len) |i| {
+                if (past.items.len == range_values) break;
+                const v = col.getValue(i);
+                if (v != .null) try past.append(v.int);
+            };
         }
         const rs = if (overflow and ints and past.items.len < range_values) try ranged(arena, past.items) else &.{};
         kv.* = .{ .values = try vals.toOwnedSlice(), .overflow = overflow, .min = bounds.lo(), .max = bounds.hi(), .ranges = rs };
     }
     return out;
+}
+
+/// `bounds` widened by rows `from..to` of `col`: a null-free column kept as integers
+/// (a number, a date, a time) by the smallest and largest of those, any other value by
+/// value. Every key of a large build side goes through here on one thread.
+fn foldRows(arena: std.mem.Allocator, bounds: *Bounds, col: Column, from: usize, to: usize) !void {
+    switch (col.data) {
+        inline .i64, .i32 => |xs, tag| if (col.validity.allSet(to)) {
+            const T = std.meta.Child(@FieldType(Column.Data, @tagName(tag)));
+            const lo, const hi = std.mem.minMax(T, xs[from..to]);
+            const at_lo = std.mem.indexOfScalarPos(T, xs, from, lo).?;
+            const at_hi = std.mem.indexOfScalarPos(T, xs, from, hi).?;
+            return bounds.widen(arena, col.getValue(at_lo), col.getValue(at_hi));
+        },
+        else => {},
+    }
+    for (from..to) |i| try bounds.fold(arena, col.getValue(i));
 }
 
 test "collect: distinct non-null values per key, min and max past the cap" {
@@ -141,6 +165,55 @@ test "collect: distinct non-null values per key, min and max past the cap" {
     const none = try collect(a, &.{}, &.{0}, 3, true);
     try testing.expectEqual(@as(usize, 0), none[0].values.len);
     try testing.expect(!none[0].overflow);
+}
+
+test "collect: the bounds past the cap are those of folding every row, in every kind of column" {
+    const testing = std.testing;
+    const types = @import("../../lang/types.zig");
+    const column = @import("../column.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const kinds = [_]types.Type{ types.Type.init(.int), types.Type.init(.date), types.Type.init(.timestamp), types.Type.init(.float), types.Type.init(.string), types.Type.decimal(10, 2), types.Type.decimal(30, 2) };
+    var prng = std.Random.DefaultPrng.init(11);
+    const rand = prng.random();
+    for (kinds) |ty| for (0..200) |round| {
+        const schema = types.Schema{ .fields = &.{.{ .name = "k", .ty = ty }} };
+        const batches = try a.alloc(Batch, 1 + round % 3);
+        var want = Bounds{};
+        var last: ?Value = null;
+        for (batches) |*b| {
+            const n = rand.uintAtMost(usize, 20);
+            var col = column.Builder.init(a, ty);
+            for (0..n) |_| {
+                const x = rand.intRangeAtMost(i32, -30, 30);
+                const v: Value = if (round % 4 != 0 and rand.uintLessThan(u8, 5) == 0) .null else switch (ty.kind) {
+                    .int => .{ .int = x },
+                    .date => .{ .date = x },
+                    .timestamp => .{ .timestamp = x },
+                    .float => .{ .float = if (x == 30) std.math.nan(f64) else @floatFromInt(x) },
+                    .string => .{ .string = try std.fmt.allocPrint(a, "{d}", .{x}) },
+                    else => .{ .decimal = .{ .unscaled = x, .scale = 2 } },
+                };
+                try col.append(v);
+                try want.fold(a, v);
+                if (v != .null) last = v;
+            }
+            const cols = try a.alloc(column.Column, 1);
+            cols[0] = try col.finish();
+            b.* = .{ .schema = &schema, .columns = cols, .len = n };
+        }
+        for ([_]usize{ 0, 3, 100 }) |cap| {
+            const got = (try collect(a, batches, &.{0}, cap, round % 2 == 0))[0];
+            try testing.expectEqual(last == null, got.min == null);
+            if (last == null) continue;
+            for ([_][2]Value{ .{ want.lo().?, got.min.? }, .{ want.hi().?, got.max.? } }) |p| {
+                if (p[0] == .float and std.math.isNan(p[0].float)) {
+                    try testing.expect(std.math.isNan(p[1].float));
+                } else try testing.expect(keyhash.valueEq(p[0], p[1]));
+            }
+        }
+    };
 }
 
 test "collect: values equal under keyhash count once, whatever their scale or zero sign" {

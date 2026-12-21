@@ -31,6 +31,7 @@
 //! read, and the filter is not placed.
 
 const ast = @import("../../lang/ast.zig");
+const dropsLeft = @import("keypush.zig").dropsLeft;
 const op = @import("../../exec/op.zig");
 const std = @import("std");
 const textconv = @import("../../exec/textconv.zig");
@@ -73,11 +74,7 @@ pub fn wire(arena: std.mem.Allocator, root: *op.Op) !void {
 }
 
 fn owns(j: *const op.Join) bool {
-    if (j.filter_off or j.null_aware or j.left_keys.len == 0) return false;
-    return switch (j.kind) {
-        .inner, .semi, .right => true,
-        else => false,
-    };
+    return !j.filter_off and j.left_keys.len > 0 and dropsLeft(j.kind, j.null_aware);
 }
 
 /// Whether a join outputs its build side's columns, after its probe side's.

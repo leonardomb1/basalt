@@ -36,7 +36,9 @@ const parquetSplit = @import("sources.zig").parquetSplit;
 const csvSplitFile = @import("sources.zig").csvSplitFile;
 const passingRows = @import("sources.zig").passingRows;
 const csv = @import("../../format/csv.zig");
+const pqdecode = @import("../../format/parquet/read.zig");
 const joinorder = @import("../plan/joinorder.zig");
+const keypush = @import("../plan/keypush.zig");
 const projectedColumns = @import("../plan.zig").projectedColumns;
 const RunOptions = @import("../env.zig").RunOptions;
 const runtime_filters = @import("../plan/runtime_filters.zig");
@@ -160,7 +162,8 @@ fn heldSlots(env: *Env, plans: []const PlannedJoin, stand: StandIn, rows: []cons
 /// `cols` of `top` as columns of `bottom`, followed down through filters, projections
 /// that pass them through or name them as a plain field, runtime filters and the probe
 /// side of a join they are all left columns of; null where they are computed or reach
-/// another read.
+/// another read. A field is the column its whole name resolves to there, as the
+/// engine reads it: `s.id` is never the left side's `id`, nor `doc.id` a column `id`.
 fn traceTo(arena: std.mem.Allocator, top: op.Op, cols_in: []const usize, bottom: *op.Scan) !?[]usize {
     var path = std.ArrayListUnmanaged(op.Op).empty;
     var cur = top;
@@ -184,13 +187,46 @@ fn traceTo(arena: std.mem.Allocator, top: op.Op, cols_in: []const usize, bottom:
             .passthrough => |i| c.* = i,
             .expr => |e| {
                 if (e.* != .field) return null;
-                c.* = fieldAt(below(path.items[at + 1 ..]), e.field.last()) orelse return null;
+                c.* = below(path.items[at + 1 ..]).resolve(e.field.parts) orelse return null;
             },
         },
         .join => |pj| for (cols) |c| if (c >= pj.left_schema.fields.len) return null,
         else => {},
     };
     return cols;
+}
+
+/// A Parquet source given the row-group tests of the keys of `joins`, all indexed, on
+/// the terms of the serial plan (`keypush.ParquetKeys`): each join that drops the
+/// probe rows matching nothing hands over its build side's values of every key that is
+/// a column of the read, unchanged by the stages `recs` and the joins before it. A
+/// join partitioned to disk holds no rows here, so it gives none.
+pub fn narrowMorsels(env: *Env, m: *Morsels, recs: []const analyze.Resolved, joins: []const LaneJoin) !void {
+    if (m.* != .parquet) return;
+    const arena = env.arena;
+    const src = m.schema();
+    const none = try arena.create(connect_mod.OneBatch);
+    none.* = .{ .b = null, .sch = src.* };
+    const head = try arena.create(op.Scan);
+    head.* = .{ .src = none.source() };
+    var out = std.array_list.Managed(pqdecode.KeyBound).init(arena);
+    var below_join = try chainOps(arena, null, recs, .{ .scan = head });
+    for (joins) |lj| {
+        const probe = try chainOps(arena, null, lj.probe_prep, below_join);
+        below_join = try buildLaneJoinChain(arena, null, lj, below_join);
+        if (lj.keys_off or lj.spill != null or !keypush.dropsLeft(lj.kind, lj.null_aware)) continue;
+        const cols = try arena.alloc(?[]const u8, lj.left_keys.len);
+        var any = false;
+        for (cols, lj.left_keys) |*c, k| {
+            const at = try traceTo(arena, probe, &.{k}, head);
+            c.* = if (at) |x| src.fields[x[0]].name else null;
+            any = any or at != null;
+        }
+        if (!any) continue;
+        const keys = try op.collectKeys(arena, &.{lj.index.build_batch}, lj.right_keys, op.default_push_cap, false);
+        try out.appendSlice(try keypush.keyBounds(arena, cols, keys));
+    }
+    m.parquet.keys = out.items;
 }
 
 /// The schema `path`'s first operator hands up: a projection's or join's output, a
@@ -203,15 +239,6 @@ fn below(path: []const op.Op) types.Schema {
         else => {},
     };
     return .{ .fields = &.{} };
-}
-
-fn fieldAt(sch: types.Schema, name: []const u8) ?usize {
-    var hit: ?usize = null;
-    for (sch.fields, 0..) |f, i| if (std.ascii.eqlIgnoreCase(f.name, name)) {
-        if (hit != null) return null;
-        hit = i;
-    };
-    return hit;
 }
 
 /// The read at the bottom of a build side's stand-in chain and the runtime filter
@@ -279,6 +306,8 @@ pub const LaneJoin = struct {
     /// As `op.Join`'s: what a runtime filter for it is named by, and whether it may own one.
     name: []const u8 = "",
     filter_off: bool = false,
+    /// `WITH (key_pushdown = false)`: its keys narrow no read.
+    keys_off: bool = false,
     /// `joinorder.choose`'s note on a flipped join, shown under it as the serial
     /// plan's is.
     note: []const u8 = "",
@@ -527,6 +556,7 @@ fn laneOf(env: *Env, pj: *const PlannedJoin, index: *op.JoinIndex, shared_matche
         .build_root = build_root,
         .name = pj.name(),
         .filter_off = runtime_filters.disabled(pj.hints),
+        .keys_off = keypush.disabled(pj.hints),
     };
 }
 
@@ -729,6 +759,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
             .restore_schema = written,
             .name = if (j.alias.len > 0) j.alias else j.binding,
             .filter_off = runtime_filters.disabled(js.hints),
+            .keys_off = keypush.disabled(js.hints),
             .note = choice.note,
             .at = profile.keyOf(js.pos),
         },
