@@ -333,21 +333,22 @@ pub const Inflate = struct {
         self.ip = held;
     }
 
-    fn refill(self: *Inflate) Error!void {
+    /// At least `want` bits (56 at most) in the buffer, fewer only at the input's end:
+    /// an input may give a byte at a time, as an HTTP body in one-byte chunks does.
+    fn refill(self: *Inflate, want: u7) Error!void {
         if (self.bitsleft > 56) return;
         var a = self.avail();
-        if (a.len < 8) {
-            _ = try self.more();
+        while (a.len < 8) {
+            const open = try self.more();
             a = self.avail();
-            if (a.len < 8) {
-                while (self.bitsleft <= 56 and a.len > 0) {
-                    self.bitbuf |= @as(u64, a[0]) << @intCast(self.bitsleft);
-                    self.bitsleft += 8;
-                    self.ip += 1;
-                    a = a[1..];
-                }
-                return;
+            if (a.len >= 8) break;
+            while (self.bitsleft <= 56 and a.len > 0) {
+                self.bitbuf |= @as(u64, a[0]) << @intCast(self.bitsleft);
+                self.bitsleft += 8;
+                self.ip += 1;
+                a = a[1..];
             }
+            if (!open or self.bitsleft >= want) return;
         }
         const word = std.mem.readInt(u64, a[0..8], .little);
         self.bitbuf |= word << @intCast(self.bitsleft);
@@ -357,7 +358,7 @@ pub const Inflate = struct {
     }
 
     fn need(self: *Inflate, n: u7) Error!void {
-        if (self.bitsleft < n) try self.refill();
+        if (self.bitsleft < n) try self.refill(n);
         if (self.bitsleft < n) return error.EndOfStream;
     }
 
@@ -635,7 +636,7 @@ pub const Inflate = struct {
                     self.bitbuf = bb;
                     self.bitsleft = bl;
                     self.ip = ip;
-                    try self.refill();
+                    try self.refill(20);
                     bb = self.bitbuf;
                     bl = self.bitsleft;
                     ip = self.ip;
@@ -670,7 +671,7 @@ pub const Inflate = struct {
                     self.bitbuf = bb;
                     self.bitsleft = bl;
                     self.ip = ip;
-                    try self.refill();
+                    try self.refill(28);
                     bb = self.bitbuf;
                     bl = self.bitsleft;
                     ip = self.ip;
@@ -809,4 +810,60 @@ test "gunzip does not read its input again once it ended after a member, as an H
     };
     try testing.expectEqualStrings("hello, catalog", out.written());
     try testing.expectError(error.EndOfStream, g.interface.stream(&out.writer, .unlimited));
+}
+
+test "a stream whose input comes a few bytes at a time decodes as it does whole, every block type, member and container" {
+    const Trickle = struct {
+        rest: []const u8,
+        step: usize,
+        interface: Reader,
+
+        fn streamFn(r: *Reader, w: *std.Io.Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", r));
+            if (self.rest.len == 0) return error.EndOfStream;
+            const n = try w.write(limit.sliceConst(self.rest[0..@min(self.step, self.rest.len)]));
+            self.rest = self.rest[n..];
+            return n;
+        }
+    };
+    const deflate = @import("../format/compress/deflate.zig");
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var text = std.array_list.Managed(u8).init(a);
+    for (0..3000) |i| try text.writer().print("<a href=\"/p/{d}\">{x}</a>\n", .{ i, i *% 2654435761 });
+    var noise: [5000]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(7);
+    rng.random().bytes(&noise);
+    for ([_][]const u8{ "", "a", "hello, catalog", text.items, &noise }) |plain| for ([_]Container{ .gzip, .zlib }) |container| {
+        var sink: std.Io.Writer.Allocating = .init(a);
+        const members: usize = if (container == .gzip) 2 else 1;
+        for (0..members) |_| {
+            const z = try deflate.Deflate.init(a, &sink.writer, .{ .container = if (container == .gzip) .gzip else .zlib });
+            try z.interface.writeAll(plain);
+            try z.finish();
+        }
+        for ([_]usize{ 1, 2, 3, 5, 9, 100 }) |step| {
+            errdefer std.debug.print("{t}, {d} plain bytes, {d} at a time\n", .{ container, plain.len, step });
+            var in = Trickle{ .rest = sink.written(), .step = step, .interface = .{ .vtable = &.{ .stream = Trickle.streamFn }, .buffer = try a.alloc(u8, 4096), .seek = 0, .end = 0 } };
+            var out: std.Io.Writer.Allocating = .init(a);
+            if (container == .gzip) {
+                var g: Gunzip = undefined;
+                g.init(&in.interface, try a.alloc(u8, buffer_len), try a.alloc(u8, 64 << 10));
+                _ = try g.interface.streamRemaining(&out.writer);
+            } else {
+                var d = Inflate.init(&in.interface, .zlib, try a.alloc(u8, buffer_len));
+                _ = try d.reader.streamRemaining(&out.writer);
+            }
+            try testing.expectEqual(plain.len * members, out.written().len);
+            for (0..members) |m| try testing.expectEqualStrings(plain, out.written()[m * plain.len ..][0..plain.len]);
+        }
+        if (container == .zlib) for (1..@min(sink.written().len, 40)) |cut| {
+            var in = Trickle{ .rest = sink.written()[0 .. sink.written().len - cut], .step = 1, .interface = .{ .vtable = &.{ .stream = Trickle.streamFn }, .buffer = try a.alloc(u8, 4096), .seek = 0, .end = 0 } };
+            var d = Inflate.init(&in.interface, .zlib, try a.alloc(u8, buffer_len));
+            var out: std.Io.Writer.Allocating = .init(a);
+            try testing.expectError(error.ReadFailed, d.reader.streamRemaining(&out.writer));
+        };
+    };
 }

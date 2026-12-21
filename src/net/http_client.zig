@@ -2874,7 +2874,7 @@ test "http source: a page that fails while the sample is read fails the open and
     try std.testing.expectError(error.HttpBadRequest, HttpSource.open(a, std.testing.allocator, url, .{ .items = "data", .paginate = .page, .retries = 0 }));
 }
 
-test "a one-off request's gzipped body is read to its end and not past it, as std's body reader must not be" {
+test "a one-off request's gzipped body, by length or a byte a chunk, is read to its end and not past it, as std's body reader must not be" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -2887,12 +2887,18 @@ test "a one-off request's gzipped body is read to its end and not past it, as st
     try z.interface.writeAll(text.items);
     try z.finish();
     const gz = sink.written();
-    const reply = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {d}\r\n\r\n{s}", .{ gz.len, gz });
-    var srv: http_fake.FakeServer = undefined;
-    try srv.start(&.{reply});
-    defer srv.stop();
-    const res = try request(std.testing.allocator, .{ .url = try srv.url(a, "/v1/t") }, .{ .retries = 0 });
-    defer std.testing.allocator.free(res.body);
-    try std.testing.expectEqual(@as(u16, 200), res.code);
-    try std.testing.expectEqualStrings(text.items, res.body);
+    const sized = try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: {d}\r\n\r\n{s}", .{ gz.len, gz });
+    var crumbs = std.array_list.Managed(u8).init(a);
+    try crumbs.appendSlice("HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ntransfer-encoding: chunked\r\n\r\n");
+    for (gz) |b| try crumbs.appendSlice(&.{ '1', '\r', '\n', b, '\r', '\n' });
+    try crumbs.appendSlice("0\r\n\r\n");
+    for ([_][]const u8{ sized, crumbs.items }) |reply| {
+        var srv: http_fake.FakeServer = undefined;
+        try srv.start(&.{reply});
+        defer srv.stop();
+        const res = try request(std.testing.allocator, .{ .url = try srv.url(a, "/v1/t") }, .{ .retries = 0 });
+        defer std.testing.allocator.free(res.body);
+        try std.testing.expectEqual(@as(u16, 200), res.code);
+        try std.testing.expectEqualStrings(text.items, res.body);
+    }
 }
