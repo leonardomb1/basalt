@@ -63,6 +63,12 @@
 //! A run's status carries its `cost` (`Meter`): CPU time, bytes read and written
 //! out, and the Parquet row groups read and skipped.
 //!
+//! `--sandbox FILE` runs FILE, declarations only, as the session's first script,
+//! trusted, then holds every request to `analyze.sandbox`'s rules: it reads the
+//! views, table functions and table LETs FILE declares and nothing else, its
+//! `params` arrive as PARAMs of their JSON types, and `complete`, `hover`,
+//! `definition` and `reset` are refused (`Sandbox`, docs/tools/sandbox.md).
+//!
 //! Unknown request fields are ignored, so a newer frontend can talk to an older
 //! kernel. Under `utf16`, `pos` and every offset and column a request is answered
 //! with (errors, diagnostics, result and load frames, hover and definition)
@@ -329,6 +335,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     defer conn_pool.deinit();
     var scan_cache: ?runtime.ScanCache = null;
     defer if (scan_cache) |*c| c.deinit();
+    var sandbox_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
@@ -339,6 +346,10 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
                 return 2;
             };
             catalog_cache.ttl_ms = @as(i64, secs) * std.time.ms_per_s;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--sandbox")) {
+            sandbox_path = (try args_mod.nextVal(args, &i, "--sandbox", stderr)) orelse return 2;
             continue;
         }
         if (std.mem.eql(u8, args[i], "--scan-cache")) {
@@ -377,6 +388,16 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var catalog = cli.Catalog.init(alloc);
     defer catalog.deinit();
     var shared = Shared{ .decls = &decls, .catalog = &catalog };
+    var served: []const []const u8 = &.{};
+    defer {
+        for (served) |n| alloc.free(n);
+        alloc.free(served);
+    }
+    if (sandbox_path) |path| {
+        if (!try runPrelude(alloc, path, &queue, &shared, opts, stderr)) return 2;
+        served = try servedTables(alloc, &decls);
+        shared.sandbox = .{ .tables = served };
+    }
 
     const side = try std.Thread.spawn(.{}, sideLoop, .{ alloc, &out, &side_q, &shared });
     defer {
@@ -402,6 +423,8 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             try runScript(alloc, a, &out, &queue, &shared, req, opts);
         } else if (isSide(req.op)) {
             try answer(alloc, a, &out, &shared, &decls, req);
+        } else if (std.mem.eql(u8, req.op, "reset") and shared.sandbox != null) {
+            try reply(a, &out, req.id, .{ .ok = false, .@"error" = .{ .msg = "sandbox: `reset` is refused: the prelude's tables stay for the kernel's life" } });
         } else if (std.mem.eql(u8, req.op, "reset")) {
             shared.lock.lock();
             decls.clear();
@@ -434,7 +457,112 @@ const Shared = struct {
     catalog: *cli.Catalog,
     lock: std.Thread.RwLock = .{},
     catalog_mu: std.Thread.Mutex = .{},
+    /// Set by `--sandbox`: every request after the prelude is checked by it.
+    sandbox: ?Sandbox = null,
 };
+
+/// A kernel started `--sandbox prelude.sql`: the prelude ran first, trusted, and every
+/// request is then held to `analyze.sandbox`'s rules. `tables` are the names the
+/// prelude serves (views, table functions, table LETs), which a refusal offers.
+const Sandbox = struct { tables: []const []const u8 };
+
+/// Why `text` cannot be a sandbox prelude, or null: it is one file, every statement
+/// of it a CREATE CONNECTION, CREATE FUNCTION, CREATE VIEW or LET, as the session
+/// keeps only declarations and an included file's are not kept.
+fn preludeProblem(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    if (include.includes(text)) return "a sandbox prelude is one file: write its declarations there, not through `@include`";
+    for (try cli.splitStatements(a, text)) |st| {
+        const ok = if (cli.declOf(st)) |id| id.kind != .param else false;
+        if (!ok) return try msgfmt.allocPrint(a, "a sandbox prelude only declares (CREATE CONNECTION, CREATE FUNCTION, CREATE VIEW, LET), and `{s}` does not", .{clipText(st, 60)});
+    }
+    return null;
+}
+
+fn clipText(s: []const u8, n: usize) []const u8 {
+    const one = std.mem.trim(u8, s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len], " \t\r");
+    return jsontext.clipUtf8(one, n);
+}
+
+/// The names the session serves as tables once the prelude ran: its views, table
+/// functions and table LETs, in declaration order.
+fn servedTables(gpa: std.mem.Allocator, decls: *const cli.DeclStore) ![]const []const u8 {
+    var out = std.array_list.Managed([]const u8).init(gpa);
+    for (decls.items.items) |e| {
+        const table = switch (e.kind) {
+            .view => true,
+            .function => std.ascii.indexOfIgnoreCase(e.text, "returns table") != null,
+            .let => cli.isTableLet(e.text),
+            else => false,
+        };
+        if (table) try out.append(try gpa.dupe(u8, e.name));
+    }
+    return out.toOwnedSlice();
+}
+
+/// A sandboxed request's `params` as the PARAMs it reads them by, each typed by its
+/// JSON value, for the trusted text ahead of the request, which declares none; null
+/// when a name is not an identifier or a value not a scalar.
+fn paramDecls(a: std.mem.Allocator, params: ?std.json.Value) !?[]const u8 {
+    const v = params orelse return "";
+    if (v != .object) return null;
+    var out = std.array_list.Managed(u8).init(a);
+    var it = v.object.iterator();
+    while (it.next()) |kv| {
+        const k = kv.key_ptr.*;
+        if (k.len == 0 or !(std.ascii.isAlphabetic(k[0]) or k[0] == '_')) return null;
+        for (k) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return null;
+        const ty = switch (kv.value_ptr.*) {
+            .integer => "INT",
+            .float, .number_string => "FLOAT",
+            .bool => "BOOL",
+            .string => "STRING",
+            else => return null,
+        };
+        try out.writer().print("PARAM {s} {s};\n", .{ k, ty });
+    }
+    return out.items;
+}
+
+/// The first sandbox rule `entry` breaks, placed in `script` as sent, or null.
+fn sandboxRefusal(a: std.mem.Allocator, sb: Sandbox, entry: cli.Prepared, script: []const u8) !?ErrorInfo {
+    const req = analyze.sandbox.Request{ .text = script, .first_line = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n") + 1), .tables = sb.tables };
+    const r = (try analyze.sandbox.checkText(a, req)) orelse (try analyze.sandbox.check(a, entry.prog, req)) orelse return null;
+    var ei = ErrorInfo{ .msg = r.msg };
+    locate(&ei, entry.text, entry.entry_at, "", r.pos, null);
+    return ei;
+}
+
+const sandbox_params_msg = "`params` must be an object of scalar values whose names are identifiers";
+
+/// Runs `--sandbox`'s prelude at `path` as the session's first script, trusted, its
+/// status kept from stdout; false, the reason told on `stderr`, when it is no prelude
+/// or does not run.
+fn runPrelude(alloc: std.mem.Allocator, path: []const u8, q: *Queue, shared: *Shared, opts: Opts, stderr: *std.Io.Writer) !bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = std.fs.cwd().readFileAlloc(a, path, 8 << 20) catch |e| {
+        try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, @errorName(e) });
+        return false;
+    };
+    if (try preludeProblem(a, text)) |why| {
+        try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, why });
+        return false;
+    }
+    var mem = std.Io.Writer.Allocating.init(a);
+    var pout = Out{ .fd = -1, .mem = &mem };
+    try runScript(alloc, a, &pout, q, shared, .{ .op = "run", .id = "sandbox", .script = text }, opts);
+    const Told = struct { ok: bool, @"error": ?struct { msg: []const u8 = "", line: ?u32 = null, col: ?u32 = null } = null };
+    const line = std.mem.trimRight(u8, mem.written(), "\n");
+    const st = std.json.parseFromSliceLeaky(Told, a, line[if (std.mem.lastIndexOfScalar(u8, line, '\n')) |n| n + 1 else 0..], .{ .ignore_unknown_fields = true }) catch {
+        try stderr.print("error: --sandbox `{s}`: the prelude gave no status\n", .{path});
+        return false;
+    };
+    if (st.ok) return true;
+    const e = st.@"error" orelse return false;
+    if (e.line) |ln| try stderr.print("error: --sandbox `{s}`, line {d}, column {d}: {s}\n", .{ path, ln, e.col orelse 0, e.msg }) else try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, e.msg });
+    return false;
+}
 
 /// The requests that only read the session, which the side thread answers while a
 /// script runs.
@@ -447,7 +575,11 @@ fn isSide(op: []const u8) bool {
 
 /// Answers one of `side_ops` against `decls`, from either thread.
 fn answer(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, shared: *Shared, decls: *const cli.DeclStore, req: Request) !void {
-    if (std.mem.eql(u8, req.op, "check")) return checkScript(a, out, decls, req);
+    if (std.mem.eql(u8, req.op, "check")) return checkScript(a, out, decls, shared.sandbox, req);
+    if (shared.sandbox != null and !std.mem.eql(u8, req.op, "format") and !std.mem.eql(u8, req.op, "catalog")) {
+        const m = try msgfmt.allocPrint(a, "sandbox: `{s}` is not answered, as it shows the prelude's declarations; `check` says what a request may do", .{req.op});
+        return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = m } });
+    }
     if (std.mem.eql(u8, req.op, "format")) return formatScript(a, out, decls, req);
     if (std.mem.eql(u8, req.op, "catalog")) return reply(a, out, req.id, .{ .ok = true, .catalog = try cli.catalogJson() });
     shared.catalog_mu.lock();
@@ -483,9 +615,24 @@ fn sideLoop(alloc: std.mem.Allocator, out: *Out, q: *Queue, shared: *Shared) voi
 /// Every problem in a cell, in `basalt check --format json`'s shape, against the
 /// session and the given `tables`. Nothing runs or connects; the cell's own
 /// declarations are checked, not kept.
-fn checkScript(a: std.mem.Allocator, out: *Out, decls: *const cli.DeclStore, req: Request) !void {
+fn checkScript(a: std.mem.Allocator, out: *Out, decls: *const cli.DeclStore, sb: ?Sandbox, req: Request) !void {
     const script = req.script orelse
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`check` needs a `script`" } });
+    var extra: []const u8 = "";
+    if (sb) |box| {
+        if (include.includes(script))
+            return replyDiagnostics(a, out, req, &.{.{ .info = .{ .msg = "sandbox: a request includes no file; `@include` is refused" } }});
+        extra = (try paramDecls(a, req.params)) orelse
+            return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = sandbox_params_msg } });
+        var pdiag: include.Diag = .{};
+        if (cli.prepareEntryWith(a, decls, extra, script, &pdiag, null)) |entry| {
+            if (try sandboxRefusal(a, box, entry, script)) |refused| {
+                var ei = refused;
+                if (req.utf16) inUnits(a, &ei, script);
+                return replyDiagnostics(a, out, req, &.{.{ .info = ei }});
+            }
+        } else |e| if (e == error.OutOfMemory) return e;
+    }
     const known = knownTables(a, req.tables) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.BadTables => return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`tables` must be a list of names, or of {\"name\": …, \"columns\": [{\"name\": …, \"type\": …}]}" } }),
@@ -496,19 +643,32 @@ fn checkScript(a: std.mem.Allocator, out: *Out, decls: *const cli.DeclStore, req
     const overrides = try a.alloc(analyze.ParamOverride, params.len);
     for (params, overrides) |p, *o| o.* = .{ .name = p.key, .value = p.val };
 
-    const st = try cli.sessionText(a, decls, script);
+    const st = try cli.sessionTextWith(a, decls, extra, script);
     const held = try @constCast(&decls.tables).facts(a);
     const issues = try cli.checkText(a, st.text, "<repl>", ".", .{ .overrides = overrides, .known = known, .held = held, .held_lets = try cli.heldLetsBut(a, decls, st.pending), .declarations_only = true, .strict_params = .request });
 
-    var aw = std.Io.Writer.Allocating.init(a);
-    const w = &aw.writer;
-    try w.writeByte('[');
-    for (issues, 0..) |is, k| {
+    const diags = try a.alloc(Diagnostic, issues.len);
+    for (issues, diags) |is, *d| {
         var e = ErrorInfo{ .msg = is.msg };
         locate(&e, st.text, st.entry_at, is.file orelse "", is.pos, is.end);
         if (req.utf16) inUnits(a, &e, script);
+        d.* = .{ .info = e, .warning = is.warning };
+    }
+    return replyDiagnostics(a, out, req, diags);
+}
+
+/// One problem a `check` reports, placed in the script as sent.
+const Diagnostic = struct { info: ErrorInfo, warning: bool = false };
+
+/// A `check`'s status: its `diagnostics`, as `check --format json` writes them.
+fn replyDiagnostics(a: std.mem.Allocator, out: *Out, req: Request, diags: []const Diagnostic) !void {
+    var aw = std.Io.Writer.Allocating.init(a);
+    const w = &aw.writer;
+    try w.writeByte('[');
+    for (diags, 0..) |d, k| {
+        const e = d.info;
         if (k > 0) try w.writeByte(',');
-        try w.print("{{\"level\":\"{s}\",\"msg\":", .{if (is.warning) "warning" else "error"});
+        try w.print("{{\"level\":\"{s}\",\"msg\":", .{if (d.warning) "warning" else "error"});
         try jsontext.string(w, e.msg);
         try w.writeAll(",\"file\":");
         try jsontext.string(w, e.file orelse "script");
@@ -1203,10 +1363,18 @@ fn runScript(
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
 
+    var extra: []const u8 = "";
+    if (shared.sandbox != null) {
+        if (include.includes(script))
+            return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "sandbox: a request includes no file; `@include` is refused" } });
+        extra = (try paramDecls(a, req.params)) orelse
+            return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = sandbox_params_msg } });
+    }
+
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
     var text: []const u8 = script;
-    const entry = cli.prepareEntry(a, decls, script, &pdiag, &text) catch |e| switch (e) {
+    const entry = cli.prepareEntryWith(a, decls, extra, script, &pdiag, &text) catch |e| switch (e) {
         error.ParseFailed => {
             var ei = ErrorInfo{ .msg = pdiag.parse.msg };
             const pe = pdiag.parse;
@@ -1215,6 +1383,11 @@ fn runScript(
             return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = ei });
         },
         error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (shared.sandbox) |sb| if (try sandboxRefusal(a, sb, entry, script)) |refused| {
+        var ei = refused;
+        if (req.utf16) inUnits(a, &ei, script);
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = ei });
     };
     for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
         return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = why } });

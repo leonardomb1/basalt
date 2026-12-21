@@ -146,6 +146,7 @@ pub const writeDefinition = @import("lookup.zig").writeDefinition;
 pub const Origin = @import("entry.zig").Origin;
 pub const originIn = @import("entry.zig").originIn;
 pub const declOf = @import("entry.zig").declOf;
+pub const isTableLet = @import("entry.zig").isTableLet;
 pub const sliceAt = @import("entry.zig").sliceAt;
 pub const nextTopSemi = @import("entry.zig").nextTopSemi;
 pub const splitStatements = @import("entry.zig").splitStatements;
@@ -165,10 +166,12 @@ pub const Pending = @import("prepare.zig").Pending;
 pub const Prepared = @import("prepare.zig").Prepared;
 pub const PrepareError = @import("prepare.zig").PrepareError;
 pub const sessionText = @import("prepare.zig").sessionText;
+pub const sessionTextWith = @import("prepare.zig").sessionTextWith;
 pub const declarationsStand = @import("prepare.zig").declarationsStand;
 pub const heldLetsBut = @import("prepare.zig").heldLetsBut;
 pub const freshTables = @import("prepare.zig").freshTables;
 pub const prepareEntry = @import("prepare.zig").prepareEntry;
+pub const prepareEntryWith = @import("prepare.zig").prepareEntryWith;
 pub const LetFreezer = @import("prepare.zig").LetFreezer;
 pub const appendDisplaySinks = @import("repl/repl.zig").appendDisplaySinks;
 
@@ -193,11 +196,14 @@ fn usage(w: anytype) !void {
         \\               and docs
         \\  basalt repl  interactive read-eval-print loop
         \\  basalt kernel [--format FMT] [-j N] [--catalog-ttl S] [--scan-cache SIZE]
+        \\               [--sandbox FILE]
         \\               a session for a notebook: NDJSON requests on stdin, framed
         \\               results and a JSON status per script on stdout; what
         \\               database catalogs answered is kept S seconds (300), and
         \\               with --scan-cache the rows file and lake reads decode, up
-        \\               to SIZE, while their source's version stands
+        \\               to SIZE, while their source's version stands; with
+        \\               --sandbox FILE, FILE's declarations run first, trusted,
+        \\               and each request may read only the tables they serve
         \\  basalt version  print the version and exit
         \\  basalt help  show this help
         \\

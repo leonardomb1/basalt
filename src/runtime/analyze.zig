@@ -407,6 +407,7 @@ pub const csvReadDialect = @import("analyze/targets.zig").csvReadDialect;
 pub const formatFromHints = @import("analyze/targets.zig").formatFromHints;
 pub const jsonOptions = @import("analyze/targets.zig").jsonOptions;
 pub const jsonmemo = @import("analyze/jsonmemo.zig");
+pub const sandbox = @import("analyze/sandbox.zig");
 pub const parquetCodecFromHints = @import("analyze/targets.zig").parquetCodecFromHints;
 pub const cutoverProblem = @import("analyze/targets.zig").cutoverProblem;
 pub const tableLockProblem = @import("analyze/targets.zig").tableLockProblem;

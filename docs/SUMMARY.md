@@ -56,4 +56,5 @@
 - [Command line](tools/cli.md)
 - [REPL](tools/repl.md)
 - [Kernel protocol](tools/kernel.md)
+  - [Sandbox](tools/sandbox.md)
 - [WebAssembly](tools/wasm.md)

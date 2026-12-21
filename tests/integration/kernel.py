@@ -442,6 +442,70 @@ def cost(binary):
     k.close()
 
 
+def sandbox(binary):
+    """`--sandbox prelude.sql`: requests read only what the prelude serves."""
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "o.csv")
+    with open(src, "w") as f:
+        f.write("id,grp,amt\n" + "".join(f"{i},g{i % 3},{i % 50}\n" for i in range(3000)))
+    pq = os.path.join(d, "o.parquet")
+    w = subprocess.run([binary, "run", "-q", "-j", "1", "-c", f"LOAD INTO '{pq}' AS SELECT * FROM '{src}';"], capture_output=True, text=True)
+    report("sandbox: its data is written", w.returncode == 0, w.stderr)
+    prelude = os.path.join(d, "prelude.sql")
+    with open(prelude, "w") as f:
+        f.write(f"-- the tables this kernel serves\n"
+                f"CREATE VIEW orders AS SELECT id, grp, amt FROM '{pq}';\n"
+                f"CREATE FUNCTION in_group(g STRING) RETURNS TABLE AS SELECT * FROM '{pq}' WHERE grp = $g;\n"
+                f"LET groups = TABLE (SELECT DISTINCT grp FROM '{src}');\n")
+    k = Kernel(binary, "--format", "json", "-j", "2", "--sandbox", prelude)
+    data, st = k.run("SELECT count(*) AS n, sum(amt) AS s FROM orders WHERE amt >= $least;", params={"least": 40})
+    report("sandbox: a view is read, a request's param typed by its JSON value", st["ok"] and rows(data) == [{"n": 600, "s": 26700}], (st, data))
+    data, st = k.run("SELECT count(*) AS n FROM in_group('g1');")
+    report("sandbox: a prelude table function is called", st["ok"] and rows(data) == [{"n": 1000}], (st, data))
+    data, st = k.run("WITH big AS (SELECT * FROM orders WHERE amt > 45) SELECT g.grp, count(*) AS n FROM groups g JOIN big b ON g.grp = b.grp GROUP BY g.grp ORDER BY g.grp;")
+    report("sandbox: a table LET joins a CTE of a view", st["ok"] and [r["grp"] for r in rows(data)] == ["g0", "g1", "g2"], (st, data))
+    for name, script, want in [
+        ("a file path", f"SELECT * FROM '{src}';", "reads no file or URL; query one of the tables this kernel serves: orders, in_group, groups"),
+        ("a URL", "SELECT * FROM 'http://127.0.0.1:1/x.csv';", "reads no file or URL"),
+        ("a path hidden in a CTE", f"WITH x AS (SELECT * FROM '{src}') SELECT * FROM x;", "reads no file or URL"),
+        ("env()", "SELECT env('HOME') AS h;", "`env()` reaches outside the query"),
+        ("a declaration", "CREATE VIEW mine AS SELECT * FROM orders;", "a request declares nothing"),
+        ("a PARAM", "PARAM p INT DEFAULT 1;\nSELECT $p AS p;", "a request declares nothing"),
+        ("a write", f"LOAD INTO '{os.path.join(d, 'out.csv')}' AS SELECT * FROM orders;", "a request only reads"),
+        ("an include", f"@include '{prelude}';\nSELECT 1 AS a;", "`@include` is refused"),
+    ]:
+        _, st = k.run(script)
+        msg = (st.get("error") or {}).get("msg", "")
+        report(f"sandbox: {name} is refused, naming the rule", not st["ok"] and want in msg, st)
+    _, st = k.run("SELECT * FROM mine;")
+    report("sandbox: a refused declaration never reaches the session", not st["ok"] and not os.path.exists(os.path.join(d, "out.csv")), st)
+    k.send(op="check", id="c1", script="SELECT 1 AS a;\nSELECT * FROM orders o JOIN 'x.csv' b ON o.id = b.id;")
+    _, st = k.reply()
+    diags = st.get("diagnostics") or []
+    report("sandbox: check reports the refusal where the request wrote it", len(diags) == 1 and diags[0].get("line") == 2 and "reads no file" in diags[0].get("msg", ""), st)
+    k.send(op="check", id="c2", script="SELECT * FROM orders WHERE amt > $least;", params={"least": 1})
+    _, st = k.reply()
+    report("sandbox: check accepts what may run", st.get("diagnostics") == [], st)
+    for op in ["hover", "complete", "definition", "reset"]:
+        k.send(op=op, id=op, script="SELECT * FROM orders;", pos=15)
+        _, st = k.reply()
+        report(f"sandbox: `{op}` is refused", not st["ok"] and "sandbox:" in (st.get("error") or {}).get("msg", ""), st)
+    _, st = k.run("SELECT 1 AS a;", params={"bad name": 1})
+    report("sandbox: a param whose name is no identifier is refused", not st["ok"], st)
+    k.close()
+    for name, text, want in [
+        ("a PARAM", "PARAM x INT DEFAULT 1;\n", "a sandbox prelude only declares"),
+        ("a query", "SELECT 1 AS a;\n", "a sandbox prelude only declares"),
+        ("an include", f"@include '{prelude}';\n", "is one file"),
+        ("a broken view", "CREATE VIEW v AS SELECT * FROM nope;\n", "line 1"),
+    ]:
+        bad = os.path.join(d, "bad.sql")
+        with open(bad, "w") as f:
+            f.write(text)
+        p = subprocess.run([binary, "kernel", "--sandbox", bad], input="", capture_output=True, text=True, timeout=30)
+        report(f"sandbox: a prelude with {name} stops the kernel, saying why", p.returncode == 2 and want in p.stderr, (p.returncode, p.stderr))
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
@@ -976,6 +1040,7 @@ def main(binary):
     scan_cache(binary, "1")
     scan_cache(binary, "4")
     cost(binary)
+    sandbox(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0

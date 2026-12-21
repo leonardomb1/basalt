@@ -51,6 +51,13 @@ its query was read to the end with no transaction open; one that ran a statement
 failed or was cut short is closed, and one the server dropped meanwhile is dialed
 again. One idle for five minutes is closed, as `reset` closes them all.
 
+### Sandbox
+
+`basalt kernel --sandbox prelude.sql` runs the prelude, a file of declarations,
+first and trusted, and holds every request after it to reading the tables that
+prelude serves: no file, URL, connection or environment of its own, no write, no
+declaration. See [Sandbox](sandbox.md).
+
 ### Scan cache
 
 `basalt kernel --scan-cache 2GB` keeps the rows a script reads from a file or a

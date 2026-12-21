@@ -35,7 +35,7 @@ pub const PrepareError = error{ ParseFailed, OutOfMemory };
 /// twice. The entry's own `@include` lines lead the text, as an include must precede
 /// every statement, and are blanked where they stood so the entry's lines keep their
 /// numbers.
-fn withPrelude(a: std.mem.Allocator, decls: *const DeclStore, pending: []const Pending, block: []const u8) !struct { text: []const u8, entry_at: usize } {
+fn withPrelude(a: std.mem.Allocator, decls: *const DeclStore, extra: []const u8, pending: []const Pending, block: []const u8) !struct { text: []const u8, entry_at: usize } {
     var buf = std.array_list.Managed(u8).init(a);
     const cut = include.directivesEnd(block);
     try buf.appendSlice(block[0..cut]);
@@ -49,18 +49,29 @@ fn withPrelude(a: std.mem.Allocator, decls: *const DeclStore, pending: []const P
         try buf.appendSlice(e.text);
         try buf.appendSlice(";\n");
     }
+    try buf.appendSlice(extra);
     const entry_at = buf.items.len;
     for (block[0..cut]) |c| try buf.append(if (c == '\n') '\n' else ' ');
     try buf.appendSlice(block[cut..]);
     return .{ .text = buf.items, .entry_at = entry_at };
 }
 
-pub fn sessionText(a: std.mem.Allocator, decls: *const DeclStore, block: []const u8) !struct { text: []const u8, entry_at: usize, pending: []const Pending } {
+/// A block as the session runs it: its text after the session's declarations, where
+/// the block starts in it, and the declarations the block makes.
+pub const SessionText = struct { text: []const u8, entry_at: usize, pending: []const Pending };
+
+pub fn sessionText(a: std.mem.Allocator, decls: *const DeclStore, block: []const u8) !SessionText {
+    return sessionTextWith(a, decls, "", block);
+}
+
+/// `sessionText` with `extra`, declarations of the caller's own, between the
+/// session's and the block's: a sandboxed request's params as PARAMs.
+pub fn sessionTextWith(a: std.mem.Allocator, decls: *const DeclStore, extra: []const u8, block: []const u8) !SessionText {
     var pending = std.array_list.Managed(Pending).init(a);
     for (try splitStatements(a, block)) |st| {
         if (declOf(st)) |id| try pending.append(.{ .id = id, .text = st });
     }
-    const j = try withPrelude(a, decls, pending.items, block);
+    const j = try withPrelude(a, decls, extra, pending.items, block);
     return .{ .text = j.text, .entry_at = j.entry_at, .pending = pending.items };
 }
 
@@ -81,6 +92,12 @@ pub fn heldLetsBut(a: std.mem.Allocator, decls: *const DeclStore, pending: []con
 /// typo cannot poison the session. Statements are re-read from the parse, as a function
 /// body's `;`s fool the pre-scan, except under `@include`, whose positions are elsewhere.
 pub fn prepareEntry(a: std.mem.Allocator, decls: *const DeclStore, block: []const u8, diag: *include.Diag, text_out: ?*[]const u8) PrepareError!Prepared {
+    return prepareEntryWith(a, decls, "", block, diag, text_out);
+}
+
+/// `prepareEntry` with `extra`, declarations of the caller's own, between the
+/// session's and the block's, as `sessionTextWith` places them.
+pub fn prepareEntryWith(a: std.mem.Allocator, decls: *const DeclStore, extra: []const u8, block: []const u8, diag: *include.Diag, text_out: ?*[]const u8) PrepareError!Prepared {
     var pending = std.array_list.Managed(Pending).init(a);
     var executable: usize = 0;
     for (try splitStatements(a, block)) |st| {
@@ -91,7 +108,7 @@ pub fn prepareEntry(a: std.mem.Allocator, decls: *const DeclStore, block: []cons
         try pending.append(.{ .id = id, .text = st });
     }
 
-    const joined = try withPrelude(a, decls, pending.items, block);
+    const joined = try withPrelude(a, decls, extra, pending.items, block);
     const text = joined.text;
     const entry_at = joined.entry_at;
     if (text_out) |t| t.* = text;

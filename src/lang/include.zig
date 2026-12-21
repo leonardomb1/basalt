@@ -439,6 +439,20 @@ pub fn directivesEnd(text: []const u8) usize {
     return off;
 }
 
+/// Whether `text`'s leading lines hold an `@include` directive: the only place one
+/// is read, a later one being a parse error that reads nothing.
+pub fn includes(text: []const u8) bool {
+    var off: usize = 0;
+    while (off < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, off, '\n') orelse text.len;
+        const trimmed = std.mem.trim(u8, text[off..nl], " \t\r");
+        if (!inDirectives(trimmed)) return false;
+        if (std.mem.startsWith(u8, trimmed, "@include")) return true;
+        off = if (nl == text.len) text.len else nl + 1;
+    }
+    return false;
+}
+
 /// Collects the leading `@include` directives and returns the offset where the
 /// rest of the script starts; the first line that is not blank, `--` or a directive ends the scan.
 fn scanDirectives(ctx: *Ctx, text: []const u8, label: []const u8, out: *std.array_list.Managed(Directive)) Error!usize {
