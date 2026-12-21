@@ -1139,6 +1139,11 @@ pub const StrCache = struct {
 /// One operator's view of the shared `StrTable`: a private cache in front of it, so
 /// a string already met costs no lock. `lookup` never interns, for a table frozen
 /// by spilling: a string never met is `absent_id`, which no held key can contain.
+/// A string key's own hash, the one its id carries (`StrId.h`) and places it by.
+pub fn strHash(s: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x5bd1e995, s);
+}
+
 pub const Interner = struct {
     table: *?*StrTable,
     cache: *StrCache,
@@ -1153,7 +1158,7 @@ pub const Interner = struct {
     }
 
     pub fn id(self: Interner, s: []const u8) !StrId {
-        const h = std.hash.Wyhash.hash(0x5bd1e995, s);
+        const h = strHash(s);
         const c = self.cache;
         if (c.off) return .{ .id = (try (try self.shared()).intern(s, h)).id, .h = h };
         const gop = try c.map.getOrPut(self.alloc, .{ .s = s, .h = h });
@@ -1177,7 +1182,7 @@ pub const Interner = struct {
     /// `s`'s id where it was met, else `absent_id`: from the cache, or from the shared
     /// table once the cache is dropped.
     pub fn lookup(self: Interner, s: []const u8) StrId {
-        const h = std.hash.Wyhash.hash(0x5bd1e995, s);
+        const h = strHash(s);
         if (self.cache.off) {
             const t = self.table.* orelse return .{ .id = absent_id, .h = h };
             return .{ .id = t.find(s, h) orelse absent_id, .h = h };
@@ -1316,6 +1321,46 @@ pub const Encoder = struct {
             };
         }
         return e;
+    }
+
+    /// Each row's `Encoded.hash` into `out`, interning nothing: a string's word is its
+    /// own hash, which its id carries (`strHash`), so a row may be placed by its
+    /// partition before its strings are interned. Only keys of their own kinds, as an
+    /// aggregate's are (`want` unset).
+    pub fn hashes(self: Encoder, a: std.mem.Allocator, columns: []const column.Column, n: usize, out: []u64) !void {
+        std.debug.assert(self.want == null);
+        const nk = self.cols.len;
+        const words = try a.alloc(i64, n * nk);
+        const masks = try a.alloc(u64, n);
+        @memset(masks, 0);
+        for (self.cols, self.kinds, 0..) |ci, kk, j| {
+            const col = columns[ci];
+            switch (kk) {
+                .i64k => for (0..n) |r| {
+                    words[r * nk + j] = col.data.i64[r];
+                },
+                .i32k => for (0..n) |r| {
+                    words[r * nk + j] = col.data.i32[r];
+                },
+                .boolk => for (0..n) |r| {
+                    words[r * nk + j] = @intFromBool(col.data.b[r]);
+                },
+                .f64k => for (0..n) |r| {
+                    words[r * nk + j] = keyhash.floatWord(col.data.f64[r]);
+                },
+                .strk => for (0..n) |r| {
+                    if (!col.validity.get(r)) continue;
+                    const v = if (col.dict) |d| d.values[d.codes[r]] else col.data.bytes.at(r);
+                    words[r * nk + j] = @bitCast(strHash(v));
+                },
+            }
+            if (!col.validity.allSet(n)) for (0..n) |r| {
+                if (col.validity.get(r)) continue;
+                masks[r] |= @as(u64, 1) << @intCast(j);
+                words[r * nk + j] = 0;
+            };
+        }
+        for (out[0..n], 0..) |*h, r| h.* = fixedHash(words[r * nk ..][0..nk], masks[r]);
     }
 
     /// Column `j` of another kind than its words: numbers converted where they can be
@@ -1667,6 +1712,45 @@ test "an interner whose cache is dropped takes ids from the shared table and loo
     try std.testing.expectEqual(after.id, in.lookup("new").id);
     try std.testing.expectEqual(absent_id, in.lookup("never").id);
     try std.testing.expectEqual(absent_id, in.lookup("never").id);
+}
+
+test "Encoder.hashes gives each row the hash its encoding does, interning nothing" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ib = column.Builder.init(a, types.Type.init(.int).asNullable());
+    var fb = column.Builder.init(a, types.Type.init(.float));
+    var bb = column.Builder.init(a, types.Type.init(.bool));
+    var db = column.Builder.init(a, types.Type.init(.date).asNullable());
+    var sb = column.Builder.init(a, types.Type.init(.string).asNullable());
+    const texts = [_]?[]const u8{ "x", null, "y", "x", "" };
+    for (texts, 0..) |t, r| {
+        try ib.append(if (r == 1) .null else .{ .int = @as(i64, @intCast(r)) * 1_000_003 - 7 });
+        try fb.append(.{ .float = if (r == 2) -0.0 else @as(f64, @floatFromInt(r)) / 3 });
+        try bb.append(.{ .bool = r % 2 == 0 });
+        try db.append(if (r == 3) .null else .{ .date = @intCast(r * 400) });
+        try sb.append(if (t) |x| .{ .string = x } else .null);
+    }
+    const spelled = try sb.finish();
+    const dict = try a.create(column.Column.Dict);
+    dict.* = .{ .values = &.{ "y", "x", "" }, .codes = &.{ 1, 0, 0, 1, 2 }, .id = 3 };
+    var coded = spelled;
+    coded.dict = dict;
+    coded.codes_only = true;
+    const cols = [_]column.Column{ try ib.finish(), try fb.finish(), try bb.finish(), try db.finish(), spelled, coded };
+    const kinds = [_]keyhash.KeyKind{ .i64k, .f64k, .boolk, .i32k, .strk, .strk };
+    for ([_][]const usize{ &.{0}, &.{ 0, 4 }, &.{ 1, 2, 3, 5 }, &.{ 5, 4, 0, 3 } }) |idx| {
+        var k: [4]keyhash.KeyKind = undefined;
+        for (idx, k[0..idx.len]) |ci, *x| x.* = kinds[ci];
+        const enc = try Encoder.init(a, idx, k[0..idx.len]);
+        var strs: ?*StrTable = null;
+        var cache: StrCache = .{};
+        defer if (strs) |t| t.deinit();
+        const e = try enc.encode(a, &cols, texts.len, .{ .table = &strs, .cache = &cache, .alloc = a }, false);
+        var got: [texts.len]u64 = undefined;
+        try enc.hashes(a, &cols, texts.len, &got);
+        for (got, 0..) |h, r| try std.testing.expectEqual(e.hash(r), h);
+    }
 }
 
 test "hashColumns: equal keys hash alike across INT and FLOAT, coded and spelled text" {

@@ -169,7 +169,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -184,6 +184,7 @@ const LaneAgg = struct {
             .table_gpa = parts.backing(),
             .past = past,
             .seen = seen,
+            .first = first,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         const sets = try agg.drainParts();
@@ -405,6 +406,9 @@ const AggSink = struct {
     /// The first read of a top-k cut this fold carries (`agg_cut.Count`): once it
     /// cuts, the lanes stop folding and only count, and nothing is written here.
     cut: ?*agg_cut.Count = null,
+    /// A LIMIT's groups taken from partition 0 alone once it holds them all
+    /// (`Aggregate.First`): the other partitions are then left unfinished, not written.
+    first: ?*op.Aggregate.First = null,
     held: std.atomic.Value(usize) = .init(0),
     /// What the partials still folding hold, as each last told it (`Probe`).
     live: std.atomic.Value(usize) = .init(0),
@@ -470,7 +474,7 @@ const AggSink = struct {
         var tap: ?agg_cut.Tap = if (self.cut) |c| try c.tap(mem.gpa.allocator(), at) else null;
         defer if (tap) |*t| t.deinit();
         const past = if (self.budget > 0 or self.cut != null) probe.past() else null;
-        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null) catch |e| {
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first) catch |e| {
             if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
             try tap.?.drain(chain, &mem.batch);
             try tap.?.finish();
@@ -529,7 +533,13 @@ const AggSink = struct {
     };
 
     fn mergedParts(self: *const AggSink) usize {
-        return if (self.la.by.len == 0) 1 else pq_parts;
+        return if (self.la.by.len == 0 or self.firstOnly()) 1 else pq_parts;
+    }
+
+    /// Whether only partition 0 is finished and written (`first`).
+    fn firstOnly(self: *const AggSink) bool {
+        const f = self.first orelse return false;
+        return f.certain.load(.acquire);
     }
 
     /// Merge into partition `p`, its lock held, the partials from its watermark on
@@ -657,7 +667,7 @@ const AggSink = struct {
         const t_mrg0 = std.time.Instant.now() catch unreachable;
         try self.merge();
         const t_mrg1 = std.time.Instant.now() catch unreachable;
-        const sets = try partSets(env.arena, self.parts);
+        const sets = try partSets(env.arena, self.parts[0..self.mergedParts()]);
         var groups: usize = 0;
         for (sets) |st| groups += st.len;
         env.log.log(.debug, "parallel aggregate: fold {d}ms, merge {d}ms, {d} groups in {d} partitions", .{ t_mrg0.since(self.t0) / 1_000_000, t_mrg1.since(t_mrg0) / 1_000_000, groups, sets.len });
@@ -742,14 +752,7 @@ const AggSink = struct {
 /// (`Aggregate.finishesAlways`): the rest are not emitted (a `GROUP BY … LIMIT 10`
 /// over two million groups emitted every one of them to keep ten).
 fn limitSel(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, sets: []const op.Aggregate.GroupSet, tail: []const analyze.Resolved) !?[]const []const u32 {
-    if (tail.len == 0 or tail[tail.len - 1].plan != .limit or !op.Aggregate.finishesAlways(aggs)) return null;
-    for (tail[0 .. tail.len - 1]) |r| {
-        if (r.plan != .project) return null;
-        for (r.plan.project) |c| if (c.source != .passthrough) return null;
-    }
-    const lim = tail[tail.len - 1].stage.node.limit;
-    if (lim.with_ties or lim.count_expr != null or lim.offset_expr != null) return null;
-    var left = lim.count +| lim.offset;
+    var left = limitKeeps(aggs, tail) orelse return null;
     const sel = try arena.alloc([]const u32, sets.len);
     for (sets, sel) |st, *s| {
         const n: usize = @intCast(@min(left, st.len));
@@ -759,6 +762,37 @@ fn limitSel(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, sets: []co
         left -= n;
     }
     return sel;
+}
+
+/// The groups, its count and offset, that a tail which only passes columns through
+/// and then limits keeps, when every result of `aggs` finishes without fail.
+fn limitKeeps(aggs: []const op.Aggregate.Agg, tail: []const analyze.Resolved) ?u64 {
+    if (tail.len == 0 or tail[tail.len - 1].plan != .limit or !op.Aggregate.finishesAlways(aggs)) return null;
+    for (tail[0 .. tail.len - 1]) |r| {
+        if (r.plan != .project) return null;
+        for (r.plan.project) |c| if (c.source != .passthrough) return null;
+    }
+    const lim = tail[tail.len - 1].stage.node.limit;
+    if (lim.with_ties or lim.count_expr != null or lim.offset_expr != null) return null;
+    return lim.count +| lim.offset;
+}
+
+/// The most groups a LIMIT may keep for the lanes to take them from partition 0
+/// alone: a lane's bounded partition table, `drain.lane_table` entries, clears before
+/// it holds many more keys at once.
+const first_max: u64 = 512;
+
+/// What tells the lanes a LIMIT's groups all lie in partition 0 (`Aggregate.First`),
+/// for a grouped aggregate with no DISTINCT under a tail `limitKeeps` takes.
+fn firstFor(env: *Env, la: LaneAgg, tail: []const ast.Stage) !?*op.Aggregate.First {
+    if (la.by.len == 0) return null;
+    for (la.aggs) |a| if (a.distinct) return null;
+    const after = try chainAt(env, la.out_schema.*, tail);
+    const need = limitKeeps(la.aggs, after.recs) orelse return null;
+    if (need == 0 or need > first_max) return null;
+    const f = try env.arena.create(op.Aggregate.First);
+    f.* = .{ .need = @intCast(need) };
+    return f;
 }
 
 /// The aggregate pipeline `shape` over `m`: the morsels through its map stages and
@@ -853,6 +887,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     var g = try AggSink.init(env, la, slots + @intFromBool(drains), f.shape.tail, f.w, f.opts.lanes(), f.stats);
     g.whole = lane_local;
     g.cut = cut;
+    if (cut == null) g.first = try firstFor(env, la, f.shape.tail);
     if (drains) g.unmatched = f.joins;
     var g_live = true;
     defer if (g_live) g.deinit();
@@ -886,7 +921,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
         if (m.* == .sql) {
             pr.path = try msgfmt.allocPrint(env.arena, "{s} split-parallel aggregate, {d} {s}", .{ m.label(), m.count(), m.unitName() });
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));
-        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", mm.count(), m.unitName() });
+        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", if (g.firstOnly()) ", its LIMIT's groups from the first key hash partition" else "", mm.count(), m.unitName() });
     }
     return .written;
 }

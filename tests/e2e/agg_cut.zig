@@ -1,7 +1,8 @@
-//! End-to-end cuts of a parallel GROUP BY that keeps a few groups (`lanes/agg_cut.zig`
-//! and the emit stopping at a LIMIT): each shape run with the cut and without, at
-//! several `-j` and past a tiny `--op-memory`, checked row for row, ties at the cut
-//! included, and EXPLAIN ANALYZE naming the path each took.
+//! End-to-end cuts of a GROUP BY that keeps a few groups: the top-k by count
+//! (`lanes/agg_cut.zig`), the emit stopping at a LIMIT and the lanes folding one key
+//! hash partition for it. Each shape runs with the cut and without, at several `-j`
+//! and past a tiny `--op-memory`, checked row for row, ties at the cut included, and
+//! EXPLAIN ANALYZE names the path each took.
 
 const std = @import("std");
 const basalt = @import("basalt");
@@ -246,7 +247,7 @@ test "an aggregate argument that could fail on a row the cut skips keeps the who
     }
 }
 
-test "GROUP BY with a LIMIT and no ORDER BY emits only the groups the limit keeps, the rows the whole emit gives, and still fails a SUM past its range" {
+test "GROUP BY with a LIMIT and no ORDER BY emits only the groups the limit keeps, on lanes folds only the first key hash partition once it holds them, the rows the whole emit gives, and still fails a SUM past its range" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
     defer ar.deinit();
@@ -254,11 +255,15 @@ test "GROUP BY with a LIMIT and no ORDER BY emits only the groups the limit keep
     defer tmp.cleanup();
     const base = try tmp.dir.realpathAlloc(ar.allocator(), ".");
     try writeSkewed(ar.allocator(), try std.fs.path.join(ar.allocator(), &.{ base, "t.parquet" }), 40_000);
-    const cases = [_]struct { j: usize, q: []const u8, skip: usize, keep: usize }{
+    const first = "its LIMIT's groups from the first key hash partition";
+    const cases = [_]struct { j: usize, q: []const u8, skip: usize, keep: usize, path: ?[]const u8 = null }{
         .{ .j = 1, .q = "SELECT k, s, count(*) AS c FROM '$B/t.parquet' GROUP BY k, s", .skip = 0, .keep = 7 },
         .{ .j = 1, .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' WHERE f <> 2 GROUP BY k", .skip = 3, .keep = 5 },
-        .{ .j = 4, .q = "SELECT k, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY k", .skip = 2, .keep = 7 },
-        .{ .j = 16, .q = "SELECT g, k, min(v) AS mv, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY g, k", .skip = 0, .keep = 9 },
+        .{ .j = 4, .q = "SELECT k, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY k", .skip = 2, .keep = 7, .path = first },
+        .{ .j = 16, .q = "SELECT g, k, min(v) AS mv, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY g, k", .skip = 0, .keep = 9, .path = first },
+        .{ .j = 4, .q = "SELECT s, sum(CAST(v AS DOUBLE)) AS sv, max(v) AS mv FROM '$B/t.parquet' WHERE f <> 1 GROUP BY s", .skip = 4, .keep = 6, .path = first },
+        .{ .j = 4, .q = "SELECT CAST(k AS DECIMAL(12,2)) AS dk, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY dk", .skip = 1, .keep = 8, .path = first },
+        .{ .j = 4, .q = "SELECT g, sum(CAST(v AS DOUBLE)) AS sv FROM '$B/t.parquet' GROUP BY g", .skip = 1, .keep = 2, .path = "Path: parquet parallel aggregate, " },
     };
     for (cases) |c| {
         errdefer std.debug.print("case: {s} at -j {d}\n", .{ c.q, c.j });
@@ -285,6 +290,7 @@ test "GROUP BY with a LIMIT and no ORDER BY emits only the groups the limit keep
         const emitted = try std.fmt.allocPrint(alloc, "-> {d}   batches", .{c.skip + c.keep});
         defer alloc.free(emitted);
         try std.testing.expect(std.mem.indexOf(u8, prof, emitted) != null);
+        if (c.path) |p| try std.testing.expect(std.mem.indexOf(u8, prof, p) != null);
     }
 
     var big = std.array_list.Managed(u8).init(alloc);

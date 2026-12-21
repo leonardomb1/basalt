@@ -53,6 +53,9 @@ pub const Aggregate = struct {
     /// Shown each batch a fold takes before it folds the batch, and before `past`
     /// asks: a lane's first read for a cut counts its keys (`lanes/agg_cut.zig`).
     seen: ?Seen = null,
+    /// The lanes' folds of an aggregate whose groups a LIMIT takes from the first
+    /// partition alone (`First`).
+    first: ?*First = null,
     table_gpa: ?std.mem.Allocator = null,
     strs: ?*StrTable = null,
     str_cache: keytable.StrCache = .{},
@@ -89,6 +92,15 @@ pub const Aggregate = struct {
     pub const Seen = struct {
         ctx: *anyopaque,
         f: *const fn (*anyopaque, Batch) anyerror!void,
+    };
+
+    /// Groups merged come in partition order, so a LIMIT keeping `need` of them takes
+    /// them all from partition 0 once it holds that many: a lane whose partition-0 table
+    /// holds `need` keys at once (each its own group) sets `certain`, and from then on
+    /// every lane folds only partition 0's rows, the other partitions left unfinished.
+    pub const First = struct {
+        need: usize,
+        certain: std.atomic.Value(bool) = .init(false),
     };
     pub const destOf = @import("aggregate/spill.zig").destOf;
     pub const Pairs = @import("aggregate/pairs.zig").Pairs;

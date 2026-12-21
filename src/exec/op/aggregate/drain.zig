@@ -22,6 +22,7 @@ const few_groups = Aggregate.few_groups;
 const keyKindOf = Aggregate.keyKindOf;
 const keyhash = @import("../../keyhash.zig");
 const keytable = @import("../../keytable.zig");
+const column = @import("../../column.zig");
 const Encoder = keytable.Encoder;
 const spill_parts = @import("../spill_parts.zig");
 const std = @import("std");
@@ -242,6 +243,40 @@ noinline fn freeArena(a: *std.heap.ArenaAllocator) void {
     a.deinit();
 }
 
+/// Whether a lane's fold takes only partition 0's rows (`Aggregate.First`).
+fn firstOnly(self: *const Aggregate) bool {
+    const f = self.first orelse return false;
+    return self.part_state != null and f.certain.load(.monotonic);
+}
+
+/// `b`'s rows of partition 0, placed by `Encoder.hashes` before their strings are
+/// interned, each column's text written out and its dictionary view dropped: interning
+/// a chunk's whole dictionary for a sixty-fourth of its rows was most of the fold.
+fn firstRows(pull: std.mem.Allocator, enc: Encoder, b: Batch) !Batch {
+    const hs = try pull.alloc(u64, b.len);
+    try enc.hashes(pull, b.columns, b.len, hs);
+    const keep = try pull.alloc(bool, b.len);
+    var kept: usize = 0;
+    for (hs, keep) |h, *k| {
+        k.* = partOf(h) == 0;
+        kept += @intFromBool(k.*);
+    }
+    const cols = try pull.alloc(column.Column, b.columns.len);
+    try column.gatherColumns(pull, b.columns, cols, keep, kept);
+    for (cols) |*c| if (c.dict != null) {
+        c.* = try column.spell(pull, c.*);
+        c.dict = null;
+    };
+    return .{ .schema = b.schema, .columns = cols, .len = kept };
+}
+
+/// A lane's partition-0 table holding `First.need` keys makes partition 0 enough.
+fn noteFirst(self: *const Aggregate, parts: anytype) void {
+    const f = self.first orelse return;
+    if (self.part_state == null or f.certain.load(.monotonic)) return;
+    if (parts[0].table.len >= f.need) f.certain.store(true, .monotonic);
+}
+
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
 /// past it a batch is walked a partition at a time so probes share a table.
@@ -259,10 +294,12 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     defer if (direct) |d| d.deinit(self.gpa);
     const enc = try Encoder.init(self.state, self.by, kinds);
 
-    while (try self.child.next(pull)) |b| {
-        if (self.seen) |sn| try sn.f(sn.ctx, b);
+    while (try self.child.next(pull)) |b_in| {
+        if (self.seen) |sn| try sn.f(sn.ctx, b_in);
         if (self.past) |p| try p.check();
         const frozen = self.overBudget(parts);
+        const first = firstOnly(self);
+        const b = if (first) try firstRows(pull, enc, b_in) else b_in;
         const e = try enc.encode(pull, b.columns, b.len, self.interner(), frozen);
         const hashes = try pull.alloc(u64, b.len);
         const tails = try pull.alloc(?[*]u8, b.len);
@@ -282,7 +319,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         }
         const live = try pull.alloc(u32, b.len);
         var m: usize = 0;
-        for (tails, 0..) |t, r| if (t == null) {
+        for (tails, 0..) |t, r| if (t == null and (!first or partOf(hashes[r]) == 0)) {
             live[m] = @intCast(r);
             m += 1;
         };
@@ -301,6 +338,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
                 for (cs[0..self.aggs.len]) |*c| c.* += 1;
             }
         } else try foldRows(self, pull, b, layout, tails[0..b.len], parts, pidx[0..b.len]);
+        noteFirst(self, parts);
         _ = scratch.reset(.retain_capacity);
     }
     return self.foldSets(.fixed, parts);
@@ -361,16 +399,24 @@ pub fn drainImpl(self: *Aggregate) anyerror![]GroupSet {
         const pidx = try pull.alloc(u8, b.len);
         @memset(tails, null);
 
+        const first = firstOnly(self);
         const pof = try pull.alloc(u8, b.len);
-        for (pof, hashes) |*p, h| p.* = @intCast(partOf(h));
         const all = try pull.alloc(u32, b.len);
-        for (all, 0..) |*x, i| x.* = @intCast(i);
-        const runs = try keytable.Runs(Value).init(pull, fold_parts, nk, pof, all, hashes, probes, &.{});
+        var m: usize = 0;
+        for (hashes, 0..) |h, i| {
+            const p: u8 = @intCast(partOf(h));
+            if (first and p != 0) continue;
+            pof[m] = p;
+            all[m] = @intCast(i);
+            m += 1;
+        }
+        const runs = try keytable.Runs(Value).init(pull, fold_parts, nk, pof[0..m], all[0..m], hashes, probes, &.{});
 
         var fold = Fold(GroupStore){ .self = self, .parts = parts, .layout = layout, .tails = tails, .pidx = pidx, .dest = dest, .frozen = frozen };
-        try keytable.probe(GroupStore, .canon, &runs, 0, b.len, &fold);
+        try keytable.probe(GroupStore, .canon, &runs, 0, m, &fold);
         if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         try foldRows(self, pull, b, layout, tails, parts, pidx);
+        noteFirst(self, parts);
         _ = scratch.reset(.retain_capacity);
     }
     return self.foldSets(.boxed, parts);
