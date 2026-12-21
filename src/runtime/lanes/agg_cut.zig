@@ -12,8 +12,9 @@
 //!
 //! The first read is the whole aggregate's own: its lanes fold and count (`Count`,
 //! through the fold's `seen`) until the first morsel's first `probe_rows` rows tell
-//! whether they hold the cut's shape (`Probe.cuts`); if so the lanes stop folding and
-//! only count, their partials dropped, else the fold carries on, its count dropped.
+//! whether they hold the cut's shape (`Probe.cuts`), or a lane passes --op-memory
+//! first (`Count.pressed`); for a cut the lanes stop folding and only count, their
+//! partials dropped, else the fold carries on, its count dropped.
 //! A cut decided against costs no read, one decided for a batch's fold a lane.
 //!
 //! The answer is the whole aggregate's. Only aggregates whose result does not follow
@@ -255,6 +256,13 @@ pub const Count = struct {
 
     fn decide(self: *Count, m: Mode) void {
         _ = self.mode.cmpxchgStrong(.undecided, m, .acq_rel, .acquire);
+    }
+
+    /// A lane's partials past --op-memory before the probe told: the lanes cut, which
+    /// holds only counts, rather than the whole aggregate spilling on a race with the
+    /// probe. One the probe decided against still spills.
+    pub fn pressed(self: *Count) void {
+        self.decide(.cut);
     }
 
     /// A tap for one worker's rows, `at` the morsel they come from, its memory `gpa`'s.

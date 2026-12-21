@@ -485,6 +485,7 @@ const AggSink = struct {
             t.deinit();
             st.table = null;
         };
+        if (self.cut) |c| if (c.cutting()) return;
         if (self.budget > 0) {
             const n = ls.bytes();
             if (self.held.fetchAdd(n, .monotonic) + n > self.budget) return error.AggregatePastMemory;
@@ -522,7 +523,9 @@ const AggSink = struct {
             const grew = now -| self.told;
             self.told = @max(self.told, now);
             const live = self.g.live.fetchAdd(grew, .monotonic) + grew;
-            return self.g.held.load(.monotonic) + live > self.g.budget;
+            if (self.g.held.load(.monotonic) + live <= self.g.budget) return false;
+            if (self.g.cut) |c| c.pressed();
+            return true;
         }
 
         /// The partial sealed: what it told `live` moves to `held`.
