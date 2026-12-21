@@ -666,6 +666,7 @@ const materializeNamed = @import("run/output.zig").materializeNamed;
 pub const runExplain = @import("run/explain.zig").runExplain;
 pub const defaultLanes = @import("parallel.zig").defaultLanes;
 pub const printPlanArrow = @import("run/explain.zig").printPlanArrow;
+pub const plan_fields = @import("run/explain.zig").plan_fields;
 const resolveParams = @import("run/params.zig").resolveParams;
 const resolveLets = @import("run/params.zig").resolveLets;
 const heldValue = @import("env.zig").heldValue;

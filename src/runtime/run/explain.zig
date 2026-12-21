@@ -62,19 +62,21 @@ pub fn runExplain(env: *Env, e: ast.ExplainStmt, opts: RunOptions, stats: *Stats
         const info = env.takeResult();
         const n = try printPlanArrow(env.gpa, aw.writer.buffered(), info);
         stats.rows_out += n;
-        if (env.on_result) |h| h.call(.{ .info = info, .rows = n });
+        if (env.on_result) |h| h.call(.{ .info = info, .rows = n, .columns = &plan_fields });
         return;
     }
     toStderr(aw.writer.buffered());
 }
 
+/// The one column of a plan printed as an Arrow result, a line of it a row.
+pub const plan_fields = [_]types.Schema.Field{.{ .name = "plan", .ty = .{ .kind = .string } }};
+
 pub fn printPlanArrow(gpa: std.mem.Allocator, text: []const u8, info: arrow.ResultInfo) !usize {
     var ar = std.heap.ArenaAllocator.init(gpa);
     defer ar.deinit();
     const a = ar.allocator();
-    const fields = [_]types.Schema.Field{.{ .name = "plan", .ty = .{ .kind = .string } }};
-    const schema = types.Schema{ .fields = &fields };
-    var b = column.Builder.init(a, fields[0].ty);
+    const schema = types.Schema{ .fields = &plan_fields };
+    var b = column.Builder.init(a, plan_fields[0].ty);
     var it = std.mem.splitScalar(u8, std.mem.trimRight(u8, text, "\n"), '\n');
     var n: usize = 0;
     while (it.next()) |ln| : (n += 1) try b.append(.{ .string = ln });

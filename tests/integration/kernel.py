@@ -442,6 +442,34 @@ def cost(binary):
     k.close()
 
 
+def result_columns(binary):
+    """A `result` frame names its columns and their types, as DESCRIBE does."""
+    k = Kernel(binary, "--format", "json", "-j", "1")
+    q = "SELECT CAST(1.5 AS DECIMAL(10,2)) AS d, DATE '2026-01-02' AS t, 'x' AS s, 1 AS s"
+    _, st = k.run(f"{q};")
+    got = k.results[0][0].get("columns")
+    want = [{"name": "d", "type": "decimal(10,2)"}, {"name": "t", "type": "date"}, {"name": "s", "type": "string"}, {"name": "s", "type": "int"}]
+    report("result columns: names and types in select order, a repeated name kept", st["ok"] and got == want, (got, st))
+    report("result columns: the status's results leave them out", all("columns" not in r for r in st["results"]), st)
+    data, st = k.run(f"DESCRIBE {q};")
+    report("result columns: the types are the ones DESCRIBE prints", [(r["column"], r["type"]) for r in rows(data)] == [(c["name"], c["type"]) for c in want], data)
+    _, st = k.run(f"SELECT * FROM ({q.replace(', 1 AS s', '')}) x WHERE 1 = 0;")
+    h = k.results[0][0]
+    report("result columns: a result of no rows has them too", st["ok"] and h["rows"] == 0 and h.get("columns") == want[:3], (h, st))
+    names = [f"a_rather_long_column_name_{i}" for i in range(300)]
+    _, st = k.run("SELECT " + ", ".join(f"{i} AS {n}" for i, n in enumerate(names)) + ";")
+    got = [c["name"] for c in (k.results[0][0].get("columns") or [])] if k.results else None
+    report("result columns: a wide result's frame is whole", st["ok"] and got == names, (len(got or []), st["ok"]))
+    for fmt in ["arrow", "csv", "tsv", "table", "parquet", "xlsx"]:
+        _, st = k.run("SELECT 1 AS a, 'x' AS b;", format=fmt)
+        got = k.results[0][0].get("columns") if k.results else None
+        report(f"result columns: the same in {fmt}", st["ok"] and got == [{"name": "a", "type": "int"}, {"name": "b", "type": "string"}], (got, st))
+    _, st = k.run("EXPLAIN SELECT 1 AS a;", format="arrow")
+    got = k.results[0][0].get("columns") if k.results else None
+    report("result columns: an Arrow EXPLAIN's one column", st["ok"] and got == [{"name": "plan", "type": "string"}], (got, st))
+    k.close()
+
+
 def sandbox(binary):
     """`--sandbox prelude.sql`: requests read only what the prelude serves."""
     d = tempfile.mkdtemp()
@@ -1189,6 +1217,7 @@ def main(binary):
     scan_cache(binary, "1")
     scan_cache(binary, "4")
     cost(binary)
+    result_columns(binary)
     sandbox(binary)
     sandbox_files(binary)
     memory_limits(binary)

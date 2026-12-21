@@ -61,11 +61,12 @@
 //! `data` carries whatever the script wrote to stdout — the Arrow IPC streams,
 //! NDJSON or CSV of its results, in order, possibly split over several frames.
 //! A `result` frame follows each result's last byte, so the data between two of
-//! them is one result. A statement that runs past 400 ms sends a `progress`
-//! frame a second (`target`, `rows`, `rows_per_sec`, `elapsed_ms`, and
-//! `loop_done`/`loop_total` inside a `FOR EACH`). Each `LOAD` sends a `load`
-//! frame as it finishes, written or failed; the status lists them again with
-//! the run's totals. Exactly one `status` ends each request; after it, the
+//! them is one result, and names its `columns` and their types as DESCRIBE does,
+//! which the status's `results` leave out. A statement that runs past 400 ms
+//! sends a `progress` frame a second (`target`, `rows`, `rows_per_sec`,
+//! `elapsed_ms`, and `loop_done`/`loop_total` inside a `FOR EACH`). Each
+//! `LOAD` sends a `load` frame as it finishes, written or failed; the status
+//! lists them again with the run's totals. Exactly one `status` ends each request; after it, the
 //! script wrote nothing more. A failed script's status carries `error` with the
 //! message, the line and column in the script as sent (`file` is `script`, an
 //! included file's path, or `session` for a declaration an earlier script made),
@@ -1498,6 +1499,22 @@ const ResultFrame = struct {
     truncated: bool,
 };
 
+/// The `result` frame of request `id`'s result `r`, its `columns` by the type names
+/// DESCRIBE prints. The status lists `r` again without them.
+fn writeResultFrame(a: std.mem.Allocator, w: *std.Io.Writer, id: []const u8, r: ResultFrame, columns: []const types.Schema.Field) !void {
+    try w.writeAll("{\"type\":\"result\",\"id\":");
+    try jsontext.string(w, clip(id));
+    try w.print(",\"statement\":{d},\"kind\":\"{s}\",\"line\":{d},\"col\":{d},\"rows\":{d},\"elapsed_ms\":{d},\"truncated\":{},\"columns\":[", .{ r.statement, r.kind, r.line, r.col, r.rows, r.elapsed_ms, r.truncated });
+    for (columns, 0..) |c, i| {
+        try w.writeAll(if (i == 0) "{\"name\":" else ",{\"name\":");
+        try jsontext.string(w, c.name);
+        try w.writeAll(",\"type\":");
+        try jsontext.string(w, try c.ty.name(a));
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}\n");
+}
+
 const Capture = struct {
     out: *Out,
     id: []const u8,
@@ -1507,7 +1524,9 @@ const Capture = struct {
     broken: bool = false,
     loads: std.array_list.Managed(runtime.LoadDone),
     changes: std.array_list.Managed(runtime.ChangeDone),
-    loads_mu: std.Thread.Mutex = .{},
+    /// Held to add to the lists above or build a frame from their allocator, as a
+    /// PARALLEL loop's rows report from several threads.
+    mu: std.Thread.Mutex = .{},
     /// The script as sent, when columns count UTF-16 units of it (`utf16`).
     units: ?[]const u8 = null,
     /// The bytes of output the pumps forwarded.
@@ -1551,6 +1570,8 @@ const Capture = struct {
             .elapsed_ms = @intCast(@max(0, std.time.milliTimestamp() - done.info.t0_ms)),
             .truncated = done.truncated,
         };
+        self.mu.lock();
+        defer self.mu.unlock();
         self.results.append(r) catch {};
         if (self.broken) return;
         const old_t = self.thread;
@@ -1560,12 +1581,10 @@ const Capture = struct {
             return;
         };
         self.drain(old_t, old_fd);
-        var hbuf: [640]u8 = undefined;
-        var w = std.Io.Writer.fixed(&hbuf);
-        w.writeAll("{\"type\":\"result\",\"id\":") catch return;
-        jsontext.string(&w, clip(self.id)) catch return;
-        w.print(",\"statement\":{d},\"kind\":\"{s}\",\"line\":{d},\"col\":{d},\"rows\":{d},\"elapsed_ms\":{d},\"truncated\":{}}}\n", .{ r.statement, r.kind, r.line, r.col, r.rows, r.elapsed_ms, r.truncated }) catch return;
-        self.out.line(w.buffered());
+        var aw = std.Io.Writer.Allocating.init(self.results.allocator);
+        defer aw.deinit();
+        writeResultFrame(self.results.allocator, &aw.writer, self.id, r, done.columns) catch return;
+        self.out.line(aw.written());
     }
 
     fn hook(self: *Capture) runtime.ResultHook {
@@ -1574,8 +1593,8 @@ const Capture = struct {
 
     fn onLoad(ctx: *anyopaque, done: runtime.LoadDone) void {
         const self: *Capture = @ptrCast(@alignCast(ctx));
-        self.loads_mu.lock();
-        defer self.loads_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         const a = self.loads.allocator;
         var l = done;
         if (self.units) |t| l.col = unitCol(t, done.line, done.col);
@@ -1594,8 +1613,8 @@ const Capture = struct {
 
     fn onChange(ctx: *anyopaque, done: runtime.ChangeDone) void {
         const self: *Capture = @ptrCast(@alignCast(ctx));
-        self.loads_mu.lock();
-        defer self.loads_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         const a = self.changes.allocator;
         var c = done;
         if (self.units) |t| c.col = unitCol(t, done.line, done.col);
@@ -1790,7 +1809,7 @@ fn runScript(
             if (format == .arrow) {
                 const info = runtime.ResultInfo{ .kind = "explain", .line = 1, .col = 1, .t0_ms = t0 };
                 if (runtime.printPlanArrow(gpa, aw.written(), info)) |n| {
-                    Capture.onResult(&cap, .{ .info = info, .rows = n });
+                    Capture.onResult(&cap, .{ .info = info, .rows = n, .columns = &runtime.plan_fields });
                 } else |e| failed = e;
             } else std.fs.File.stdout().writeAll(aw.written()) catch {};
         } else |e| {
@@ -2306,6 +2325,30 @@ test "writeObject: the status frame's objects match std.json's spelling on UTF-8
         try writeObjects(&new.writer, items);
         try std.testing.expectEqualStrings(old.written(), new.written());
     }
+}
+
+test "a result frame names every column and its type, any name as JSON, and is whole however wide" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const inner = [_]types.Type.Field{.{ .name = "a \"b\"", .ty = types.Type.init(.int) }};
+    var cols = std.array_list.Managed(types.Schema.Field).init(a);
+    try cols.append(.{ .name = "q\"\n\xff", .ty = .{ .kind = .@"struct", .fields = &inner } });
+    for (0..400) |_| try cols.append(.{ .name = "same_name", .ty = .{ .kind = .decimal, .precision = 10, .scale = 2 } });
+    const r = ResultFrame{ .statement = 1, .kind = "select", .line = 2, .col = 1, .rows = 0, .elapsed_ms = 3, .truncated = false };
+    var aw = std.Io.Writer.Allocating.init(a);
+    try writeResultFrame(a, &aw.writer, "id", r, cols.items);
+    const Col = struct { name: []const u8, type: []const u8 };
+    const got = try std.json.parseFromSliceLeaky(struct { type: []const u8, rows: u64, columns: []const Col }, a, aw.written(), .{ .ignore_unknown_fields = true });
+    try std.testing.expectEqualStrings("result", got.type);
+    try std.testing.expectEqual(cols.items.len, got.columns.len);
+    try std.testing.expect(std.mem.startsWith(u8, got.columns[0].name, "q\"\n"));
+    try std.testing.expectEqualStrings(try cols.items[0].ty.name(a), got.columns[0].type);
+    try std.testing.expectEqualStrings("same_name", got.columns[400].name);
+    try std.testing.expectEqualStrings("decimal(10,2)", got.columns[400].type);
+    aw.clearRetainingCapacity();
+    try writeResultFrame(a, &aw.writer, "id", r, &.{});
+    try std.testing.expect(std.mem.endsWith(u8, aw.written(), ",\"truncated\":false,\"columns\":[]}\n"));
 }
 
 test "writeObject: a run error whose message is not UTF-8 still makes a JSON status" {

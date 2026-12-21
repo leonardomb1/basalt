@@ -261,11 +261,17 @@ and nothing for that request follows it:
 ```text
 {"type":"data","id":"c1","len":1184}
 <1184 bytes>
-{"type":"result","id":"c1","statement":0,"kind":"select","line":2,"col":1,"rows":12,"elapsed_ms":40,"truncated":false}
+{"type":"result","id":"c1","statement":0,"kind":"select","line":2,"col":1,"rows":12,"elapsed_ms":40,"truncated":false,
+ "columns":[{"name":"day","type":"date"},{"name":"total","type":"decimal(10,2)"}]}
 {"type":"status","id":"c1","ok":true,"cancelled":false,"truncated":false,"elapsed_ms":42,"declared":[{"kind":"param","name":"days"}],"results":[...]}
 {"type":"status","id":"c2","ok":false,"cancelled":false,"truncated":false,"elapsed_ms":3,"declared":[],
  "error":{"msg":"unknown field `nope`","file":"script","line":3,"col":8,"transient":false}}
 ```
+
+A `result` frame's `columns` are the result's columns in select order, a repeated
+name kept, by the type names `DESCRIBE` prints, in every format and for a result of
+no rows too: JSON writes a decimal, a date and a string alike as text, and an empty
+NDJSON result names no column. The status's `results` leave them out.
 
 ### Cost
 

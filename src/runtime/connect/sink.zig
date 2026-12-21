@@ -105,15 +105,16 @@ const StdoutSink = struct {
     inner: driver.Sink,
     gpa: std.mem.Allocator,
     info: arrow.ResultInfo,
+    columns: []const types.Schema.Field,
     hook: ?env_mod.ResultHook,
     cap: ?*driver.RowCap,
     log: *obs.Logger,
     rows: platform.Atomic(u64) = .init(0),
     mu: std.Thread.Mutex = .{},
 
-    fn wrap(env: *Env, inner: driver.Sink, info: arrow.ResultInfo, cap: ?*driver.RowCap) !driver.Sink {
+    fn wrap(env: *Env, inner: driver.Sink, schema: types.Schema, info: arrow.ResultInfo, cap: ?*driver.RowCap) !driver.Sink {
         const self = try env.gpa.create(StdoutSink);
-        self.* = .{ .inner = inner, .gpa = env.gpa, .info = info, .hook = env.on_result, .cap = cap, .log = env.log };
+        self.* = .{ .inner = inner, .gpa = env.gpa, .info = info, .columns = schema.fields, .hook = env.on_result, .cap = cap, .log = env.log };
         return .{ .ptr = self, .vtable = if (cap == null and inner.canRender()) &vt_render else &vt_plain };
     }
 
@@ -173,7 +174,7 @@ const StdoutSink = struct {
             const c = self.cap.?;
             if (c.by_bytes) self.log.log(.warn, "result cut at --max-bytes {d}", .{c.max_bytes.?}) else self.log.log(.warn, "result cut at --max-rows {d}", .{c.max});
         }
-        if (self.hook) |h| h.call(.{ .info = self.info, .rows = self.rows.load(.monotonic), .truncated = truncated });
+        if (self.hook) |h| h.call(.{ .info = self.info, .rows = self.rows.load(.monotonic), .columns = self.columns, .truncated = truncated });
     }
 
     pub fn abort(self: *StdoutSink) void {
@@ -231,7 +232,7 @@ pub fn openSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
         errdefer stdout_mu.unlock();
         const inner = try openStdoutSink(env, schema, info);
         errdefer inner.abort();
-        return StdoutSink.wrap(env, inner, info, cap);
+        return StdoutSink.wrap(env, inner, schema, info, cap);
     }
     const cols = try insertSchema(env, w, schema);
     try uniqueTargetColumns(env, w, cols);

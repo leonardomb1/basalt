@@ -290,7 +290,9 @@ pub const LetHook = struct {
     f: *const fn (ctx: *anyopaque, name: []const u8, value: Value) void,
 };
 
-pub const ResultDone = struct { info: arrow.ResultInfo, rows: u64, truncated: bool = false };
+/// A result written whole: `columns` are its columns in the order shown, repeated
+/// names kept, and stand only for the hook's call.
+pub const ResultDone = struct { info: arrow.ResultInfo, rows: u64, columns: []const types.Schema.Field, truncated: bool = false };
 
 pub const ResultHook = struct {
     ctx: *anyopaque,
