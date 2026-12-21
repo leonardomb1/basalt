@@ -9,7 +9,7 @@ CREATE CONNECTION erp TYPE sqlserver OPTIONS (
 ```
 
 The connection types are `postgres`, `mysql`, `sqlserver`, `starrocks`,
-`doris`, `http`, `sftp`, `smb`, `ftp`, `azure`, `iceberg` and `unity`; any other
+`doris`, `clickhouse`, `http`, `sftp`, `smb`, `ftp`, `azure`, `iceberg` and `unity`; any other
 `TYPE` is a plan-time error.
 
 - `postgres`, `mysql`, `sqlserver`: `host port database user password tls`

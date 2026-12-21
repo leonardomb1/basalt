@@ -64,7 +64,7 @@ and the build runs in Chromium, Firefox and WebKit, Node, Deno and Bun.
 
 Left out, and an error naming the network if a script reaches for them:
 
-- databases (PostgreSQL, MySQL, SQL Server, StarRocks, Doris) and every connection;
+- databases (PostgreSQL, MySQL, SQL Server, StarRocks, Doris, ClickHouse) and every connection;
 - HTTP, S3, Azure, SFTP, FTP and SMB paths;
 - environment variables: `env()` reads nothing.
 

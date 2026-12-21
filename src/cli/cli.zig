@@ -268,7 +268,8 @@ fn usage(w: anytype) !void {
         \\             CREATE CONNECTION <conn> TYPE ftp, read only; anonymous by
         \\             default; each file is downloaded once per run and read
         \\             locally, a trailing / a folder with its subfolders
-        \\  databases  postgres, mysql, sqlserver, starrocks, doris (CREATE CONNECTION ... TYPE ...)
+        \\  databases  postgres, mysql, sqlserver, starrocks, doris, clickhouse
+        \\             (CREATE CONNECTION ... TYPE ...)
         \\  http       REST sources and sinks
         \\
         \\credentials:

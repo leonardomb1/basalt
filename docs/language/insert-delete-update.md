@@ -1,7 +1,7 @@
 # INSERT, DELETE and UPDATE
 
 These change the rows of a table that already exists: a database table
-(PostgreSQL, MySQL, SQL Server, StarRocks or Doris), a Delta or Iceberg table (a
+(PostgreSQL, MySQL, SQL Server, StarRocks, Doris or ClickHouse), a Delta or Iceberg table (a
 folder, `'path/'`, or an Iceberg catalog's `conn.namespace.table`), or a single
 file ([Files](#files)). Each
 statement lands whole or not at all. `LOAD INTO` is the statement that creates,

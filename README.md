@@ -367,7 +367,7 @@ getting data out of the systems that hold it and into the ones that need it:
   database. Each `WHERE` runs in the database it filters, and a large SQL read is
   split into key ranges (a PostgreSQL table into page ranges) read in parallel.
 - **The systems pipelines actually touch.** SFTP, FTP and SMB shares (NTLMv2 or
-  Kerberos); SQL Server, StarRocks and Doris as well as Postgres and MySQL; REST
+  Kerberos); SQL Server, StarRocks, Doris and ClickHouse as well as Postgres and MySQL; REST
   APIs with paging, retries and OAuth2; Excel and XML written as well as read;
   fixed-width record files; Latin-1 and CP1252 text; a file inside a `.zip`.
 - **Writes the way a target wants them.** `UPSERT` into every database it writes,

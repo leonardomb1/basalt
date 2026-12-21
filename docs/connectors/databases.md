@@ -58,7 +58,7 @@ kept losing to contention as `LockConflict`, exit 75 like a network failure
 
 ## Joins in the database
 
-A join between tables of one PostgreSQL, MySQL or SQL Server connection runs in
+A join between tables of one PostgreSQL, MySQL, SQL Server or ClickHouse connection runs in
 that database, as one query, wherever its answer is the engine's own ([Join
 pushdown](../language/pushdown.md)): a database usually joins its tables on
 their indexes far faster than their rows cross the wire, and an aggregate or a

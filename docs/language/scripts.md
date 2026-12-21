@@ -165,14 +165,14 @@ or a terminal query.
 ## Running SQL on a database
 
 `CALL execute_on('<connection>', $$ ... $$)` sends SQL to a database connection
-(postgres, mysql, sqlserver, starrocks or doris) as written, for the setup a
+(postgres, mysql, sqlserver, starrocks, doris or clickhouse) as written, for the setup a
 load needs: a `CREATE TABLE` with the types and keys the target wants, an index,
 a `GRANT`, a `TRUNCATE`, a procedure. Several statements may go at once.
 PostgreSQL runs them in one implicit transaction, so a failing one undoes those
 before it. SQL Server runs them as one batch. MySQL runs them one by one, each
 committed as it runs, and stops at the first that fails. A server that takes one
-statement at a time (some StarRocks and Doris versions) refuses several with its
-own message, so send one per call there.
+statement at a time (ClickHouse, some StarRocks and Doris versions) refuses
+several with its own message, so send one per call there.
 
 A failing statement fails the run with the server's message, and the SQL is
 never sent again. The SQL runs on a connection of its own, closed after, so a

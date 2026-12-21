@@ -182,8 +182,8 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   answer), a file's from its header or footer. A column a branch lacks is NULL as
   ever. A `SELECT *` after the union, a union by position and a `UNION DISTINCT`
   read every column.
-- **Join pushdown** — joins between tables of one PostgreSQL, MySQL or SQL
-  Server connection run in that database, as one query whose rows are the ones
+- **Join pushdown** — joins between tables of one PostgreSQL, MySQL, SQL
+  Server or ClickHouse connection run in that database, as one query whose rows are the ones
   the engine's joins would make. Each side is a derived table carrying its own
   `WHERE` and the columns it reads (`FROM (SELECT … FROM a WHERE …) _j0 [LEFT]
   JOIN (SELECT … FROM b WHERE …) _j1 ON _j0.k = _j1.k`), joined in the order

@@ -58,7 +58,7 @@ key](#joins-without-a-key), up to its `max_build` or 4 GiB, and emits the pairs
 own options (`max_build`, `join_order`, `key_pushdown`, `join_pushdown`,
 `runtime_filter`) may sit in a joined path's `WITH (...)` after the alias —
 `CROSS JOIN 'big.parquet' p WITH (max_build = '1GB')` — and apply to the join.
-A join between two tables of one PostgreSQL, MySQL or SQL Server connection
+A join between two tables of one PostgreSQL, MySQL, SQL Server or ClickHouse connection
 runs in that database as one query, where the answer cannot change
 ([Join pushdown](pushdown.md)); `WITH (join_pushdown = false)` on the join keeps
 it here.

@@ -51,7 +51,7 @@ WHERE ordered_at >= today() - INTERVAL 3 DAY;
 That script reads three days of a SQL Server table and merges them into a Delta
 table on S3: the filter runs in the database, only the rows it keeps cross the
 network, and a rerun merges the same rows again rather than doubling them. The
-databases are PostgreSQL, MySQL, SQL Server, StarRocks and Doris; the storage is
+databases are PostgreSQL, MySQL, SQL Server, StarRocks, Doris and ClickHouse; the storage is
 S3 (and anything that speaks it), Azure Blob Storage, SFTP, FTP, SMB shares
 and HTTP APIs. See [Connections](../language/connections.md) and
 [Sources](../language/sources.md).
