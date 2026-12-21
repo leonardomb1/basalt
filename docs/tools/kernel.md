@@ -23,7 +23,7 @@ from the rows held, its query not run again (its `rows_read` counts none of
 them). It is a `LET` like any other: declaring `t` again — a table LET or a value
 LET, either replacing the other — runs the new declaration and lets the old rows
 go, and so do `reset` and the end of the session. The session's table LETs share
-one operator memory (2 GiB): a table whose rows would take more than is left keeps
+one operator memory (`--op-memory`, 2 GiB by default, or a run's `op_memory`): a table whose rows would take more than is left keeps
 the rest in a spill file under `$TMPDIR`, read back through the page cache, until
 it is let go. `declared` marks one `"table": true` with the `rows` it holds;
 `check` types a read of it by the columns held, `complete` offers `t` as a
@@ -102,6 +102,8 @@ Requests are NDJSON on stdin, one object per line:
 
 ```text
 {"op":"run","id":"c1","script":"SELECT ...;","params":{"days":7},"format":"arrow"}
+{"op":"run","id":"q1","script":"SELECT ...;","format":"json","max_rows":1000,"max_bytes":"1MB",
+ "timeout_ms":5000,"max_scan_bytes":"10GB","op_memory":"256MB","spill_cap":"1GB"}
 {"op":"cancel","id":"c1"}     stop that script, running or waiting; the session survives
 {"op":"complete","id":"c2","script":"SELECT erp.","pos":11}
 {"op":"check","id":"c3","script":"SELECT ...;","tables":["enrich"]}
@@ -190,7 +192,42 @@ left as it was: a `check`ed script's declarations are checked, not kept.
 run — those its `@include`s export to it too, a library's as `"st.name"`
 ([Scripts](../language/scripts.md)) — and a key that names no `PARAM` of the script or the session is refused
 (`check` lists it); `format` overrides `--format` (default `arrow`) and `max_rows` overrides
-`--max-rows` for that script. A `cancel`
+`--max-rows` for that script. `max_bytes` caps each result of that script by its
+bytes as `max_rows` caps it by rows, overriding the kernel's `--max-bytes` (no cap
+unless given), each a byte count or a size as the flags take one: a result's rows
+are written while they keep its bytes within the cap, the batch that would pass it
+is cut at the last row that fits, the result's `truncated` and the status's say
+so, `result cut at --max-bytes N` is logged (level `warn`), and its statement
+stops reading as a row cap stops it (`0` keeps no row). The
+bytes are those of the result's `data` frames. What a format writes before any row
+— a CSV header, Arrow's schema message — counts, and is written even when it alone
+passes the cap; Arrow's closing message, which carries the row count, follows the
+rows and is not counted. Only a format written as its rows come takes a byte cap,
+`arrow`, `csv`, `tsv` or `json`: one with `table`, `parquet` or `xlsx`, laid out
+whole when the result closes, is refused before it runs, and so is `--max-bytes`
+beside such a `--format`. `op_memory` and `spill_cap` give that script's run
+less operator memory or spill disk than the kernel's `--op-memory` and
+`--spill-cap` (2 GB and 8 GB unless the kernel was started with others; [Spilling
+to disk](cli.md#spilling-to-disk)), each a byte count or a size as the flags take
+one (`"op_memory": "256MB"`). One asking more than the kernel's is refused before
+anything runs, its error naming both (`` `op_memory` 4 GB is above this kernel's
+--op-memory 2 GB ``), so a service that starts the kernel sets the most any
+request may have.
+
+`timeout_ms` and `max_scan_bytes` stop that script's run as a `cancel` stops it:
+past `timeout_ms` milliseconds, counted from where its `elapsed_ms` starts, when
+the kernel takes the request up (time spent waiting behind another run is not
+counted), or once it has read `max_scan_bytes` (a byte count or a size), counted
+as its status's `cost.bytes_read` counts ([Cost](#cost)). A thread of the run's
+own looks at both every 25 ms while it goes, so a run goes on up to that long
+past either and reads what it reads meanwhile. Its status is `ok: false` and
+`cancelled: true`, with `"limit": "timeout"` or `"limit": "max_scan_bytes"`, and
+carries what the run did before it stopped, as a cancelled run's does; a
+declaration's query (`LET t = TABLE (...)`) is stopped too, and its LET not kept.
+A run that finishes first is answered as it would be without them, and a run the
+frontend cancels names no `limit`. `max_scan_bytes` needs the process's read
+counts and is refused where the platform has none (off Linux); the WebAssembly
+host, which has no thread to watch a run with, refuses both. A `cancel`
 acts at once, even mid-script, on the `run` whose `id` it names, wherever that
 run is: a running one stops; one the kernel took but has not started yet stops
 before it starts; one still waiting its turn is dropped and answered `cancelled:
@@ -250,7 +287,8 @@ cost, for a service that meters the queries it serves:
 - `bytes_out`: the bytes of the run's `data` frames.
 - `row_groups_read`, `row_groups_skipped`: its Parquet reads' row groups.
 
-A field the platform cannot tell is left out: `bytes_read` off Linux. The
+A field the platform cannot tell is left out: `bytes_read` off Linux. A run's
+`max_scan_bytes` stops it by this same `bytes_read`, taken while it goes. The
 kernel runs one script at a time, so the counts are that run's; a `complete`
 or `hover` answered meanwhile adds its own small share of CPU time.
 
@@ -303,7 +341,7 @@ so `rows_loaded + rows_changed` is every row a run wrote, deleted or updated.
 `INSERT` and `UPSERT` are loads.
 
 A result's `line`/`col` count in the script as sent, as its Arrow metadata
-does; `truncated` says a row cap cut it, and the status's `truncated` says any
+does; `truncated` says a row or byte cap cut it, and the status's `truncated` says any
 result was. `declared` lists what the script added to the session — a script's
 declarations join the session once it parses, whether or not it then runs
 cleanly; a table LET's entry adds `"table": true` and the `rows` it holds once the

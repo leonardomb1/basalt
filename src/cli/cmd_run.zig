@@ -11,7 +11,6 @@ const paramProblem = @import("args.zig").paramProblem;
 const parseSrcTo = @import("args.zig").parseSrcTo;
 const repeatedKey = @import("args.zig").repeatedKey;
 const runtime = @import("../runtime/run.zig");
-const sizeFlag = @import("args.zig").sizeFlag;
 const std = @import("std");
 const trace = @import("../exec/trace.zig");
 const sharedFlag = @import("args.zig").sharedFlag;
@@ -41,8 +40,6 @@ pub fn cmdRun(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var explain = false;
     var no_progress = false;
     var spill_dir: ?[]const u8 = null;
-    var spill_cap: u64 = (runtime.RunOptions{}).spill_cap;
-    var op_memory: usize = (runtime.RunOptions{}).op_memory;
     var trace_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -58,16 +55,6 @@ pub fn cmdRun(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
                 return 2;
             }
             spill_dir = v;
-        } else if (std.mem.eql(u8, a, "--spill-cap")) {
-            const v = (try nextVal(args, &i, a, stderr)) orelse return 2;
-            spill_cap = (try sizeFlag(v, a, stderr)) orelse return 2;
-        } else if (std.mem.eql(u8, a, "--op-memory")) {
-            const v = (try nextVal(args, &i, a, stderr)) orelse return 2;
-            const n = (try sizeFlag(v, a, stderr)) orelse return 2;
-            op_memory = std.math.cast(usize, n) orelse {
-                try stderr.print("error: --op-memory `{s}` is more than this machine can address\n", .{v});
-                return 2;
-            };
         } else if (std.mem.eql(u8, a, "--trace")) {
             trace_path = (try nextVal(args, &i, a, stderr)) orelse return 2;
         } else if (std.mem.eql(u8, a, "--explain")) {
@@ -81,7 +68,7 @@ pub fn cmdRun(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
                 return 2;
             };
             try params.append(.{ .key = kv[0..eqp], .val = kv[eqp + 1 ..] });
-        } else if ((try sharedFlag(args, &i, &fl, .{ .output = true }, stderr)) orelse return 2) {} else if (try unknownOption(a, "run", stderr)) return 2;
+        } else if ((try sharedFlag(args, &i, &fl, .{ .output = true, .memory = true }, stderr)) orelse return 2) {} else if (try unknownOption(a, "run", stderr)) return 2;
     }
     var log = fl.log;
     const stdout_format = fl.format orelse .table;
@@ -131,7 +118,7 @@ pub fn cmdRun(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var sink = runtime.OutcomeSink.init(alloc);
     defer sink.deinit();
     const progress = !no_progress and !log.quiet and (log.format == .json or std.posix.isatty(std.fs.File.stderr().handle));
-    _ = runtime.run(alloc, prog, .{ .params = params.items, .threads = fl.threads, .outcomes = &sink, .log = log, .explain = explain or prog.explain == .analyze, .stdout_format = stdout_format, .progress = progress, .items = true, .max_rows = fl.max_rows, .spill_dir = spill_dir, .spill_cap = spill_cap, .op_memory = op_memory, .stdin_free = !std.mem.eql(u8, src.label, "<stdin>") }, &diag) catch |e| switch (e) {
+    _ = runtime.run(alloc, prog, .{ .params = params.items, .threads = fl.threads, .outcomes = &sink, .log = log, .explain = explain or prog.explain == .analyze, .stdout_format = stdout_format, .progress = progress, .items = true, .max_rows = fl.max_rows, .spill_dir = spill_dir, .spill_cap = fl.spill_cap, .op_memory = fl.op_memory, .stdin_free = !std.mem.eql(u8, src.label, "<stdin>") }, &diag) catch |e| switch (e) {
         error.Aborted => {
             if (eo.json)
                 try eo.report(.{ .msg = "aborted", .event = "aborted" })

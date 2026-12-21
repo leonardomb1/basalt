@@ -10,6 +10,8 @@
 //! Protocol. Requests are NDJSON on stdin, one object per line:
 //!
 //!   {"op":"run","id":"c1","script":"SELECT 1;","params":{"k":"v"},"format":"arrow","max_rows":5000}
+//!   {"op":"run","id":"q1","script":"…","max_bytes":"1MB","timeout_ms":5000,
+//!    "max_scan_bytes":"10GB","op_memory":"256MB","spill_cap":"1GB"}
 //!   {"op":"complete","id":"c2","script":"SELECT erp.","pos":11}
 //!                               what Tab offers there: the status carries
 //!                               `complete: {start, end, items: [{text, kind}]}`
@@ -36,9 +38,18 @@
 //!   {"op":"close"}              exit (as does EOF on stdin)
 //!
 //! `id` is echoed on every frame the request produces; `params` binds PARAMs for
-//! that script only; `format` and `max_rows` override `--format` and
-//! `--max-rows` for that script. SIGINT also cancels the running script rather
-//! than killing the process.
+//! that script only; `format`, `max_rows` and `max_bytes` override `--format`,
+//! `--max-rows` and `--max-bytes` for that script, `max_bytes` cutting each result
+//! at the last row that keeps its bytes within it (`driver.RowCap`), for a format
+//! written as its rows come (arrow, csv, tsv, json) and refused for any other.
+//! `op_memory` and `spill_cap` hold that run under the kernel's `--op-memory` and
+//! `--spill-cap`; a request asking more than those is refused before it runs.
+//! `timeout_ms` and `max_scan_bytes` cancel that run as a `cancel` would, past its
+//! deadline (counted from where `elapsed_ms` starts) or once it has read that many
+//! bytes (its `cost.bytes_read`), a `Watch` thread looking every 25 ms, and its
+//! status then says `"limit":"timeout"` or `"limit":"max_scan_bytes"`. A size
+//! field takes a byte count or a size as the flags do (`"256MB"`). SIGINT also
+//! cancels the running script rather than killing the process.
 //!
 //! Replies are frames on stdout. Each frame is a JSON header line, and a `data`
 //! header is followed by exactly `len` raw bytes:
@@ -94,7 +105,9 @@
 //! result's bytes and its `result` frame follows them; if a swap fails, later
 //! bytes still frame, just without a boundary. The status goes only after fd 1
 //! is handed back and the pump has drained. Loads are recorded under a lock
-//! because the workers of a parallel `FOR EACH` report them.
+//! because the workers of a parallel `FOR EACH` report them. A run with
+//! `timeout_ms` or `max_scan_bytes` has a `Watch` thread of its own, joined before
+//! its status goes, which aborts it only while the queue holds it running.
 //!
 //! What database catalogs answer the session's scripts (a table's column facts,
 //! row count and columns, a probe's columns) is kept across them in one
@@ -110,10 +123,10 @@
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
 //! succeeds. A table LET (`LET t = TABLE (...)`) holds its rows so, in memory while
-//! the session's tables fit in the operator memory (2 GiB) and past it in a spill
-//! file under `$TMPDIR`, until it is declared anew or the session resets or ends;
-//! `declared` marks it `"table": true` with the `rows` it holds, and `check`,
-//! `complete` and `hover` know its columns. A declaration keeps the comment above it
+//! the session's tables fit in the run's operator memory (`--op-memory`, 2 GiB) and
+//! past it in a spill file under `$TMPDIR`, until it is declared anew or the session
+//! resets or ends; `declared` marks it `"table": true` with the `rows` it holds, and
+//! `check`, `complete` and `hover` know its columns. A declaration keeps the comment above it
 //! and where its name stood in the script that made it, the request's `id` with it:
 //! what `hover` and `definition` answer for it.
 
@@ -130,6 +143,7 @@ const cli = @import("cli.zig");
 const include = @import("../lang/include.zig");
 const ast = @import("../lang/ast.zig");
 const runtime = @import("../runtime/run.zig");
+const env_mod = @import("../runtime/env.zig");
 const analyze = @import("../runtime/analyze.zig");
 const types = @import("../lang/types.zig");
 const parser = @import("../lang/sql_parser.zig");
@@ -144,6 +158,11 @@ const Request = struct {
     params: ?std.json.Value = null,
     format: ?[]const u8 = null,
     max_rows: ?u64 = null,
+    max_bytes: ?std.json.Value = null,
+    op_memory: ?std.json.Value = null,
+    spill_cap: ?std.json.Value = null,
+    timeout_ms: ?u64 = null,
+    max_scan_bytes: ?std.json.Value = null,
     pos: ?usize = null,
     connect: bool = true,
     utf16: bool = false,
@@ -241,6 +260,16 @@ const Queue = struct {
         self.active = false;
     }
 
+    /// Aborts the run the main loop is running, as `cancel` aborts it: false when
+    /// none is running.
+    fn abortRunning(self: *Queue) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (!self.cur_run or !self.active) return false;
+        runtime.requestAbort();
+        return true;
+    }
+
     /// Cancels the run `id` names, or, with no `id`, the one running or about to,
     /// else the first queued: a running one is aborted, one popped but not started is
     /// marked to stop when it would start, and a queued one is taken out and returned,
@@ -311,7 +340,11 @@ fn onInterrupt(_: i32) callconv(.c) void {
 const Opts = struct {
     format: runtime.StdoutFormat = .arrow,
     max_rows: ?u64 = null,
+    max_bytes: ?u64 = null,
     threads: ?usize = null,
+    /// `--op-memory` and `--spill-cap`: a run's, and the most a request may ask.
+    op_memory: usize = (runtime.RunOptions{}).op_memory,
+    spill_cap: u64 = (runtime.RunOptions{}).spill_cap,
     log: runtime.LogConfig = .{},
     /// The session's catalog answers, kept across its scripts until `reset`.
     catalog: ?*runtime.CatalogCache = null,
@@ -336,6 +369,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var scan_cache: ?runtime.ScanCache = null;
     defer if (scan_cache) |*c| c.deinit();
     var sandbox_path: ?[]const u8 = null;
+    var max_bytes: ?u64 = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--catalog-ttl")) {
@@ -358,12 +392,22 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             scan_cache = runtime.ScanCache.init(alloc, n);
             continue;
         }
-        if (!((try sharedFlag(args, &i, &fl, .{ .output = true }, stderr)) orelse return 2)) {
+        if (std.mem.eql(u8, args[i], "--max-bytes")) {
+            const v = (try args_mod.nextVal(args, &i, "--max-bytes", stderr)) orelse return 2;
+            max_bytes = (try args_mod.sizeFlag(v, "--max-bytes", stderr)) orelse return 2;
+            continue;
+        }
+        if (!((try sharedFlag(args, &i, &fl, .{ .output = true, .memory = true }, stderr)) orelse return 2)) {
             try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{args[i]});
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
+    const format: runtime.StdoutFormat = fl.format orelse .arrow;
+    if (max_bytes != null and !format.streams()) {
+        try stderr.print("error: " ++ env_mod.max_bytes_format_fmt ++ "\n", .{ "--max-bytes", @tagName(format) });
+        return 2;
+    }
+    const opts = Opts{ .format = format, .max_rows = fl.max_rows, .max_bytes = max_bytes, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -925,6 +969,8 @@ fn heldRows(declared: []Declared, decls: *cli.DeclStore) void {
 const Status = struct {
     ok: bool,
     cancelled: bool = false,
+    /// The limit a cancelled run was stopped at (`Limit`), when one stopped it.
+    limit: ?Limit = null,
     elapsed_ms: ?u64 = null,
     declared: ?[]const Declared = null,
     results: ?[]const ResultFrame = null,
@@ -951,6 +997,7 @@ fn reply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, st: Status) !void {
     try w.writeAll("{\"type\":\"status\",\"id\":");
     if (id) |s| try jsontext.string(w, clip(s)) else try w.writeAll("null");
     try w.print(",\"ok\":{},\"cancelled\":{},\"truncated\":{}", .{ st.ok, st.cancelled, anyTruncated(st.results) });
+    if (st.limit) |l| try w.print(",\"limit\":\"{s}\"", .{@tagName(l)});
     if (st.elapsed_ms) |ms| try w.print(",\"elapsed_ms\":{d}", .{ms});
     if (st.declared) |d| {
         try w.writeAll(",\"declared\":");
@@ -1076,6 +1123,71 @@ fn paramArgs(a: std.mem.Allocator, v: ?std.json.Value) ![]runtime.ParamArg {
     return out.items;
 }
 
+/// What a `run` request's run may use: the kernel's flags, or less where the request
+/// asks for less (`limitsFor`).
+const Limits = struct {
+    max_bytes: ?u64,
+    op_memory: usize,
+    spill_cap: u64,
+    timeout_ms: ?u64 = null,
+    max_scan_bytes: ?u64 = null,
+};
+
+/// A request's limits, or why they are refused before anything runs.
+const Asked = union(enum) { ok: Limits, refused: []const u8 };
+
+/// What the host can watch a run by: a thread of its own (`Watch`), and the bytes
+/// the process reads (`platform.readBytes`).
+const Can = struct { watch: bool, read_bytes: bool };
+
+fn limitsFor(a: std.mem.Allocator, req: Request, opts: Opts, format: runtime.StdoutFormat, can: Can) !Asked {
+    var l = Limits{ .max_bytes = opts.max_bytes, .op_memory = opts.op_memory, .spill_cap = opts.spill_cap, .timeout_ms = req.timeout_ms };
+    l.max_scan_bytes = sizeField(req.max_scan_bytes) catch return .{ .refused = "`max_scan_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB" };
+    inline for (.{ "timeout_ms", "max_scan_bytes" }) |f| if (@field(l, f) != null and !can.watch)
+        return .{ .refused = "`" ++ f ++ "` needs a thread to watch the run, and this host runs each request on its one thread: leave it out" };
+    if (l.max_scan_bytes != null and !can.read_bytes)
+        return .{ .refused = "`max_scan_bytes` needs the bytes the process reads, which this platform does not count (Linux's /proc/self/io): leave it out" };
+    l.max_bytes = (sizeField(req.max_bytes) catch return .{ .refused = "`max_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB" }) orelse opts.max_bytes;
+    if (l.max_bytes != null and !format.streams())
+        return .{ .refused = try msgfmt.allocPrint(a, env_mod.max_bytes_format_fmt, .{ "`max_bytes`", @tagName(format) }) };
+    var mem: u64 = opts.op_memory;
+    if (try sizeWithin(a, req.op_memory, "op_memory", "--op-memory", &mem)) |why| return .{ .refused = why };
+    l.op_memory = @intCast(mem);
+    if (try sizeWithin(a, req.spill_cap, "spill_cap", "--spill-cap", &l.spill_cap)) |why| return .{ .refused = why };
+    return .{ .ok = l };
+}
+
+/// A request's size `field`, a byte count or a size as the flags take one (`256MB`),
+/// put in `at`, which holds the kernel's own `flag` and the most it may be; a refusal
+/// when it is neither, or more.
+fn sizeWithin(a: std.mem.Allocator, v: ?std.json.Value, comptime field: []const u8, comptime flag: []const u8, at: *u64) !?[]const u8 {
+    const n = sizeField(v) catch return "`" ++ field ++ "` must be a byte count or a size such as 256MB, 8GB or 2GiB";
+    const got = n orelse return null;
+    if (got > at.*) return try msgfmt.allocPrint(a, "`" ++ field ++ "` {s} is above this kernel's " ++ flag ++ " {s}: a request may ask at most what the kernel was started with", .{ try sizeText(a, got), try sizeText(a, at.*) });
+    at.* = got;
+    return null;
+}
+
+/// A size field's bytes, null when it is absent.
+fn sizeField(v: ?std.json.Value) error{BadSize}!?u64 {
+    return switch (v orelse return null) {
+        .null => null,
+        .integer => |n| std.math.cast(u64, n) orelse error.BadSize,
+        .number_string, .string => |t| env_mod.parseByteSize(t) orelse error.BadSize,
+        else => error.BadSize,
+    };
+}
+
+/// `n` bytes exactly, in the largest unit that holds it whole: `2 GB`, `256 MB`, `1500 bytes`.
+fn sizeText(a: std.mem.Allocator, n: u64) ![]const u8 {
+    const units = [_]struct { u6, []const u8 }{ .{ 40, "TB" }, .{ 30, "GB" }, .{ 20, "MB" }, .{ 10, "KB" } };
+    for (units) |u| {
+        const one = @as(u64, 1) << u[0];
+        if (n >= one and n % one == 0) return msgfmt.allocPrint(a, "{d} {s}", .{ n >> u[0], u[1] });
+    }
+    return msgfmt.allocPrint(a, "{d} bytes", .{n});
+}
+
 fn declaresLet(pending: []const cli.Pending) bool {
     for (pending) |p| if (p.id.kind == .let) return true;
     return false;
@@ -1136,11 +1248,68 @@ const Meter = struct {
         return .{ .cpu_us = platform.cpuMicros(), .read = platform.readBytes(), .mapped = filemap.read_through.load(.monotonic), .stdin = stdin_read.load(.monotonic) };
     }
 
+    /// The bytes read since `start`, `out_bytes` of output forwarded through the pipe
+    /// so far: a run's `bytes_read`, at its end or while it goes.
+    fn readSince(self: Meter, out_bytes: u64) ?u64 {
+        const r0 = self.read orelse return null;
+        const r = platform.readBytes() orelse return null;
+        return (r -| r0) -| (stdin_read.load(.monotonic) -| self.stdin) -| out_bytes +| (filemap.read_through.load(.monotonic) -| self.mapped);
+    }
+
     fn cost(self: Meter, out_bytes: u64, summary: ?obs.Summary) Cost {
         const cpu: ?u64 = if (self.cpu_us) |t0| (if (platform.cpuMicros()) |t| (t -| t0) / std.time.us_per_ms else null) else null;
-        const read: ?u64 = if (self.read) |r0| (if (platform.readBytes()) |r| (r -| r0) -| (stdin_read.load(.monotonic) -| self.stdin) -| out_bytes +| (filemap.read_through.load(.monotonic) -| self.mapped) else null) else null;
         const pd = if (summary) |sm| sm.pushdown else obs.Summary.Pushdown{};
-        return .{ .cpu_ms = cpu, .bytes_read = read, .bytes_out = out_bytes, .row_groups_read = pd.row_groups -| pd.row_groups_skipped, .row_groups_skipped = pd.row_groups_skipped };
+        return .{ .cpu_ms = cpu, .bytes_read = self.readSince(out_bytes), .bytes_out = out_bytes, .row_groups_read = pd.row_groups -| pd.row_groups_skipped, .row_groups_skipped = pd.row_groups_skipped };
+    }
+};
+
+/// How often a run's `Watch` looks at its clock and the bytes it has read.
+const watch_ms = 25;
+
+/// The limit a `Watch` cancelled a run at, its status's `limit`.
+const Limit = enum { timeout, max_scan_bytes };
+
+/// A run's `timeout_ms` and `max_scan_bytes`, watched on a thread of its own every
+/// `watch_ms` while the run goes: past its deadline, or once it has read that many
+/// bytes (`Meter.readSince`, its `cost.bytes_read`), the running run is aborted as a
+/// `cancel` aborts it, and `stop` names the limit. No thread when neither is set.
+const Watch = struct {
+    q: *Queue,
+    meter: Meter,
+    deadline_ms: ?i64 = null,
+    max_scan: ?u64 = null,
+    /// The bytes of output the run's capture forwarded, which its reads of the pipe count.
+    sent: ?*const std.atomic.Value(u64) = null,
+    done: std.Thread.ResetEvent = .{},
+    fired: ?Limit = null,
+    thread: ?std.Thread = null,
+
+    fn start(self: *Watch) !void {
+        if (self.deadline_ms == null and self.max_scan == null) return;
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn loop(self: *Watch) void {
+        while (true) {
+            if (self.done.timedWait(watch_ms * std.time.ns_per_ms)) |_| return else |_| {}
+            const hit = self.over() orelse continue;
+            if (self.q.abortRunning()) self.fired = hit;
+            return;
+        }
+    }
+
+    fn over(self: *const Watch) ?Limit {
+        if (self.deadline_ms) |d| if (std.time.milliTimestamp() >= d) return .timeout;
+        if (self.max_scan) |most| if (self.meter.readSince(if (self.sent) |s| s.load(.monotonic) else 0)) |n| if (n >= most) return .max_scan_bytes;
+        return null;
+    }
+
+    /// Ends the watch: the limit that cancelled the run, if one did.
+    fn stop(self: *Watch) ?Limit {
+        self.done.set();
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        return self.fired;
     }
 };
 
@@ -1362,6 +1531,10 @@ fn runScript(
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
+    const lim = switch (try limitsFor(a, req, opts, format, .{ .watch = true, .read_bytes = meter.read != null })) {
+        .ok => |l| l,
+        .refused => |why| return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = why } }),
+    };
 
     var extra: []const u8 = "";
     if (shared.sandbox != null) {
@@ -1372,6 +1545,7 @@ fn runScript(
     }
 
     const t0 = std.time.milliTimestamp();
+    const deadline: ?i64 = if (lim.timeout_ms) |ms| t0 +| (std.math.cast(i64, ms) orelse std.math.maxInt(i64)) else null;
     var pdiag: include.Diag = .{};
     var text: []const u8 = script;
     const entry = cli.prepareEntryWith(a, decls, extra, script, &pdiag, &text) catch |e| switch (e) {
@@ -1411,6 +1585,9 @@ fn runScript(
             runtime.resetAbort();
             if (!q.start()) return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
             defer q.stop();
+            var watch = Watch{ .q = q, .meter = meter, .deadline_ms = deadline, .max_scan = lim.max_scan_bytes };
+            watch.start() catch |e| return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared, .@"error" = try watchFailed(a, e) });
+            defer _ = watch.stop();
             var freezer = cli.LetFreezer.init(a);
             var rdiag: runtime.Diag = .{};
             _ = runtime.run(gpa, entry.prog, .{
@@ -1419,12 +1596,15 @@ fn runScript(
                 .catalog_cache = opts.catalog,
                 .conn_pool = opts.conn_pool,
                 .scan_cache = opts.scan_cache,
+                .op_memory = lim.op_memory,
+                .spill_cap = lim.spill_cap,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
                 .table_store = &decls.tables,
                 .fresh_tables = fresh,
             }, &rdiag) catch |e| {
+                const limit = watch.stop();
                 const left = blk: {
                     shared.lock.lock();
                     defer shared.lock.unlock();
@@ -1434,7 +1614,7 @@ fn runScript(
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (e == error.Aborted or runtime.aborting()) {
                     runtime.resetAbort();
-                    return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
+                    return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .limit = limit, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
                 }
                 var ei = ErrorInfo{
                     .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1460,6 +1640,9 @@ fn runScript(
     var cap = Capture{ .out = out, .id = id, .results = std.array_list.Managed(ResultFrame).init(a), .loads = std.array_list.Managed(runtime.LoadDone).init(a), .changes = std.array_list.Managed(runtime.ChangeDone).init(a), .units = if (req.utf16) script else null };
     var summary: obs.Summary = .{ .run_id = 0, .loads = 0 };
     var ran = false;
+    var watch = Watch{ .q = q, .meter = meter, .deadline_ms = deadline, .max_scan = lim.max_scan_bytes, .sent = &cap.sent };
+    watch.start() catch |e| return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared, .@"error" = try watchFailed(a, e) });
+    defer _ = watch.stop();
     cap.start() catch |e| {
         std.posix.dup2(std.posix.STDERR_FILENO, std.posix.STDOUT_FILENO) catch {};
         return e;
@@ -1506,6 +1689,9 @@ fn runScript(
             .on_result = cap.hook(),
             .progress_hook = .{ .ctx = &cap, .f = Capture.onProgress },
             .max_rows = req.max_rows orelse opts.max_rows,
+            .max_bytes = lim.max_bytes,
+            .op_memory = lim.op_memory,
+            .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
@@ -1518,6 +1704,7 @@ fn runScript(
         };
         ran = true;
     }
+    const limit = watch.stop();
     q.stop();
     const left = blk: {
         shared.lock.lock();
@@ -1536,7 +1723,7 @@ fn runScript(
     if (e == error.OutOfMemory) return error.OutOfMemory;
     if (e == error.Aborted or runtime.aborting()) {
         runtime.resetAbort();
-        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = false, .cancelled = true, .limit = limit, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     }
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1548,11 +1735,17 @@ fn runScript(
     return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
 }
 
+/// A run's status error when its `Watch` could not start: it is not run unwatched.
+fn watchFailed(a: std.mem.Allocator, e: anyerror) !ErrorInfo {
+    return .{ .msg = try msgfmt.allocPrint(a, "could not start the thread that watches `timeout_ms` and `max_scan_bytes` ({s}), so the run did not start", .{@errorName(e)}), .transient = true };
+}
+
 /// The session for a host with no threads, pipes or signals (the WebAssembly
 /// build): each request answered at once, its status frame written to `frames`. A
 /// `run` writes its results straight to stdout in the format asked, so no `data` or
-/// `result` frames come, and nothing cancels it. Requests read no connection's
-/// catalog. Call `init` on the Host where it will stay: the session points into it.
+/// `result` frames come, and nothing cancels it: a run asking `timeout_ms` or
+/// `max_scan_bytes` is refused. Requests read no connection's catalog. Call `init`
+/// on the Host where it will stay: the session points into it.
 pub const Host = struct {
     gpa: std.mem.Allocator,
     decls: cli.DeclStore,
@@ -1599,6 +1792,10 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
+    const lim = switch (try limitsFor(a, req, opts, format, .{ .watch = false, .read_bytes = false })) {
+        .ok => |l| l,
+        .refused => |why| return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } }),
+    };
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1652,6 +1849,9 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
             .items = false,
             .line_base = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n")),
             .max_rows = req.max_rows orelse opts.max_rows,
+            .max_bytes = lim.max_bytes,
+            .op_memory = lim.op_memory,
+            .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
@@ -1730,6 +1930,140 @@ test "paramArgs: JSON scalars bind as the text a -p would carry" {
     try std.testing.expectError(error.BadParams, paramArgs(a, arr));
     const nested = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":{}}", .{});
     try std.testing.expectError(error.BadParams, paramArgs(a, nested));
+}
+
+/// What the native kernel can watch a run by, in tests.
+const native = Can{ .watch = true, .read_bytes = true };
+
+test "limitsFor: a run's op_memory and spill_cap are the request's, never above the kernel's" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const opts = Opts{ .op_memory = 2 << 30, .spill_cap = 8 << 30 };
+    const parse = struct {
+        fn f(al: std.mem.Allocator, line: []const u8) !Request {
+            return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
+        }
+    }.f;
+    const own = (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"256MB\",\"spill_cap\":1048576}"), opts, .arrow, native)).ok;
+    try std.testing.expectEqual(@as(usize, 256 << 20), own.op_memory);
+    try std.testing.expectEqual(@as(u64, 1 << 20), own.spill_cap);
+    const flags = (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), opts, .arrow, native)).ok;
+    try std.testing.expectEqual(opts.op_memory, flags.op_memory);
+    try std.testing.expectEqual(opts.spill_cap, flags.spill_cap);
+    try std.testing.expectEqual(opts.op_memory, (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"2GB\"}"), opts, .arrow, native)).ok.op_memory);
+    try std.testing.expectEqualStrings("`op_memory` 4 GB is above this kernel's --op-memory 2 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"4GB\"}"), opts, .arrow, native)).refused);
+    try std.testing.expectEqualStrings("`spill_cap` 8589934593 bytes is above this kernel's --spill-cap 8 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"spill_cap\":8589934593}"), opts, .arrow, native)).refused);
+    for ([_][]const u8{ "\"lots\"", "-1", "1.5", "[1]" }) |bad| {
+        const line = try std.fmt.allocPrint(a, "{{\"op\":\"run\",\"spill_cap\":{s}}}", .{bad});
+        try std.testing.expectEqualStrings("`spill_cap` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, line), opts, .arrow, native)).refused);
+    }
+}
+
+test "limitsFor: a request's max_bytes overrides --max-bytes, and only a result written as it goes takes one" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, line: []const u8) !Request {
+            return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
+        }
+    }.f;
+    const flag = Opts{ .max_bytes = 1 << 20 };
+    try std.testing.expectEqual(@as(?u64, 1 << 20), (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), flag, .csv, native)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, 4096), (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":\"4KB\"}"), flag, .json, native)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, 0), (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":0}"), .{}, .arrow, native)).ok.max_bytes);
+    try std.testing.expectEqual(@as(?u64, null), (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), .{}, .table, native)).ok.max_bytes);
+    try std.testing.expectEqualStrings("`max_bytes` counts a result's bytes as they are written, and a parquet result is laid out whole when it closes: show it as arrow, csv, tsv or json", (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), flag, .parquet, native)).refused);
+    try std.testing.expectEqualStrings("`max_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_bytes\":true}"), .{}, .csv, native)).refused);
+}
+
+test "limitsFor: timeout_ms and max_scan_bytes need a thread to watch the run, and max_scan_bytes the bytes the process reads" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, line: []const u8) !Request {
+            return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
+        }
+    }.f;
+    const both = try parse(a, "{\"op\":\"run\",\"timeout_ms\":250,\"max_scan_bytes\":\"64MB\"}");
+    const got = (try limitsFor(a, both, .{}, .arrow, native)).ok;
+    try std.testing.expectEqual(@as(?u64, 250), got.timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 64 << 20), got.max_scan_bytes);
+    const none = (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), .{}, .arrow, .{ .watch = false, .read_bytes = false })).ok;
+    try std.testing.expect(none.timeout_ms == null and none.max_scan_bytes == null);
+    try std.testing.expectEqualStrings("`timeout_ms` needs a thread to watch the run, and this host runs each request on its one thread: leave it out", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"timeout_ms\":5}"), .{}, .arrow, .{ .watch = false, .read_bytes = false })).refused);
+    try std.testing.expectEqualStrings("`max_scan_bytes` needs a thread to watch the run, and this host runs each request on its one thread: leave it out", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_scan_bytes\":5}"), .{}, .arrow, .{ .watch = false, .read_bytes = false })).refused);
+    try std.testing.expectEqualStrings("`max_scan_bytes` needs the bytes the process reads, which this platform does not count (Linux's /proc/self/io): leave it out", (try limitsFor(a, both, .{}, .arrow, .{ .watch = true, .read_bytes = false })).refused);
+    try std.testing.expectEqualStrings("`max_scan_bytes` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"max_scan_bytes\":\"x\"}"), .{}, .arrow, native)).refused);
+}
+
+/// Waits up to two seconds for the abort flag a `Watch` sets.
+fn awaitAbort() bool {
+    var waited: usize = 0;
+    while (!runtime.aborting() and waited < 2000) : (waited += 5) std.Thread.sleep(5 * std.time.ns_per_ms);
+    return runtime.aborting();
+}
+
+test "Watch: past its deadline or its bytes read the running run is aborted as a cancel aborts it, naming the limit; a run not running is left alone" {
+    const a = std.testing.allocator;
+    var q = Queue{ .items = std.array_list.Managed(Item).init(a) };
+    defer {
+        for (q.items.items) |it| it.free(a);
+        q.items.deinit();
+    }
+    defer runtime.resetAbort();
+    try q.push(try testRun(a, "w1"));
+    const it = q.pop().?;
+    defer it.free(a);
+    runtime.resetAbort();
+    try std.testing.expect(q.start());
+
+    var idle = Watch{ .q = &q, .meter = Meter.start() };
+    try idle.start();
+    try std.testing.expect(idle.thread == null);
+    try std.testing.expectEqual(@as(?Limit, null), idle.stop());
+
+    var late = Watch{ .q = &q, .meter = Meter.start(), .deadline_ms = std.time.milliTimestamp() + 40 };
+    try late.start();
+    try std.testing.expect(awaitAbort());
+    try std.testing.expectEqual(@as(?Limit, .timeout), late.stop());
+    runtime.resetAbort();
+
+    var early = Watch{ .q = &q, .meter = Meter.start(), .deadline_ms = std.time.milliTimestamp() + 60_000, .max_scan = 1 << 30 };
+    try early.start();
+    std.Thread.sleep(3 * watch_ms * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?Limit, null), early.stop());
+    try std.testing.expect(!runtime.aborting());
+
+    if (platform.procfs) {
+        var scan = Watch{ .q = &q, .meter = Meter.start(), .max_scan = 1 << 20 };
+        try scan.start();
+        filemap.noteRead(2 << 20);
+        try std.testing.expect(awaitAbort());
+        try std.testing.expectEqual(@as(?Limit, .max_scan_bytes), scan.stop());
+        runtime.resetAbort();
+    }
+
+    q.stop();
+    var stopped = Watch{ .q = &q, .meter = Meter.start(), .deadline_ms = std.time.milliTimestamp() };
+    try stopped.start();
+    std.Thread.sleep(3 * watch_ms * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?Limit, null), stopped.stop());
+    try std.testing.expect(!runtime.aborting());
+    q.idle();
+}
+
+test "sizeText: a size exactly, in the largest unit that holds it whole" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("2 GB", try sizeText(a, 2 << 30));
+    try std.testing.expectEqualStrings("1536 MB", try sizeText(a, 3 << 29));
+    try std.testing.expectEqualStrings("64 KB", try sizeText(a, 64 << 10));
+    try std.testing.expectEqualStrings("1500 bytes", try sizeText(a, 1500));
+    try std.testing.expectEqualStrings("0 bytes", try sizeText(a, 0));
 }
 
 test "headOf: a line's op and id, an empty op for a line that is not a request" {

@@ -1401,6 +1401,53 @@ test "under --log-format json at the default level a failed PARALLEL item is a l
     }
 }
 
+test "max_bytes: a shown result stops at the last row that keeps its bytes within the cap, says it was cut, and counts the rows it kept" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Seen = struct {
+        list: [4]basalt.env.ResultDone = undefined,
+        n: usize = 0,
+        fn f(ctx: *anyopaque, done: basalt.env.ResultDone) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.list[self.n] = done;
+            self.n += 1;
+        }
+    };
+    for ([_]basalt.env.StdoutFormat{ .csv, .json }) |format| {
+        var want = std.Io.Writer.Allocating.init(alloc);
+        defer want.deinit();
+        var kept: u64 = 0;
+        if (format == .csv) try want.writer.writeAll("range\n");
+        while (true) : (kept += 1) {
+            var one: [32]u8 = undefined;
+            const row = if (format == .csv) try std.fmt.bufPrint(&one, "{d}\n", .{kept}) else try std.fmt.bufPrint(&one, "{{\"range\":{d}}}\n", .{kept});
+            if (want.written().len + row.len > 100) break;
+            try want.writer.writeAll(row);
+        }
+        try want.writer.writeAll(if (format == .csv) "r\n0\n1\n2\n" else "{\"r\":0}\n{\"r\":1}\n{\"r\":2}\n");
+        var seen = Seen{};
+        var summary: obs.Summary = .{ .run_id = 0 };
+        const printed = try runToStdout(alloc, tmp.dir, "SELECT range FROM RANGE(100000000000);\nSELECT range AS r FROM RANGE(3);", .{ .max_bytes = 100, .stdout_format = format, .on_result = .{ .ctx = &seen, .f = Seen.f }, .summary_out = &summary, .log = .{ .quiet = true, .summary = .none } });
+        defer alloc.free(printed);
+        try std.testing.expectEqualStrings(want.written(), printed);
+        try std.testing.expectEqual(@as(usize, 2), seen.n);
+        try std.testing.expect(seen.list[0].truncated and !seen.list[1].truncated);
+        try std.testing.expectEqual(kept, seen.list[0].rows);
+        try std.testing.expectEqual(kept + 3, summary.rows_written);
+    }
+    for ([_]struct { u64, []const u8, bool }{ .{ 12, "range\n0\n1\n2\n", false }, .{ 11, "range\n0\n1\n", true }, .{ 3, "range\n", true } }) |c| {
+        var seen = Seen{};
+        const got = try runToStdout(alloc, tmp.dir, "SELECT range FROM RANGE(3);", .{ .max_bytes = c[0], .stdout_format = .csv, .on_result = .{ .ctx = &seen, .f = Seen.f }, .log = .{ .quiet = true, .summary = .none } });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+        try std.testing.expectEqual(c[2], seen.list[0].truncated);
+    }
+    var rdiag: Diag = .{};
+    try std.testing.expectError(error.PlanFailed, exec(alloc, "SELECT 1 AS x;", .{ .max_bytes = 100, .stdout_format = .table, .log = .{ .quiet = true, .summary = .none } }, &rdiag));
+    try std.testing.expectEqualStrings("`max_bytes` counts a result's bytes as they are written, and a table result is laid out whole when it closes: show it as arrow, csv, tsv or json", rdiag.msg);
+}
+
 test "summary: --max-rows counts the printed rows, and a parallel FOR EACH names its source and sink" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

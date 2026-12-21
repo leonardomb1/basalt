@@ -7,7 +7,7 @@ basalt complete <script>|-|-c "<inline>" [--pos N] [--connect] [--utf16]
 basalt catalog  [--format json]
 basalt fmt      <script>|-|-c "<inline>" [--check] [--known t1,t2]
 basalt repl
-basalt kernel   [--format table|json|csv|tsv|arrow|parquet|xlsx] [-j threads] [--max-rows N] [--catalog-ttl SECONDS] [--scan-cache SIZE]
+basalt kernel   [--format table|json|csv|tsv|arrow|parquet|xlsx] [-j threads] [--max-rows N] [--max-bytes SIZE] [--op-memory SIZE] [--spill-cap SIZE] [--catalog-ttl SECONDS] [--scan-cache SIZE]
 basalt version
 ```
 
@@ -93,7 +93,8 @@ operator is unaffected — an aggregate, a sort or a join's build side has read
 its whole input before the first row reaches stdout, so what is kept is exactly
 the first `N` rows of the full answer. A cut result logs `result cut at
 --max-rows N` (level `warn`), carries `basalt.truncated = true` in its Arrow
-trailer, and in a kernel status. A `LOAD` is never capped.
+trailer, and in a kernel status. A `LOAD` is never capped. The kernel also caps
+a result by its bytes, `--max-bytes SIZE` ([Kernel protocol](kernel.md#requests)).
 
 ## Spilling to disk
 

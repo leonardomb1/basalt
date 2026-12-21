@@ -506,6 +506,105 @@ def sandbox(binary):
         report(f"sandbox: a prelude with {name} stops the kernel, saying why", p.returncode == 2 and want in p.stderr, (p.returncode, p.stderr))
 
 
+def memory_limits(binary):
+    """A run's `op_memory` and `spill_cap` are its own, never above the kernel's flags."""
+    k = Kernel(binary, "--format", "json", "-j", "1", "--op-memory", "64MB", "--spill-cap", "1GB")
+    _, st = k.run("SELECT 1 AS x;", op_memory="128MB")
+    report("memory limits: a request asking more operator memory than the kernel's flag is refused, naming both",
+           not st["ok"] and st["error"]["msg"].startswith("`op_memory` 128 MB is above this kernel's --op-memory 64 MB"), st)
+    _, st = k.run("SELECT 1 AS x;", spill_cap=2 << 30)
+    report("memory limits: a request asking more spill than the kernel's flag is refused, naming both",
+           not st["ok"] and st["error"]["msg"].startswith("`spill_cap` 2 GB is above this kernel's --spill-cap 1 GB"), st)
+    _, st = k.run("SELECT 1 AS x;", op_memory="lots")
+    report("memory limits: a size that does not parse is refused", not st["ok"] and "byte count or a size" in st["error"]["msg"], st)
+    sort = "SELECT x FROM (SELECT range * 7919 % 400000 AS x FROM RANGE(400000)) ORDER BY x;"
+    _, st = k.run(sort, op_memory="1MB", spill_cap="4KB", max_rows=1)
+    report("memory limits: a sort held to the request's 1 MB spills, and past its 4 KB spill cap fails",
+           not st["ok"] and "--spill-cap" in st["error"]["msg"], st)
+    data, st = k.run(sort, max_rows=1)
+    report("memory limits: the same sort under the kernel's own flags runs", st["ok"] and rows(data) == [{"x": 0}], (data, st))
+    k.close()
+
+
+def byte_cap(binary):
+    """`max_bytes` stops a result at the last row that keeps its output within that many
+    bytes, as `max_rows` stops it by rows; `--max-bytes` sets it for every run."""
+    endless = "SELECT range FROM RANGE(100000000000);"
+    k = Kernel(binary, "--format", "csv", "-j", "4")
+    data, st = k.run(endless, max_bytes=1000)
+    n = st["results"][0]["rows"] if st.get("results") else -1
+    report("max_bytes: an endless CSV result keeps the rows that fit in 1000 bytes, and says it was cut",
+           st["ok"] and st.get("truncated") is True and k.results[0][0]["truncated"] is True
+           and len(data) <= 1000 < len(data) + len(f"{n}\n") and len(data.splitlines()) == n + 1, (len(data), st))
+    for fmt, slack in (("json", 0), ("arrow", 512)):
+        t0 = time.time()
+        data, st = k.run(endless, format=fmt, max_bytes=1000)
+        report(f"max_bytes: an endless {fmt} result stops within 1000 bytes and says it was cut",
+               st["ok"] and st.get("truncated") is True and k.results and k.results[0][0]["truncated"] is True
+               and 0 < len(data) <= 1000 + slack and st["results"][0]["rows"] > 0 and time.time() - t0 < 10, (len(data), st))
+    data, st = k.run("SELECT range FROM RANGE(3);", max_bytes="1KB")
+    report("max_bytes: a result that fits is whole and not cut", st["ok"] and st.get("truncated") is False and data == b"range\n0\n1\n2\n", (data, st))
+    data, st = k.run("SELECT range FROM RANGE(3);", max_bytes=0)
+    report("max_bytes: 0 keeps no row of a result", st["ok"] and st.get("truncated") is True and data == b"range\n", (data, st))
+    _, st = k.run("SELECT 1 AS x;", format="table", max_bytes=1000)
+    report("max_bytes: a table result, laid out when it closes, is refused before running",
+           not st["ok"] and "laid out whole when it closes" in st["error"]["msg"], st)
+    k.close()
+
+    k = Kernel(binary, "--format", "json", "-j", "1", "--max-bytes", "2KB")
+    data, st = k.run("SELECT range FROM RANGE(50000);")
+    report("--max-bytes: every run's results stop within it", st["ok"] and st.get("truncated") is True and 2000 < len(data) <= 2048, (len(data), st))
+    data, st = k.run("SELECT range FROM RANGE(50000);", max_bytes="8MB")
+    report("--max-bytes: a request's max_bytes overrides it", st["ok"] and st.get("truncated") is False and len(rows(data)) == 50000, st)
+    k.close()
+    p = subprocess.run([binary, "kernel", "--format", "parquet", "--max-bytes", "1KB"], capture_output=True, text=True, input="")
+    report("--max-bytes: a kernel whose results are laid out when they close refuses it",
+           p.returncode == 2 and "--max-bytes counts a result's bytes as they are written" in p.stderr, p.stderr)
+
+
+def run_limits(binary):
+    """`timeout_ms` and `max_scan_bytes` cancel a run past its deadline or once it has
+    read that many bytes, as a `cancel` does, and its status names the limit."""
+    endless = "SELECT COUNT(*) AS n FROM RANGE(100000000000);"
+    k = Kernel(binary, "--format", "json", "-j", "1")
+    t0 = time.time()
+    _, st = k.run(endless, id="slow", timeout_ms=300)
+    took = time.time() - t0
+    report("timeout_ms: a run past its deadline is cancelled and its status says timeout",
+           st.get("id") == "slow" and st["ok"] is False and st.get("cancelled") is True and st.get("limit") == "timeout"
+           and st.get("elapsed_ms", 0) >= 300 and took < 5, (took, st))
+    data, st = k.run("SELECT 1 AS v;", timeout_ms=10000)
+    report("timeout_ms: a run that finishes in time is unchanged", st["ok"] and rows(data) == [{"v": 1}] and "limit" not in st, st)
+    _, st = k.run("LET held = TABLE (SELECT COUNT(*) AS n FROM RANGE(100000000000));", timeout_ms=300)
+    _, st2 = k.run("SELECT n FROM held;")
+    report("timeout_ms: a declaration's query past its deadline is cancelled too, and its table LET is not kept",
+           st.get("cancelled") is True and st.get("limit") == "timeout" and not st2["ok"], (st, st2))
+    k.send(op="run", id="manual", script=endless, timeout_ms=60000)
+    time.sleep(0.3)
+    k.send(op="cancel", id="manual")
+    _, st = k.reply()
+    report("timeout_ms: a cancel before the deadline names no limit", st.get("cancelled") is True and "limit" not in st, st)
+
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "scan.csv")
+    with open(src, "w") as f:
+        f.write("id,grp\n" + "".join(f"{i},g{i % 5}\n" for i in range(200000)))
+    size = os.path.getsize(src)
+    t0 = time.time()
+    _, st = k.run(f"SELECT COUNT(*) AS n FROM (SELECT id FROM '{src}' UNION ALL SELECT range AS id FROM RANGE(100000000000));",
+                  max_scan_bytes=size // 2, timeout_ms=20000)
+    c = st.get("cost") or {}
+    report("max_scan_bytes: a run that has read past it is cancelled and its status says max_scan_bytes",
+           st.get("cancelled") is True and st.get("limit") == "max_scan_bytes" and c.get("bytes_read", 0) >= size // 2 and time.time() - t0 < 10, st)
+    data, st = k.run(f"SELECT COUNT(*) AS n FROM '{src}';", max_scan_bytes="1GB")
+    report("max_scan_bytes: a run that reads less than it is unchanged", st["ok"] and rows(data) == [{"n": 200000}] and "limit" not in st, st)
+    _, st = k.run("SELECT 1 AS v;", max_scan_bytes="lots")
+    report("max_scan_bytes: a size that does not parse is refused", not st["ok"] and "`max_scan_bytes` must be" in st["error"]["msg"], st)
+    data, st = k.run("SELECT 2 AS v;")
+    report("run limits: the session goes on after runs they cancelled", st["ok"] and rows(data) == [{"v": 2}], st)
+    k.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
@@ -1041,6 +1140,9 @@ def main(binary):
     scan_cache(binary, "4")
     cost(binary)
     sandbox(binary)
+    memory_limits(binary)
+    byte_cap(binary)
+    run_limits(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0

@@ -554,6 +554,24 @@ pub const ArrowWriter = struct {
         self.rows += batch.len;
     }
 
+    pub fn bytesWritten(self: *ArrowWriter) ?u64 {
+        return self.sw.written;
+    }
+
+    pub fn measure(self: *ArrowWriter, arena: std.mem.Allocator, batch: Batch) !u64 {
+        var buf: [4096]u8 = undefined;
+        var d = std.Io.Writer.Discarding.init(&buf);
+        const out = self.sw.out;
+        const at = self.sw.written;
+        defer {
+            self.sw.out = out;
+            self.sw.written = at;
+        }
+        self.sw.out = &d.writer;
+        try self.sw.writeBatch(arena, batch);
+        return self.sw.written - at;
+    }
+
     pub fn close(self: *ArrowWriter) !void {
         defer self.deinit();
         var nb: [2][24]u8 = undefined;
@@ -749,6 +767,27 @@ fn metaOf(t: flatbuf.Table, slot: usize, key: []const u8) !?[]const u8 {
         if (std.mem.eql(u8, (try kv.string(0)).?, key)) return kv.string(1);
     }
     return null;
+}
+
+test "stdout arrow: measure is the bytes writeBatch then writes, and bytesWritten counts every byte" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema = testSchema();
+    const batch = try testBatch(a, &schema);
+    var aw = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer aw.deinit();
+    var w = ArrowWriter{ .gpa = std.testing.allocator, .sw = try StreamWriter.init(std.testing.allocator, &aw.writer, schema, &.{}) };
+    defer w.sw.deinit();
+    try std.testing.expectEqual(@as(u64, aw.written().len), w.bytesWritten().?);
+    for ([_]usize{ 3, 1, 0 }) |len| {
+        const part = Batch{ .schema = &schema, .columns = batch.columns, .len = len };
+        const n = try w.measure(a, part);
+        const before = aw.written().len;
+        try w.writeBatch(a, part);
+        try std.testing.expectEqual(before + n, aw.written().len);
+        try std.testing.expectEqual(@as(u64, aw.written().len), w.bytesWritten().?);
+    }
 }
 
 test "stream: schema metadata says which result it is, a trailer batch carries the totals" {

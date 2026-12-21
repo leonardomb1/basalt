@@ -184,6 +184,9 @@ pub const RunOptions = struct {
     line_base: u32 = 0,
     on_result: ?ResultHook = null,
     max_rows: ?u64 = null,
+    /// The bytes a shown result's output may hold: its rows stop at the last that
+    /// keeps it within them (`driver.RowCap`).
+    max_bytes: ?u64 = null,
     progress_hook: ?obs.Progress.EventHook = null,
     on_let: ?LetHook = null,
     held: []const HeldLet = &.{},
@@ -298,7 +301,29 @@ pub const ResultHook = struct {
     }
 };
 
-pub const StdoutFormat = enum { table, json, csv, tsv, arrow, parquet, xlsx };
+pub const StdoutFormat = enum {
+    table,
+    json,
+    csv,
+    tsv,
+    arrow,
+    parquet,
+    xlsx,
+
+    /// Whether a result shown so is written as its rows come, its bytes counted as
+    /// they go (`driver.Sink.bytesWritten`), which `max_bytes` cuts it by: a table,
+    /// Parquet or Excel result is laid out whole when it closes.
+    pub fn streams(self: StdoutFormat) bool {
+        return switch (self) {
+            .json, .csv, .tsv, .arrow => true,
+            else => false,
+        };
+    }
+};
+
+/// Why a byte cap (the option or flag the first `{s}` names) cannot cut a result
+/// shown as a format that does not `stream`.
+pub const max_bytes_format_fmt = "{s} counts a result's bytes as they are written, and a {s} result is laid out whole when it closes: show it as arrow, csv, tsv or json";
 
 pub const SqlKind = registry.SqlKind;
 
@@ -461,6 +486,10 @@ pub const Env = struct {
     scan: ?*driver.ScanTally = null,
     on_result: ?ResultHook = null,
     max_rows: ?u64 = null,
+    max_bytes: ?u64 = null,
+    /// The cap of the result the running statement shows, once its sink is open, for
+    /// the statement's rows out to count what the result kept.
+    shown_cap: ?*driver.RowCap = null,
     /// The running statement's row-cap flag when it shows a capped result: every
     /// source it opens carries it, so the cap ends this statement's reads only.
     stop: ?*std.atomic.Value(bool) = null,

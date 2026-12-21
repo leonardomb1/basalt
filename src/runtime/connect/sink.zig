@@ -126,11 +126,20 @@ const StdoutSink = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const room = c.max - c.kept;
+        var take: usize = @intCast(@min(room, b.len));
         if (b.len > room) {
             c.truncated = true;
             if (c.stop) |f| f.store(true, .release);
         }
-        const take: usize = @intCast(@min(room, b.len));
+        if (c.max_bytes) |most| if (take > 0) {
+            const fit = try self.fitting(arena, b, take, most);
+            if (fit < take) {
+                c.truncated = true;
+                c.by_bytes = true;
+                if (c.stop) |f| f.store(true, .release);
+                take = fit;
+            }
+        };
         if (take == 0) return;
         const part = if (take == b.len) b else try op.sliceBatch(arena, b, 0, take);
         try self.inner.writeBatch(arena, part);
@@ -138,12 +147,32 @@ const StdoutSink = struct {
         _ = self.rows.fetchAdd(take, .monotonic);
     }
 
+    /// How many of the first `n` rows of `b` the result can take and keep its bytes
+    /// within `most`: all when they fit, else the most that do, found by halving.
+    fn fitting(self: *StdoutSink, arena: std.mem.Allocator, b: Batch, n: usize, most: u64) !usize {
+        const used = self.inner.bytesWritten().?;
+        if (used >= most) return 0;
+        const room = most - used;
+        const head = if (n == b.len) b else try op.sliceBatch(arena, b, 0, n);
+        if (try self.inner.measure(arena, head).? <= room) return n;
+        var lo: usize = 0;
+        var hi: usize = n;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (try self.inner.measure(arena, try op.sliceBatch(arena, b, 0, mid)).? <= room) lo = mid else hi = mid;
+        }
+        return lo;
+    }
+
     pub fn close(self: *StdoutSink) !void {
         defer stdout_mu.unlock();
         defer self.gpa.destroy(self);
         try self.inner.close();
         const truncated = if (self.cap) |c| c.truncated else false;
-        if (truncated) self.log.log(.warn, "result cut at --max-rows {d}", .{self.cap.?.max});
+        if (truncated) {
+            const c = self.cap.?;
+            if (c.by_bytes) self.log.log(.warn, "result cut at --max-bytes {d}", .{c.max_bytes.?}) else self.log.log(.warn, "result cut at --max-rows {d}", .{c.max});
+        }
         if (self.hook) |h| h.call(.{ .info = self.info, .rows = self.rows.load(.monotonic), .truncated = truncated });
     }
 
@@ -188,12 +217,15 @@ pub fn openSink(env: *Env, w: ast.Write, schema: types.Schema) !driver.Sink {
     if (env.union_sink) |s| return s;
     if (env.explain) return if (env.profile) |p| DiscardSink.counting(&p.sink_bytes) else DiscardSink.sink();
     if (std.mem.eql(u8, w.connector, "stdout")) {
+        if (env.max_bytes != null and !env.stdout_format.streams())
+            return planErr(env.diag, try msgfmt.allocPrint(env.arena, env_mod.max_bytes_format_fmt, .{ "`max_bytes`", @tagName(env.stdout_format) }));
         var info = env.takeResult();
         var cap: ?*driver.RowCap = null;
-        if (env.max_rows) |n| {
+        if (env.max_rows != null or env.max_bytes != null) {
             cap = try env.arena.create(driver.RowCap);
-            cap.?.* = .{ .max = n, .stop = env.stop };
+            cap.?.* = .{ .max = env.max_rows orelse std.math.maxInt(u64), .max_bytes = env.max_bytes, .stop = env.stop };
             info.cap = cap;
+            env.shown_cap = cap;
         }
         stdout_mu.lock();
         errdefer stdout_mu.unlock();
