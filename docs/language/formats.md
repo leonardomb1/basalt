@@ -78,7 +78,11 @@ its column stands on and whatever constant it meets: a literal, a `$param` or
 `LET` of any type, a scalar subquery, or an expression of them
 (`dia >= CAST('2025-12-11' AS DATE)`, `date_add('day', -7, $since) <= dia`),
 folded once as a `WHERE` sent to a database is; one whose value changes from
-call to call (`random()`) skips nothing. A text column's statistics skip row
+call to call (`random()`) skips nothing. An `IN` list, or an `OR` of equalities on
+one column, skips by its values one at a time: a row group is read only when one of
+them lies within its minimum and maximum, however far apart they are
+(`id IN (3, 90000)`). A `NOT IN`, or an `OR` with any other branch, skips nothing. A
+text column's statistics skip row
 groups where the footer orders the column by its type, as basalt and
 Arrow-based writers record it, comparing as basalt compares text, byte by byte;
 in a file with no such order, or only the older `min`/`max` statistics, a text
@@ -214,20 +218,21 @@ is of another type fails the read naming the file. A partition column's value
 comes from the log, as the protocol asks, whether or not the file holds it too;
 an empty or null value is NULL. A filter on a partition column skips the files
 whose value it rules out without opening them, and so does a comparison (`=`,
-`<`, `<=`, `>`, `>=`, `BETWEEN`, joined by `AND`) on any other column or a
-struct's field (`WHERE s.id > 5`), by each file's statistics in the log: a file
-whose `minValues` and `maxValues` put every row outside the comparison, or whose
-`nullCount` says the column is NULL in every row, is never opened. Statistics
-keyed by physical name under column mapping are read as such; a file without
-statistics for the column is read, and a string cut to its prefix or a timestamp
-kept to the millisecond bounds as loosely as the protocol allows. Everything a
-Parquet folder does still applies: lanes under `-j`, projection, row-group statistics, a join's
+`<`, `<=`, `>`, `>=`, `BETWEEN`, an `IN` list or an `OR` of equalities on one
+column, joined by `AND`) on any other column or a struct's field
+(`WHERE s.id > 5`), by each file's statistics in the log: a file whose `minValues`
+and `maxValues` put every row outside the comparison, or whose `nullCount` says
+the column is NULL in every row, is never opened. Statistics keyed by physical
+name under column mapping are read as such; a file without statistics for the
+column is read, and a string cut to its prefix or a timestamp kept to the
+millisecond bounds as loosely as the protocol allows. Everything a Parquet folder
+does still applies: lanes under `-j`, projection, row-group statistics, a join's
 keys, ranged reads of remote files. Delta types map as Parquet's do — `long`,
 `integer`, `short` and `byte` to `INT`, `float` and `double` to `FLOAT`,
-`timestamp` and `timestamp_ntz` to `TIMESTAMP`, and a struct, an array or a map
-to one nested column of that type (`STRUCT`, `LIST`, `MAP`). A file written before
-a struct gained a field reads that field as NULL, and a field the table dropped
-is not read.
+`timestamp` and `timestamp_ntz` to `TIMESTAMP`, and a struct, an array or a map to
+one nested column of that type (`STRUCT`, `LIST`, `MAP`). A file written before a
+struct gained a field reads that field as NULL, and a field the table dropped is
+not read.
 
 A file's deletion vector — the rows a `DELETE`, `UPDATE` or `MERGE` removed
 without rewriting the file — is applied as the file is read, so those rows are

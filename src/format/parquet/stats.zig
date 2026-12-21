@@ -19,12 +19,15 @@ const collectLeaves = @import("schema.zig").collectLeaves;
 const fx_logical = @import("testing_util.zig").fx_logical;
 const testing = std.testing;
 
+/// What a filter asks of one column: `op` against `value`, or for `in`, to equal one
+/// of `values`.
 pub const Bound = struct {
     column: []const u8,
     op: Op,
-    value: Value,
+    value: Value = .null,
+    values: []const Value = &.{},
 
-    pub const Op = enum { lt, le, gt, ge, eq };
+    pub const Op = enum { lt, le, gt, ge, eq, in };
 };
 
 pub fn groupMayMatch(
@@ -47,11 +50,20 @@ pub fn groupMayMatch(
             .le => (cmp(lo, b.value) orelse .eq) == .gt,
             .gt => (cmp(hi, b.value) orelse .gt) != .gt,
             .ge => (cmp(hi, b.value) orelse .eq) == .lt,
-            .eq => (cmp(b.value, lo) orelse .eq) == .lt or (cmp(b.value, hi) orelse .eq) == .gt,
+            .eq => !mayLieIn(b.value, lo, hi),
+            .in => for (b.values) |v| {
+                if (mayLieIn(v, lo, hi)) break false;
+            } else true,
         };
         if (excluded) return false;
     }
     return true;
+}
+
+/// Whether `v` could be a value of a chunk whose statistics are `lo` and `hi`; an
+/// unorderable pair could.
+fn mayLieIn(v: Value, lo: Value, hi: Value) bool {
+    return (cmp(v, lo) orelse .eq) != .lt and (cmp(v, hi) orelse .eq) != .gt;
 }
 
 /// One join key's values on the other side of a join: the distinct values when
@@ -495,6 +507,16 @@ test "row groups are skipped only when statistics prove no row can match" {
     try testing.expect(groupMayMatch(&schema, &leaves, g, &eq_in));
     try testing.expect(!groupMayMatch(&schema, &leaves, g, &eq_out));
 
+    const in = struct {
+        fn f(vals: []const Value) [1]Bound {
+            return .{.{ .column = "id", .op = .in, .values = vals }};
+        }
+    }.f;
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &in(&.{ .{ .int = 5 }, .{ .int = 99 }, .{ .int = 201 } })));
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &in(&.{ .{ .int = 5 }, .{ .int = 200 }, .{ .int = 900 } })));
+    try testing.expect(groupMayMatch(&schema, &leaves, g, &in(&.{ .{ .int = 5 }, .{ .string = "150" } })));
+    try testing.expect(!groupMayMatch(&schema, &leaves, g, &in(&.{ .{ .float = 99.5 }, .{ .decimal = .{ .unscaled = 20001, .scale = 2 } } })));
+
     const gt_keep = [_]Bound{.{ .column = "id", .op = .gt, .value = .{ .int = 150 } }};
     const gt_drop = [_]Bound{.{ .column = "id", .op = .gt, .value = .{ .int = 200 } }};
     try testing.expect(groupMayMatch(&schema, &leaves, g, &gt_keep));
@@ -516,6 +538,7 @@ test "row groups are skipped only when statistics prove no row can match" {
     var bare = [_]parquet.ColumnChunk{.{ .meta = .{ .ty = .int64 } }};
     const g2 = parquet.RowGroup{ .columns = &bare, .num_rows = 10 };
     try testing.expect(groupMayMatch(&schema, &leaves, g2, &drop));
+    try testing.expect(groupMayMatch(&schema, &leaves, g2, &in(&.{.{ .int = 5 }})));
 
     const other = [_]Bound{.{ .column = "nosuch", .op = .lt, .value = .{ .int = 0 } }};
     try testing.expect(groupMayMatch(&schema, &leaves, g, &other));

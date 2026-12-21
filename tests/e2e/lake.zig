@@ -379,6 +379,37 @@ test "a join's keys skip a Delta table's row groups, partition constants pass th
     }
 }
 
+test "an IN list or an OR of equalities on one column never opens a Delta file whose statistics or partition hold none of its values" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try dataFile(a, &tmp, "t/a.parquet", "id,name\n1,ann\n2,bob\n", "CAST(id AS INT) AS id, name");
+    try dataFile(a, &tmp, "t/b.parquet", "id,name\n5,eve\n", "CAST(id AS INT) AS id, name");
+    const fields = try std.mem.join(a, ",", &.{ try field(a, "id", "long"), try field(a, "name", "string"), try field(a, "p", "string") });
+    const with = "{{\"add\":{{\"path\":\"{s}\",\"partitionValues\":{{\"p\":\"{s}\"}},\"modificationTime\":0,\"dataChange\":true,\"stats\":\"{{\\\"minValues\\\":{{\\\"id\\\":{d}}},\\\"maxValues\\\":{{\\\"id\\\":{d}}}}}\"}}}}";
+    try commit(a, &tmp, "t", 0, &.{
+        protocol1,
+        try meta(a, fields, "[\"p\"]", "{}"),
+        try std.fmt.allocPrint(a, with, .{ "a.parquet", "x", 1, 2 }),
+        try add(a, "b.parquet", "{\"p\":\"y\"}"),
+        try std.fmt.allocPrint(a, with, .{ "gone.parquet", "z", 100, 200 }),
+    });
+    for ([_][2][]const u8{
+        .{ "id IN (2, 5, 99)", "id\n2\n5\n" },
+        .{ "id = 2 OR id = 201 OR id = 5", "id\n2\n5\n" },
+        .{ "id IN (1, NULL, 300)", "id\n1\n" },
+        .{ "p IN ('x', 'y')", "id\n1\n2\n5\n" },
+    }) |c| try testing.expectEqualStrings(c[1], try lanesAgree(a, &tmp, try std.fmt.allocPrint(a, "SELECT id FROM '$B/t/' WHERE {s} ORDER BY id", .{c[0]})));
+    for ([_][]const u8{ "id IN (2, 150)", "id NOT IN (1, 2)", "id = 2 OR name = 'eve'", "id IN (2, 5) OR id > 50", "p IN ('x', 'z')" }) |where| for ([_]usize{ 1, 4 }) |threads| {
+        const r = try runIn(a, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/out.csv' AS SELECT id FROM '$B/t/' WHERE {s};", .{where}), threads);
+        errdefer std.debug.print("{s}\n", .{where});
+        try testing.expect(r.err != null);
+        try testing.expect(std.mem.indexOf(u8, r.msg, "gone.parquet") != null);
+    };
+}
+
 test "Delta replay keys a file by its resolved path and deletion vector; a missing file and an empty schema are named" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

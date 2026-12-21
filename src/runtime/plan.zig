@@ -677,9 +677,10 @@ fn clashBase(n: []const u8) ?[]const u8 {
     return n[0..at];
 }
 
-/// `column <op> value` conjuncts of a filter, AND-joined only, usable to skip
-/// row groups from their statistics: only the filters a read's rows meet before any
-/// stage that changes which rows reach them (a LIMIT, a window's numbering) or names.
+/// `column <op> value` conjuncts of a filter, AND-joined only, and the OR of
+/// equalities on one column (`AnyOf`), usable to skip row groups from their
+/// statistics: only the filters a read's rows meet before any stage that changes
+/// which rows reach them (a LIMIT, a window's numbering) or names.
 pub fn filterBounds(env: *Env, stages: []const ast.Stage) ![]pqdecode.Bound {
     var out = std.array_list.Managed(pqdecode.Bound).init(env.arena);
     for (stages) |st| {
@@ -692,10 +693,6 @@ pub fn filterBounds(env: *Env, stages: []const ast.Stage) ![]pqdecode.Bound {
     return out.toOwnedSlice();
 }
 
-/// A comparison bounds the column on either side of it, the operator turned when
-/// the column is on the right (`5 < x` bounds as `x > 5`). A struct path (`doc.id`)
-/// bounds the leaf of that dotted name, whose chunk statistics are its rows' values
-/// when no list lies above it; a read's own table qualifier is stripped before this.
 fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound)) !void {
     const b = switch (e.*) {
         .binary => |x| x,
@@ -706,13 +703,52 @@ fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound
         try collectBounds(b.r, out);
         return;
     }
+    if (b.op == .@"or") {
+        var set = AnyOf{ .values = .init(out.allocator) };
+        if (try set.gather(e) and set.values.items.len > 0) try out.append(.{ .column = set.column, .op = .in, .values = set.values.items });
+        return;
+    }
+    const c = (try comparison(out.allocator, b)) orelse return;
+    if (c.value != .null) try out.append(.{ .column = c.column, .op = c.op, .value = c.value });
+}
+
+/// The values of an OR whose every branch is an equality of one column with a
+/// constant, as `x IN (…)` parses: a row it keeps holds one of them. A branch
+/// against NULL is never true, so it adds none.
+const AnyOf = struct {
+    column: []const u8 = "",
+    values: std.array_list.Managed(Value),
+
+    /// Takes in `e`'s branches; false once one is anything else, which rows the
+    /// values say nothing of may pass.
+    fn gather(self: *AnyOf, e: *const ast.Expr) !bool {
+        if (e.* != .binary) return false;
+        const b = e.binary;
+        if (b.op == .@"or") return try self.gather(b.l) and try self.gather(b.r);
+        const c = (try comparison(self.values.allocator, b)) orelse return false;
+        if (c.op != .eq) return false;
+        if (self.column.len == 0) self.column = c.column;
+        if (!std.mem.eql(u8, self.column, c.column)) return false;
+        if (c.value != .null) try self.values.append(c.value);
+        return true;
+    }
+};
+
+const Comparison = struct { column: []const u8, op: pqdecode.Bound.Op, value: Value };
+
+/// `b` as a column against a constant, whichever side of it the column is on, the
+/// operator turned when it is on the right (`5 < x` is `x > 5`); null for any other
+/// expression. A struct path (`doc.id`) names the leaf of that dotted name, whose
+/// chunk statistics are its rows' values when no list lies above it; a read's own
+/// table qualifier is stripped before this.
+fn comparison(arena: std.mem.Allocator, b: ast.Expr.Binary) !?Comparison {
     const bop: pqdecode.Bound.Op = switch (b.op) {
         .lt => .lt,
         .le => .le,
         .gt => .gt,
         .ge => .ge,
         .eq => .eq,
-        else => return,
+        else => return null,
     };
     const col: ast.QualName, const other: *const ast.Expr, const at: pqdecode.Bound.Op = if (isColumn(b.l))
         .{ b.l.field, b.r, bop }
@@ -722,13 +758,12 @@ fn collectBounds(e: *const ast.Expr, out: *std.array_list.Managed(pqdecode.Bound
             .le => .ge,
             .gt => .lt,
             .ge => .le,
-            .eq => .eq,
+            .eq, .in => bop,
         } }
     else
-        return;
-    const v = (try boundValue(out.allocator, other)) orelse return;
-    const name = if (col.parts.len == 1) col.parts[0] else try std.mem.join(out.allocator, ".", col.parts);
-    try out.append(.{ .column = name, .op = at, .value = v });
+        return null;
+    const v = (try boundValue(arena, other)) orelse return null;
+    return .{ .column = if (col.parts.len == 1) col.parts[0] else try std.mem.join(arena, ".", col.parts), .op = at, .value = v };
 }
 
 fn isColumn(e: *const ast.Expr) bool {
@@ -737,18 +772,15 @@ fn isColumn(e: *const ast.Expr) bool {
 
 /// What a column is compared with: a literal's own value, a quoted one as its
 /// text; else, when it reads no column, the value it folds to as SQL pushdown folds
-/// it (`CAST('2025-12-11' AS DATE)`, a DATE LET, `date_add(...)`, `1 + 2`). Null,
-/// bounding nothing, for NULL and for what does not fold.
+/// it (`CAST('2025-12-11' AS DATE)`, a DATE LET, `date_add(...)`, `1 + 2`). Null for
+/// what does not fold.
 fn boundValue(arena: std.mem.Allocator, e: *const ast.Expr) !?Value {
     return switch (e.*) {
         .int_lit => |x| .{ .int = x },
         .float_lit => |x| .{ .float = x },
         .dec_lit => |x| .{ .decimal = .{ .unscaled = x.unscaled, .scale = x.scale } },
         .str_lit => |x| .{ .string = x },
-        else => {
-            const v = (try fold.value(arena, e)) orelse return null;
-            return if (v == .null) null else v;
-        },
+        else => try fold.value(arena, e),
     };
 }
 
@@ -2059,6 +2091,46 @@ test "filterBounds: a column on either side of a value that folds bounds it; ran
     for ([_][]const u8{ "x > random()", "x > now()", "x > CAST('bad' AS DATE)", "x = NULL", "x > CAST(NULL AS DATE)", "x > y + 1", "$p > 3" }) |src|
         try std.testing.expectEqual(@as(usize, 0), (try S.of(&env, src)).len);
     try std.testing.expect(eval.takeFailure(error.CastFailed) == null);
+}
+
+test "filterBounds: an IN list or an OR of equalities on one column bounds it by the set of its values; any other OR, and a NOT IN, bound nothing" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const S = struct {
+        fn of(env: *Env, src: []const u8) ![]pqdecode.Bound {
+            const parser = @import("../lang/sql_parser.zig");
+            var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+            const st = ast.Stage{ .node = .{ .filter = try parser.parseExprStr(env.arena, src, &pd) }, .pos = .{ .line = 0, .col = 0 } };
+            return filterBounds(env, &.{st});
+        }
+    };
+    var env: Env = undefined;
+    env.arena = a;
+
+    for ([_][]const u8{ "x IN (7, 3, 1 + 4)", "x = 7 OR 3 = x OR x = 5", "x IN (7, 3) OR x = 5", "x IN (7, NULL, 3, 5)", "x = NULL OR x IN (7, 3, 5)" }) |src| {
+        const b = try S.of(&env, src);
+        try std.testing.expectEqual(@as(usize, 1), b.len);
+        try std.testing.expectEqualStrings("x", b[0].column);
+        try std.testing.expectEqual(pqdecode.Bound.Op.in, b[0].op);
+        try std.testing.expectEqual(@as(usize, 3), b[0].values.len);
+        for (b[0].values, [_]i64{ 7, 3, 5 }) |v, want| try std.testing.expectEqual(want, v.int);
+    }
+    const mixed = try S.of(&env, "doc.id IN ('a', 2, CAST('2025-12-11' AS DATE)) AND y > 1");
+    try std.testing.expectEqual(@as(usize, 2), mixed.len);
+    try std.testing.expectEqualStrings("doc.id", mixed[0].column);
+    try std.testing.expect(mixed[0].values[0] == .string and mixed[0].values[1] == .int and mixed[0].values[2] == .date);
+
+    for ([_][]const u8{
+        "x NOT IN (1, 2)",   "NOT (x = 1 OR x = 2)",       "x = 1 OR y = 2",  "x IN (1, 2) OR y = 3",
+        "x = 1 OR x > 5",    "x = 1 OR x IS NULL",         "x = 1 OR x = y",  "x IN (1, random())",
+        "x IN (NULL, NULL)", "x + 0 IN (1, 2)",            "x = 1 OR x <> 2", "x IN (1, CAST('bad' AS DATE))",
+        "x = 1 OR true",     "x = 1 OR (x = 2 AND y = 3)", "x IN ($p, 2)",    "CAST(x AS varchar) IN ('1', '2')",
+    }) |src|
+        std.testing.expectEqual(@as(usize, 0), (try S.of(&env, src)).len) catch |e| {
+            std.debug.print("{s}\n", .{src});
+            return e;
+        };
 }
 
 test "a change-feed read has no descriptor from its stage alone, so no top-N, whole aggregate or key range goes over the table instead of its changes" {

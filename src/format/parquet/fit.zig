@@ -112,12 +112,18 @@ pub const Layout = struct {
                 const text = file.stats orelse continue;
                 if (stats == null) stats = dtypes.parseStats(mem.allocator(), text) orelse return false;
                 const at = (self.statPath(mem.allocator(), b.column) catch null) orelse continue;
-                if (dtypes.excludes(mem.allocator(), stats.?, at.keys, at.ty, b.op, b.value) catch false) return true;
+                if (dtypes.excludes(mem.allocator(), stats.?, at.keys, at.ty, b) catch false) return true;
                 continue;
             };
             if (p >= file.parts.len) continue;
             const c = file.parts[p];
             if (c == .null) return true;
+            if (b.op == .in) {
+                for (b.values) |v| {
+                    if ((cmp(c, v) orelse .eq) == .eq) break;
+                } else return true;
+                continue;
+            }
             const o = cmp(c, b.value) orelse continue;
             const keeps = switch (b.op) {
                 .lt => o == .lt,
@@ -125,6 +131,7 @@ pub const Layout = struct {
                 .gt => o == .gt,
                 .ge => o != .lt,
                 .eq => o == .eq,
+                .in => unreachable,
             };
             if (!keeps) return true;
         }
@@ -717,6 +724,9 @@ test "a view keeps table order, and a projection naming no column keeps a partit
     const eq = [_]Bound{.{ .column = "day", .op = .eq, .value = .{ .date = 10 } }};
     try testing.expect(!lay.pruned(0, &eq));
     try testing.expect(lay.pruned(1, &eq));
+    const in = [_]Bound{.{ .column = "day", .op = .in, .values = &.{ .{ .date = 9 }, .{ .date = 10 } } }};
+    try testing.expect(!lay.pruned(0, &in));
+    try testing.expect(lay.pruned(1, &in));
     const gt = [_]Bound{.{ .column = "day", .op = .gt, .value = .{ .date = 10 } }};
     try testing.expect(lay.pruned(0, &gt));
     const other = [_]Bound{.{ .column = "id", .op = .gt, .value = .{ .int = 100 } }};

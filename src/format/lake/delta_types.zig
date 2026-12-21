@@ -371,27 +371,37 @@ pub fn statValueAt(arena: std.mem.Allocator, s: std.json.ObjectMap, which: Bound
     return v;
 }
 
-/// Whether a file's statistics prove no row of it passes `column op value` on the
-/// column or struct field `path` names (as its statistics key it) of type `ty`:
-/// every value there NULL, which no comparison passes, or its minimum or maximum
-/// on the far side of `value`. Statistics that do not say keep the file.
-pub fn excludes(arena: std.mem.Allocator, s: std.json.ObjectMap, path: []const []const u8, ty: types.Type, op: Op, value: Value) !bool {
+/// Whether a file's statistics prove no row of it passes `b` on the column or struct
+/// field `path` names (as its statistics key it) of type `ty`: every value there
+/// NULL, which no comparison passes, or its minimum or maximum on the far side of
+/// the bound's value (of each of them, for a set). Statistics that do not say keep
+/// the file.
+pub fn excludes(arena: std.mem.Allocator, s: std.json.ObjectMap, path: []const []const u8, ty: types.Type, b: pqstats.Bound) !bool {
     if (allNullAt(s, path)) return true;
     const lo = try statValueAt(arena, s, .min, path, ty);
     const hi = try statValueAt(arena, s, .max, path, ty);
-    const below = if (lo) |x| order(x, value) else null;
-    const above = if (hi) |x| order(x, value) else null;
-    return switch (op) {
-        .eq => (if (below) |o| o == .gt else false) or (if (above) |o| o == .lt else false),
-        .lt => if (below) |o| o != .lt else false,
-        .le => if (below) |o| o == .gt else false,
-        .gt => if (above) |o| o != .gt else false,
-        .ge => if (above) |o| o == .lt else false,
+    return switch (b.op) {
+        .eq => outside(b.value, lo, hi),
+        .in => for (b.values) |v| {
+            if (!outside(v, lo, hi)) break false;
+        } else true,
+        .lt => if (ordered(lo, b.value)) |o| o != .lt else false,
+        .le => if (ordered(lo, b.value)) |o| o == .gt else false,
+        .gt => if (ordered(hi, b.value)) |o| o != .gt else false,
+        .ge => if (ordered(hi, b.value)) |o| o == .lt else false,
     };
 }
 
-pub const Op = @import("../parquet/stats.zig").Bound.Op;
-const order = @import("../parquet/stats.zig").cmp;
+/// Whether `v` lies provably below the minimum or above the maximum known.
+fn outside(v: Value, lo: ?Value, hi: ?Value) bool {
+    return (ordered(lo, v) orelse .eq) == .gt or (ordered(hi, v) orelse .eq) == .lt;
+}
+
+fn ordered(stat: ?Value, v: Value) ?std.math.Order {
+    return pqstats.cmp(stat orelse return null, v);
+}
+
+const pqstats = @import("../parquet/stats.zig");
 
 test "delta_types: every primitive name, read and write, with its layout" {
     const T = types.Type;
@@ -797,22 +807,25 @@ test "a file's statistics exclude it when a bound's value lies past its minimum 
     const T = types.Type;
     const int = T.init(.int);
     const id = &[_][]const u8{"id"};
-    try testing.expect(try excludes(a, s, id, int, .eq, .{ .int = 9 }));
-    try testing.expect(!try excludes(a, s, id, int, .eq, .{ .int = 10 }));
-    try testing.expect(try excludes(a, s, id, int, .gt, .{ .int = 20 }));
-    try testing.expect(!try excludes(a, s, id, int, .ge, .{ .int = 20 }));
-    try testing.expect(try excludes(a, s, id, int, .lt, .{ .int = 10 }));
-    try testing.expect(!try excludes(a, s, id, int, .le, .{ .int = 10 }));
-    try testing.expect(!try excludes(a, s, id, int, .gt, .{ .float = 19.5 }));
-    try testing.expect(try excludes(a, s, &.{ "s", "k" }, int, .gt, .{ .int = 9 }));
-    try testing.expect(try excludes(a, s, &.{ "s", "z" }, int, .eq, .{ .int = 1 }));
-    try testing.expect(!try excludes(a, s, &.{ "s", "q" }, int, .eq, .{ .int = 1 }));
+    try testing.expect(try excludes(a, s, id, int, .{ .column = "", .op = .eq, .value = .{ .int = 9 } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .eq, .value = .{ .int = 10 } }));
+    try testing.expect(try excludes(a, s, id, int, .{ .column = "", .op = .gt, .value = .{ .int = 20 } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .ge, .value = .{ .int = 20 } }));
+    try testing.expect(try excludes(a, s, id, int, .{ .column = "", .op = .lt, .value = .{ .int = 10 } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .le, .value = .{ .int = 10 } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .gt, .value = .{ .float = 19.5 } }));
+    try testing.expect(try excludes(a, s, &.{ "s", "k" }, int, .{ .column = "", .op = .gt, .value = .{ .int = 9 } }));
+    try testing.expect(try excludes(a, s, &.{ "s", "z" }, int, .{ .column = "", .op = .eq, .value = .{ .int = 1 } }));
+    try testing.expect(!try excludes(a, s, &.{ "s", "q" }, int, .{ .column = "", .op = .eq, .value = .{ .int = 1 } }));
+    try testing.expect(try excludes(a, s, id, int, .{ .column = "", .op = .in, .values = &.{ .{ .int = 9 }, .{ .int = 21 } } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .in, .values = &.{ .{ .int = 9 }, .{ .int = 15 }, .{ .int = 21 } } }));
+    try testing.expect(!try excludes(a, s, id, int, .{ .column = "", .op = .in, .values = &.{ .{ .int = 9 }, .{ .string = "15" } } }));
     const ts = T.init(.timestamp);
     const at = civil.daysFromCivil(2026, 1, 2) * 86_400_000_000 + civil.clockMicros(3, 4, 5, 123_456).?;
-    try testing.expect(!try excludes(a, s, &.{"ts"}, ts, .eq, .{ .timestamp = at }));
-    try testing.expect(try excludes(a, s, &.{"ts"}, ts, .gt, .{ .timestamp = at + 1000 }));
-    try testing.expect(try excludes(a, s, &.{"name"}, T.init(.string), .lt, .{ .string = "ba" }));
-    try testing.expect(!try excludes(a, s, &.{"name"}, T.init(.string), .gt, .{ .string = "zz" }));
+    try testing.expect(!try excludes(a, s, &.{"ts"}, ts, .{ .column = "", .op = .eq, .value = .{ .timestamp = at } }));
+    try testing.expect(try excludes(a, s, &.{"ts"}, ts, .{ .column = "", .op = .gt, .value = .{ .timestamp = at + 1000 } }));
+    try testing.expect(try excludes(a, s, &.{"name"}, T.init(.string), .{ .column = "", .op = .lt, .value = .{ .string = "ba" } }));
+    try testing.expect(!try excludes(a, s, &.{"name"}, T.init(.string), .{ .column = "", .op = .gt, .value = .{ .string = "zz" } }));
 }
 
 /// A Delta primitive type's Iceberg name, as a UniForm mirror types its columns

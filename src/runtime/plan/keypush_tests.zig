@@ -380,6 +380,30 @@ test "past the cap, clustered integer keys go as a few ranges, not one min/max s
     try testing.expect(std.mem.indexOf(u8, last, " IN (") == null);
 }
 
+test "an IN list or an OR of equalities on a Parquet column skips the row groups that hold none of its values, serial or on lanes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeGroups(a, try std.fs.path.join(a, &.{ base, "t.parquet" }), 1, 8);
+
+    try expectSkips(a, &tmp, &.{
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE v IN ('v2', 'v7')", .out = "v\nv2\nv7\n", .skipped = 6 },
+        .{ .q = "SELECT count(*) AS n FROM '$B/t.parquet' WHERE id IN (2, 7, 99)", .out = "n\n2\n", .skipped = 6 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id = 2 OR id = 7 OR 3 = id", .out = "v\nv2\nv3\nv7\n", .skipped = 5 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id IN (2, NULL, 7)", .out = "v\nv2\nv7\n", .skipped = 6 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id IN (2.0, 7.5)", .out = "v\nv2\n", .skipped = 7 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id IN (1, 2, 3, 7) AND v IN ('v2', 'v5')", .out = "v\nv2\n", .skipped = 7 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id NOT IN (1, 2, 3, 4, 5, 6)", .out = "v\nv7\nv8\n", .skipped = 0 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id = 2 OR v = 'v7'", .out = "v\nv2\nv7\n", .skipped = 0 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id = 2 OR id > 7", .out = "v\nv2\nv8\n", .skipped = 0 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE id = 2 OR v LIKE '%7'", .out = "v\nv2\nv7\n", .skipped = 0 },
+        .{ .q = "SELECT v FROM '$B/t.parquet' WHERE CAST(id AS varchar) IN ('2', '7')", .out = "v\nv2\nv7\n", .skipped = 0 },
+    });
+}
+
 test "a Parquet head under an aggregate over joins skips the row groups no join's keys fall in, serial or on lanes" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

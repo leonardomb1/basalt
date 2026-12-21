@@ -105,13 +105,14 @@ basalt finds the rows itself, evaluating the conditions and subqueries as a
 `SELECT` would, and deletes them in one commit, recorded as a `DELETE`. A file
 whose partition values rule the conditions out is not read, nor is one whose
 statistics in the log (`minValues`, `maxValues`, `nullCount`) do for a
-condition comparing a column with a constant, and a file read skips the row
-groups its footer rules out the same way; one whose partition values make every
-condition true, with no subquery, is removed whole without being read. A file holding a deleted row is rewritten without it, in the same
-commit that removes it, and a file holding none is left as it is. On a table that
-takes deletion vectors (`delta.enableDeletionVectors`) the file is kept and its
-deleted rows marked in its vector instead, and a table keeping a change data feed
-(`delta.enableChangeDataFeed`) gets each deleted row as a `delete` change. An
+condition comparing a column with a constant, or with those of an `IN` list, and a
+file read skips the row groups its footer rules out the same way; one whose
+partition values make every condition true, with no subquery, is removed whole
+without being read. A file holding a deleted row is rewritten without it, in the
+same commit that removes it, and a file holding none is left as it is. On a table
+that takes deletion vectors (`delta.enableDeletionVectors`) the file is kept and
+its deleted rows marked in its vector instead, and a table keeping a change data
+feed (`delta.enableChangeDataFeed`) gets each deleted row as a `delete` change. An
 append-only table (`delta.appendOnly`) is refused. The commit fails as a conflict
 when another writer removed a file the `DELETE` read since it started; appends
 beside it are not a conflict. `EXPLAIN` says how many files it would read, and
