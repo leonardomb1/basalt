@@ -78,16 +78,22 @@ script run again with other values reads nothing.
   size, modification time and inode (each file's, for a folder), an S3 or Azure
   object's ETag (one HEAD request per read), a lake table's snapshot as the read
   resolves it. A source that changed is read anew; nothing ages out by time.
-- **Memory:** the entries share the size given and never spill. A read whose rows
-  pass it is abandoned and read as before, and that version is not tried again.
+- **Memory:** the entries share the size given and never spill. A Parquet file
+  whose footer shows that the query's columns cannot fit is read as before, with
+  nothing tried; any other read whose rows pass the size is abandoned and read as
+  before, and that version is not tried again.
   The least recently used entries go first, except those the running script
   reads, which stay until it ends. `reset` empties the cache.
-- **Cost:** a read that is not held yet reads its columns of the whole source,
-  without skipping row groups by the query's filters, and holds them while the
-  query runs over them.
+- **Cost:** holding a source reads the query's columns of all of it, without
+  skipping row groups by the query's filters. So a read whose `WHERE` skips row
+  groups of a Parquet file, or files of a Delta or Iceberg table, goes past the
+  cache and is read as before, until the reads let past add up to one read of the
+  whole: a query that takes 3 of 220 row groups runs 73 times that way, and the
+  next one fills the cache. A read that skips nothing is held at once, as is one
+  narrowed only by a join's keys, which are not known when the choice is made.
 
 The status of each `run` carries the cache's counts: `hits` and `misses` (reads
-held anew) of that script, and the `bytes` and `entries` the cache holds after
+held anew; a read that goes past the cache is neither) of that script, and the `bytes` and `entries` the cache holds after
 it:
 
 ```text

@@ -576,7 +576,7 @@ pub fn materializeNamed(env: *Env, opts: RunOptions, name: []const u8, lanes_use
 /// memory, read by joins of a comma FROM whose WHERE names its columns bare); the
 /// bindings themselves when none was. Never planned from: the plan reads a held one
 /// from memory.
-fn namedBindings(env: *Env) !*const std.StringHashMap(ast.Pipeline) {
+pub fn namedBindings(env: *Env) !*const std.StringHashMap(ast.Pipeline) {
     if (env.materialized.count() == 0) return env.bindings;
     const out = try env.arena.create(std.StringHashMap(ast.Pipeline));
     out.* = try env.bindings.cloneWithAllocator(env.arena);

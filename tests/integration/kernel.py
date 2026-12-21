@@ -291,7 +291,7 @@ def scan_cache(binary, lanes):
         want, ost = o.run(script, **kw)
         return rows(got), st, rows(want), ost
 
-    got, st, want, _ = both(q, params={"lo": 10, "hi": 90000})
+    got, st, want, _ = both(q, params={"lo": 0, "hi": 199999})
     c = st.get("scan_cache") or {}
     report(f"{tag}: a first read is held, its rows as a plain read gives them",
            st["ok"] and got == want and len(got) == 7 and c.get("misses") == 1 and c.get("hits") == 0 and c.get("entries") == 1, (st, got[:2], want[:2]))
@@ -300,7 +300,7 @@ def scan_cache(binary, lanes):
     report(f"{tag}: a later read with other PARAM values is served from memory, filtered by them",
            st["ok"] and got == want and c.get("hits") == 1 and c.get("misses") == 0 and st.get("rows_read") == 0, (st, got[:2], want[:2]))
 
-    wide = f"SELECT note, count(*) AS n FROM '{pq}' WHERE id < 50 GROUP BY note ORDER BY note;"
+    wide = f"SELECT note, count(*) AS n FROM '{pq}' WHERE id % 4000 < 50 GROUP BY note ORDER BY note;"
     got, st, want, _ = both(wide)
     c = st.get("scan_cache") or {}
     report(f"{tag}: a read of a column the entry lacks reads both sets into one entry",
@@ -375,13 +375,89 @@ def scan_cache(binary, lanes):
     o.close()
 
 
+def scan_cache_selective(binary, lanes):
+    """`--scan-cache` under filters that skip row groups: such reads go past the cache
+    until they add up to a whole one, and one that cannot fit is not tried."""
+    tag = f"scan cache -j {lanes}"
+    o = Kernel(binary, "--format", "json", "-j", lanes)
+    d = tempfile.mkdtemp()
+    pq = os.path.join(d, "t.parquet")
+    make = (f"LOAD INTO '{pq}' AS SELECT range AS id, 'k' || lpad(CAST(range AS VARCHAR), 8, '0') AS k, "
+            f"range % 97 AS v, 'text number ' || CAST(range AS VARCHAR) AS t FROM RANGE(1000000);")
+    _, st = o.run(make)
+    _, st2 = o.run(f"SELECT count(*) AS n, sum(id) AS s FROM '{pq}';")
+    groups = st2["cost"]["row_groups_read"]
+    report(f"{tag}: a sorted file of many row groups is written", st["ok"] and groups >= 8, (st, st2))
+
+    def counts(st):
+        c = st.get("scan_cache") or {}
+        return c.get("misses"), c.get("hits"), c.get("entries")
+
+    one = "k00123456"
+    shapes = {
+        "a WHERE": f"SELECT id, v FROM '{pq}' WHERE k = '{one}';",
+        "an IN list": f"SELECT id, v FROM '{pq}' WHERE k IN ('{one}', 'k00123999');",
+        "a PARAM": f"PARAM k0 STRING DEFAULT '{one}';\nSELECT id, v FROM '{pq}' WHERE k = $k0;",
+        "a WHERE past a join": f"SELECT p.id, b.w FROM '{pq}' p JOIN (VALUES ('{one}', 1), ('zz', 2)) b(k, w) ON b.k = p.k WHERE p.k = '{one}';",
+        "a WHERE on a joined side": f"SELECT p.id, b.w FROM (VALUES ('{one}', 1), ('zz', 2)) b(k, w) JOIN '{pq}' p ON b.k = p.k WHERE p.k = '{one}';",
+        "a CTE's WHERE": f"WITH c AS (SELECT id, k FROM '{pq}' WHERE k = '{one}') SELECT id FROM c;",
+        "a WHERE on a CTE": f"WITH c AS (SELECT id, k FROM '{pq}') SELECT id FROM c WHERE k = '{one}';",
+    }
+    for name, script in shapes.items():
+        k = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB")
+        got, st = k.run(script)
+        want, _ = o.run(script)
+        report(f"{tag}: {name} that skips row groups reads past the cache",
+               st["ok"] and rows(got) == rows(want) and len(rows(got)) >= 1 and counts(st) == (0, 0, 0)
+               and st["cost"]["row_groups_read"] == 1, (st, rows(got), rows(want)))
+        k.close()
+
+    k = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB")
+    ran, same = [], True
+    for i in range(2 * groups):
+        script = f"SELECT id, v FROM '{pq}' WHERE k = 'k{(i * 100003) % 1000000:08d}';"
+        got, st = k.run(script)
+        want, _ = o.run(script)
+        same = same and st["ok"] and rows(got) == rows(want) and len(rows(got)) == 1
+        ran.append(counts(st)[:2])
+    first = ran.index((1, 0)) if (1, 0) in ran else -1
+    report(f"{tag}: reads let past fill the cache once they add up to a whole one, and the rest are served by it",
+           same and groups - 3 <= first <= groups + 1 and ran[:first] == [(0, 0)] * first and ran[first + 1:] == [(0, 1)] * (2 * groups - first - 1), (groups, ran))
+
+    _, st = o.run(make.replace("range % 97", "range % 89"))
+    script = f"SELECT id, v FROM '{pq}' WHERE k = '{one}';"
+    got, st = k.run(script)
+    want, _ = o.run(script)
+    report(f"{tag}: a filtered read of the file rewritten goes past its old rows",
+           st["ok"] and rows(got) == rows(want) == [{"id": 123456, "v": 123456 % 89}] and counts(st) == (0, 0, 0), (st, rows(got), rows(want)))
+    script = f"SELECT count(*) AS n, sum(v) AS s FROM '{pq}';"
+    got, st = k.run(script)
+    want, _ = o.run(script)
+    report(f"{tag}: a read no filter narrows is held at once", rows(got) == rows(want) and counts(st) == (1, 0, 1), (st, rows(got), rows(want)))
+    k.close()
+
+    small = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "12MB")
+    wide = f"SELECT count(DISTINCT t) AS n, max(k) AS m, sum(id) AS s FROM '{pq}';"
+    got, st = small.run(wide)
+    want, ost = o.run(wide)
+    narrow = f"SELECT sum(v) AS s FROM '{pq}';"
+    got2, st2 = small.run(narrow)
+    want2, _ = o.run(narrow)
+    report(f"{tag}: columns the footer shows cannot fit are read once, not tried, and others of the file are still held",
+           st["ok"] and rows(got) == rows(want) and counts(st) == (0, 0, 0) and st["cost"]["row_groups_read"] == groups
+           and st["cost"]["bytes_read"] <= ost["cost"]["bytes_read"] * 1.1
+           and rows(got2) == rows(want2) and counts(st2) == (1, 0, 1), (st, ost, st2))
+    small.close()
+    o.close()
+
+
 def scan_cache_remote(binary, base):
     """`--scan-cache` over an object store: a blob checked by its ETag, a Delta table by its log."""
     tag = f"scan cache {base.split(':')[0]}"
     k = Kernel(binary, "--format", "json", "-j", "4", "--scan-cache", "256MB")
     o = Kernel(binary, "--format", "json", "-j", "4")
     blob = base + "sc.parquet"
-    _, st = o.run(f"LOAD INTO '{blob}' AS SELECT range AS id, range % 5 AS g FROM range(50000);")
+    _, st = o.run(f"LOAD INTO '{blob}' AS SELECT range AS id, range % 5 AS g, 'text ' || CAST(range AS VARCHAR) AS t FROM range(50000);")
     report(f"{tag}: the blob is written", st["ok"], st)
     q = f"PARAM m INT DEFAULT 0;\nSELECT g, count(*) AS n FROM '{blob}' WHERE id >= $m GROUP BY g ORDER BY g;"
 
@@ -395,6 +471,7 @@ def scan_cache_remote(binary, base):
     c1, c2 = st.get("scan_cache") or {}, st2.get("scan_cache") or {}
     report(f"{tag}: a blob read is held, then served for other PARAM values",
            st["ok"] and st2["ok"] and got == want and got2 == want2 and c1.get("misses") == 1 and c2.get("hits") == 1, (st, st2))
+    report(f"{tag}: a Parquet blob is held in the columns the query takes, as its footer names them", 0 < c1.get("bytes", 0) < 1000000, st)
     _, st = o.run(f"LOAD INTO '{blob}' AS SELECT range AS id, 7 AS g FROM range(30);")
     got, st, want = both(q, params={"m": 0})
     c = st.get("scan_cache") or {}
@@ -1216,6 +1293,8 @@ def main(binary):
     catalog_cache(binary)
     scan_cache(binary, "1")
     scan_cache(binary, "4")
+    scan_cache_selective(binary, "1")
+    scan_cache_selective(binary, "4")
     cost(binary)
     result_columns(binary)
     sandbox(binary)

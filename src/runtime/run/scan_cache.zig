@@ -20,9 +20,17 @@
 //! them, or more, serves the read a view of exactly those; one holding fewer is
 //! replaced by a read of both sets, so one source keeps one entry.
 //!
-//! Memory: entries share the budget and never spill. A read is held only while its
-//! rows fit in the budget; one past it is abandoned and read as before, and that
-//! version is not tried again. Admitting an entry evicts the least recently used
+//! What is filled when: holding a source reads its columns whole, without the row
+//! groups or table files the query's filters would skip. So a read whose filters skip
+//! some is let past the cache, and read as before, until the reads let past add up to
+//! one of the whole; the next one fills it. Sources read once by a few keys are then
+//! never read whole, and one read often costs at most twice what holding it at once
+//! would have. Only filters count: what a join's keys will skip is not known yet.
+//!
+//! Memory: entries share the budget and never spill. A Parquet file whose footer
+//! shows that the columns cannot fit in the budget is read as before, with nothing
+//! tried. Any other read is held only while its rows fit; one past it is abandoned
+//! and read as before, and that version is not tried again. Admitting an entry evicts the least recently used
 //! entries no running statement reads; the entries the running request reads stay
 //! until it ends, so the budget may be passed by them until the next request.
 //!
@@ -44,7 +52,14 @@ const Env = env_mod.Env;
 const RunOptions = env_mod.RunOptions;
 const HeldTable = @import("../held.zig").HeldTable;
 const analyze = @import("../analyze.zig");
+const Bound = pqread.Bound;
+const filterBounds = @import("../plan.zig").filterBounds;
+const hoistFilters = @import("../pushdown.zig").hoistFilters;
+const namedBindings = @import("output.zig").namedBindings;
+const pqheld = @import("../connect/pqheld.zig");
+const pqread = @import("../../format/parquet/read.zig");
 const readProjection = @import("../plan.zig").readProjection;
+const rightStagesFor = @import("../plan.zig").rightStagesFor;
 const resolveFolder = @import("../connect/source.zig").resolveFolder;
 const offlineSchema = @import("../analyze/targets.zig").offlineSchema;
 const runInto = @import("output.zig").runInto;
@@ -54,8 +69,8 @@ pub const ScanCache = struct {
     budget: u64,
     bytes: u64 = 0,
     entries: std.ArrayListUnmanaged(*Entry) = .empty,
-    /// Source versions whose rows did not fit in the budget.
-    too_big: std.ArrayListUnmanaged(Seen) = .empty,
+    /// What reads the cache did not hold told of their sources.
+    seen: std.ArrayListUnmanaged(Seen) = .empty,
     tick: u64 = 0,
     /// The running request; an entry it read is not evicted before it ends.
     request: u64 = 0,
@@ -76,7 +91,14 @@ pub const ScanCache = struct {
         dead: bool = false,
     };
 
-    const Seen = struct { key: []const u8, version: u64 };
+    const Seen = struct {
+        key: []const u8,
+        version: u64,
+        /// Its rows did not fit in the budget.
+        too_big: bool = false,
+        /// The whole reads that those let past the cache add up to.
+        read: f64 = 0,
+    };
 
     pub fn init(gpa: std.mem.Allocator, budget: u64) ScanCache {
         return .{ .gpa = gpa, .budget = budget };
@@ -85,15 +107,15 @@ pub const ScanCache = struct {
     pub fn deinit(self: *ScanCache) void {
         self.clear();
         self.entries.deinit(self.gpa);
-        self.too_big.deinit(self.gpa);
+        self.seen.deinit(self.gpa);
     }
 
     /// Drops every entry, as a session's `reset` does.
     pub fn clear(self: *ScanCache) void {
         for (self.entries.items) |e| self.free(e);
         self.entries.clearRetainingCapacity();
-        for (self.too_big.items) |s| self.gpa.free(s.key);
-        self.too_big.clearRetainingCapacity();
+        for (self.seen.items) |s| self.gpa.free(s.key);
+        self.seen.clearRetainingCapacity();
         self.bytes = 0;
     }
 
@@ -148,18 +170,31 @@ pub const ScanCache = struct {
     }
 
     fn tooBig(self: *const ScanCache, key: []const u8, version: u64) bool {
-        for (self.too_big.items) |s| if (s.version == version and std.mem.eql(u8, s.key, key)) return true;
+        for (self.seen.items) |s| if (s.version == version and std.mem.eql(u8, s.key, key)) return s.too_big;
         return false;
     }
 
-    fn markTooBig(self: *ScanCache, key: []const u8, version: u64) !void {
-        for (self.too_big.items) |*s| if (std.mem.eql(u8, s.key, key)) {
-            s.version = version;
-            return;
+    /// What is known of `key` at `version`, nothing yet for a version not met before.
+    fn seenAt(self: *ScanCache, key: []const u8, version: u64) !*Seen {
+        for (self.seen.items) |*s| if (std.mem.eql(u8, s.key, key)) {
+            if (s.version != version) s.* = .{ .key = s.key, .version = version };
+            return s;
         };
         const own = try self.gpa.dupe(u8, key);
         errdefer self.gpa.free(own);
-        try self.too_big.append(self.gpa, .{ .key = own, .version = version });
+        try self.seen.append(self.gpa, .{ .key = own, .version = version });
+        return &self.seen.items[self.seen.items.len - 1];
+    }
+
+    /// Whether a read taking `share` of its columns' bytes goes past the cache; once
+    /// those let past add up to one whole read, it does not.
+    fn letPast(self: *ScanCache, key: []const u8, version: u64, share: f64) !bool {
+        if (share >= 1) return false;
+        const s = try self.seenAt(key, version);
+        s.read += share;
+        if (s.read < 1) return true;
+        s.read = 0;
+        return false;
     }
 
     fn touch(self: *ScanCache, e: *Entry) void {
@@ -224,32 +259,57 @@ const ref_prefix = "\x00scan_cache";
 /// caller to restore. Each name the run gets is put in `held`, for the caller to drop.
 pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype) anyerror![]const ast.Stage {
     if (env.scan_cache == null) return stages;
-    return applyAt(env, opts, stages, lanes_used, batch_arena, held, swapped, 0);
+    return applyAt(env, opts, stages, lanes_used, batch_arena, held, swapped, .{ .stages = stages }, 0);
 }
 
-fn applyAt(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype, depth: usize) anyerror![]const ast.Stage {
+/// Where a read stands in its statement, for the filters that reach it: at the head
+/// of `stages`, or of the binding `side` that they join.
+const Around = struct { stages: []const ast.Stage, side: ?[]const u8 = null };
+
+/// The filters on the read `at` places, wherever the statement wrote them, as the
+/// bounds its row groups and files are skipped by.
+fn boundsOn(env: *Env, at: Around) ![]const Bound {
+    var stages = try lowered(env, at.stages);
+    if (at.side) |name| {
+        const j = for (stages) |st| {
+            if (st.node == .join and std.mem.eql(u8, st.node.join.binding, name)) break st.node.join;
+        } else return &.{};
+        stages = try rightStagesFor(env, j, null);
+    }
+    if (stages.len == 0 or stages[0].node != .read) return &.{};
+    return filterBounds(env, stages[1..]);
+}
+
+/// `stages` with its parameters' values in its filters, each at the read or the join
+/// side it holds for.
+fn lowered(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
+    const known = try analyze.substFilterParams(env.arena, stages, env.params_expr);
+    return (try hoistFilters(env.arena, env.gpa, known, try namedBindings(env), env.tables)) orelse known;
+}
+
+fn applyAt(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype, at: Around, depth: usize) anyerror![]const ast.Stage {
     if (stages.len == 0 or depth > 16) return stages;
     var out = stages;
-    if (stages[0].node == .read) if (try serve(env, opts, stages[0], stages[1..], lanes_used, batch_arena)) |name| {
+    if (stages[0].node == .read) if (try serve(env, opts, stages[0], stages[1..], at, lanes_used, batch_arena)) |name| {
         try held.append(name);
         const copy = try env.arena.dupe(ast.Stage, stages);
         copy[0] = .{ .node = .{ .ref = name }, .pos = stages[0].pos };
         out = copy;
     };
     for (out) |st| switch (st.node) {
-        .ref => |name| try applyBinding(env, opts, name, lanes_used, batch_arena, held, swapped, depth),
-        .join => |j| try applyBinding(env, opts, j.binding, lanes_used, batch_arena, held, swapped, depth),
+        .ref => |name| try applyBinding(env, opts, name, lanes_used, batch_arena, held, swapped, at, depth),
+        .join => |j| try applyBinding(env, opts, j.binding, lanes_used, batch_arena, held, swapped, .{ .stages = stages, .side = j.binding }, depth),
         else => {},
     };
     return out;
 }
 
-fn applyBinding(env: *Env, opts: RunOptions, name: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype, depth: usize) anyerror!void {
+fn applyBinding(env: *Env, opts: RunOptions, name: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype, at: Around, depth: usize) anyerror!void {
     if (env.materialized.contains(name)) return;
     const b = env.bindings.getPtr(name) orelse return;
     for (swapped.items) |s| if (std.mem.eql(u8, s.name, name)) return;
     const was = b.*;
-    const now = try applyAt(env, opts, was.stages, lanes_used, batch_arena, held, swapped, depth + 1);
+    const now = try applyAt(env, opts, was.stages, lanes_used, batch_arena, held, swapped, at, depth + 1);
     if (now.ptr == was.stages.ptr) return;
     try swapped.append(.{ .name = name, .was = was });
     env.bindings.getPtr(name).?.stages = now;
@@ -257,7 +317,7 @@ fn applyBinding(env: *Env, opts: RunOptions, name: []const u8, lanes_used: *usiz
 
 /// The name of held rows serving read `st`, which the stages `after` follow, or
 /// null when it is read as before.
-fn serve(env: *Env, opts: RunOptions, st: ast.Stage, after: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!?[]const u8 {
+fn serve(env: *Env, opts: RunOptions, st: ast.Stage, after: []const ast.Stage, at: Around, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!?[]const u8 {
     const cache = env.scan_cache.?;
     const rd = st.node.read;
     if (!std.mem.eql(u8, rd.connector, "csv") or rd.form != .path) return null;
@@ -273,12 +333,15 @@ fn serve(env: *Env, opts: RunOptions, st: ast.Stage, after: []const ast.Stage, l
         cache.hits += 1;
         return try hold(env, e, need, rd.form.path, "hit");
     };
-    const sch = offlineSchema(env.arena, rd, st.hints, env.tables);
-    const want = if (sch == null) null else try widen(env.arena, if (found) |e| e.table.schema else null, need);
+    const look = try lookAt(env, rd, st.hints, need, if (found) |e| e.table.schema else null, at);
+    if (look.held - look.held / 8 > cache.budget) return null;
+    if (try cache.letPast(key, version, look.share)) return null;
+    const sch = look.schema;
+    const want = look.want;
     var file_cols = std.array_list.Managed([]const u8).init(env.arena);
     if (sch) |s| for (s.fields) |f| try file_cols.append(f.name);
     const t = (try fill(env, opts, st, want, file_cols.items, lanes_used, batch_arena)) orelse {
-        try cache.markTooBig(key, version);
+        (try cache.seenAt(key, version)).too_big = true;
         return null;
     };
     if (sch == null) for (t.schema.fields) |f| try file_cols.append(f.name);
@@ -346,6 +409,88 @@ fn widen(arena: std.mem.Allocator, held: ?types.Schema, need: ?[]const []const u
     for (h.fields) |f| try out.append(f.name);
     for (n) |name| if (!ast.nameIn(out.items, name)) try out.append(name);
     return out.items;
+}
+
+/// What is known of a source before any of it is read.
+const Look = struct {
+    /// Its columns, null when only a read tells them.
+    schema: ?types.Schema,
+    /// The columns holding it would read, null for all.
+    want: ?[]const []const u8 = null,
+    /// About the least memory those would take: a text column's data as its pages hold
+    /// it, which a dictionary of nearly as many values as rows can pass by a little.
+    held: u64 = 0,
+    /// The part the query reads of the bytes of the columns it takes, its filters
+    /// skipping the rest.
+    share: f64 = 1,
+};
+
+/// Looks at the source of `rd`, whose columns `need` the query takes and `held` an
+/// entry has: at a Parquet file's footer, which its read then goes on from
+/// (`connect/pqheld.zig`), or at a table's log.
+fn lookAt(env: *Env, rd: ast.Read, hints: []const ast.Hint, need: ?[]const []const u8, held: ?types.Schema, at: Around) !Look {
+    const path = rd.form.path;
+    if (!lake.isTablePath(path) and pqread.Reader.isPath(path)) {
+        const r = pqheld.open(env, path, null) catch return .{ .schema = null };
+        defer if (!pqheld.giveBack(env, r)) r.close();
+        var out = Look{ .schema = r.schema, .want = try widen(env.arena, held, need) };
+        const bounds = try boundsOn(env, at);
+        var whole: u64 = 0;
+        var part: u64 = 0;
+        for (r.md.row_groups) |g| {
+            const reads = pqread.groupMayMatch(r.md.schema, r.leaves, g, bounds);
+            for (r.schema.fields, r.outputs) |f, *o| {
+                if (out.want) |w| if (!ast.nameIn(w, f.name)) continue;
+                const taken = if (need) |n| ast.nameIn(n, f.name) else true;
+                const leaves: []const usize = switch (o.*) {
+                    .leaf => |*i| i[0..1],
+                    .nested => |n| n.leaves,
+                };
+                var plain: u64 = 0;
+                for (leaves) |i| {
+                    const at_chunk = r.leaves[i].chunk_idx;
+                    const meta = (if (at_chunk < g.columns.len) g.columns[at_chunk].meta else null) orelse continue;
+                    const size = std.math.cast(u64, meta.total_compressed_size) orelse 0;
+                    if (taken) whole +|= size;
+                    if (taken and reads) part +|= size;
+                    plain +|= std.math.cast(u64, meta.total_uncompressed_size) orelse 0;
+                }
+                out.held +|= leastHeld(f.ty.kind, std.math.cast(u64, g.num_rows) orelse 0, plain);
+            }
+        }
+        out.share = shareOf(part, whole);
+        return out;
+    }
+    const sch = offlineSchema(env.arena, rd, hints, env.tables) orelse return .{ .schema = null };
+    var out = Look{ .schema = sch, .want = try widen(env.arena, held, need) };
+    const t = ((try resolveFolder(env, path, hints)) orelse return out).table orelse return out;
+    const bounds = try boundsOn(env, at);
+    var whole: u64 = 0;
+    var part: u64 = 0;
+    for (t.layout.files, 0..) |f, k| {
+        const size = f.size orelse return out;
+        whole +|= size;
+        if (!t.layout.pruned(k, bounds)) part +|= size;
+    }
+    out.share = shareOf(part, whole);
+    return out;
+}
+
+fn shareOf(part: u64, whole: u64) f64 {
+    if (whole == 0) return 1;
+    return @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole));
+}
+
+/// The least memory `rows` values of a `kind` column take, `plain` the bytes of its
+/// uncompressed pages; nothing is counted for a nested one.
+fn leastHeld(kind: types.TypeKind, rows: u64, plain: u64) u64 {
+    return switch (column.storageOf(kind)) {
+        .b => rows,
+        .i32 => rows *| 4,
+        .i64, .f64, .dec, .d64 => rows *| 8,
+        .bytes => @max(rows *| 4, plain),
+        .nested => 0,
+    };
 }
 
 /// The version of the source at `path`, or null when the cache cannot tell one.
@@ -503,6 +648,30 @@ test "scan cache: a newer version drops the old entry, once no running request r
     c.beginRequest();
     try testing.expect(c.find("b", 2) == null);
     try testing.expectEqual(@as(usize, 0), c.entries.items.len);
+}
+
+test "scan cache: reads a filter narrows go past until they add up to a whole one, counted anew for a newer version" {
+    var c = ScanCache.init(testing.allocator, 100);
+    defer c.deinit();
+    try testing.expect(!try c.letPast("a", 1, 1));
+    for (0..3) |_| try testing.expect(try c.letPast("a", 1, 0.25));
+    try testing.expect(try c.letPast("b", 1, 0.5));
+    try testing.expect(!try c.letPast("a", 1, 0.25));
+    try testing.expect(try c.letPast("a", 1, 0.75));
+    try testing.expect(try c.letPast("a", 2, 0.75));
+    try testing.expect(!try c.letPast("a", 2, 0.75));
+    for (0..9) |_| try testing.expect(try c.letPast("a", 2, 0));
+    (try c.seenAt("a", 2)).too_big = true;
+    try testing.expect(c.tooBig("a", 2) and !c.tooBig("a", 3) and !c.tooBig("b", 1));
+}
+
+test "scan cache: the least a column takes held is its rows' width, or for text what its pages hold" {
+    try testing.expectEqual(@as(u64, 800), leastHeld(.int, 100, 5));
+    try testing.expectEqual(@as(u64, 400), leastHeld(.date, 100, 5000));
+    try testing.expectEqual(@as(u64, 100), leastHeld(.bool, 100, 13));
+    try testing.expectEqual(@as(u64, 400), leastHeld(.string, 100, 13));
+    try testing.expectEqual(@as(u64, 5000), leastHeld(.string, 100, 5000));
+    try testing.expectEqual(@as(u64, 0), leastHeld(.array, 100, 5000));
 }
 
 test "scan cache: a key holds literal hints only, never a change feed" {
