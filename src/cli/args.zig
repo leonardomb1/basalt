@@ -215,6 +215,24 @@ test "sharedFlag: every command spells -j alike, and takes only its own groups" 
     try std.testing.expectEqual(obs.Level.info, f.log.level);
 }
 
+test "sharedFlag: --op-memory and --spill-cap take sizes, only for a command that takes memory flags" {
+    var w = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer w.deinit();
+    var argv = [_][:0]u8{ @constCast("basalt"), @constCast("kernel"), @constCast("--op-memory"), @constCast("64MB"), @constCast("--spill-cap"), @constCast("1GB"), @constCast("--spill-cap"), @constCast("lots") };
+    var f = Flags{};
+    try std.testing.expectEqual((env.RunOptions{}).op_memory, f.op_memory);
+    var i: usize = 2;
+    try std.testing.expect(!(try sharedFlag(&argv, &i, &f, .{ .output = true }, &w.writer)).?);
+    try std.testing.expect((try sharedFlag(&argv, &i, &f, .{ .memory = true }, &w.writer)).?);
+    try std.testing.expectEqual(@as(usize, 64 << 20), f.op_memory);
+    i = 4;
+    try std.testing.expect((try sharedFlag(&argv, &i, &f, .{ .memory = true }, &w.writer)).?);
+    try std.testing.expectEqual(@as(u64, 1 << 30), f.spill_cap);
+    i = 6;
+    try std.testing.expect((try sharedFlag(&argv, &i, &f, .{ .memory = true }, &w.writer)) == null);
+    try std.testing.expectEqualStrings("error: invalid --spill-cap `lots` — a size such as 512MB, 8GB or 2GiB\n", w.written());
+}
+
 test "ErrOut: a JSON error whose message or file is not UTF-8 still parses" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
@@ -278,10 +296,13 @@ pub const Flags = struct {
     format: ?env.StdoutFormat = null,
     max_rows: ?u64 = null,
     threads: ?usize = null,
+    op_memory: usize = (env.RunOptions{}).op_memory,
+    spill_cap: u64 = (env.RunOptions{}).spill_cap,
 };
 
-/// Which of the shared flags a command takes: logging, and output shape and lanes.
-pub const FlagSet = struct { log: bool = true, output: bool = false };
+/// Which of the shared flags a command takes: logging, output shape and lanes, and
+/// the memory and disk a run's operators hold (`--op-memory`, `--spill-cap`).
+pub const FlagSet = struct { log: bool = true, output: bool = false, memory: bool = false };
 
 /// Parse `args[i.*]` when it is one of `set`'s flags: true when it was, false when
 /// it is not one, null once a bad value has been reported (exit 2).
@@ -317,6 +338,19 @@ pub fn sharedFlag(args: [][:0]u8, i: *usize, f: *Flags, comptime set: FlagSet, s
         if (eql(u8, a, "--max-rows")) {
             const v = (try nextVal(args, i, a, stderr)) orelse return null;
             f.max_rows = std.fmt.parseInt(u64, v, 10) catch return badFlag(stderr, "invalid --max-rows `{s}`", .{v});
+            return true;
+        }
+    }
+    if (set.memory) {
+        if (eql(u8, a, "--spill-cap")) {
+            const v = (try nextVal(args, i, a, stderr)) orelse return null;
+            f.spill_cap = (try sizeFlag(v, a, stderr)) orelse return null;
+            return true;
+        }
+        if (eql(u8, a, "--op-memory")) {
+            const v = (try nextVal(args, i, a, stderr)) orelse return null;
+            const n = (try sizeFlag(v, a, stderr)) orelse return null;
+            f.op_memory = std.math.cast(usize, n) orelse return badFlag(stderr, "--op-memory `{s}` is more than this machine can address", .{v});
             return true;
         }
     }

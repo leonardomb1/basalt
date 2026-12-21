@@ -442,6 +442,26 @@ def cost(binary):
     k.close()
 
 
+def memory_limits(binary):
+    """A run's `op_memory` and `spill_cap` are its own, never above the kernel's flags."""
+    k = Kernel(binary, "--format", "json", "-j", "1", "--op-memory", "64MB", "--spill-cap", "1GB")
+    _, st = k.run("SELECT 1 AS x;", op_memory="128MB")
+    report("memory limits: a request asking more operator memory than the kernel's flag is refused, naming both",
+           not st["ok"] and st["error"]["msg"].startswith("`op_memory` 128 MB is above this kernel's --op-memory 64 MB"), st)
+    _, st = k.run("SELECT 1 AS x;", spill_cap=2 << 30)
+    report("memory limits: a request asking more spill than the kernel's flag is refused, naming both",
+           not st["ok"] and st["error"]["msg"].startswith("`spill_cap` 2 GB is above this kernel's --spill-cap 1 GB"), st)
+    _, st = k.run("SELECT 1 AS x;", op_memory="lots")
+    report("memory limits: a size that does not parse is refused", not st["ok"] and "byte count or a size" in st["error"]["msg"], st)
+    sort = "SELECT x FROM (SELECT range * 7919 % 400000 AS x FROM RANGE(400000)) ORDER BY x;"
+    _, st = k.run(sort, op_memory="1MB", spill_cap="4KB", max_rows=1)
+    report("memory limits: a sort held to the request's 1 MB spills, and past its 4 KB spill cap fails",
+           not st["ok"] and "--spill-cap" in st["error"]["msg"], st)
+    data, st = k.run(sort, max_rows=1)
+    report("memory limits: the same sort under the kernel's own flags runs", st["ok"] and rows(data) == [{"x": 0}], (data, st))
+    k.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 

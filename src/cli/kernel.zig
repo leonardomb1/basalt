@@ -37,8 +37,10 @@
 //!
 //! `id` is echoed on every frame the request produces; `params` binds PARAMs for
 //! that script only; `format` and `max_rows` override `--format` and
-//! `--max-rows` for that script. SIGINT also cancels the running script rather
-//! than killing the process.
+//! `--max-rows` for that script; `op_memory` and `spill_cap` (a byte count or a
+//! size, `"256MB"`) hold that run under the kernel's `--op-memory` and
+//! `--spill-cap`, and a request asking more than those is refused before it runs.
+//! SIGINT also cancels the running script rather than killing the process.
 //!
 //! Replies are frames on stdout. Each frame is a JSON header line, and a `data`
 //! header is followed by exactly `len` raw bytes:
@@ -104,7 +106,7 @@
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
 //! succeeds. A table LET (`LET t = TABLE (...)`) holds its rows so, in memory while
-//! the session's tables fit in the operator memory (2 GiB) and past it in a spill
+//! the session's tables fit in the run's operator memory (`--op-memory`, 2 GiB) and past it in a spill
 //! file under `$TMPDIR`, until it is declared anew or the session resets or ends;
 //! `declared` marks it `"table": true` with the `rows` it holds, and `check`,
 //! `complete` and `hover` know its columns. A declaration keeps the comment above it
@@ -124,6 +126,7 @@ const cli = @import("cli.zig");
 const include = @import("../lang/include.zig");
 const ast = @import("../lang/ast.zig");
 const runtime = @import("../runtime/run.zig");
+const env_mod = @import("../runtime/env.zig");
 const analyze = @import("../runtime/analyze.zig");
 const types = @import("../lang/types.zig");
 const parser = @import("../lang/sql_parser.zig");
@@ -138,6 +141,8 @@ const Request = struct {
     params: ?std.json.Value = null,
     format: ?[]const u8 = null,
     max_rows: ?u64 = null,
+    op_memory: ?std.json.Value = null,
+    spill_cap: ?std.json.Value = null,
     pos: ?usize = null,
     connect: bool = true,
     utf16: bool = false,
@@ -306,6 +311,9 @@ const Opts = struct {
     format: runtime.StdoutFormat = .arrow,
     max_rows: ?u64 = null,
     threads: ?usize = null,
+    /// `--op-memory` and `--spill-cap`: a run's, and the most a request may ask.
+    op_memory: usize = (runtime.RunOptions{}).op_memory,
+    spill_cap: u64 = (runtime.RunOptions{}).spill_cap,
     log: runtime.LogConfig = .{},
     /// The session's catalog answers, kept across its scripts until `reset`.
     catalog: ?*runtime.CatalogCache = null,
@@ -347,12 +355,12 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             scan_cache = runtime.ScanCache.init(alloc, n);
             continue;
         }
-        if (!((try sharedFlag(args, &i, &fl, .{ .output = true }, stderr)) orelse return 2)) {
+        if (!((try sharedFlag(args, &i, &fl, .{ .output = true, .memory = true }, stderr)) orelse return 2)) {
             try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{args[i]});
             return 2;
         }
     }
-    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
+    const opts = Opts{ .format = fl.format orelse .arrow, .max_rows = fl.max_rows, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -916,6 +924,56 @@ fn paramArgs(a: std.mem.Allocator, v: ?std.json.Value) ![]runtime.ParamArg {
     return out.items;
 }
 
+/// What a `run` request's run may use: the kernel's flags, or less where the request
+/// asks for less (`limitsFor`).
+const Limits = struct {
+    op_memory: usize,
+    spill_cap: u64,
+};
+
+/// A request's limits, or why they are refused before anything runs.
+const Asked = union(enum) { ok: Limits, refused: []const u8 };
+
+fn limitsFor(a: std.mem.Allocator, req: Request, opts: Opts) !Asked {
+    var l = Limits{ .op_memory = opts.op_memory, .spill_cap = opts.spill_cap };
+    var mem: u64 = opts.op_memory;
+    if (try sizeWithin(a, req.op_memory, "op_memory", "--op-memory", &mem)) |why| return .{ .refused = why };
+    l.op_memory = @intCast(mem);
+    if (try sizeWithin(a, req.spill_cap, "spill_cap", "--spill-cap", &l.spill_cap)) |why| return .{ .refused = why };
+    return .{ .ok = l };
+}
+
+/// A request's size `field`, a byte count or a size as the flags take one (`256MB`),
+/// put in `at`, which holds the kernel's own `flag` and the most it may be; a refusal
+/// when it is neither, or more.
+fn sizeWithin(a: std.mem.Allocator, v: ?std.json.Value, comptime field: []const u8, comptime flag: []const u8, at: *u64) !?[]const u8 {
+    const n = sizeField(v) catch return "`" ++ field ++ "` must be a byte count or a size such as 256MB, 8GB or 2GiB";
+    const got = n orelse return null;
+    if (got > at.*) return try msgfmt.allocPrint(a, "`" ++ field ++ "` {s} is above this kernel's " ++ flag ++ " {s}: a request may ask at most what the kernel was started with", .{ try sizeText(a, got), try sizeText(a, at.*) });
+    at.* = got;
+    return null;
+}
+
+/// A size field's bytes, null when it is absent.
+fn sizeField(v: ?std.json.Value) error{BadSize}!?u64 {
+    return switch (v orelse return null) {
+        .null => null,
+        .integer => |n| std.math.cast(u64, n) orelse error.BadSize,
+        .number_string, .string => |t| env_mod.parseByteSize(t) orelse error.BadSize,
+        else => error.BadSize,
+    };
+}
+
+/// `n` bytes exactly, in the largest unit that holds it whole: `2 GB`, `256 MB`, `1500 bytes`.
+fn sizeText(a: std.mem.Allocator, n: u64) ![]const u8 {
+    const units = [_]struct { u6, []const u8 }{ .{ 40, "TB" }, .{ 30, "GB" }, .{ 20, "MB" }, .{ 10, "KB" } };
+    for (units) |u| {
+        const one = @as(u64, 1) << u[0];
+        if (n >= one and n % one == 0) return msgfmt.allocPrint(a, "{d} {s}", .{ n >> u[0], u[1] });
+    }
+    return msgfmt.allocPrint(a, "{d} bytes", .{n});
+}
+
 fn declaresLet(pending: []const cli.Pending) bool {
     for (pending) |p| if (p.id.kind == .let) return true;
     return false;
@@ -1202,6 +1260,10 @@ fn runScript(
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
+    const lim = switch (try limitsFor(a, req, opts)) {
+        .ok => |l| l,
+        .refused => |why| return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = why } }),
+    };
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1246,6 +1308,8 @@ fn runScript(
                 .catalog_cache = opts.catalog,
                 .conn_pool = opts.conn_pool,
                 .scan_cache = opts.scan_cache,
+                .op_memory = lim.op_memory,
+                .spill_cap = lim.spill_cap,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
@@ -1333,6 +1397,8 @@ fn runScript(
             .on_result = cap.hook(),
             .progress_hook = .{ .ctx = &cap, .f = Capture.onProgress },
             .max_rows = req.max_rows orelse opts.max_rows,
+            .op_memory = lim.op_memory,
+            .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
@@ -1426,6 +1492,10 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
         return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
+    const lim = switch (try limitsFor(a, req, opts)) {
+        .ok => |l| l,
+        .refused => |why| return reply(a, out, req.id, .{ .ok = false, .@"error" = .{ .msg = why } }),
+    };
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1479,6 +1549,8 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
             .items = false,
             .line_base = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n")),
             .max_rows = req.max_rows orelse opts.max_rows,
+            .op_memory = lim.op_memory,
+            .spill_cap = lim.spill_cap,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
@@ -1557,6 +1629,42 @@ test "paramArgs: JSON scalars bind as the text a -p would carry" {
     try std.testing.expectError(error.BadParams, paramArgs(a, arr));
     const nested = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"o\":{}}", .{});
     try std.testing.expectError(error.BadParams, paramArgs(a, nested));
+}
+
+test "limitsFor: a run's op_memory and spill_cap are the request's, never above the kernel's" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const opts = Opts{ .op_memory = 2 << 30, .spill_cap = 8 << 30 };
+    const parse = struct {
+        fn f(al: std.mem.Allocator, line: []const u8) !Request {
+            return std.json.parseFromSliceLeaky(Request, al, line, .{ .ignore_unknown_fields = true });
+        }
+    }.f;
+    const own = (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"256MB\",\"spill_cap\":1048576}"), opts)).ok;
+    try std.testing.expectEqual(@as(usize, 256 << 20), own.op_memory);
+    try std.testing.expectEqual(@as(u64, 1 << 20), own.spill_cap);
+    const flags = (try limitsFor(a, try parse(a, "{\"op\":\"run\"}"), opts)).ok;
+    try std.testing.expectEqual(opts.op_memory, flags.op_memory);
+    try std.testing.expectEqual(opts.spill_cap, flags.spill_cap);
+    try std.testing.expectEqual(opts.op_memory, (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"2GB\"}"), opts)).ok.op_memory);
+    try std.testing.expectEqualStrings("`op_memory` 4 GB is above this kernel's --op-memory 2 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"op_memory\":\"4GB\"}"), opts)).refused);
+    try std.testing.expectEqualStrings("`spill_cap` 8589934593 bytes is above this kernel's --spill-cap 8 GB: a request may ask at most what the kernel was started with", (try limitsFor(a, try parse(a, "{\"op\":\"run\",\"spill_cap\":8589934593}"), opts)).refused);
+    for ([_][]const u8{ "\"lots\"", "-1", "1.5", "[1]" }) |bad| {
+        const line = try std.fmt.allocPrint(a, "{{\"op\":\"run\",\"spill_cap\":{s}}}", .{bad});
+        try std.testing.expectEqualStrings("`spill_cap` must be a byte count or a size such as 256MB, 8GB or 2GiB", (try limitsFor(a, try parse(a, line), opts)).refused);
+    }
+}
+
+test "sizeText: a size exactly, in the largest unit that holds it whole" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("2 GB", try sizeText(a, 2 << 30));
+    try std.testing.expectEqualStrings("1536 MB", try sizeText(a, 3 << 29));
+    try std.testing.expectEqualStrings("64 KB", try sizeText(a, 64 << 10));
+    try std.testing.expectEqualStrings("1500 bytes", try sizeText(a, 1500));
+    try std.testing.expectEqualStrings("0 bytes", try sizeText(a, 0));
 }
 
 test "headOf: a line's op and id, an empty op for a line that is not a request" {

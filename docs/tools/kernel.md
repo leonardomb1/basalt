@@ -23,7 +23,7 @@ from the rows held, its query not run again (its `rows_read` counts none of
 them). It is a `LET` like any other: declaring `t` again — a table LET or a value
 LET, either replacing the other — runs the new declaration and lets the old rows
 go, and so do `reset` and the end of the session. The session's table LETs share
-one operator memory (2 GiB): a table whose rows would take more than is left keeps
+one operator memory (`--op-memory`, 2 GiB by default, or a run's `op_memory`): a table whose rows would take more than is left keeps
 the rest in a spill file under `$TMPDIR`, read back through the page cache, until
 it is let go. `declared` marks one `"table": true` with the `rows` it holds;
 `check` types a read of it by the columns held, `complete` offers `t` as a
@@ -183,7 +183,14 @@ left as it was: a `check`ed script's declarations are checked, not kept.
 run — those its `@include`s export to it too, a library's as `"st.name"`
 ([Scripts](../language/scripts.md)) — and a key that names no `PARAM` of the script or the session is refused
 (`check` lists it); `format` overrides `--format` (default `arrow`) and `max_rows` overrides
-`--max-rows` for that script. A `cancel`
+`--max-rows` for that script. `op_memory` and `spill_cap` give that script's run
+less operator memory or spill disk than the kernel's `--op-memory` and
+`--spill-cap` (2 GB and 8 GB unless the kernel was started with others; [Spilling
+to disk](cli.md#spilling-to-disk)), each a byte count or a size as the flags take
+one (`"op_memory": "256MB"`). One asking more than the kernel's is refused before
+anything runs, its error naming both (`` `op_memory` 4 GB is above this kernel's
+--op-memory 2 GB ``), so a service that starts the kernel sets the most any
+request may have. A `cancel`
 acts at once, even mid-script, on the `run` whose `id` it names, wherever that
 run is: a running one stops; one the kernel took but has not started yet stops
 before it starts; one still waiting its turn is dropped and answered `cancelled:
