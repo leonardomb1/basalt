@@ -148,6 +148,17 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
         .{ .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = whole_path },
         .{ .q = "SELECT k, count(*) AS c, sum(v) AS sv FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 3 OFFSET 2", .path = whole_path },
     }, false);
+    const spill_dir = try std.fs.path.join(ar.allocator(), &.{ base, "spill" });
+    const q = "SELECT k, count(*) AS c, sum(v) AS sv, min(v) AS mn, max(s) AS mx FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 10";
+    for ([_]struct { cut: u64, path: []const u8 }{
+        .{ .cut = no_cut, .path = "Path: parquet parallel aggregate partitioned to disk, " },
+        .{ .cut = 0, .path = cut_path ++ "10 by count" },
+    }) |c| {
+        const prof = try profileQ(alloc, &tmp, base, q, .{ .threads = 4, .cut_min_rows = c.cut, .op_memory = 1 << 20, .spill_dir = spill_dir });
+        defer alloc.free(prof);
+        errdefer std.debug.print("{s}\n", .{prof});
+        try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+    }
 }
 
 /// The aggregate's partition of a group keyed by the one INT `k`, or the one text `s`
