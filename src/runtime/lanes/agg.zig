@@ -846,6 +846,7 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
         .cut => {},
     }
     if (try agg_cut.finish(env, cut.?, m, pre_recs, la.serial(), shape.tail, w, opts, stats, lanes_used)) return true;
+    if (env.profile) |p| if (std.time.Instant.now()) |now| try p.phase("count the rows of each key hash cell, the cut then given up", now.since(cut.?.t0)) else |_| {};
     var again = fold;
     var plain = m.*;
     if (plain == .parquet) plain.parquet.tally = null;

@@ -176,7 +176,8 @@ The **summary** comes first:
 - **Row groups** read and skipped by their statistics, **Columns read** of
   those the files and tables offer, and how much **spilled to disk** at most.
 - The **phases** outside any operator: opening the sources, a parallel path's
-  merge and the writing of its result.
+  merge and the writing of its result, and a top-k cut's count when the cut gave
+  up after it and the whole aggregate read the input again.
 - **Top operators by own time**, with each one's share of the operator time.
 
 Then the **tree**, root first, the scan deepest; `<probe>` and `<build>` mark a

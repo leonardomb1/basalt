@@ -12,8 +12,8 @@
 //!
 //! The first read is the whole aggregate's own: its lanes fold and count (`Count`,
 //! through the fold's `seen`) until the first morsel's first `probe_rows` rows tell
-//! keys near unique, fewer than `keep` of them twice, and the fold carries on, its
-//! count dropped; else the lanes stop folding and only count, their partials dropped.
+//! whether they hold the cut's shape (`Probe.cuts`); if so the lanes stop folding and
+//! only count, their partials dropped, else the fold carries on, its count dropped.
 //! A cut decided against costs no read, one decided for a batch's fold a lane.
 //!
 //! The answer is the whole aggregate's. Only aggregates whose result does not follow
@@ -27,8 +27,9 @@
 //!
 //! It is not tried over a source not read twice alike (only local files and rows held
 //! in memory are), an input too small for a second read to pay
-//! (`RunOptions.cut_min_rows`) or fixed-width keys under a filter (`pays`); after the
-//! first read it gives up when the cells it would fold hold most rows.
+//! (`RunOptions.cut_min_rows`), or under a filter that reads more than the keys or
+//! whose keys are all fixed-width (`pays`); after the first read it gives up when the
+//! cells it would fold are many (`pick_cells_max`) and hold most rows.
 
 const std = @import("std");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -74,8 +75,15 @@ const pick_spread: usize = 4;
 /// The first morsel's rows whose keys, all coming once, tell keys near unique.
 const probe_rows: usize = 1 << 12;
 
-/// The cut keeps the groups of cells holding at most this share of the rows.
+/// A pick wider than `pick_cells_max` folds the groups of cells holding at most this
+/// share of the rows.
 const fold_share: u64 = 4;
+
+/// The cells a pick may take, as many times the groups it keeps, and fold whatever
+/// share of the rows they hold: so few cells hold few groups beyond the answer's, and
+/// with the count read done, folding them costs less than the whole aggregate read
+/// again. A pick wider, by ties at its floor or widened, can hold most groups.
+const pick_cells_max: usize = 2 * pick_spread;
 
 /// What the tail keeps: the first `keep` groups by the count at aggregate `count_at`.
 pub const TopK = struct { keep: usize, count_at: usize };
@@ -125,19 +133,38 @@ fn foldsAsWhole(plan: op.Aggregate) bool {
     return true;
 }
 
-/// Whether a second read can cost less than the aggregate it spares: not when every
-/// key is fixed-width and a filter thins the rows first. Such an aggregate folds what
-/// the filter leaves for less than the read (the ClickBench `GROUP BY SearchEngineID,
-/// ClientIP` under `WHERE SearchPhrase <> ''` folded in a quarter of its run).
-fn pays(plan: op.Aggregate, recs: []const analyze.Resolved) bool {
-    const filtered = for (recs) |r| {
-        if (r.plan == .filter) break true;
-    } else false;
+/// Whether a second read can cost less than the aggregate it spares. Under a filter
+/// the second read repeats the filter for every row it drops, while the fold spared
+/// covers only the rows it keeps: the cut is tried only when the filter reads nothing
+/// but group keys (read for the cells anyway, and tested per dictionary entry) and a
+/// key is text, as fixed-width keys fold what a filter leaves for less than a read.
+fn pays(arena: std.mem.Allocator, plan: op.Aggregate, recs: []const analyze.Resolved) !bool {
+    var filtered = false;
+    var refs = std.array_list.Managed(ast.QualName).init(arena);
+    for (recs) |r| {
+        if (r.plan != .filter) continue;
+        filtered = true;
+        refs.clearRetainingCapacity();
+        try ast.fieldsOf(r.plan.filter, &refs);
+        for (refs.items) |q| {
+            const fi = r.in.resolve(q.parts) orelse return false;
+            if (!isKey(plan, r.in.fields[fi])) return false;
+        }
+    }
     if (!filtered) return true;
     for (plan.by) |ci| switch (plan.in_schema.fields[ci].ty.kind) {
         .string, .bytes => return true,
         else => {},
     };
+    return false;
+}
+
+/// Whether `f` reaches `plan` as one of its group keys, by name and relation.
+fn isKey(plan: op.Aggregate, f: types.Schema.Field) bool {
+    for (plan.by) |ci| {
+        const k = plan.in_schema.fields[ci];
+        if (std.mem.eql(u8, k.name, f.name) and std.mem.eql(u8, k.rel, f.rel)) return true;
+    }
     return false;
 }
 
@@ -154,10 +181,11 @@ inline fn cellOf(h: u64) usize {
     return @intCast(h >> (64 - cell_bits));
 }
 
-/// The cells a cut folds, one bit each, the rows they hold and the largest count of
-/// a cell left out.
+/// The cells a cut folds, one bit each, how many, the rows they hold and the largest
+/// count of a cell left out.
 const Pick = struct {
     bits: []const u64,
+    cells: usize,
     rows: u64,
     left_max: u64,
 
@@ -169,15 +197,17 @@ const Pick = struct {
     fn atLeast(arena: std.mem.Allocator, counts: []const u64, floor: u64) !Pick {
         const bits = try arena.alloc(u64, cell_count / 64);
         @memset(bits, 0);
+        var cells: usize = 0;
         var rows: u64 = 0;
         var left: u64 = 0;
         for (counts, 0..) |c, i| {
             if (c >= @max(floor, 1)) {
                 bits[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+                cells += 1;
                 rows += c;
             } else left = @max(left, c);
         }
-        return .{ .bits = bits, .rows = rows, .left_max = left };
+        return .{ .bits = bits, .cells = cells, .rows = rows, .left_max = left };
     }
 };
 
@@ -300,7 +330,7 @@ pub const Tap = struct {
     fn judge(self: *Tap) void {
         self.probe.done = true;
         if (self.probe.rows == 0) return;
-        self.count.decide(if (self.probe.unique(self.count.cut.keep)) .whole else .cut);
+        self.count.decide(if (self.probe.cuts(self.count.cut.keep)) .cut else .whole);
     }
 
     /// The rest of the worker's rows counted, once its fold stopped for the cut.
@@ -342,13 +372,16 @@ const Probe = struct {
         if (self.rows >= probe_rows) self.done = true;
     }
 
-    /// Whether at least `keep` keys came and fewer than `keep` came twice.
-    fn unique(self: *const Probe, keep: usize) bool {
-        if (self.seen.count() < keep) return false;
+    /// Whether the keys seen have the shape a cut holds on: as many as the cells it
+    /// folds first (`keep * pick_spread`), which a filter leaving few rows falls short
+    /// of, and `keep` of them twice (not near unique). Short of either, the cut would
+    /// give up after its count.
+    fn cuts(self: *const Probe, keep: usize) bool {
+        if (self.seen.count() < keep * pick_spread) return false;
         var twice: usize = 0;
         var it = self.seen.valueIterator();
         while (it.next()) |v| twice += @intFromBool(v.* >= 2);
-        return twice < keep;
+        return twice >= keep;
     }
 };
 
@@ -514,7 +547,7 @@ fn partitionOrder(arena: std.mem.Allocator, set: *const op.Aggregate.GroupSet) !
 /// by count and the cut could pay; null when it is not tried.
 pub fn prepare(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: op.Aggregate, tail: []const ast.Stage, opts: RunOptions) !?*Count {
     const arena = env.arena;
-    if (!foldsAsWhole(plan) or !rereads(m) or !pays(plan, recs)) return null;
+    if (!foldsAsWhole(plan) or !rereads(m) or !try pays(arena, plan, recs)) return null;
     const after = try chainAt(env, plan.out_schema.*, tail);
     const cut = (try topK(arena, plan, after.recs)) orelse return null;
     if (!op.Aggregate.finishesAlways(plan.aggs) and topNTail(tail) == null) return null;
@@ -540,15 +573,18 @@ pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Res
     if (c.over) return false;
     const n = c.rows;
     const floor = try kthLargest(arena, c.cells, cut.keep * pick_spread);
-    if (floor == 0) return false;
+    if (floor == 0) {
+        env.log.log(.debug, "top-{d} cut: fewer than {d} key hash cells counted; the whole aggregate runs", .{ cut.keep, cut.keep * pick_spread });
+        return false;
+    }
     var pick = try Pick.atLeast(arena, c.cells, floor);
 
     var again = m.*;
     if (again == .parquet) again.parquet.tally = null;
     var widened = false;
     while (true) {
-        if (pick.rows * fold_share > n) {
-            env.log.log(.debug, "top-{d} cut: the cells it would fold hold {d} of {d} rows; the whole aggregate runs", .{ cut.keep, pick.rows, n });
+        if (pick.cells > cut.keep * pick_cells_max and pick.rows * fold_share > n) {
+            env.log.log(.debug, "top-{d} cut: the {d} cells it would fold hold {d} of {d} rows; the whole aggregate runs", .{ cut.keep, pick.cells, pick.rows, n });
             return false;
         }
         var read2 = obs.RowCounter{};
@@ -580,11 +616,9 @@ pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Res
         if (last > pick.left_max or pick.left_max == 0) {
             if (env.profile) |p| if (cs.top) |top| if (cs.below) |below| try p.graftPulled(top, below);
             try write(env, plan, groups, after, w, stats);
-            var picked: usize = 0;
-            for (pick.bits) |x| picked += @popCount(x);
-            env.log.log(.info, "top-{d} groups by count: {d} rows of {d} key hash cells of {d} folded, {d} groups", .{ cut.keep, pick.rows, picked, cell_count, set.len });
+            env.log.log(.info, "top-{d} groups by count: {d} rows of {d} key hash cells of {d} folded, {d} groups", .{ cut.keep, pick.rows, pick.cells, cell_count, set.len });
             if (env.profile) |p| {
-                p.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate cut to its top {d} by count, {d} of {d} key hash cells folded ({d} of {d} rows), {d} {s}", .{ m.label(), cut.keep, picked, cell_count, pick.rows, n, m.count(), m.unitName() });
+                p.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate cut to its top {d} by count, {d} of {d} key hash cells folded ({d} of {d} rows), {d} {s}", .{ m.label(), cut.keep, pick.cells, cell_count, pick.rows, n, m.count(), m.unitName() });
                 try p.phase("count the rows of each key hash cell", t1.since(c.t0));
                 try p.phase("fold the groups of the cells picked", t2.since(t1));
                 try p.phase("write the groups", (std.time.Instant.now() catch t2).since(t2));
@@ -640,17 +674,30 @@ test "a pick holds the cells counting at least its floor, and the largest left o
     const p = try Pick.atLeast(a, counts, 7);
     try std.testing.expect(p.has(3) and p.has(64) and p.has(cell_count - 1));
     try std.testing.expect(!p.has(100) and !p.has(0));
+    try std.testing.expectEqual(@as(usize, 3), p.cells);
     try std.testing.expectEqual(@as(u64, 59), p.rows);
     try std.testing.expectEqual(@as(u64, 6), p.left_max);
 }
 
-test "the probe calls keys near unique only past `keep` keys, fewer than `keep` of them twice" {
+/// Whether a probe over `heavy` coming `times` times each and the keys 1 to `light`
+/// once each calls for a cut keeping `keep` groups.
+fn probeCuts(heavy: []const u64, times: usize, light: u64, keep: usize) !bool {
+    const a = std.testing.allocator;
+    var hs = std.ArrayListUnmanaged(u64).empty;
+    defer hs.deinit(a);
+    for (heavy) |h| try hs.appendNTimes(a, h, times);
+    for (1..light + 1) |k| try hs.append(a, k);
     var p = Probe{};
-    defer p.seen.deinit(std.testing.allocator);
-    try p.add(std.testing.allocator, &.{ 1, 2, 3, 4, 4 });
-    try std.testing.expect(!p.unique(6));
-    try std.testing.expect(p.unique(2));
-    try p.add(std.testing.allocator, &.{ 1, 2 });
-    try std.testing.expect(!p.unique(2));
-    try std.testing.expect(p.unique(4));
+    defer p.seen.deinit(a);
+    try p.add(a, hs.items);
+    return p.cuts(keep);
+}
+
+test "the probe calls a cut only on keys enough for the cells it folds first and not near unique, one key on most rows included" {
+    try std.testing.expect(try probeCuts(&.{ 100, 101 }, 3, 40, 1));
+    try std.testing.expect(!try probeCuts(&.{100}, 3, 2, 1));
+    try std.testing.expect(!try probeCuts(&.{}, 0, 60, 1));
+    try std.testing.expect(!try probeCuts(&.{100}, 2, 60, 2));
+    try std.testing.expect(try probeCuts(&.{100}, 400, 30, 1));
+    try std.testing.expect(try probeCuts(&.{ 100, 101, 102 }, 4, 200, 3));
 }

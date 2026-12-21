@@ -139,7 +139,8 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
     try writeSkewed(ar.allocator(), try std.fs.path.join(ar.allocator(), &.{ base, "t.parquet" }), 40_000);
     try expectAlike(alloc, &tmp, base, &.{
         .{ .q = "SELECT k, count(*) AS c, sum(v) AS sv, min(v) AS mn, max(s) AS mx FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 10", .path = cut_path ++ "10 by count" },
-        .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY s ORDER BY c DESC, s LIMIT 7 OFFSET 3", .path = cut_path ++ "10 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE s <> 's3' GROUP BY s ORDER BY c DESC, s LIMIT 7 OFFSET 3", .path = cut_path ++ "10 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY s ORDER BY c DESC, s LIMIT 7 OFFSET 3", .path = whole_path },
         .{ .q = "SELECT k, g, count(*) AS c, max(v) AS mv FROM '$B/t.parquet' GROUP BY k, g ORDER BY c DESC, k, g LIMIT 12", .path = cut_path ++ "12 by count" },
         .{ .q = "SELECT count(*) AS c, k FROM '$B/t.parquet' GROUP BY k ORDER BY count(*) DESC LIMIT 5", .path = cut_path ++ "5 by count" },
         .{ .q = "SELECT g, count(*) AS c FROM '$B/t.parquet' GROUP BY g ORDER BY c DESC, g LIMIT 50", .path = whole_path },
@@ -158,6 +159,43 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
         defer alloc.free(prof);
         errdefer std.debug.print("{s}\n", .{prof});
         try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+    }
+}
+
+test "a top-k cut never reads its input again for the whole aggregate: a key on most rows is cut, a filter leaving fewer keys than the cut folds first keeps the whole aggregate" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeSkewed(a, try std.fs.path.join(a, &.{ base, "t.parquet" }), 40_000);
+    var keys = std.array_list.Managed(?i64).init(a);
+    for (0..32_000) |_| try keys.append(0);
+    for (1..31) |k| for (0..240 - 4 * k) |_| try keys.append(@intCast(k));
+    var light: i64 = 1000;
+    while (keys.items.len < 40_000) : (light += 1) try keys.append(light);
+    var prng = std.Random.DefaultPrng.init(0xd0e);
+    prng.random().shuffle(?i64, keys.items);
+    try writeKeys(a, try std.fs.path.join(a, &.{ base, "d.parquet" }), keys.items);
+    for ([_]Case{
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/d.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = cut_path ++ "5 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/d.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 5", .path = cut_path ++ "5 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE s = 's1' OR s = 's2' GROUP BY s ORDER BY c DESC LIMIT 2", .path = whole_path },
+    }) |c| {
+        const q = c.q;
+        errdefer std.debug.print("case: {s}\n", .{q});
+        const prof = try profileQ(alloc, &tmp, base, q, .{ .threads = 4, .cut_min_rows = 0 });
+        defer alloc.free(prof);
+        errdefer std.debug.print("{s}\n", .{prof});
+        try std.testing.expect(std.mem.indexOf(u8, prof, "the cut then given up") == null);
+        try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+        const want = try runQ(alloc, &tmp, base, q, .{ .threads = 1, .cut_min_rows = no_cut });
+        defer alloc.free(want);
+        const got = try runQ(alloc, &tmp, base, q, .{ .threads = 4, .cut_min_rows = 0 });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(want, got);
     }
 }
 
