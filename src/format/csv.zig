@@ -564,11 +564,14 @@ pub const MappedCsv = struct {
             opts.schema = schema.*;
             opts.whole = self.data;
             opts.source_name = self.path;
-            const r = try json.Reader.openMapped(scratch, scratch, self.chunk(i, n), opts);
+            const part = self.chunk(i, n);
+            const r = try json.Reader.openMapped(scratch, scratch, part, opts);
+            filemap.noteRead(part.len);
             return r.source();
         }
         const rd = try scratch.create(CsvSliceReader);
         rd.* = self.reader(i, n, schema);
+        filemap.noteRead(rd.data.len);
         return rd.source();
     }
 

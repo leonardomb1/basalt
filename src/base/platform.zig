@@ -187,6 +187,40 @@ pub fn syncDir(fd: std.posix.fd_t) std.posix.SyncError!void {
     return std.posix.fsync(fd);
 }
 
+/// The process's own CPU time (`getrusage`).
+pub const rusage = !wasm;
+
+/// Linux's per-process I/O counters, `/proc/self/io`.
+pub const procfs = builtin.target.os.tag == .linux;
+
+/// The CPU time the process has used, user and system, in microseconds; null without
+/// `rusage`.
+pub fn cpuMicros() ?u64 {
+    if (comptime !rusage) return null;
+    const ru = std.posix.getrusage(std.posix.rusage.SELF);
+    const us = struct {
+        fn of(t: std.posix.timeval) u64 {
+            return @as(u64, @intCast(@max(t.sec, 0))) * std.time.us_per_s + @as(u64, @intCast(@max(t.usec, 0)));
+        }
+    }.of;
+    return us(ru.utime) + us(ru.stime);
+}
+
+/// The bytes the process has read through `read`, `readv` and `pread`, every
+/// thread's, sockets, pipes and files alike but not memory maps (`rchar` in
+/// `/proc/self/io`); null without `procfs` or when it cannot be read.
+pub fn readBytes() ?u64 {
+    if (comptime !procfs) return null;
+    const f = std.fs.openFileAbsolute("/proc/self/io", .{}) catch return null;
+    defer f.close();
+    var buf: [512]u8 = undefined;
+    const n = f.read(&buf) catch return null;
+    const key = "rchar: ";
+    const at = std.mem.indexOf(u8, buf[0..n], key) orelse return null;
+    const rest = buf[at + key.len .. n];
+    return std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10) catch null;
+}
+
 test "spawn hands the thread its arguments and bounds it to its stack" {
     const T = struct {
         fn depth(n: usize) usize {
@@ -230,4 +264,23 @@ test "a cell answers each call as std.atomic.Value does" {
     var w = Cell(u64).init(std.math.maxInt(u64));
     try std.testing.expectEqual(std.math.maxInt(u64), w.fetchAdd(1, .monotonic));
     try std.testing.expectEqual(@as(u64, 0), w.load(.monotonic));
+}
+
+test "readBytes counts a file's bytes as the process reads them, and cpuMicros only grows" {
+    if (comptime !procfs) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = [_]u8{'x'} ** 65536;
+    try tmp.dir.writeFile(.{ .sub_path = "f", .data = &data });
+    const f = try tmp.dir.openFile("f", .{});
+    defer f.close();
+    const before = readBytes().?;
+    var buf: [65536]u8 = undefined;
+    try std.testing.expectEqual(buf.len, try f.readAll(&buf));
+    try std.testing.expect(readBytes().? - before >= buf.len);
+    const t0 = cpuMicros().?;
+    var x: u64 = 0;
+    for (0..1_000_000) |i| x +%= i *% i;
+    std.mem.doNotOptimizeAway(x);
+    try std.testing.expect(cpuMicros().? >= t0);
 }

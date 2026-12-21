@@ -9,6 +9,15 @@ const platform = @import("platform.zig");
 
 pub const Map = []align(std.heap.page_size_min) const u8;
 
+/// Bytes of mapped files that reads took rows from (`noteRead`), every thread's:
+/// what `platform.readBytes` cannot see, as a map is read without a syscall.
+pub var read_through: platform.Atomic(u64) = .init(0);
+
+/// `n` bytes of a mapping a read takes its rows from: a lane's chunk, an Arrow file.
+pub fn noteRead(n: usize) void {
+    _ = read_through.fetchAdd(n, .monotonic);
+}
+
 /// Without memory maps (`platform.mmap`), the file read whole into a buffer.
 pub fn whole(file: std.fs.File) !Map {
     const size = (try file.stat()).size;

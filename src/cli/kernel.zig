@@ -60,6 +60,8 @@
 //! included file's path, or `session` for a declaration an earlier script made),
 //! and whether it is `transient`. Logs and `PRINT` stay on stderr, warnings and
 //! errors only unless asked, and without the per-run summary the status carries.
+//! A run's status carries its `cost` (`Meter`): CPU time, bytes read and written
+//! out, and the Parquet row groups read and skipped.
 //!
 //! Unknown request fields are ignored, so a newer frontend can talk to an older
 //! kernel. Under `utf16`, `pos` and every offset and column a request is answered
@@ -112,6 +114,8 @@
 const std = @import("std");
 const pagecache = @import("../exec/pagecache.zig");
 const msgfmt = @import("../base/msgfmt.zig");
+const platform = @import("../base/platform.zig");
+const filemap = @import("../base/filemap.zig");
 const Flags = @import("args.zig").Flags;
 const sharedFlag = @import("args.zig").sharedFlag;
 const paramProblem = @import("args.zig").paramProblem;
@@ -703,6 +707,7 @@ fn readRequests(alloc: std.mem.Allocator, out: *Out, q: *Queue, side_q: *Queue) 
             }
         }
         _ = r.takeByte() catch return;
+        stdin_read.store(fr.pos, .monotonic);
     }
 }
 
@@ -772,6 +777,7 @@ const Status = struct {
     definition: ?[]const u8 = null,
     formatted: ?[]const u8 = null,
     scan_cache: ?runtime.ScanCache.Stats = null,
+    cost: ?Cost = null,
 };
 
 fn anyTruncated(results: ?[]const ResultFrame) bool {
@@ -810,6 +816,10 @@ fn reply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, st: Status) !void {
         try w.print(",\"rows_changed\":{d}", .{changed});
     }
     if (st.scan_cache) |c| try w.print(",\"scan_cache\":{{\"hits\":{d},\"misses\":{d},\"bytes\":{d},\"entries\":{d}}}", .{ c.hits, c.misses, c.bytes, c.entries });
+    if (st.cost) |c| {
+        try w.writeAll(",\"cost\":");
+        try writeObject(w, c);
+    }
     if (st.complete) |c| {
         try w.writeAll(",\"complete\":");
         try w.writeAll(c);
@@ -927,14 +937,52 @@ fn forgetUnset(decls: *cli.DeclStore, kept: []const cli.Pending, declared: []Dec
     return declared[0..n];
 }
 
-fn pump(out: *Out, fd: std.posix.fd_t, id: []const u8) void {
+fn pump(out: *Out, fd: std.posix.fd_t, id: []const u8, sent: *std.atomic.Value(u64)) void {
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
         const n = std.posix.read(fd, &buf) catch return;
         if (n == 0) return;
         out.data(id, buf[0..n]);
+        _ = sent.fetchAdd(n, .monotonic);
     }
 }
+
+/// The bytes the stdin thread has read of requests, its reader's position: the
+/// kernel's own reads, which a run's `bytes_read` leaves out.
+var stdin_read: std.atomic.Value(u64) = .init(0);
+
+/// What a run cost the process: CPU time, the bytes it read from files, objects,
+/// URLs and databases, the bytes of its output, and the row groups its Parquet reads
+/// read and skipped. `cpu_ms` and `bytes_read` are null where the platform cannot
+/// tell (`platform.cpuMicros`, `platform.readBytes`).
+const Cost = struct {
+    cpu_ms: ?u64,
+    bytes_read: ?u64,
+    bytes_out: u64,
+    row_groups_read: u64,
+    row_groups_skipped: u64,
+};
+
+/// The process's counters as a request starts, its cost their growth: every read the
+/// process made, less the kernel's own of stdin and of the pipe it forwards output
+/// through, plus what reads took from mapped files, which no syscall counts.
+const Meter = struct {
+    cpu_us: ?u64,
+    read: ?u64,
+    mapped: u64,
+    stdin: u64,
+
+    fn start() Meter {
+        return .{ .cpu_us = platform.cpuMicros(), .read = platform.readBytes(), .mapped = filemap.read_through.load(.monotonic), .stdin = stdin_read.load(.monotonic) };
+    }
+
+    fn cost(self: Meter, out_bytes: u64, summary: ?obs.Summary) Cost {
+        const cpu: ?u64 = if (self.cpu_us) |t0| (if (platform.cpuMicros()) |t| (t -| t0) / std.time.us_per_ms else null) else null;
+        const read: ?u64 = if (self.read) |r0| (if (platform.readBytes()) |r| (r -| r0) -| (stdin_read.load(.monotonic) -| self.stdin) -| out_bytes +| (filemap.read_through.load(.monotonic) -| self.mapped) else null) else null;
+        const pd = if (summary) |sm| sm.pushdown else obs.Summary.Pushdown{};
+        return .{ .cpu_ms = cpu, .bytes_read = read, .bytes_out = out_bytes, .row_groups_read = pd.row_groups -| pd.row_groups_skipped, .row_groups_skipped = pd.row_groups_skipped };
+    }
+};
 
 const Loads = struct { list: []const runtime.LoadDone, changes: []const runtime.ChangeDone = &.{}, summary: obs.Summary };
 
@@ -1009,6 +1057,8 @@ const Capture = struct {
     loads_mu: std.Thread.Mutex = .{},
     /// The script as sent, when columns count UTF-16 units of it (`utf16`).
     units: ?[]const u8 = null,
+    /// The bytes of output the pumps forwarded.
+    sent: std.atomic.Value(u64) = .init(0),
 
     fn start(self: *Capture) !void {
         const pipe = try std.posix.pipe2(.{ .CLOEXEC = true });
@@ -1018,7 +1068,7 @@ const Capture = struct {
             return e;
         };
         std.posix.close(pipe[1]);
-        self.thread = try std.Thread.spawn(.{}, pump, .{ self.out, pipe[0], self.id });
+        self.thread = try std.Thread.spawn(.{}, pump, .{ self.out, pipe[0], self.id, &self.sent });
         self.read_fd = pipe[0];
     }
 
@@ -1141,16 +1191,17 @@ fn runScript(
     req: Request,
     opts: Opts,
 ) !void {
+    const meter = Meter.start();
     if (opts.scan_cache) |c| c.beginRequest();
     const decls = shared.decls;
     const id = req.id orelse "";
     const script = req.script orelse
-        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`run` needs a `script`" } });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`run` needs a `script`" } });
     const params = paramArgs(a, req.params) catch
-        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`params` must be an object of scalar values" } });
     var format = opts.format;
     if (req.format) |f| format = std.meta.stringToEnum(runtime.StdoutFormat, f) orelse
-        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = "`format` must be table|json|csv|tsv|arrow|parquet|xlsx" } });
 
     const t0 = std.time.milliTimestamp();
     var pdiag: include.Diag = .{};
@@ -1161,12 +1212,12 @@ fn runScript(
             const pe = pdiag.parse;
             locate(&ei, text, text.len - script.len, pdiag.label, .{ .line = pe.line, .col = pe.col }, if (pe.end_line > 0) ast.Pos{ .line = pe.end_line, .col = pe.end_col } else null);
             if (req.utf16) inUnits(a, &ei, script);
-            return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = ei });
+            return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = ei });
         },
         error.OutOfMemory => return error.OutOfMemory,
     };
     for (params) |p| if (try paramProblem(a, entry.prog, p.key, .request)) |why|
-        return runReply(a, out, req.id, opts, .{ .ok = false, .@"error" = .{ .msg = why } });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .@"error" = .{ .msg = why } });
 
     const stands = try cli.declarationsStand(a, decls, entry);
     const kept: []const cli.Pending = if (stands) entry.pending else &.{};
@@ -1185,7 +1236,7 @@ fn runScript(
     if (entry.executable == 0) {
         if (!stands or declaresLet(entry.pending)) {
             runtime.resetAbort();
-            if (!q.start()) return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+            if (!q.start()) return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
             defer q.stop();
             var freezer = cli.LetFreezer.init(a);
             var rdiag: runtime.Diag = .{};
@@ -1210,7 +1261,7 @@ fn runScript(
                 if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (e == error.Aborted or runtime.aborting()) {
                     runtime.resetAbort();
-                    return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
+                    return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left });
                 }
                 var ei = ErrorInfo{
                     .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1219,7 +1270,7 @@ fn runScript(
                 };
                 locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
                 if (req.utf16) inUnits(a, &ei, script);
-                return runReply(a, out, req.id, opts, .{ .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left, .@"error" = ei });
+                return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = left, .@"error" = ei });
             };
             shared.lock.lock();
             defer shared.lock.unlock();
@@ -1227,11 +1278,11 @@ fn runScript(
             if (stands) try freezer.commit(decls);
             heldRows(declared, decls);
         }
-        return runReply(a, out, req.id, opts, .{ .ok = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     }
 
     runtime.resetAbort();
-    if (!q.start()) return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
+    if (!q.start()) return runReply(a, out, req.id, opts, .{ .cost = meter.cost(0, null), .ok = false, .cancelled = true, .elapsed_ms = @intCast(std.time.milliTimestamp() - t0), .declared = declared });
     defer q.stop();
     var cap = Capture{ .out = out, .id = id, .results = std.array_list.Managed(ResultFrame).init(a), .loads = std.array_list.Managed(runtime.LoadDone).init(a), .changes = std.array_list.Managed(runtime.ChangeDone).init(a), .units = if (req.utf16) script else null };
     var summary: obs.Summary = .{ .run_id = 0, .loads = 0 };
@@ -1308,11 +1359,11 @@ fn runScript(
     const loads: ?Loads = if (ran) .{ .list = cap.loads.items, .changes = cap.changes.items, .summary = summary } else null;
 
     const elapsed: u64 = @intCast(std.time.milliTimestamp() - t0);
-    const e = failed orelse return runReply(a, out, req.id, opts, .{ .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
+    const e = failed orelse return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     if (e == error.OutOfMemory) return error.OutOfMemory;
     if (e == error.Aborted or runtime.aborting()) {
         runtime.resetAbort();
-        return runReply(a, out, req.id, opts, .{ .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
+        return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = false, .cancelled = true, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads });
     }
     var ei = ErrorInfo{
         .msg = if (rdiag.msg.len > 0) try a.dupe(u8, rdiag.msg) else runtime.failLabel(e),
@@ -1321,7 +1372,7 @@ fn runScript(
     };
     locate(&ei, entry.text, entry.entry_at, entry.prog.fileOf(rdiag.pos) orelse "", rdiag.pos, rdiag.end);
     if (req.utf16) inUnits(a, &ei, script);
-    return runReply(a, out, req.id, opts, .{ .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
+    return runReply(a, out, req.id, opts, .{ .cost = meter.cost(cap.sent.load(.monotonic), if (ran) summary else null), .ok = false, .elapsed_ms = elapsed, .declared = left, .results = results, .loads = loads, .@"error" = ei });
 }
 
 /// The session for a host with no threads, pipes or signals (the WebAssembly

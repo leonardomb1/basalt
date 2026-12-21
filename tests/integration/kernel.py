@@ -415,6 +415,33 @@ def scan_cache_remote(binary, base):
     o.close()
 
 
+def cost(binary):
+    """Every run's status carries its `cost`: CPU time, bytes read, bytes of output and
+    the row groups Parquet reads read and skipped."""
+    k = Kernel(binary, "--format", "csv", "-j", "4")
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "c.csv")
+    with open(src, "w") as f:
+        f.write("id,grp,amt\n" + "".join(f"{i},g{i % 7},{i % 101}\n" for i in range(300000)))
+    pq = os.path.join(d, "c.parquet")
+    w = subprocess.run([binary, "run", "-q", "-j", "1", "-c", f"LOAD INTO '{pq}' AS SELECT * FROM '{src}';"], capture_output=True, text=True)
+    report("cost: the parquet file is written, a row group per 100,000 rows", w.returncode == 0, w.stderr)
+    data, st = k.run(f"SELECT grp, sum(amt) AS s FROM '{src}' GROUP BY grp ORDER BY grp;")
+    c = st.get("cost") or {}
+    report("cost: a CSV read counts the file read, the output its data frames carry, and CPU time",
+           st["ok"] and c.get("bytes_read", 0) >= os.path.getsize(src) and c.get("bytes_out") == len(data) and c.get("cpu_ms", -1) >= 0, c)
+    data, st = k.run(f"SELECT count(*) AS n, sum(amt) AS s FROM '{pq}' WHERE id < 1000;")
+    c = st.get("cost") or {}
+    report("cost: a Parquet read counts its row groups read and skipped, and reads less than the file",
+           st["ok"] and c.get("row_groups_read") == 1 and c.get("row_groups_skipped") == 2 and 0 < c.get("bytes_read", 0) < os.path.getsize(pq), c)
+    data, st = k.run("SELECT 1 AS x;")
+    c = st.get("cost") or {}
+    report("cost: a run that reads nothing reads next to nothing", st["ok"] and c.get("bytes_read", 1 << 30) < 64 * 1024 and c.get("bytes_out") == len(data), c)
+    _, st = k.run(f"SELECT * FROM '{os.path.join(d, 'missing.csv')}';")
+    report("cost: a failed run's status carries its cost too", not st["ok"] and "cost" in st, st)
+    k.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
@@ -948,6 +975,7 @@ def main(binary):
     catalog_cache(binary)
     scan_cache(binary, "1")
     scan_cache(binary, "4")
+    cost(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0

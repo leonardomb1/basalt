@@ -368,6 +368,7 @@ pub const Mapped = struct {
     pub fn lane(self: *Mapped, arena: std.mem.Allocator, gpa: std.mem.Allocator, i: usize, n: usize) !driver.Source {
         const c = try self.cutsFor(n);
         const rs = try RecordSource.openSlice(arena, gpa, self.data[c[i].lo..c[i].hi], self.mode, self.name, c[i].lo, c[i].before);
+        filemap.noteRead(c[i].hi - c[i].lo);
         return rs.source();
     }
 

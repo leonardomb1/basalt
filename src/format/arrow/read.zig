@@ -524,6 +524,7 @@ pub const Reader = struct {
         };
         errdefer self.dicts.deinit();
         try self.init(want);
+        filemap.noteRead(map.len);
         return self;
     }
 

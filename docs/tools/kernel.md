@@ -222,6 +222,31 @@ and nothing for that request follows it:
  "error":{"msg":"unknown field `nope`","file":"script","line":3,"col":8,"transient":false}}
 ```
 
+### Cost
+
+Every `run`'s status, a failed or cancelled one's too, carries what the run
+cost, for a service that meters the queries it serves:
+
+```json
+"cost":{"cpu_ms":14,"bytes_read":2256,"bytes_out":7,"row_groups_read":1,"row_groups_skipped":2}
+```
+
+- `cpu_ms`: the process's CPU time over the request, user and system, every
+  thread's.
+- `bytes_read`: what the run read from files, object stores, URLs and
+  databases. It is the process's reads through the operating system (Linux's
+  `/proc/self/io`), less the kernel's own reads of its requests and of the
+  pipe its output comes through, plus the chunks lanes took from memory-mapped
+  local files (CSV, NDJSON, record files, Arrow), which no read call counts. A
+  Parquet read counts its footer and the column chunks it fetched, so a row
+  group its statistics skip costs nothing.
+- `bytes_out`: the bytes of the run's `data` frames.
+- `row_groups_read`, `row_groups_skipped`: its Parquet reads' row groups.
+
+A field the platform cannot tell is left out: `bytes_read` off Linux. The
+kernel runs one script at a time, so the counts are that run's; a `complete`
+or `hover` answered meanwhile adds its own small share of CPU time.
+
 ## Progress and loads
 
 A statement that runs past 400 ms also sends a `progress` frame a second —
