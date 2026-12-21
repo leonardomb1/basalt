@@ -320,7 +320,8 @@ fn shortColumns(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
 }
 
 /// What the run around the operators came to, for the summary. The read counts are
-/// the pipeline's share of the run's `ScanTally`.
+/// the pipeline's share of the run's `ScanTally`, whose `row_groups` count the
+/// skipped ones too.
 pub const RunFacts = struct {
     wall_ns: u64,
     rows_read: u64,
@@ -557,7 +558,7 @@ fn renderProfileRaw(arena: std.mem.Allocator, prof: *Profile, facts: RunFacts, c
     try w.print("  Rows read: {f}   Rows out: {f}   Path: {s}\n", .{ Count{ .n = facts.rows_read }, Count{ .n = facts.rows_out }, prof.path });
     if (facts.sink.len > 0) try w.print("  Sink: {s}, would write {f} row{s}, {f} before encoding\n", .{ facts.sink, Count{ .n = facts.rows_out }, if (facts.rows_out == 1) "" else "s", Bytes{ .n = prof.sink_bytes.load(.monotonic) } });
     if (facts.row_groups + facts.row_groups_skipped > 0)
-        try w.print("  Row groups: {d} read, {d} skipped\n", .{ facts.row_groups, facts.row_groups_skipped });
+        try w.print("  Row groups: {d} read, {d} skipped\n", .{ facts.row_groups -| facts.row_groups_skipped, facts.row_groups_skipped });
     if (facts.columns_total > 0) try w.print("  Columns read: {d} of {d}\n", .{ facts.columns_read, facts.columns_total });
     if (facts.spill_peak > 0) try w.print("  Spilled to disk, at most: {f}\n", .{Bytes{ .n = facts.spill_peak }});
     for (prof.phases.items) |ph| try w.print("  {s}: {f}\n", .{ ph.name, Dur{ .ns = ph.ns } });
@@ -809,11 +810,12 @@ test "explain: the report ranks operators by own time and draws the tree with ea
     defer ar.deinit();
     var out = std.Io.Writer.Allocating.init(testing.allocator);
     defer out.deinit();
-    try renderProfile(ar.allocator(), &p, .{ .wall_ns = 5_000_000, .rows_read = 2_000, .rows_out = 500, .lanes = 1 }, false, &out.writer);
+    try renderProfile(ar.allocator(), &p, .{ .wall_ns = 5_000_000, .rows_read = 2_000, .rows_out = 500, .lanes = 1, .row_groups = 220, .row_groups_skipped = 217 }, false, &out.writer);
     try testing.expectEqualStrings(
         \\Summary
         \\  Wall time: 5.00ms   Operator time: 4.00ms
         \\  Rows read: 2.0K (2000)   Rows out: 500   Path: serial
+        \\  Row groups: 3 read, 217 skipped
         \\  Top operators by own time:
         \\    1. scan (#2): 3.00ms (75.0%)
         \\    2. filter (#1): 1.00ms (25.0%)
