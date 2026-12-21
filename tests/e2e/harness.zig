@@ -214,3 +214,35 @@ pub fn sortedLines(alloc: std.mem.Allocator, text: []const u8) ![][]const u8 {
     }.lt);
     return lines.toOwnedSlice();
 }
+
+/// Points fd 2 at a file in `dir` until `end`, which restores it and returns what
+/// was written there — where `PRINT`, an `EXPLAIN` statement's plan and the run
+/// logger all go. Tests run one at a time, so the swap is seen by nothing else.
+/// `beginFd` takes stdout the same way, which a printed result would otherwise
+/// write into the test runner's own channel.
+pub const StderrCapture = struct {
+    file: std.fs.File,
+    saved: std.posix.fd_t,
+    fd: std.posix.fd_t,
+
+    pub fn begin(dir: std.fs.Dir) !StderrCapture {
+        return beginFd(dir, std.posix.STDERR_FILENO, "stderr.txt");
+    }
+
+    pub fn beginFd(dir: std.fs.Dir, fd: std.posix.fd_t, name: []const u8) !StderrCapture {
+        const file = try dir.createFile(name, .{ .read = true, .truncate = true });
+        errdefer file.close();
+        const saved = try std.posix.dup(fd);
+        errdefer std.posix.close(saved);
+        try std.posix.dup2(file.handle, fd);
+        return .{ .file = file, .saved = saved, .fd = fd };
+    }
+
+    pub fn end(self: *StderrCapture, alloc: std.mem.Allocator) ![]u8 {
+        std.posix.dup2(self.saved, self.fd) catch {};
+        std.posix.close(self.saved);
+        defer self.file.close();
+        try self.file.seekTo(0);
+        return self.file.readToEndAlloc(alloc, 1 << 20);
+    }
+};
