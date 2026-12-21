@@ -43,7 +43,7 @@ fn withPrelude(a: std.mem.Allocator, decls: *const DeclStore, pending: []const P
     for (decls.items.items) |e| {
         var shadowed = false;
         for (pending) |p| {
-            if (p.id.kind == e.kind and std.ascii.eqlIgnoreCase(p.id.name, e.name)) shadowed = true;
+            if (p.id.kind.sameSpace(e.kind) and std.ascii.eqlIgnoreCase(p.id.name, e.name)) shadowed = true;
         }
         if (shadowed) continue;
         try buf.appendSlice(e.text);

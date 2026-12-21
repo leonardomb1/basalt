@@ -74,7 +74,24 @@ pub fn splitStatements(arena: std.mem.Allocator, s: []const u8) ![]const []const
     return out.toOwnedSlice();
 }
 
-pub const DeclKind = enum { connection, function, param, let };
+pub const DeclKind = enum {
+    connection,
+    function,
+    view,
+    param,
+    let,
+
+    /// Whether a declaration of kind `a` and one of kind `b` share a name's place:
+    /// a view is a function's, so one replaces the other.
+    pub fn sameSpace(a: DeclKind, b: DeclKind) bool {
+        const fnlike = struct {
+            fn of(k: DeclKind) bool {
+                return k == .function or k == .view;
+            }
+        }.of;
+        return a == b or (fnlike(a) and fnlike(b));
+    }
+};
 
 /// A declaration's kind and name, whether it is written `EXPORT`, and, for a LET,
 /// whether it holds a table (`LET t = TABLE (...)`).
@@ -128,6 +145,8 @@ pub fn declOf(stmt_in: []const u8) ?DeclId {
         .connection
     else if (std.ascii.eqlIgnoreCase(w, "function"))
         .function
+    else if (std.ascii.eqlIgnoreCase(w, "view"))
+        .view
     else
         return null;
     const n = identPrefix(nextWord(stmt, &i) orelse return null);
@@ -300,9 +319,10 @@ pub const DeclStore = struct {
         const own = try self.ownOrigin(origin);
         errdefer self.freeOrigin(own);
         for (self.items.items) |*e| {
-            if (e.kind != id.kind or !std.ascii.eqlIgnoreCase(e.name, id.name)) continue;
+            if (!e.kind.sameSpace(id.kind) or !std.ascii.eqlIgnoreCase(e.name, id.name)) continue;
             self.gpa.free(e.text);
             self.freeOrigin(e.origin);
+            e.kind = id.kind;
             e.text = dup_text;
             e.origin = own;
             return;
@@ -315,7 +335,7 @@ pub const DeclStore = struct {
     /// Takes the declaration of kind `kind` named `name` out of the session, with the
     /// value or rows a LET of that name holds.
     pub fn forget(self: *DeclStore, kind: DeclKind, name: []const u8) void {
-        for (self.items.items, 0..) |e, i| if (e.kind == kind and std.ascii.eqlIgnoreCase(e.name, name)) {
+        for (self.items.items, 0..) |e, i| if (e.kind.sameSpace(kind) and std.ascii.eqlIgnoreCase(e.name, name)) {
             self.gpa.free(e.name);
             self.gpa.free(e.text);
             self.freeOrigin(e.origin);
@@ -342,7 +362,7 @@ pub const DeclStore = struct {
 
     /// The declaration of kind `kind` named `name`, in any case.
     pub fn find(self: *const DeclStore, kind: DeclKind, name: []const u8) ?*const Entry {
-        for (self.items.items) |*e| if (e.kind == kind and std.ascii.eqlIgnoreCase(e.name, name)) return e;
+        for (self.items.items) |*e| if (e.kind.sameSpace(kind) and std.ascii.eqlIgnoreCase(e.name, name)) return e;
         return null;
     }
 
@@ -411,6 +431,10 @@ test "declOf names session declarations" {
     try std.testing.expectEqualStrings("erp", declOf("CREATE CONNECTION erp TYPE postgres").?.name);
     try std.testing.expectEqualStrings("erp", declOf("create\n  or replace\n  connection erp TYPE mysql").?.name);
     try std.testing.expectEqual(DeclKind.function, declOf("CREATE FUNCTION f(a, b) AS a + b").?.kind);
+    try std.testing.expectEqual(DeclKind.view, declOf("CREATE VIEW open AS SELECT * FROM 'o.parquet'").?.kind);
+    try std.testing.expectEqualStrings("open", declOf("CREATE OR REPLACE VIEW open AS SELECT 1").?.name);
+    try std.testing.expect(declOf("EXPORT VIEW open AS SELECT 1").?.exported);
+    try std.testing.expect(DeclKind.view.sameSpace(.function) and !DeclKind.view.sameSpace(.let));
     try std.testing.expectEqualStrings("f", declOf("CREATE FUNCTION f(a, b) AS a + b").?.name);
     try std.testing.expectEqual(DeclKind.param, declOf("param since date DEFAULT '2020-01-01'").?.kind);
     try std.testing.expectEqualStrings("since", declOf("param since date").?.name);

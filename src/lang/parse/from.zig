@@ -12,6 +12,7 @@ const hasLiteralExt = @import("../sql_parser.zig").hasLiteralExt;
 const std = @import("std");
 const msgfmt = @import("../../base/msgfmt.zig");
 const table_builtins = @import("../table_builtins.zig");
+const scope = @import("../scope.zig");
 
 /// A FROM source: a path, `IDENTIFIER(<expr>)`, HTTP('url'), a CTE, or a
 /// connection's table or QUERY. Registers the alias.
@@ -51,6 +52,7 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
     } else {
         const pos = self.curPos();
         var head = try self.expectIdent();
+        var shown = head;
         if (self.scopes.len > 0) {
             if (self.at(.lparen)) {
                 head = try self.scopedFn(head, pos);
@@ -60,11 +62,16 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
                         const calls = self.i + 2 < self.toks.len and self.toks[self.i + 2].tag == .lparen;
                         _ = self.advance();
                         const second = self.advance();
-                        head = try self.libName(lib, if (calls) .func else .conn, second.text, pos);
+                        head = try self.libName(lib, if (calls or libView(lib, second.text)) .func else .conn, second.text, pos);
+                        shown = second.text;
                     }
                 } else if (self.resolveName(.conn, head, pos.file)) |n| {
                     head = n;
                 } else try self.refuseHidden(.conn, head, pos.file, pos);
+            } else if (!self.isLet(head)) {
+                if (self.resolveName(.func, head, pos.file)) |n| {
+                    if (self.findView(n) != null) head = n;
+                } else try self.refuseHidden(.func, head, pos.file, pos);
             }
         }
         if (self.at(.lparen)) {
@@ -124,14 +131,25 @@ pub fn parseFromSource(self: *Parser, aliases: *AliasSet, read_hints: *std.array
         } else if (self.isLet(head)) {
             node = .{ .ref = head };
             own = head;
+        } else if (self.findView(head)) |fd| {
+            const bname = (try self.readView(fd, pos)).binding;
+            if (!try claimFromAlias(self, aliases)) try self.claimAlias(aliases, shown, pos, .left);
+            return .{ .ref = bname };
         } else if (self.laterTableLet(head, self.i)) |at| {
             return self.fail(pos, "unknown source `{s}`: table LET `{s}` is declared later, at line {d}, column {d}, and only the statements after it read it", .{ head, head, at.line, at.col });
         } else {
-            return self.fail(pos, "unknown source `{s}`: not a CTE, connection, or path", .{head});
+            return self.fail(pos, "unknown source `{s}`: not a CTE, view, connection, or path", .{head});
         }
     }
     if (!try claimFromAlias(self, aliases)) aliases.implicit = own;
     return node;
+}
+
+/// Whether library `lib` declares a view `name`, which `alias.name` then reads, as it
+/// would a connection's table were `name` a connection.
+fn libView(lib: *const scope.Lib, name: []const u8) bool {
+    for (lib.names) |n| if (n.kind == .func and n.view and eqlNoCase(n.name, name)) return true;
+    return false;
 }
 
 /// `name(args)` for a table builtin: its arguments, as many as the entry takes.

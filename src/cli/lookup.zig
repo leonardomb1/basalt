@@ -233,6 +233,7 @@ fn declHover(arena: std.mem.Allocator, e: *const DeclStore.Entry, shown: []const
     const after = stmt[entry.sliceAt(stmt, id.name).? + id.name.len ..];
     switch (e.kind) {
         .function => try functionParts(arena, &h, shown, after),
+        .view => {},
         .param => {
             const d = topWord(after, "default");
             const ty = std.mem.trim(u8, after[0 .. d orelse after.len], " \t\r\n");

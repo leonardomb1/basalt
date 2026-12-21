@@ -163,6 +163,24 @@ pub fn parseFunction(self: *Parser, pos: Pos, replace: bool) Error!ast.FnDecl {
     return .{ .name = name, .params = try params.toOwnedSlice(), .body = .{ .expr = body }, .replace = replace, .pos = pos };
 }
 
+/// `CREATE [OR REPLACE] VIEW name AS <query>;`: a table function of no parameters,
+/// read `FROM name` as well as `FROM name()`, its query inlined where it is read, as a
+/// CTE's is, so a filter or the columns a read takes still reach the source.
+pub fn parseView(self: *Parser, pos: Pos, replace: bool) Error!ast.FnDecl {
+    const name = try self.ownName(.func, try self.expectIdent());
+    if (table_builtins.lookup(name) != null)
+        return self.fail(pos, "`{s}` is a built-in table function and cannot name a view", .{name});
+    if (self.at(.lparen))
+        return self.fail(self.curPos(), "a view's columns are named in its query: `CREATE VIEW {s} AS SELECT x AS a, ...`; one with parameters is a table function, `CREATE FUNCTION {s}(...) RETURNS TABLE AS SELECT ...`", .{ name, name });
+    try self.expectKw("as");
+    if (!self.atQuery())
+        return self.fail(self.curPos(), "`{s}`: a view's body is a query — SELECT ..., WITH ... or VALUES ...", .{name});
+    const body = try self.checkTableBody();
+    const fd = ast.FnDecl{ .name = name, .params = &.{}, .body = .{ .table = body.toks }, .replace = replace, .pos = pos, .table_check = body.check, .view = true };
+    try self.table_fns.append(fd);
+    return fd;
+}
+
 /// Whether the body after `AS` starts as only a statement does, so a body missing
 /// its `BEGIN` is named for it rather than read as an expression.
 fn atStmtStart(self: *Parser) bool {

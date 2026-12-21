@@ -391,7 +391,7 @@ pub fn entryStatements(arena: std.mem.Allocator, text: []const u8, entry_at: usi
         var piece = text[f.off..end];
         const id: ?DeclId = switch (f.stmt) {
             .connection => |c| .{ .kind = .connection, .name = c.name },
-            .func => |fd| .{ .kind = .function, .name = fd.name },
+            .func => |fd| .{ .kind = if (fd.view) .view else .function, .name = fd.name },
             .param => |p| .{ .kind = .param, .name = p.name },
             .let_const => |l| .{ .kind = .let, .name = l.name },
             .let_table => |l| .{ .kind = .let, .name = l.name, .table = true },

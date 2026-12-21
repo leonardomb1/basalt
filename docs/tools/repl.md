@@ -59,7 +59,7 @@ the first 10,000, and the status line says so; `F` is the way past them.
 ## Commands
 
 `basalt repl` executes on a top-level `;` and carries `CREATE CONNECTION` /
-`CREATE FUNCTION` / `PARAM` / `LET` declarations across entries (re-declaring a
+`CREATE FUNCTION` / `CREATE VIEW` / `PARAM` / `LET` declarations across entries (re-declaring a
 name replaces it). A table LET (`LET t = TABLE (SELECT ...)`) holds its rows for
 the entries after it, which read `FROM t` without running its query again, until
 it is declared anew or `\reset`; entering one says how many rows it holds (`ok:

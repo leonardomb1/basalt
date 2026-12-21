@@ -36,6 +36,8 @@ pub const Name = struct {
     exported: bool = false,
     param: bool = false,
     query: bool = false,
+    /// A function declared `CREATE VIEW` or `EXPORT VIEW`.
+    view: bool = false,
     file: u16 = 0,
 };
 
@@ -149,7 +151,8 @@ fn named(t: Token) bool {
 }
 
 /// The names file `file`'s tokens declare at the top level: `CREATE [OR REPLACE]
-/// CONNECTION | FUNCTION n`, `EXPORT [OR REPLACE] CONNECTION | FUNCTION | PARAM | LET n`,
+/// CONNECTION | FUNCTION | VIEW n`, `EXPORT [OR REPLACE] CONNECTION | FUNCTION | VIEW |
+/// PARAM | LET n`,
 /// and `PARAM n` / `LET n = ...` opening a statement; and, apart, the names its blocks
 /// keep local (FOR EACH ... AS (a, b), a function's parameters). A table LET
 /// (`LET t = TABLE (...)`) names a table, not a variable of the file, and is left out.
@@ -167,10 +170,10 @@ pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{O
             if (j + 1 >= toks.len or !named(toks[j + 1])) continue;
             const what = toks[j];
             if (kw(what, "let") and opensTable(toks, j + 2)) continue;
-            const kind: ?Kind = if (kw(what, "function")) .func else if (kw(what, "connection")) .conn else if (exported and (kw(what, "param") or kw(what, "let"))) .variable else null;
+            const kind: ?Kind = if (kw(what, "function") or kw(what, "view")) .func else if (kw(what, "connection")) .conn else if (exported and (kw(what, "param") or kw(what, "let"))) .variable else null;
             const k = kind orelse continue;
             const name = toks[j + 1].text;
-            try out.append(.{ .kind = k, .name = name, .internal = try internalName(arena, file, k, name), .exported = exported, .param = kw(what, "param"), .query = k == .variable and kw(what, "let") and opensQuery(toks, j + 2), .file = file });
+            try out.append(.{ .kind = k, .name = name, .internal = try internalName(arena, file, k, name), .exported = exported, .param = kw(what, "param"), .query = k == .variable and kw(what, "let") and opensQuery(toks, j + 2), .view = kw(what, "view"), .file = file });
             if (k == .func) try fnParams(toks, j + 2, &locals);
             continue;
         }

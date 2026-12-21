@@ -1044,6 +1044,9 @@ pub const FnDecl = struct {
     table_check: ?TableCheck = null,
     /// Declared `EXPORT FUNCTION`: what a library included `AS` lets its includer call.
     exported: bool = false,
+    /// Declared `CREATE VIEW`: a table function of no parameters, read by its bare
+    /// name (`FROM v`) as well as called (`FROM v()`).
+    view: bool = false,
 };
 
 /// A table function's body as parsed where it is declared, its `$params` left

@@ -277,6 +277,7 @@ pub fn suggestFor(arena: std.mem.Allocator, cx: *const Completer, text: []const 
     for (cx.decls.items.items) |e| switch (e.kind) {
         .connection => try conns.append(e.name),
         .function => try fns.append(e.name),
+        .view => try tables.append(.{ .name = e.name, .detail = "view" }),
         .param => try params.append(e.name),
         .let => if (isTableLet(e.text)) {
             const held = cx.decls.tables.find(e.name);

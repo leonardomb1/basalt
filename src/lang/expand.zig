@@ -120,10 +120,12 @@ fn collectFns(arena: std.mem.Allocator, program: ast.Program, msg: *[]const u8, 
             msg.* = msgfmt.allocPrint(arena, "`{s}` is a built-in function and cannot be redefined", .{s.func.name}) catch "CREATE FUNCTION shadows a builtin";
             return error.ExpandFailed;
         }
-        if (!s.func.replace and fns.contains(s.func.name)) {
-            msg.* = msgfmt.allocPrint(arena, "function `{s}` is already defined — use CREATE OR REPLACE FUNCTION", .{s.func.name}) catch "duplicate CREATE FUNCTION";
+        if (!s.func.replace) if (fns.get(s.func.name)) |before| {
+            const what = if (before.view) "view" else "function";
+            const how = if (s.func.view) "VIEW" else "FUNCTION";
+            msg.* = msgfmt.allocPrint(arena, "{s} `{s}` is already defined — use CREATE OR REPLACE {s}", .{ what, s.func.name, how }) catch "duplicate CREATE FUNCTION";
             return error.ExpandFailed;
-        }
+        };
         try fns.put(s.func.name, s.func);
     };
     return fns;

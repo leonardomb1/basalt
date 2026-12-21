@@ -687,6 +687,30 @@ test "@include: a table function declared in a library is called in the includer
     try testing.expect(prog.stmts[3] == .output);
 }
 
+test "@include: an exported view is read by its name or through the include's alias; a private one is refused naming EXPORT VIEW" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeFile(&tmp, "lib.sql", "EXPORT VIEW open AS SELECT id FROM 'o.csv' WHERE x > 1;\nCREATE VIEW inner_v AS SELECT 3 AS b;\n");
+
+    var diag: Diag = .{};
+    for ([_][]const u8{ "@include 'lib.sql' AS m;\nSELECT open.id FROM m.open;", "@include 'lib.sql';\nSELECT o.id FROM open o JOIN open p ON o.id = p.id;" }) |script| {
+        const prog = try loadProgram(a, script, "main.sql", base, &diag);
+        var bound = false;
+        for (prog.stmts) |st| if (st == .binding and std.mem.indexOf(u8, st.binding.name, "open") != null) {
+            bound = true;
+        };
+        try testing.expect(bound);
+    }
+    for ([_][]const u8{ "@include 'lib.sql' AS m;\nSELECT * FROM m.inner_v;", "@include 'lib.sql';\nSELECT * FROM inner_v;" }) |script| {
+        try testing.expectError(error.ParseFailed, loadProgram(a, script, "main.sql", base, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.parse.msg, "declare it `EXPORT VIEW` there to use it here") != null);
+    }
+}
+
 test "nested @include resolves relative to the including file, and its exports stop at that file" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

@@ -1421,6 +1421,83 @@ test "table functions: defaults, a join side, two calls with their own CTEs, one
     }
 }
 
+test "views: read by name, aliased, joined, called, over another view, and replaced for its query by a CTE of its name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = "id,g,x,status\n1,a,10,paid\n2,a,20,open\n3,b,30,paid\n4,b,5,paid\n5,c,7,open\n";
+    const decls =
+        \\CREATE VIEW paid AS SELECT id, g, x FROM '$IN' WHERE status = 'paid';
+        \\CREATE VIEW byg AS SELECT g, SUM(x) AS t FROM paid GROUP BY g;
+        \\
+    ;
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT id FROM paid ORDER BY id", .want = "id\n1\n3\n4\n" },
+        .{ .q = "SELECT p.id FROM paid p WHERE p.g = 'b' ORDER BY p.id", .want = "id\n3\n4\n" },
+        .{ .q = "SELECT paid.id, b.t FROM paid JOIN byg b ON paid.g = b.g ORDER BY paid.id", .want = "id,t\n1,10\n3,35\n4,35\n" },
+        .{ .q = "SELECT count(*) AS n FROM paid()", .want = "n\n3\n" },
+        .{ .q = "WITH paid AS (SELECT 9 AS id) SELECT id FROM paid", .want = "id\n9\n" },
+        .{ .q = "SELECT a.id, b.id AS bid FROM paid a JOIN paid b ON a.id = b.id + 1 ORDER BY a.id", .want = "id,bid\n4,3\n" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.q});
+        const base = try tmp.dir.realpathAlloc(alloc, ".");
+        defer alloc.free(base);
+        try tmp.dir.writeFile(.{ .sub_path = "in.csv", .data = input });
+        const in_path = try std.fs.path.join(alloc, &.{ base, "in.csv" });
+        defer alloc.free(in_path);
+        const d = try std.mem.replaceOwned(u8, alloc, decls, "$IN", in_path);
+        defer alloc.free(d);
+        const script = try std.fmt.allocPrint(alloc, "{s}LOAD INTO '{s}/out.csv' AS {s};", .{ d, base, c.q });
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        _ = try exec(alloc, script, .{}, &rdiag);
+        const got = try tmp.dir.readFileAlloc(alloc, "out.csv", 1 << 20);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(c.want, got);
+    }
+}
+
+test "a view is refused a column list, a declaration twice without OR REPLACE, and a built-in table source's name" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    for ([_]struct { script: []const u8, want: []const u8 }{
+        .{ .script = "CREATE VIEW v (a) AS SELECT 1 AS a;\nSELECT * FROM v;", .want = "a view's columns are named in its query" },
+        .{ .script = "CREATE VIEW range AS SELECT 1 AS a;\nSELECT * FROM range;", .want = "`range` is a built-in table function and cannot name a view" },
+    }) |c| {
+        var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        try std.testing.expectError(error.ParseFailed, parser.parseSource(ar.allocator(), c.script, &pd));
+        errdefer std.debug.print("got: {s}\n", .{pd.msg});
+        try std.testing.expect(std.mem.indexOf(u8, pd.msg, c.want) != null);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try expectRefusedAlike(std.testing.allocator, &tmp, "CREATE VIEW v AS SELECT 1 AS a;\nCREATE VIEW v AS SELECT 2 AS a;\nSELECT * FROM v;", "view `v` is already defined — use CREATE OR REPLACE VIEW");
+    try expectRefusedAlike(std.testing.allocator, &tmp, "CREATE FUNCTION v() RETURNS TABLE AS SELECT 1 AS a;\nCREATE VIEW v AS SELECT 2 AS a;\nSELECT * FROM v;", "function `v` is already defined — use CREATE OR REPLACE VIEW");
+}
+
+test "a view over a Parquet file reads only the columns the query takes, as a plain read does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const write = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/t.parquet' AS SELECT range AS id, range * 2 AS x, 'n' || range AS s FROM range(1000);", .{base});
+    defer alloc.free(write);
+    var wdiag: Diag = .{};
+    _ = try exec(alloc, write, .{}, &wdiag);
+    const script = try std.fmt.allocPrint(alloc, "CREATE VIEW t AS SELECT * FROM '{s}/t.parquet';\nLET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS SELECT x FROM t WHERE x > 10;", .{ base, base });
+    defer alloc.free(script);
+    var rdiag: Diag = .{};
+    var cap = try @import("harness.zig").StderrCapture.begin(tmp.dir);
+    const res = exec(alloc, script, .{ .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+    const prof = try cap.end(alloc);
+    defer alloc.free(prof);
+    _ = try res;
+    errdefer std.debug.print("{s}\n", .{prof});
+    try std.testing.expect(std.mem.indexOf(u8, prof, "Columns read: 1 of 3") != null);
+}
+
 test "JSON array lambdas: filter, transform, any, all — elements as themselves, mixed kinds null, nested" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

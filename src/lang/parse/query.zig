@@ -1806,8 +1806,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             } else if (if (self.tvf) |f| f.cte(binding) else null) |bname| {
                 binding = bname;
                 if (!has_alias) jalias = written;
-            } else if (!self.isLet(binding))
-                return self.fail(jpos, "JOIN right side `{s}` must be a WITH-defined CTE", .{binding});
+            } else if (!self.isLet(binding)) {
+                const named = if (self.scopes.len > 0) (self.resolveName(.func, binding, bpos.file) orelse binding) else binding;
+                const fd = self.findView(named) orelse return self.fail(jpos, "JOIN right side `{s}` must be a WITH-defined CTE or a view", .{binding});
+                binding = (try self.readView(fd, bpos)).binding;
+                if (!has_alias) jalias = written;
+            }
         }
         if (jalias) |ja| {
             try self.claimAlias(&aliases, ja, bpos, .right);

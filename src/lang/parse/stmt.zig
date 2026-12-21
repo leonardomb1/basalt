@@ -288,9 +288,9 @@ pub fn parsePrintStmt(self: *Parser) Error!ast.Print {
     return .{ .expr = expr, .pos = pos };
 }
 
-/// `CREATE [OR REPLACE] CONNECTION | FUNCTION ...`, or `EXPORT` before a function,
-/// a connection, a PARAM or a LET, which a file that includes this one may then use
-/// (`lang/scope.zig`): every other name a file declares is its own.
+/// `CREATE [OR REPLACE] CONNECTION | FUNCTION | VIEW ...`, or `EXPORT` before a
+/// function, a view, a connection, a PARAM or a LET, which a file that includes this
+/// one may then use (`lang/scope.zig`): every other name a file declares is its own.
 pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!void {
     const pos = self.curPos();
     const exported = self.eatKw("export");
@@ -324,8 +324,13 @@ pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
         try self.conn_types.append(conn.connector);
         return out.append(.{ .connection = conn });
     }
+    if (self.eatKw("view")) {
+        var fd = try self.parseView(pos, replace);
+        fd.exported = exported;
+        return out.append(.{ .func = fd });
+    }
     if (exported) {
-        if (!self.eatKw("function")) return self.fail(self.curPos(), "EXPORT shares a declaration with the files that include this one: `EXPORT FUNCTION`, `EXPORT CONNECTION`, `EXPORT PARAM` or `EXPORT LET`", .{});
+        if (!self.eatKw("function")) return self.fail(self.curPos(), "EXPORT shares a declaration with the files that include this one: `EXPORT FUNCTION`, `EXPORT VIEW`, `EXPORT CONNECTION`, `EXPORT PARAM` or `EXPORT LET`", .{});
         var fd = try self.parseFunction(pos, replace);
         fd.exported = true;
         return out.append(.{ .func = fd });
@@ -335,7 +340,7 @@ pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
     }
     if (self.isKw("resource"))
         return self.fail(pos, "CREATE RESOURCE is gone: an endpoint is a table function, CREATE FUNCTION name(param, ...) RETURNS TABLE AS SELECT * FROM conn.GET('/path') WITH (...); read FROM name(...), or per row JOIN LATERAL name(t.col)", .{});
-    return self.fail(self.curPos(), "expected CONNECTION or FUNCTION after CREATE", .{});
+    return self.fail(self.curPos(), "expected CONNECTION, FUNCTION or VIEW after CREATE", .{});
 }
 
 /// One dotted name atom: an identifier, or `IDENTIFIER(<expr>)` lowered to a `${...}`

@@ -1,9 +1,11 @@
 # User functions
 
 `CREATE FUNCTION` names an expression, a block of statements or a query, so a
-script can reuse it. A function is its file's own: a file that `@include`s it
-sees it only when it is declared `EXPORT FUNCTION` — by its plain name, or as
-`st.name` through a library included `AS st` ([Scripts](scripts.md)). A table
+script can reuse it, and `CREATE VIEW` names a query read like a table
+([Views](#views)). A function is its file's own: a file that `@include`s it
+sees it only when it is declared `EXPORT FUNCTION` (or `EXPORT VIEW`) — by its
+plain name, or as `st.name` through a library included `AS st`
+([Scripts](scripts.md)). A table
 function's body may call scalar functions, declared before or after it.
 
 ## Scalar and statement functions
@@ -83,3 +85,33 @@ FROM paid_orders($desde) p CROSS JOIN LATERAL itens(p.num) i;
 The one exception is a body that reads an http connection: an API cannot be
 joined, so `JOIN LATERAL f(x.col)` calls it per row, in batches, and any
 expression of the row may be passed — see [HTTP APIs](../connectors/http.md#calling-a-function-per-row).
+
+## Views
+
+`CREATE [OR REPLACE] VIEW name AS <query>;` is a table function without
+parameters that is read by its bare name: `FROM name [alias]`, a `JOIN`'s
+right side, or `FROM name()`. Like a CTE, it is inlined where it is read, so a
+filter on it and the columns a query takes still reach the source: a view over
+a Parquet file skips the row groups and leaves out the columns that a plain
+read of the file would. Nothing is read where the view is declared. A query's
+own CTE of the same name takes the view's place for that query.
+
+A view's columns are named in its query (`SELECT x AS a`); a column list after
+its name is refused, as are parameters, which make it a table function. Declaring
+a name twice needs `OR REPLACE`, whether it was a view or a function before. A
+view may read other views and table functions declared before it. `EXPORT VIEW`
+shares it with the files that include this one, read as `alias.name` or, when
+they include it without `AS`, by its own name. A session (the REPL, the
+[kernel](../tools/kernel.md)) keeps it as it keeps a function.
+
+```sql
+CREATE VIEW orders_open AS
+  SELECT o_orderkey AS id, o_custkey AS customer, o_totalprice AS total
+  FROM 'data/orders.parquet'
+  WHERE o_orderstatus = 'O';
+
+SELECT customer, sum(total) AS open_total
+FROM orders_open
+WHERE total > 1000
+GROUP BY customer;
+```

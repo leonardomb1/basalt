@@ -30,6 +30,21 @@ fn findTableFn(self: *Parser, name: []const u8) ?ast.FnDecl {
     return null;
 }
 
+/// Where a table function is called: FROM, a JOIN's right side, or `JOIN LATERAL`.
+pub const Place = enum { from, join, lateral };
+
+/// The view `name` declares, the latest of that name, if it is one.
+pub fn findView(self: *Parser, name: []const u8) ?ast.FnDecl {
+    const fd = findTableFn(self, name) orelse return null;
+    return if (fd.view) fd else null;
+}
+
+/// A view read by its bare name in FROM or JOIN: its query inlined as a call with no
+/// arguments.
+pub fn readView(self: *Parser, fd: ast.FnDecl, pos: Pos) Error!TableCall {
+    return expandCall(self, fd, &.{}, pos, .from);
+}
+
 /// A `WITH` name as bound: itself, or inside a table function's body a name unique
 /// to this call.
 pub fn cteName(self: *Parser, name: []const u8) Error![]const u8 {
@@ -66,13 +81,12 @@ pub fn checkTableBody(self: *Parser) Error!struct { toks: []const Token, check: 
 /// binding like a derived table, so a filter on the call still reaches the source.
 /// The bindings the query around the call has made so far (a derived table before
 /// it) are set aside while the body parses, so only the body's own count as its.
-pub fn callTableFn(self: *Parser, name: []const u8, pos: Pos, place: enum { from, join, lateral }) Error!TableCall {
+pub fn callTableFn(self: *Parser, name: []const u8, pos: Pos, place: Place) Error!TableCall {
     const fd = findTableFn(self, name) orelse {
         if (table_builtins.lookup(name) != null)
             return self.fail(pos, "`{s}(...)` is a built-in table source, read in FROM; to join it, name it in a CTE first: WITH t AS (SELECT * FROM {s}(...))", .{ name, name });
         return self.fail(pos, "unknown table function `{s}` — declare it with CREATE FUNCTION {s}(...) RETURNS TABLE AS SELECT ...", .{ name, name });
     };
-    const lateral = place == .lateral;
     _ = try self.expect(.lparen);
     var args = std.array_list.Managed(*ast.Expr).init(self.arena);
     if (!self.at(.rparen)) {
@@ -80,7 +94,15 @@ pub fn callTableFn(self: *Parser, name: []const u8, pos: Pos, place: enum { from
         while (self.eat(.comma)) try args.append(try self.parseExpr());
     }
     _ = try self.expect(.rparen);
+    return expandCall(self, fd, args.items, pos, place);
+}
 
+/// Table function `fd` called with `given` at `pos`: the defaults bound for what is
+/// not given, the body re-parsed and lowered to a binding.
+fn expandCall(self: *Parser, fd: ast.FnDecl, given: []const *ast.Expr, pos: Pos, place: Place) Error!TableCall {
+    const lateral = place == .lateral;
+    var args = std.array_list.Managed(*ast.Expr).init(self.arena);
+    try args.appendSlice(given);
     const n = args.items.len;
     if (try expand.arityError(self.arena, fd, n)) |m| return self.fail(pos, "{s}", .{m});
     for (fd.params[n..]) |p| try args.append(p.default.?);

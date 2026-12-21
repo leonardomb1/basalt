@@ -218,7 +218,7 @@ fn sameName(kind: scope.Kind, a: []const u8, b: []const u8) bool {
 /// `EXPORT PARAM` or `EXPORT LET`'s keyword.
 fn declWord(n: scope.Name) []const u8 {
     return switch (n.kind) {
-        .func => "FUNCTION",
+        .func => if (n.view) "VIEW" else "FUNCTION",
         .conn => "CONNECTION",
         .variable => if (n.param) "PARAM" else "LET",
     };
@@ -1320,6 +1320,7 @@ pub const Parser = struct {
     pub const isHttpVerb = @import("parse/decl.zig").isHttpVerb;
     pub const envCall = @import("parse/decl.zig").envCall;
     pub const parseFunction = @import("parse/decl.zig").parseFunction;
+    pub const parseView = @import("parse/decl.zig").parseView;
     pub const parseFnParam = @import("parse/decl.zig").parseFnParam;
     pub const parseCallStmt = @import("parse/decl.zig").parseCallStmt;
     pub const parseThrowStmt = @import("parse/decl.zig").parseThrowStmt;
@@ -1395,6 +1396,8 @@ pub const Parser = struct {
     pub const TableCall = struct { binding: []const u8 = "", keys: []const LateralKey = &.{}, lookup: ?ast.Lookup = null };
 
     pub const callTableFn = @import("parse/tablefn.zig").callTableFn;
+    pub const findView = @import("parse/tablefn.zig").findView;
+    pub const readView = @import("parse/tablefn.zig").readView;
     pub const Correlated = struct { param: []const u8, arg: *ast.Expr, marker: *ast.Expr };
 
     pub const decorrelate = @import("parse/tablefn.zig").decorrelate;
