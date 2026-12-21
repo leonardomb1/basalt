@@ -1075,6 +1075,9 @@ def main(binary):
     scan_cache(binary, "1")
     scan_cache(binary, "4")
     cost(binary)
+    memory_limits(binary)
+    byte_cap(binary)
+    run_limits(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0
