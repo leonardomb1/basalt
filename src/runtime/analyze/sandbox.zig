@@ -20,7 +20,13 @@ const std = @import("std");
 const ast = @import("../../lang/ast.zig");
 const lexer = @import("../../lang/sql_lexer.zig");
 const include = @import("../../lang/include.zig");
+const signature = @import("../../lang/table_builtins.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
+const platform = @import("../../base/platform.zig");
+const scheme = @import("../../store/scheme.zig");
+const glob = @import("../../store/glob.zig");
+const stream = @import("../../format/stream.zig");
+const options = @import("../connect/options_schema.zig");
 
 /// Why a request is refused, and where in the program it stands.
 pub const Refusal = struct { msg: []const u8, pos: ?ast.Pos = null };
@@ -149,6 +155,122 @@ fn offer(arena: std.mem.Allocator, req: Request, lead: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// A local file or folder a sandbox prelude reads, as the kernel confines its files
+/// to it, and where the prelude names it. `optional` is one a connection falls back
+/// on (SFTP's `~/.ssh/known_hosts`), which may not exist.
+pub const PreludeFile = struct { path: []const u8, pos: ast.Pos, optional: bool = false };
+
+pub const PreludeFiles = union(enum) { files: []const PreludeFile, refused: Refusal };
+
+/// The local files and folders `prog`, the sandbox prelude `text` parsed, reads:
+/// its views', table functions' and table LETs' paths and the file arguments of the
+/// table built-ins, `read_bytes()` and `file_size()`, an archive's file for a member,
+/// a pattern's folder up to its first wildcard; and an SFTP connection's `key_file`
+/// and `known_hosts`. A file that only an argument, a `$param` or an expression names
+/// is refused: its tables would read what a request chose.
+pub fn preludeFiles(arena: std.mem.Allocator, prog: ast.Program, text: []const u8) !PreludeFiles {
+    var w = FileWalk{ .out = std.array_list.Managed(PreludeFile).init(arena) };
+    for (prog.stmts) |s| if (try w.stmt(s)) |r| return .{ .refused = r };
+    const toks = lexer.tokenize(arena, text) catch return .{ .files = w.out.items };
+    for (toks, 0..) |t, i| {
+        if (t.tag != .ident or i + 1 >= toks.len or toks[i + 1].tag != .lparen) continue;
+        if (!std.ascii.eqlIgnoreCase(t.text, "read_bytes") and !std.ascii.eqlIgnoreCase(t.text, "file_size")) continue;
+        const pos = ast.Pos{ .line = t.line, .col = t.col };
+        const lit = i + 3 < toks.len and toks[i + 2].tag == .string and (toks[i + 3].tag == .rparen or toks[i + 3].tag == .comma);
+        if (!lit) return .{ .refused = .{ .msg = try notWritten(arena, t.text), .pos = pos } };
+        try w.add(toks[i + 2].text, pos, false);
+    }
+    return .{ .files = w.out.items };
+}
+
+fn notWritten(arena: std.mem.Allocator, call: []const u8) ![]const u8 {
+    return msgfmt.allocPrint(arena, "sandbox: `{s}()` in a prelude reads a file written in the call, as text; a file an argument, a `$param` or an expression names would be one a request chose, which the kernel cannot confine its files to", .{call});
+}
+
+const FileWalk = struct {
+    out: std.array_list.Managed(PreludeFile),
+
+    fn stmt(w: *FileWalk, s: ast.Stmt) !?Refusal {
+        const pipe: ?ast.Pipeline = switch (s) {
+            .binding => |b| b.pipeline,
+            .let_table => |l| l.pipeline,
+            .let_const => |l| l.query,
+            .func => |f| {
+                const tc = f.table_check orelse return null;
+                for (tc.bindings) |b| if (try w.stmt(b)) |r| return r;
+                return w.pipeline(tc.pipeline);
+            },
+            .connection => |c| return w.connection(c),
+            else => null,
+        };
+        return if (pipe) |p| w.pipeline(p) else null;
+    }
+
+    fn pipeline(w: *FileWalk, p: ast.Pipeline) !?Refusal {
+        for (p.stages) |st| switch (st.node) {
+            .read => |rd| if (try w.read(rd, st.pos)) |r| return r,
+            .union_ => |u| for (u.branches) |b| {
+                const r = if (b.pipeline) |bp| try w.pipeline(bp) else try w.read(b.read, u.pos);
+                if (r) |refused| return refused;
+            },
+            else => {},
+        };
+        return null;
+    }
+
+    fn read(w: *FileWalk, rd: ast.Read, pos: ast.Pos) !?Refusal {
+        switch (rd.form) {
+            .path => |p| try w.add(p, pos, false),
+            .builtin => |b| {
+                const sig = signature.lookup(b.name) orelse return null;
+                const history = std.ascii.eqlIgnoreCase(b.name, "table_history");
+                for (b.args, 0..) |arg, i| {
+                    const named = i < sig.args.len and (sig.args[i] == .path or (history and i == 0));
+                    if (!named) continue;
+                    if (arg.* != .str_lit) return .{ .msg = try notWritten(w.out.allocator, b.name), .pos = pos };
+                    if (history and std.mem.indexOfScalar(u8, arg.str_lit, '/') == null) continue;
+                    try w.add(arg.str_lit, pos, false);
+                }
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn connection(w: *FileWalk, c: ast.Connection) !?Refusal {
+        if (!std.ascii.eqlIgnoreCase(c.connector, "sftp")) return null;
+        var known = false;
+        for (c.config) |at| {
+            const is_key = std.ascii.eqlIgnoreCase(at.key, "key_file");
+            const is_known = std.ascii.eqlIgnoreCase(at.key, "known_hosts");
+            if (!is_key and !is_known) continue;
+            known = known or is_known;
+            switch (try options.cfgText(w.out.allocator, at.value)) {
+                .ok => |p| try w.add(p, at.pos, false),
+                .unset => {},
+                .problem => return .{ .msg = try msgfmt.allocPrint(w.out.allocator, "sandbox: a prelude connection's `{s}` is text or env('NAME'), so the kernel knows the file before it confines its files", .{at.key}), .pos = at.pos },
+            }
+        }
+        if (!known) if (platform.getenv("HOME")) |home|
+            try w.add(try std.fs.path.join(w.out.allocator, &.{ home, ".ssh", "known_hosts" }), c.pos, true);
+        return null;
+    }
+
+    fn add(w: *FileWalk, path: []const u8, pos: ast.Pos, optional: bool) !void {
+        if (scheme.Scheme.of(path).has(.remote)) return;
+        const root = localRoot(path);
+        for (w.out.items) |f| if (std.mem.eql(u8, f.path, root)) return;
+        try w.out.append(.{ .path = root, .pos = pos, .optional = optional });
+    }
+};
+
+/// What a read of local `path` opens, as a confinement names it: an archive's file
+/// for one of its members, a pattern's folder up to its first wildcard, else `path`.
+fn localRoot(path: []const u8) []const u8 {
+    if (stream.splitArchive(path)) |a| return a.archive;
+    return if (glob.hasGlob(path)) glob.folderOf(path) else path;
+}
+
 const testing = std.testing;
 const parser = @import("../../lang/sql_parser.zig");
 
@@ -263,6 +385,58 @@ test "sandbox: a refusal offers the tables the kernel serves, and stands where t
     const r = (try check(a, prog, .{ .text = request, .first_line = first, .tables = &.{ "fund_quotes", "funds" } })).?;
     try testing.expect(std.mem.endsWith(u8, r.msg, "query one of the tables this kernel serves: fund_quotes, funds"));
     try testing.expectEqual(first + 1, r.pos.?.line);
+}
+
+/// What `preludeFiles` says of `text`: the files, or the refusal and its line.
+fn filesOf(a: std.mem.Allocator, text: []const u8) !PreludeFiles {
+    var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const prog = try parser.parseSource(a, text, &pd);
+    return preludeFiles(a, prog, text);
+}
+
+test "sandbox: the files a prelude reads, local only, an archive's, a pattern's folder, an SFTP key" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const text =
+        \\CREATE CONNECTION s TYPE sftp OPTIONS (host = 'h', key_file = '/k/id', known_hosts = '/k/hosts');
+        \\CREATE VIEW a AS SELECT * FROM 'data/a.csv';
+        \\CREATE VIEW b AS SELECT * FROM 'logs/2026-*/x.json';
+        \\CREATE VIEW c AS SELECT * FROM 's3://bucket/c.parquet';
+        \\CREATE VIEW d AS SELECT * FROM 'arch.zip::m.csv';
+        \\CREATE VIEW e AS SELECT line FROM lines('notes.txt');
+        \\CREATE FUNCTION g(n INT) RETURNS TABLE AS SELECT * FROM 'lake/t/' WHERE x > $n;
+        \\LET t = TABLE (SELECT * FROM 'data/a.csv' UNION ALL SELECT * FROM 'more.csv');
+        \\CREATE VIEW h AS SELECT read_bytes('blob.bin', 0, 4) AS b;
+        \\CREATE VIEW k AS SELECT * FROM '*.tsv';
+        \\CREATE VIEW m AS SELECT * FROM table_history('/lake/u');
+        \\
+    ;
+    const got = (try filesOf(a, text)).files;
+    const want = [_][]const u8{ "/k/id", "/k/hosts", "data/a.csv", "logs", "arch.zip", "notes.txt", "lake/t/", "more.csv", ".", "/lake/u", "blob.bin" };
+    errdefer for (got) |f| std.debug.print("[{s}] {d}\n", .{ f.path, f.pos.line });
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, f| try testing.expectEqualStrings(w, f.path);
+    try testing.expectEqual(@as(u32, 2), got[2].pos.line);
+}
+
+test "sandbox: a prelude read whose file an argument, a param or an expression names is refused where it stands" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cases = [_]struct { text: []const u8, want: []const u8, line: u32 }{
+        .{ .text = "CREATE VIEW v AS SELECT 1 AS x;\nCREATE FUNCTION h(p STRING) RETURNS TABLE AS SELECT * FROM lines($p);\n", .want = "`lines()` in a prelude reads a file written in the call", .line = 2 },
+        .{ .text = "CREATE FUNCTION h(p STRING) RETURNS TABLE AS SELECT * FROM chunks('a' || $p, 16);\n", .want = "`chunks()`", .line = 1 },
+        .{ .text = "CREATE VIEW r AS SELECT read_bytes(name, 0, 4) AS b FROM 'data/a.csv';\n", .want = "`read_bytes()`", .line = 1 },
+        .{ .text = "CREATE VIEW r AS\n  SELECT file_size('x' || name) AS n FROM 'data/a.csv';\n", .want = "`file_size()`", .line = 2 },
+        .{ .text = "CREATE CONNECTION s TYPE sftp OPTIONS (host = 'h', key_file = '/k/' || 'id');\n", .want = "`key_file` is text or env('NAME')", .line = 1 },
+    };
+    for (cases) |c| {
+        const got = try filesOf(a, c.text);
+        errdefer std.debug.print("`{s}`: {any}\n", .{ c.text, got });
+        try testing.expect(got == .refused and std.mem.indexOf(u8, got.refused.msg, c.want) != null);
+        try testing.expectEqual(c.line, got.refused.pos.?.line);
+    }
 }
 
 /// The corpus the fuzz harness mutates: every request above, allowed or refused.

@@ -47,6 +47,7 @@ pub const utf8 = @import("base/utf8.zig");
 pub const wcwidth = @import("base/wcwidth.zig");
 pub const cursor = @import("base/cursor.zig");
 pub const stack = @import("base/stack.zig");
+pub const landlock = @import("base/landlock.zig");
 pub const stream = @import("format/stream.zig");
 pub const recordsread = @import("format/records/read.zig");
 pub const table = @import("format/table.zig");

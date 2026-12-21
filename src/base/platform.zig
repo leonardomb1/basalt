@@ -193,6 +193,9 @@ pub const rusage = !wasm;
 /// Linux's per-process I/O counters, `/proc/self/io`.
 pub const procfs = builtin.target.os.tag == .linux;
 
+/// Linux's Landlock, which a process confines its own files with (`landlock.zig`).
+pub const landlock = builtin.target.os.tag == .linux;
+
 /// The CPU time the process has used, user and system, in microseconds; null without
 /// `rusage`.
 pub fn cpuMicros() ?u64 {
@@ -208,17 +211,37 @@ pub fn cpuMicros() ?u64 {
 
 /// The bytes the process has read through `read`, `readv` and `pread`, every
 /// thread's, sockets, pipes and files alike but not memory maps (`rchar` in
-/// `/proc/self/io`); null without `procfs` or when it cannot be read.
+/// `/proc/self/io`), less what these calls read of it; null without `procfs` or
+/// when it cannot be read.
 pub fn readBytes() ?u64 {
     if (comptime !procfs) return null;
-    const f = std.fs.openFileAbsolute("/proc/self/io", .{}) catch return null;
-    defer f.close();
+    const fd = procIo() orelse return null;
     var buf: [512]u8 = undefined;
-    const n = f.read(&buf) catch return null;
+    const own = proc_io_read.load(.monotonic);
+    const n = std.posix.pread(fd, &buf, 0) catch return null;
+    _ = proc_io_read.fetchAdd(n, .monotonic);
     const key = "rchar: ";
     const at = std.mem.indexOf(u8, buf[0..n], key) orelse return null;
     const rest = buf[at + key.len .. n];
-    return std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10) catch null;
+    const rchar = std.fmt.parseInt(u64, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], 10) catch return null;
+    return rchar -| own;
+}
+
+/// `/proc/self/io`, opened by the first `readBytes` and kept, so a process that
+/// confines its files after (`landlock.zig`) still reads it; and the bytes
+/// `readBytes` has read of it, which `rchar` counts too.
+var proc_io = std.atomic.Value(i32).init(-1);
+var proc_io_read = Atomic(u64).init(0);
+
+fn procIo() ?i32 {
+    const fd = proc_io.load(.acquire);
+    if (fd >= 0) return fd;
+    const f = std.fs.openFileAbsolute("/proc/self/io", .{}) catch return null;
+    if (proc_io.cmpxchgStrong(-1, f.handle, .acq_rel, .acquire)) |won| {
+        f.close();
+        return won;
+    }
+    return f.handle;
 }
 
 test "spawn hands the thread its arguments and bounds it to its stack" {
@@ -266,7 +289,7 @@ test "a cell answers each call as std.atomic.Value does" {
     try std.testing.expectEqual(@as(u64, 0), w.load(.monotonic));
 }
 
-test "readBytes counts a file's bytes as the process reads them, and cpuMicros only grows" {
+test "readBytes counts a file's bytes as the process reads them, not its own, and cpuMicros only grows" {
     if (comptime !procfs) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -274,6 +297,8 @@ test "readBytes counts a file's bytes as the process reads them, and cpuMicros o
     try tmp.dir.writeFile(.{ .sub_path = "f", .data = &data });
     const f = try tmp.dir.openFile("f", .{});
     defer f.close();
+    const idle = readBytes().?;
+    try std.testing.expectEqual(idle, readBytes().?);
     const before = readBytes().?;
     var buf: [65536]u8 = undefined;
     try std.testing.expectEqual(buf.len, try f.readAll(&buf));

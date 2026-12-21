@@ -196,14 +196,16 @@ fn usage(w: anytype) !void {
         \\               and docs
         \\  basalt repl  interactive read-eval-print loop
         \\  basalt kernel [--format FMT] [-j N] [--catalog-ttl S] [--scan-cache SIZE]
-        \\               [--sandbox FILE]
+        \\               [--max-rows N] [--max-bytes SIZE] [--op-memory SIZE]
+        \\               [--spill-cap SIZE] [--sandbox FILE]
         \\               a session for a notebook: NDJSON requests on stdin, framed
         \\               results and a JSON status per script on stdout; what
         \\               database catalogs answered is kept S seconds (300), and
         \\               with --scan-cache the rows file and lake reads decode, up
         \\               to SIZE, while their source's version stands; with
         \\               --sandbox FILE, FILE's declarations run first, trusted,
-        \\               and each request may read only the tables they serve
+        \\               each request may read only the tables they serve, and on
+        \\               Linux the kernel opens only the files FILE reads
         \\  basalt version  print the version and exit
         \\  basalt help  show this help
         \\

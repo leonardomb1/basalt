@@ -235,6 +235,20 @@ pub fn roots(gpa: std.mem.Allocator, bundle: *Certificate.Bundle, extra: ?[]cons
     if (extra) |path| try bundle.addCertsFromFilePath(gpa, std.fs.cwd(), path);
 }
 
+/// Where `roots` finds the system's CA certificates on Linux, as
+/// `std.crypto.Certificate.Bundle.rescan` looks: the first of `system_files` that
+/// exists, else every file in each of `system_dirs`; a sandboxed kernel lets itself
+/// read them (`cli/kernel.zig`).
+pub const system_files = [_][]const u8{
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+};
+pub const system_dirs = [_][]const u8{ "/etc/ssl/certs", "/etc/pki/tls/certs", "/system/etc/security/cacerts" };
+
 /// A PEM file of CA certificates the environment names, and the variable that did.
 pub const EnvBundle = struct { path: []const u8, from: []const u8 };
 

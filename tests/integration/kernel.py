@@ -498,12 +498,62 @@ def sandbox(binary):
         ("a query", "SELECT 1 AS a;\n", "a sandbox prelude only declares"),
         ("an include", f"@include '{prelude}';\n", "is one file"),
         ("a broken view", "CREATE VIEW v AS SELECT * FROM nope;\n", "line 1"),
+        ("a file a caller names", "CREATE VIEW v AS SELECT 1 AS a;\nCREATE FUNCTION h(p STRING) RETURNS TABLE AS SELECT * FROM lines($p);\n",
+         "line 2, column 46: sandbox: `lines()` in a prelude reads a file written in the call"),
     ]:
         bad = os.path.join(d, "bad.sql")
         with open(bad, "w") as f:
             f.write(text)
         p = subprocess.run([binary, "kernel", "--sandbox", bad], input="", capture_output=True, text=True, timeout=30)
         report(f"sandbox: a prelude with {name} stops the kernel, saying why", p.returncode == 2 and want in p.stderr, (p.returncode, p.stderr))
+
+
+def sandbox_files(binary):
+    """`--sandbox` on Linux: the kernel opens only the files its prelude reads and
+    writes only in its own spill folder."""
+    if not sys.platform.startswith("linux"):
+        return
+    d = tempfile.mkdtemp()
+    parts = os.path.join(d, "parts")
+    os.mkdir(parts)
+    one = os.path.join(d, "one.csv")
+    with open(one, "w") as f:
+        f.write("a\n1\n2\n")
+    with open(os.path.join(parts, "p1.csv"), "w") as f:
+        f.write("a\n10\n")
+    with open(os.path.join(d, "other.csv"), "w") as f:
+        f.write("a\n5\n")
+    prelude = os.path.join(d, "prelude.sql")
+    with open(prelude, "w") as f:
+        f.write(f"CREATE VIEW one AS SELECT * FROM '{one}';\nCREATE VIEW parts AS SELECT * FROM '{parts}/*.csv';\n")
+    k = Kernel(binary, "--format", "json", "-j", "1", "--op-memory", "1MB", "--sandbox", prelude)
+    data, st = k.run("SELECT sum(a) AS s FROM one;")
+    report("sandbox files: a view over a file the prelude names is read", st["ok"] and rows(data) == [{"s": 3}], st)
+    with open(f"/proc/{k.p.pid}/status") as f:
+        status = f.read()
+    report("sandbox files: the kernel runs with no_new_privs, as Landlock asks", "NoNewPrivs:\t1" in status, status)
+    with open(os.path.join(parts, "p2.csv"), "w") as f:
+        f.write("a\n20\n")
+    data, st = k.run("SELECT sum(a) AS s FROM parts;")
+    report("sandbox files: a file that appears in a pattern's folder is read", st["ok"] and rows(data) == [{"s": 30}], st)
+    with open(one + ".new", "w") as f:
+        f.write("a\n9\n")
+    os.replace(one + ".new", one)
+    _, st = k.run("SELECT * FROM one;")
+    report("sandbox files: a file replaced by a rename is another file, which the kernel may not open",
+           not st["ok"] and "AccessDenied" in st["error"]["msg"], st)
+    data, st = k.run("SELECT x, h FROM (SELECT r.range AS x, md5(CAST(r.range AS STRING)) AS h FROM range(100000) r) s ORDER BY h;", max_rows=1)
+    spill = os.environ.get("TMPDIR", "/tmp").rstrip("/") + f"/basalt-sandbox-{os.getuid()}"
+    mode = os.stat(spill).st_mode & 0o777 if os.path.isdir(spill) else None
+    report("sandbox files: a sort past --op-memory spills in the kernel's own folder, private to its user",
+           st["ok"] and len(rows(data)) == 1 and mode == 0o700, (st, mode))
+    k.close()
+    missing = os.path.join(d, "missing.sql")
+    with open(missing, "w") as f:
+        f.write(f"CREATE VIEW one AS SELECT * FROM '{one}';\nCREATE VIEW gone AS SELECT * FROM '{os.path.join(d, 'nowhere', 'x.csv')}';\n")
+    p = subprocess.run([binary, "kernel", "--sandbox", missing], input="", capture_output=True, text=True, timeout=30)
+    report("sandbox files: a prelude file that does not exist stops the kernel at its line",
+           p.returncode == 2 and ", line 2, column" in p.stderr and "does not exist" in p.stderr, (p.returncode, p.stderr))
 
 
 def memory_limits(binary):
@@ -1140,6 +1190,7 @@ def main(binary):
     scan_cache(binary, "4")
     cost(binary)
     sandbox(binary)
+    sandbox_files(binary)
     memory_limits(binary)
     byte_cap(binary)
     run_limits(binary)

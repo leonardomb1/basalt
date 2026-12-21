@@ -78,7 +78,10 @@
 //! trusted, then holds every request to `analyze.sandbox`'s rules: it reads the
 //! views, table functions and table LETs FILE declares and nothing else, its
 //! `params` arrive as PARAMs of their JSON types, and `complete`, `hover`,
-//! `definition` and `reset` are refused (`Sandbox`, docs/tools/sandbox.md).
+//! `definition` and `reset` are refused (`Sandbox`, docs/tools/sandbox.md). Before
+//! FILE runs, the kernel confines its files with Landlock (`confineFiles`) to what
+//! FILE reads, the system files TLS and name lookups read, and its spill folder
+//! (`sandboxSpill`), the one it writes in.
 //!
 //! Unknown request fields are ignored, so a newer frontend can talk to an older
 //! kernel. Under `utf16`, `pos` and every offset and column a request is answered
@@ -135,6 +138,8 @@ const pagecache = @import("../exec/pagecache.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const platform = @import("../base/platform.zig");
 const filemap = @import("../base/filemap.zig");
+const landlock = @import("../base/landlock.zig");
+const trust = @import("../net/trust.zig");
 const Flags = @import("args.zig").Flags;
 const sharedFlag = @import("args.zig").sharedFlag;
 const paramProblem = @import("args.zig").paramProblem;
@@ -345,6 +350,9 @@ const Opts = struct {
     /// `--op-memory` and `--spill-cap`: a run's, and the most a request may ask.
     op_memory: usize = (runtime.RunOptions{}).op_memory,
     spill_cap: u64 = (runtime.RunOptions{}).spill_cap,
+    /// The folder runs and the session's table LETs spill under: `--sandbox`'s own
+    /// (`sandboxSpill`), else `$TMPDIR`'s.
+    spill_dir: ?[]const u8 = null,
     log: runtime.LogConfig = .{},
     /// The session's catalog answers, kept across its scripts until `reset`.
     catalog: ?*runtime.CatalogCache = null,
@@ -407,7 +415,9 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
         try stderr.print("error: " ++ env_mod.max_bytes_format_fmt ++ "\n", .{ "--max-bytes", @tagName(format) });
         return 2;
     }
-    const opts = Opts{ .format = format, .max_rows = fl.max_rows, .max_bytes = max_bytes, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
+    var spill_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const spill: ?[]const u8 = if (comptime !platform.landlock) null else if (sandbox_path == null) null else (try sandboxSpill(&spill_buf, stderr)) orelse return 2;
+    const opts = Opts{ .format = format, .max_rows = fl.max_rows, .max_bytes = max_bytes, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .spill_dir = spill, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onInterrupt }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -429,6 +439,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
 
     var decls = cli.DeclStore.init(alloc);
     defer decls.deinit();
+    decls.tables.spill_dir = spill;
     var catalog = cli.Catalog.init(alloc);
     defer catalog.deinit();
     var shared = Shared{ .decls = &decls, .catalog = &catalog };
@@ -579,8 +590,8 @@ fn sandboxRefusal(a: std.mem.Allocator, sb: Sandbox, entry: cli.Prepared, script
 const sandbox_params_msg = "`params` must be an object of scalar values whose names are identifiers";
 
 /// Runs `--sandbox`'s prelude at `path` as the session's first script, trusted, its
-/// status kept from stdout; false, the reason told on `stderr`, when it is no prelude
-/// or does not run.
+/// status kept from stdout, once the kernel confined its files (`confineFiles`);
+/// false, the reason told on `stderr`, when it is no prelude or does not run.
 fn runPrelude(alloc: std.mem.Allocator, path: []const u8, q: *Queue, shared: *Shared, opts: Opts, stderr: *std.Io.Writer) !bool {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -593,6 +604,7 @@ fn runPrelude(alloc: std.mem.Allocator, path: []const u8, q: *Queue, shared: *Sh
         try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, why });
         return false;
     }
+    if (!try confineFiles(a, path, text, shared.decls, opts.spill_dir, stderr)) return false;
     var mem = std.Io.Writer.Allocating.init(a);
     var pout = Out{ .fd = -1, .mem = &mem };
     try runScript(alloc, a, &pout, q, shared, .{ .op = "run", .id = "sandbox", .script = text }, opts);
@@ -604,8 +616,120 @@ fn runPrelude(alloc: std.mem.Allocator, path: []const u8, q: *Queue, shared: *Sh
     };
     if (st.ok) return true;
     const e = st.@"error" orelse return false;
-    if (e.line) |ln| try stderr.print("error: --sandbox `{s}`, line {d}, column {d}: {s}\n", .{ path, ln, e.col orelse 0, e.msg }) else try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, e.msg });
+    try preludeError(stderr, path, if (e.line) |ln| .{ .line = ln, .col = e.col orelse 0 } else null, e.msg);
     return false;
+}
+
+fn preludeError(stderr: *std.Io.Writer, path: []const u8, pos: ?ast.Pos, msg: []const u8) !void {
+    if (pos) |p| try stderr.print("error: --sandbox `{s}`, line {d}, column {d}: {s}\n", .{ path, p.line, p.col, msg }) else try stderr.print("error: --sandbox `{s}`: {s}\n", .{ path, msg });
+}
+
+/// The system files a confined kernel still reads: what name lookups read (std.net's
+/// and Kerberos's), beside the CA certificates TLS verifies with (`trust.zig`).
+const lookup_files = [_][]const u8{ "/etc/hosts", "/etc/resolv.conf" };
+
+/// Confines the kernel's files (`base/landlock.zig`), before the sandbox prelude
+/// `text` at `path` runs, to the files the prelude reads
+/// (`analyze.sandbox.preludeFiles`), the system files `lookup_files` and TLS read,
+/// and `spill`, the one folder it writes in. What `readBytes` and the lane count read
+/// is read first and kept. False, the reason on `stderr`, when the prelude reads a
+/// file it does not write or one that does not open; where Landlock is unavailable
+/// it warns and goes on, the request rules still holding. A prelude that does not
+/// parse is left to its run, which says why.
+fn confineFiles(a: std.mem.Allocator, path: []const u8, text: []const u8, decls: *const cli.DeclStore, spill: ?[]const u8, stderr: *std.Io.Writer) !bool {
+    var diag: include.Diag = .{};
+    const entry = cli.prepareEntry(a, decls, text, &diag, null) catch |e| switch (e) {
+        error.ParseFailed => return true,
+        else => |x| return x,
+    };
+    const lead: u32 = @intCast(std.mem.count(u8, entry.text[0..entry.entry_at], "\n"));
+    const files = switch (try analyze.sandbox.preludeFiles(a, entry.prog, entry.text)) {
+        .files => |f| f,
+        .refused => |r| {
+            try preludeError(stderr, path, if (r.pos) |p| .{ .line = p.line -| lead, .col = p.col } else null, r.msg);
+            return false;
+        },
+    };
+    var rules = std.array_list.Managed(landlock.Rule).init(a);
+    var named = std.array_list.Managed(?ast.Pos).init(a);
+    for (files) |f| {
+        if (f.optional and !exists(f.path)) continue;
+        try rules.append(.{ .path = f.path });
+        try named.append(.{ .line = f.pos.line -| lead, .col = f.pos.col });
+    }
+    var system = std.array_list.Managed([]const u8).init(a);
+    try system.appendSlice(&lookup_files);
+    const bundle = for (trust.system_files) |p| {
+        if (exists(p)) break p;
+    } else null;
+    if (bundle) |p| try system.append(p) else try system.appendSlice(&trust.system_dirs);
+    if (trust.envBundle(a)) |env| try system.append(env.path);
+    for (system.items) |p| if (exists(p)) {
+        try rules.append(.{ .path = p });
+        try named.append(null);
+    };
+    if (spill) |s| {
+        try rules.append(.{ .path = s, .write = true });
+        try named.append(null);
+    }
+    _ = (runtime.RunOptions{}).lanes();
+    _ = platform.readBytes();
+    switch (landlock.confine(rules.items)) {
+        .confined => return true,
+        .unavailable => |why| {
+            try stderr.print("warning: --sandbox: the kernel's files are not confined, as {s}; requests are still held to the sandbox's rules\n", .{why});
+            return true;
+        },
+        .missing => |m| {
+            const at = for (rules.items, named.items) |r, p| {
+                if (r.path.ptr == m.path.ptr) break p;
+            } else null;
+            const why = switch (m.err) {
+                .NOENT => "does not exist",
+                .ACCES, .PERM => "is not this user's to open",
+                .NOTDIR => "has a file where its path needs a folder",
+                else => @tagName(m.err),
+            };
+            const msg = try msgfmt.allocPrint(a, "`{s}` {s}, and a sandboxed kernel reads only the files and folders its prelude names that stand when it starts", .{ m.path, why });
+            try preludeError(stderr, path, at, msg);
+            return false;
+        },
+        .failed => |f| {
+            try stderr.print("error: --sandbox: {s} failed ({s}), so the kernel cannot confine its files\n", .{ f.call, @tagName(f.err) });
+            return false;
+        },
+    }
+}
+
+fn exists(p: []const u8) bool {
+    std.fs.cwd().access(p, .{}) catch return false;
+    return true;
+}
+
+/// `--sandbox`'s spill folder, `$TMPDIR/basalt-sandbox-<uid>` (`/tmp` without
+/// TMPDIR), made private to this user the first time and kept, as every run spills
+/// in a folder of its own under it: the one folder a confined kernel writes in. Null,
+/// the reason on `stderr`, when it cannot be made or is not this user's alone.
+fn sandboxSpill(buf: []u8, stderr: *std.Io.Writer) !?[]const u8 {
+    const base = std.mem.trimRight(u8, platform.getenv("TMPDIR") orelse "/tmp", "/");
+    const uid = std.os.linux.getuid();
+    const dir = std.fmt.bufPrint(buf, "{s}/basalt-sandbox-{d}", .{ base, uid }) catch {
+        try stderr.print("error: --sandbox: $TMPDIR is too long a path to spill under\n", .{});
+        return null;
+    };
+    std.posix.mkdir(dir, 0o700) catch |e| if (e != error.PathAlreadyExists) {
+        try stderr.print("error: --sandbox: cannot make its spill folder `{s}`: {s}\n", .{ dir, @errorName(e) });
+        return null;
+    };
+    const st = std.posix.fstatat(std.posix.AT.FDCWD, dir, std.posix.AT.SYMLINK_NOFOLLOW) catch |e| {
+        try stderr.print("error: --sandbox: cannot read its spill folder `{s}`: {s}\n", .{ dir, @errorName(e) });
+        return null;
+    };
+    if (!std.posix.S.ISDIR(st.mode) or st.uid != uid or st.mode & 0o077 != 0) {
+        try stderr.print("error: --sandbox: `{s}` is not a folder this user alone owns and opens, so the kernel will not spill in it; remove it, or set TMPDIR to another folder\n", .{dir});
+        return null;
+    }
+    return dir;
 }
 
 /// The requests that only read the session, which the side thread answers while a
@@ -1598,6 +1722,7 @@ fn runScript(
                 .scan_cache = opts.scan_cache,
                 .op_memory = lim.op_memory,
                 .spill_cap = lim.spill_cap,
+                .spill_dir = opts.spill_dir,
                 .declarations_only = true,
                 .on_let = freezer.hook(),
                 .held = try decls.heldLets(a),
@@ -1692,6 +1817,7 @@ fn runScript(
             .max_bytes = lim.max_bytes,
             .op_memory = lim.op_memory,
             .spill_cap = lim.spill_cap,
+            .spill_dir = opts.spill_dir,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,
@@ -1852,6 +1978,7 @@ fn runDirect(gpa: std.mem.Allocator, a: std.mem.Allocator, out: *Out, decls: *cl
             .max_bytes = lim.max_bytes,
             .op_memory = lim.op_memory,
             .spill_cap = lim.spill_cap,
+            .spill_dir = opts.spill_dir,
             .on_let = freezer.hook(),
             .held = try decls.heldLets(a),
             .table_store = &decls.tables,

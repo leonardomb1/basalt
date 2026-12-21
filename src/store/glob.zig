@@ -12,6 +12,14 @@ pub fn hasGlob(path: []const u8) bool {
     return std.mem.indexOfAny(u8, path, "*?[") != null;
 }
 
+/// The folder every match of `pattern` lies under: its path up to the segment that
+/// holds the first wildcard, `.` when that is the first, `/` under the root.
+pub fn folderOf(pattern: []const u8) []const u8 {
+    const wild = std.mem.indexOfAny(u8, pattern, "*?[") orelse return pattern;
+    const slash = std.mem.lastIndexOfScalar(u8, pattern[0..wild], '/') orelse return ".";
+    return if (slash == 0) "/" else pattern[0..slash];
+}
+
 /// The files `pattern` matches, sorted; none is an empty list.
 pub fn expand(arena: std.mem.Allocator, pattern: []const u8) ![]const []const u8 {
     var cur = std.array_list.Managed([]const u8).init(arena);
@@ -143,6 +151,13 @@ test "glob: wildcards, sets and ranges match within one name" {
     try std.testing.expect(match("", ""));
     try std.testing.expect(!match("", "a"));
     try std.testing.expect(match("**", ""));
+}
+
+test "glob: a pattern's folder stops before the segment of its first wildcard" {
+    try std.testing.expectEqualStrings("logs", folderOf("logs/2026-*/x.json"));
+    try std.testing.expectEqualStrings("/data/a", folderOf("/data/a/*.parquet"));
+    try std.testing.expectEqualStrings(".", folderOf("*.tsv"));
+    try std.testing.expectEqualStrings("/", folderOf("/x?.csv"));
 }
 
 test "glob: a pattern expands to the files it matches, sorted, folders and hidden names left out" {

@@ -42,9 +42,11 @@ MinIO), which a request cannot read. A database's are the connection's, from
 A view is read lazily, as a CTE is, so each request reads only the row groups
 and columns it needs from the current files (`--scan-cache` keeps them for the
 next request). A table LET's rows are read once, when the prelude runs, and held.
-Whatever a prelude function or view does runs with the prelude's rights. A table
-function that builds a path from its argument lets a request read any path of
-that shape.
+Whatever a prelude function or view does runs with the prelude's rights, so the
+prelude writes each file it reads as text. A table built-in (`lines`, `fixed`,
+`split`, `chunks`, `table_history`), `read_bytes()` or `file_size()` whose file
+comes from an argument, a `$param` or an expression is refused, as a request
+would choose that file.
 
 ## What a request may do
 
@@ -89,3 +91,31 @@ request before running it. `format` and `catalog` are answered. `complete`,
 `hover` and `definition` are not, as they would show the prelude's declarations,
 and `reset` is refused: the prelude's tables stay for the kernel's life. Each
 status carries its [cost](kernel.md#cost), to meter the requests by.
+
+## The kernel's files
+
+On Linux the kernel confines itself with Landlock before the prelude runs. From
+then on no thread of it opens a file or folder outside those below, or makes,
+writes, renames or removes one outside its spill folder; on Linux 6.12 and later
+none signals another process or reaches an abstract Unix socket outside the
+kernel. Nothing the kernel starts can lift this. It may open:
+
+- the local files and folders the prelude reads: a view's, function's or LET's
+  path, a table built-in's file, an archive for its members, a pattern's folder up
+  to its first wildcard, an SFTP connection's `key_file` and `known_hosts`;
+- the CA certificates TLS verifies with (the system's, and `BASALT_CA_BUNDLE` or
+  `SSL_CERT_FILE`), and `/etc/hosts` and `/etc/resolv.conf`, for name lookups;
+- its spill folder, `$TMPDIR/basalt-sandbox-<uid>` (under `/tmp` without
+  `TMPDIR`), which it makes private to the user the first time and keeps. Each run
+  spills in a folder of its own under it, removed when the run ends.
+
+Remote reads (`s3://`, `https://`, databases) open no file. A file the prelude
+names must exist when the kernel starts, or it stops with the file's line. A
+folder stands for everything under it, its files coming and going. A file is the
+one the kernel found at the start: one replaced by a rename, as refresh jobs often
+write, is another file, which a read refuses with `AccessDenied` until the kernel
+restarts. A pattern (`'data/*.parquet'`) names its folder instead.
+
+Where Landlock is missing (Linux before 5.13, left out at boot, or refused by a
+container's seccomp filter) or the system is not Linux, the kernel says so on
+stderr and runs without it; the request rules above still hold.

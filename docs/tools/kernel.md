@@ -56,7 +56,8 @@ again. One idle for five minutes is closed, as `reset` closes them all.
 `basalt kernel --sandbox prelude.sql` runs the prelude, a file of declarations,
 first and trusted, and holds every request after it to reading the tables that
 prelude serves: no file, URL, connection or environment of its own, no write, no
-declaration. See [Sandbox](sandbox.md).
+declaration. On Linux it also confines its own files with Landlock to what the
+prelude reads. See [Sandbox](sandbox.md).
 
 ### Scan cache
 
