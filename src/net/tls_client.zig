@@ -1,5 +1,5 @@
 //! Vendored from Zig 0.15.2 `std.crypto.tls.Client`, without upstream's inline
-//! comments; `net/http_std.zig` runs HTTPS through it. Five functional changes:
+//! comments; `net/http_std.zig` runs HTTPS through it. Six functional changes:
 //!
 //! - Every issuer in a presented chain must be a CA (`trust.verifyIssuer`); std
 //!   checks only names, dates and the signature, so a trusted leaf could sign a
@@ -21,6 +21,10 @@
 //!   (refused as RFC 8446 §5.4 says), and a post-handshake message's header
 //!   and key_update body. A key_update is taken on TLS 1.3 only, since on 1.2
 //!   it would rewrite the 1.2 keys through the 1.3 field of the cipher union.
+//! - A handshake record's header, which authenticates it, is copied before the
+//!   record is read: std keeps a slice of the input's buffer, which a socket read
+//!   that finds the buffer empty fills again from its start, so a record whose
+//!   header ended a packet failed with TlsBadRecordMac.
 //! - ALPN (RFC 7301): `Options.alpn` offers protocols, and the one the server
 //!   selects, in its EncryptedExtensions on TLS 1.3 or its ServerHello on 1.2, is
 //!   `Client.alpn`. A selection that was not offered, or ALPN in a TLS 1.3
@@ -403,10 +407,10 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
         input.rebase(tls.max_ciphertext_record_len) catch |err| switch (err) {
             error.EndOfStream => {},
         };
-        const record_header = input.peek(tls.record_header_len) catch |err| switch (err) {
+        const record_header = (input.peekArray(tls.record_header_len) catch |err| switch (err) {
             error.EndOfStream => return error.TlsConnectionTruncated,
             error.ReadFailed => return error.ReadFailed,
-        };
+        }).*;
         const record_ct = input.takeEnumNonexhaustive(tls.ContentType, .big) catch unreachable;
         input.toss(2);
         const record_len = input.takeInt(u16, .big) catch unreachable;
@@ -439,7 +443,7 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             const operand: V = pad ++ @as([8]u8, @bitCast(big(read_seq)));
                             break :nonce @as(V, pv.server_handshake_iv) ^ operand;
                         };
-                        P.AEAD.decrypt(cleartext, ciphertext, auth_tag, record_header, nonce, pv.server_handshake_key) catch
+                        P.AEAD.decrypt(cleartext, ciphertext, auth_tag, &record_header, nonce, pv.server_handshake_key) catch
                             return error.TlsBadRecordMac;
                         const msg = mem.trimEnd(u8, cleartext, "\x00");
                         if (msg.len == 0) return error.TlsUnexpectedMessage;
@@ -1725,7 +1729,9 @@ else
 
 /// A server for handshake tests: it takes the ClientHello `init` writes, offering
 /// `alpn` and naming `host` when one is given, and answers with the records
-/// `respond` builds from it, then ends the stream.
+/// `respond` builds from it, then ends the stream. The answer comes as a socket's
+/// would, in one read or in two parted at `cut`, each at the start of a buffer that
+/// has nothing left to read.
 const TestServer = struct {
     respond: *const fn (client_hello: []const u8, flight: *Writer) anyerror!void,
     alpn: []const u8 = "",
@@ -1736,7 +1742,10 @@ const TestServer = struct {
     write_buf: [min_buffer_len]u8 = undefined,
     output: Writer = undefined,
     input: Reader = undefined,
-    answered: bool = false,
+    flight_buf: [min_buffer_len]u8 = undefined,
+    flight: ?[]const u8 = null,
+    cut: usize = 0,
+    sent: usize = 0,
 
     fn handshake(s: *TestServer) InitError!Client {
         s.output = .fixed(&s.out_buf);
@@ -1758,11 +1767,21 @@ const TestServer = struct {
     fn answer(r: *Reader, data: [][]u8) Reader.Error!usize {
         _ = data;
         const s: *TestServer = @alignCast(@fieldParentPtr("input", r));
-        if (s.answered) return error.EndOfStream;
-        s.answered = true;
-        var flight: Writer = .fixed(r.buffer[r.end..]);
-        s.respond(s.output.buffered(), &flight) catch return error.ReadFailed;
-        r.end += flight.end;
+        const flight = s.flight orelse blk: {
+            var w: Writer = .fixed(&s.flight_buf);
+            s.respond(s.output.buffered(), &w) catch return error.ReadFailed;
+            s.flight = w.buffered();
+            break :blk w.buffered();
+        };
+        if (s.sent == flight.len) return error.EndOfStream;
+        const part = flight[s.sent..if (s.sent < s.cut) s.cut else flight.len];
+        if (r.seek == r.end) {
+            r.seek = 0;
+            r.end = 0;
+        }
+        @memcpy(r.buffer[r.end..][0..part.len], part);
+        r.end += part.len;
+        s.sent += part.len;
         return 0;
     }
 
@@ -1882,6 +1901,20 @@ fn tls13AnswerSlice(client_hello: []const u8, tail: usize, flight: *Writer, hell
 test "a TLS 1.3 handshake record whose inner plaintext is only padding fails the handshake" {
     var server: TestServer = .{ .respond = serverPaddingOnlyHandshakeRecord };
     try std.testing.expectError(error.TlsUnexpectedMessage, server.handshake());
+}
+
+test "a handshake record is opened wherever the network parts it, a read that ends with its header included" {
+    var whole: TestServer = .{ .respond = serverPaddingOnlyHandshakeRecord };
+    try std.testing.expectError(error.TlsUnexpectedMessage, whole.handshake());
+    const flight = whole.flight.?;
+    var at: usize = 0;
+    while (at < flight.len) : (at += tls.record_header_len + mem.readInt(u16, flight[at + 3 ..][0..2], .big)) {
+        for (1..tls.record_header_len + 2) |into| {
+            errdefer std.debug.print("record at {d}, cut {d} bytes into it\n", .{ at, into });
+            var server: TestServer = .{ .respond = serverPaddingOnlyHandshakeRecord, .cut = at + into };
+            try std.testing.expectError(error.TlsUnexpectedMessage, server.handshake());
+        }
+    }
 }
 
 const test_alpn = "\x02h2\x08http/1.1";
