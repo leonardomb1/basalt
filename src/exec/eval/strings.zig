@@ -7,6 +7,7 @@ const max_str_bytes = @import("functions.zig").max_str_bytes;
 const pow10f = @import("../../base/decimal.zig").pow10f;
 const simd = @import("../simd.zig");
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const Rounding = @import("../../base/decimal.zig").Rounding;
 
 pub inline fn charWidth(s: []const u8, i: usize) usize {
@@ -18,19 +19,10 @@ pub inline fn charWidth(s: []const u8, i: usize) usize {
     return n;
 }
 
-pub fn isAscii(s: []const u8) bool {
-    var i: usize = 0;
-    while (i + 8 <= s.len) : (i += 8) {
-        if (std.mem.readInt(u64, s[i..][0..8], .little) & 0x8080808080808080 != 0) return false;
-    }
-    while (i < s.len) : (i += 1) {
-        if (s[i] >= 0x80) return false;
-    }
-    return true;
-}
-
+/// The characters of `s`: a valid string's counted by `utf8.chars`, an invalid one's
+/// stepping `charWidth`, each byte out of place one character.
 pub fn charCount(s: []const u8) usize {
-    if (isAscii(s)) return s.len;
+    if (utf8.chars(s)) |n| return n;
     var i: usize = 0;
     var n: usize = 0;
     while (i < s.len) : (n += 1) i += charWidth(s, i);
@@ -91,7 +83,7 @@ pub const Ends = enum { both, left, right };
 /// and the right end is walked back from the end, so a call costs the characters
 /// it strips, not the whole of `s`.
 pub fn trimChars(s: []const u8, set: []const u8, ends: Ends) []const u8 {
-    if (isAscii(set)) return switch (ends) {
+    if (utf8.ascii(set)) return switch (ends) {
         .both => std.mem.trim(u8, s, set),
         .left => std.mem.trimLeft(u8, s, set),
         .right => std.mem.trimRight(u8, s, set),
@@ -360,7 +352,7 @@ pub const Like = struct {
 
     pub fn init(pat: []const u8) Like {
         var l = Like{ .pat = pat };
-        if (std.mem.indexOfScalar(u8, pat, '_') != null or !std.unicode.utf8ValidateSlice(pat)) {
+        if (std.mem.indexOfScalar(u8, pat, '_') != null or !utf8.valid(pat)) {
             l.general = true;
             return l;
         }
@@ -487,7 +479,7 @@ test "trimChars answers as stripping by a forward walk did on strings of whole, 
     const Orig = struct {
         /// `trimChars` before its right end was walked backwards, the oracle the new one must match.
         fn trim(s: []const u8, set: []const u8, ends: Ends) []const u8 {
-            if (isAscii(set)) return switch (ends) {
+            if (utf8.ascii(set)) return switch (ends) {
                 .both => std.mem.trim(u8, s, set),
                 .left => std.mem.trimLeft(u8, s, set),
                 .right => std.mem.trimRight(u8, s, set),

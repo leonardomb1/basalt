@@ -14,6 +14,7 @@
 //! opener the run installs (`driver.RangedFile`, `format/bytes.zig`).
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const ast = @import("../../lang/ast.zig");
 const Type = @import("../../lang/types.zig").Type;
 const Decimal = @import("../value.zig").Decimal;
@@ -90,7 +91,7 @@ fn wantCharset(self: *TypeCtx, c: ast.Expr.Call, i: usize) TypeError!void {
 /// `b` in `cs` as text; bytes read as UTF-8 that are not valid UTF-8 are an error
 /// naming the first bad byte, never repaired, as a CSV cell is.
 fn decodeData(comptime name: []const u8, cx: Cx, cs: charset.Charset, b: []const u8) EvalError![]const u8 {
-    if (cs == .utf8 and !charset.validUtf8(b)) {
+    if (cs == .utf8 and !utf8.valid(b)) {
         const at = charset.badUtf8(b) orelse charset.BadByte{ .offset = 0, .byte = 0 };
         return failWith(error.CastFailed, "`" ++ name ++ "`: not valid UTF-8 (byte 0x{x:0>2} at offset {d}); name the charset, 'latin1' or 'cp1252', if it is not UTF-8", .{ at.byte, at.offset });
     }

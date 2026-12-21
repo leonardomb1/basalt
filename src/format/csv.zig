@@ -45,6 +45,7 @@
 //! `.part` is removed. Committing on close is what makes the object appear.
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const filemap = @import("../base/filemap.zig");
 const par = @import("../exec/par.zig");
 const msgfmt = @import("../base/msgfmt.zig");
@@ -154,8 +155,8 @@ pub fn decodeField(arena: std.mem.Allocator, enc: Encoding, s: []const u8) ![]co
 /// `decodeField` reversed: UTF-8 text as `enc`'s bytes, the input itself when it is
 /// already that (UTF-8, or all ASCII). A character `enc` cannot hold, or text that is
 /// not UTF-8, is `error.Unencodable`.
-pub fn encodeField(arena: std.mem.Allocator, enc: Encoding, utf8: []const u8) ![]const u8 {
-    return charset.encode(arena, enc, utf8);
+pub fn encodeField(arena: std.mem.Allocator, enc: Encoding, text: []const u8) ![]const u8 {
+    return charset.encode(arena, enc, text);
 }
 
 pub const CsvReader = struct {
@@ -1090,7 +1091,7 @@ inline fn putField(arena: std.mem.Allocator, builders: []column.Builder, slot: ?
 
 inline fn putCell(arena: std.mem.Allocator, b: *column.Builder, raw: []const u8, quoted: bool, enc: Encoding) !void {
     if (enc != .utf8) return texttype.appendCell(b, try decodeField(arena, enc, raw), quoted);
-    if (b.ty.kind == .string and !charset.validUtf8(raw)) return error.InvalidUtf8;
+    if (b.ty.kind == .string and !utf8.valid(raw)) return error.InvalidUtf8;
     return texttype.appendCell(b, raw, quoted);
 }
 

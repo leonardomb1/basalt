@@ -44,6 +44,7 @@
 //! COLMETADATA then ROW tokens of UTF-16 cells, verified against the DONE count.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
 const column = @import("../../exec/column.zig");
@@ -1128,11 +1129,11 @@ const TdsCursor = struct {
         if ((col.kind == .bytelen and len == 0) or (col.kind == .ushortlen and len == 0xFFFF)) return b.append(.null);
         const dst = try b.reserveBytes(len);
         try self.reader.readBytes(dst);
-        if (charset.isAscii(dst)) return b.commitBytes(len);
+        if (utf8.ascii(dst)) return b.commitBytes(len);
         switch (col.text_enc) {
             .cp1252 => {},
             .utf8 => {
-                if (!std.unicode.utf8ValidateSlice(dst)) return badUtf8(col.name);
+                if (!utf8.valid(dst)) return badUtf8(col.name);
                 return b.commitBytes(len);
             },
             .other => return otherCodePage(col),
@@ -1679,11 +1680,11 @@ fn appendRaw(comptime c: Decode, b: *column.Builder, d: ColumnDesc, raw: []const
         .time => try b.appendInt(try decodeTime(d, raw)),
         .datetime => try b.appendInt(try decodeDateTime(d, raw)),
         .plain_text, .win1252 => {
-            if (charset.isAscii(raw)) return b.appendStr(raw);
+            if (utf8.ascii(raw)) return b.appendStr(raw);
             switch (d.text_enc) {
                 .cp1252 => {},
                 .utf8 => {
-                    if (!std.unicode.utf8ValidateSlice(raw)) return badUtf8(d.name);
+                    if (!utf8.valid(raw)) return badUtf8(d.name);
                     return b.appendStr(raw);
                 },
                 .other => return otherCodePage(d),
@@ -1943,7 +1944,7 @@ test "win1252 text decodes as its pieces decode, split anywhere" {
         const tail = try varcharCell(a, buf[cut..len]);
         try std.testing.expectEqualSlices(u8, head, whole[0..head.len]);
         try std.testing.expectEqualSlices(u8, tail, whole[head.len..]);
-        try std.testing.expectEqual(whole.len == len, charset.isAscii(buf[0..len]));
+        try std.testing.expectEqual(whole.len == len, utf8.ascii(buf[0..len]));
     }
 }
 

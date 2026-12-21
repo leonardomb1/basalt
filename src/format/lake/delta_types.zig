@@ -13,6 +13,7 @@
 //! kept as they are and pinned by the tests below.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const Value = @import("../../exec/value.zig").Value;
 const civil = @import("../../base/civil.zig");
@@ -304,7 +305,7 @@ pub fn statText(arena: std.mem.Allocator, phys: pqwrite.Physical, v: Value, whic
                 n = stat_prefix;
                 while (n > 0 and (s[n] & 0xC0) == 0x80) n -= 1;
             }
-            if (!std.unicode.utf8ValidateSlice(s[0..n])) return null;
+            if (!utf8.valid(s[0..n])) return null;
             try jsontext.string(w, s[0..n]);
         },
         else => return null,

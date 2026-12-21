@@ -62,6 +62,7 @@
 //! `parse/tests/query.zig`, `parse/tests/script.zig` and `parse/tests/window.zig`.
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const token = @import("token.zig");
 const lexer = @import("sql_lexer.zig");
 const scope = @import("scope.zig");
@@ -165,12 +166,12 @@ fn changeFeedEnd(toks: []const Token, k: usize) ?usize {
 /// `text` as a message can carry it: bytes that are not UTF-8 become `\xNN`, so a
 /// JSON diagnostic stays valid.
 fn shownText(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
-    if (std.unicode.utf8ValidateSlice(text)) return text;
+    if (utf8.valid(text)) return text;
     var out = std.Io.Writer.Allocating.init(arena);
     var i: usize = 0;
     while (i < text.len) {
         const n = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        if (n > 1 and i + n <= text.len and std.unicode.utf8ValidateSlice(text[i .. i + n])) {
+        if (n > 1 and i + n <= text.len and utf8.valid(text[i .. i + n])) {
             out.writer.writeAll(text[i .. i + n]) catch return error.OutOfMemory;
             i += n;
         } else {

@@ -36,7 +36,6 @@ const charOffset = @import("strings.zig").charOffset;
 const charWidth = @import("strings.zig").charWidth;
 const endSlice = @import("strings.zig").endSlice;
 const failWith = @import("support.zig").failWith;
-const isAscii = @import("strings.zig").isAscii;
 const isWordChar = @import("strings.zig").isWordChar;
 const Like = @import("strings.zig").Like;
 const simd = @import("../simd.zig");
@@ -46,6 +45,7 @@ const parseHexI64 = @import("support.zig").parseHexI64;
 const percent = @import("../../base/percent.zig");
 const reverseChars = @import("strings.zig").reverseChars;
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const substrChars = @import("strings.zig").substrChars;
 const trimSpace = @import("support.zig").trim;
 const trimChars = @import("strings.zig").trimChars;
@@ -56,7 +56,7 @@ pub fn CaseMap(comptime up: bool) type {
     return struct {
         pub const args = .{.str};
         pub fn apply(cx: Cx, s: []const u8) EvalError![]const u8 {
-            if (isAscii(s)) {
+            if (utf8.ascii(s)) {
                 const o = try cx.extend(s.len);
                 for (o, s) |*ch, x| ch.* = if (up) std.ascii.toUpper(x) else std.ascii.toLower(x);
             } else try caseMapInto(cx.buf, s, up);
@@ -257,7 +257,7 @@ pub const Initcap = struct {
 pub const Unaccent = struct {
     pub const args = .{.str};
     pub fn apply(cx: Cx, str: []const u8) EvalError![]const u8 {
-        if (isAscii(str)) return str;
+        if (utf8.ascii(str)) return str;
         var i: usize = 0;
         while (i < str.len) {
             const w = charWidth(str, i);

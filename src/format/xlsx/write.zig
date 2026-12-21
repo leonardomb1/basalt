@@ -26,6 +26,7 @@
 //! 1 to 31 characters without `[]:*?/\`, and 4 GiB for the sheet's XML (no zip64).
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const types = @import("../../lang/types.zig");
 const column = @import("../../exec/column.zig");
 const celltext = @import("../../exec/celltext.zig");
@@ -55,7 +56,7 @@ const style_time = "3";
 /// Why Excel would refuse `name` as a sheet name, or null.
 pub fn sheetNameProblem(name: []const u8) ?[]const u8 {
     if (name.len == 0) return "a sheet name cannot be empty";
-    if (!std.unicode.utf8ValidateSlice(name)) return "a sheet name must be valid UTF-8";
+    if (!utf8.valid(name)) return "a sheet name must be valid UTF-8";
     if (utf16.unitLen(name) > 31) return "a sheet name is at most 31 characters";
     if (std.mem.indexOfAny(u8, name, "[]:*?/\\") != null) return "a sheet name cannot hold any of `[ ] : * ? / \\`";
     for (name) |c| if (c < 0x20) return "a sheet name cannot hold a control character";
@@ -565,7 +566,7 @@ pub fn writeCell(w: *std.Io.Writer, c: *const column.Column, r: usize, ref: []co
 
 /// Finishes a cell opened up to its reference as an inline string, in sheet row `row`.
 pub fn writeText(w: *std.Io.Writer, s: []const u8, row: u32) !void {
-    const valid = std.unicode.utf8ValidateSlice(s);
+    const valid = utf8.valid(s);
     if (s.len > max_cell_chars and charsOf(s, valid) > max_cell_chars) return tooLong(row, "");
     const preserve = s.len > 0 and (isSpace(s[0]) or isSpace(s[s.len - 1]));
     try w.writeAll(if (preserve) " t=\"inlineStr\"><is><t xml:space=\"preserve\">" else " t=\"inlineStr\"><is><t>");

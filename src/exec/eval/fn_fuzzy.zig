@@ -19,13 +19,13 @@
 //! the two lengths, so a pair past `max_cells` fails rather than run for minutes.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const Cx = @import("scalar.zig").Cx;
 const EvalError = @import("../eval.zig").EvalError;
 const caseMap = @import("strings.zig").caseMap;
 const charCount = @import("strings.zig").charCount;
 const charWidth = @import("strings.zig").charWidth;
 const failWith = @import("support.zig").failWith;
-const isAscii = @import("strings.zig").isAscii;
 const isWordChar = @import("strings.zig").isWordChar;
 
 /// The most character pairs one comparison may weigh, the product of the two
@@ -493,7 +493,7 @@ fn Pair(comptime M: type) type {
         pub fn apply(cx: Cx, a: []const u8, b: []const u8) EvalError!M.Result {
             var stack: [stack_bytes]u8 align(16) = undefined;
             const slack = 64;
-            if (isAscii(a) and isAscii(b)) {
+            if (utf8.ascii(a) and utf8.ascii(b)) {
                 if (M.bounded) try guard(M.name, a.len, b.len);
                 var fba = std.heap.FixedBufferAllocator.init(try workspace(cx, &stack, M.work(a.len, b.len) + slack));
                 return M.run(u8, a, b, fba.allocator());

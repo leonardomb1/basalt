@@ -17,6 +17,7 @@
 //! other.
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const jsontext = @import("jsontext.zig");
 const hex = @import("../base/hex.zig");
 
@@ -293,7 +294,7 @@ const Validator = struct {
         }
         const raw = t[start..v.i];
         v.i += 1;
-        if (high and !std.unicode.utf8ValidateSlice(raw)) return error.Invalid;
+        if (high and !utf8.valid(raw)) return error.Invalid;
         return raw;
     }
 

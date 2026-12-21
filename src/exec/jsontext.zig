@@ -12,6 +12,7 @@
 //! is lost to the UTF-8 repair.
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const celltext = @import("celltext.zig");
 const format = @import("eval/format.zig");
 const decimal = @import("../base/decimal.zig");
@@ -23,7 +24,7 @@ pub const replacement = celltext.Utf8Runs.replacement;
 
 /// `s` as the inside of a JSON string, repaired to UTF-8 first when it is not.
 pub fn chars(w: *Writer, s: []const u8) Writer.Error!void {
-    if (std.unicode.utf8ValidateSlice(s)) return escapeValid(.hex, w, s);
+    if (utf8.valid(s)) return escapeValid(.hex, w, s);
     var runs = celltext.Utf8Runs{ .s = s };
     while (runs.next()) |t| try escapeValid(.hex, w, t);
 }
@@ -271,7 +272,7 @@ test "jsontext string: every single byte and a fuzzed corpus parse back through 
         const n = rand.uintLessThan(usize, in.len);
         for (in[0..n]) |*c| c.* = if (rand.boolean()) alphabet[rand.uintLessThan(usize, alphabet.len)] else rand.int(u8);
         const out = try render(&buf, string, .{in[0..n]});
-        try testing.expect(std.unicode.utf8ValidateSlice(out));
+        try testing.expect(utf8.valid(out));
         try expectParsesTo(a, out, try repairedOf(a, in[0..n]));
     }
 }
@@ -487,7 +488,7 @@ test "jsontext clipUtf8 never splits a codepoint and keeps byte clips on ASCII" 
         const got = clipUtf8(in.items, max);
         try testing.expect(got.len <= max or got.len == in.items.len);
         try testing.expect(got.len + 3 >= @min(max, in.items.len));
-        try testing.expect(std.unicode.utf8ValidateSlice(got));
+        try testing.expect(utf8.valid(got));
     }
     var ascii: [300]u8 = undefined;
     @memset(&ascii, 'q');

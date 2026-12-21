@@ -12,6 +12,7 @@
 //!   - `;` statement terminator, `<>` as not-equal, `||` concat over bitwise `|`
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const token = @import("token.zig");
 
 const Token = token.Token;
@@ -274,7 +275,7 @@ pub const Lexer = struct {
             },
             else => {
                 const n = std.unicode.utf8ByteSequenceLength(c) catch 1;
-                if (n > 1 and start + n <= self.src.len and std.unicode.utf8ValidateSlice(self.src[start .. start + n]))
+                if (n > 1 and start + n <= self.src.len and utf8.valid(self.src[start .. start + n]))
                     while (self.i < start + n) {
                         _ = self.bump();
                     };

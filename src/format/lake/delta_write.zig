@@ -50,6 +50,7 @@
 //! one that cannot be written is a warning, as the commit stands.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
@@ -791,7 +792,7 @@ fn planAt(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, 
 fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{root});
     if (storeProblem(root)) |why| return refuse("cannot write {s}: {s}", .{ name, why });
-    if (schema_in) |s| for (s.fields) |f| if (!std.unicode.utf8ValidateSlice(f.name))
+    if (schema_in) |s| for (s.fields) |f| if (!utf8.valid(f.name))
         return refuse("column \"{f}\" has a name that is not UTF-8, which {s} cannot hold; rename it with `AS`", .{ std.zig.fmtString(f.name), name });
     const log_path = try std.mem.concat(arena, u8, &.{ root, delta.log_dir });
     const listed: []const []const u8 = folder.listRaw(arena, log_path) catch |e|

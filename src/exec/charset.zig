@@ -1,7 +1,7 @@
 //! Character sets bytes are read in and written out of: UTF-8, ISO-8859-1, windows-1252
 //! and EBCDIC code page 037. `decode` turns bytes into UTF-8 text, repairing invalid
 //! UTF-8 (for names and messages) and mapping each single-byte character; a data cell
-//! read as UTF-8 is checked with `validUtf8` instead, and one that is not is an error
+//! read as UTF-8 is checked with `utf8.valid` instead, and one that is not is an error
 //! (`badUtf8` says where), as data is never silently altered. `encode` turns UTF-8
 //! text into a charset's bytes, refusing a character it cannot hold rather than
 //! substituting one.
@@ -11,6 +11,7 @@
 //! MySQL read them: lossless, so every byte decodes and encodes back to itself.
 
 const std = @import("std");
+const utf8 = @import("../base/utf8.zig");
 const celltext = @import("celltext.zig");
 
 pub const Charset = enum {
@@ -152,23 +153,6 @@ pub fn decodeInto(comptime cs: Charset, dst: []u8, src: []const u8) usize {
     return o;
 }
 
-/// Whether every byte is below 0x80, sixteen bytes at a time.
-pub fn isAscii(bytes: []const u8) bool {
-    const V = @Vector(16, u8);
-    var acc: V = @splat(0);
-    var i: usize = 0;
-    while (i + 16 <= bytes.len) : (i += 16) acc |= @as(V, bytes[i..][0..16].*);
-    var tail: u8 = @reduce(.Or, acc);
-    for (bytes[i..]) |b| tail |= b;
-    return tail < 0x80;
-}
-
-/// Whether a data cell is valid UTF-8: one SIMD ASCII scan, the full check only
-/// past it.
-pub inline fn validUtf8(bytes: []const u8) bool {
-    return isAscii(bytes) or std.unicode.utf8ValidateSlice(bytes);
-}
-
 pub const BadByte = struct { offset: usize, byte: u8 };
 
 /// The first byte of `bytes` that starts no valid UTF-8 sequence, for an error
@@ -188,14 +172,14 @@ pub fn badUtf8(bytes: []const u8) ?BadByte {
 pub fn decode(arena: std.mem.Allocator, cs: Charset, bytes: []const u8) ![]const u8 {
     switch (cs) {
         .utf8 => {
-            if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+            if (utf8.valid(bytes)) return bytes;
             var out = try std.array_list.Managed(u8).initCapacity(arena, bytes.len + 8);
             var runs = celltext.Utf8Runs{ .s = bytes };
             while (runs.next()) |t| try out.appendSlice(t);
             return out.items;
         },
         inline else => |c| {
-            if (asciiCompatible(c) and isAscii(bytes)) return bytes;
+            if (asciiCompatible(c) and utf8.ascii(bytes)) return bytes;
             const out = try arena.alloc(u8, decodedLen(c, bytes));
             _ = decodeInto(c, out, bytes);
             return out;
@@ -245,8 +229,8 @@ test "charsets decode and encode back, refusing what they cannot hold" {
     try std.testing.expectEqualStrings("\xc1\xc2\xc3\x40\xf1\xf2\xf3", try encode(a, .cp037, "ABC 123"));
     try std.testing.expectEqualStrings("a\u{FFFD}", try decode(a, .utf8, "a\xff"));
     try std.testing.expectEqual(Charset.cp037, Charset.parse("EBCDIC").?);
-    try std.testing.expect(validUtf8("caf\u{e9} \u{20ac} \u{1F600}"));
-    try std.testing.expect(!validUtf8("caf\xe9"));
+    try std.testing.expect(utf8.valid("caf\u{e9} \u{20ac} \u{1F600}"));
+    try std.testing.expect(!utf8.valid("caf\xe9"));
     try std.testing.expectEqual(BadByte{ .offset = 3, .byte = 0xe9 }, badUtf8("caf\xe9").?);
     try std.testing.expectEqual(BadByte{ .offset = 3, .byte = 0xe2 }, badUtf8("\u{e7}a\xe2\x82").?);
     try std.testing.expectEqual(@as(?BadByte, null), badUtf8("\u{e7}\u{20ac}"));
@@ -264,7 +248,7 @@ test "decode by table equals the per-byte encoder it replaced, every byte and a 
         }
         fn oracleDecode(arena: std.mem.Allocator, cs: Charset, bytes: []const u8) ![]const u8 {
             if (cs == .utf8) {
-                if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+                if (utf8.valid(bytes)) return bytes;
                 var out = try std.array_list.Managed(u8).initCapacity(arena, bytes.len + 8);
                 var runs = celltext.Utf8Runs{ .s = bytes };
                 while (runs.next()) |t| try out.appendSlice(t);
@@ -372,16 +356,16 @@ test "every single-byte charset decodes each byte and encodes it back to itself 
     }
 }
 
-test "isAscii agrees with a byte loop at every length and position of a high byte" {
+test "utf8.ascii agrees with a byte loop at every length and position of a high byte" {
     var buf: [80]u8 = undefined;
     @memset(&buf, 'a');
     for (0..buf.len + 1) |len| {
-        try std.testing.expect(isAscii(buf[0..len]));
+        try std.testing.expect(utf8.ascii(buf[0..len]));
         for (0..len) |at| {
             buf[at] = 0x80;
-            try std.testing.expect(!isAscii(buf[0..len]));
+            try std.testing.expect(!utf8.ascii(buf[0..len]));
             buf[at] = 0x7F;
-            try std.testing.expect(isAscii(buf[0..len]));
+            try std.testing.expect(utf8.ascii(buf[0..len]));
             buf[at] = 'a';
         }
     }

@@ -12,6 +12,7 @@
 //! raised (a maximum) to the microsecond so it still bounds the column.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const types = @import("../../lang/types.zig");
 const Value = @import("../../exec/value.zig").Value;
 const decimal = @import("../../base/decimal.zig");
@@ -264,7 +265,7 @@ pub fn bound(prim: []const u8, ty: types.Type, b: []const u8, which: Which) ?Val
             const u = decimal.bigEndianDecimal(b) orelse return null;
             return .{ .decimal = .{ .unscaled = u, .scale = ty.scale } };
         },
-        .string => return if (std.unicode.utf8ValidateSlice(b)) .{ .string = b } else null,
+        .string => return if (utf8.valid(b)) .{ .string = b } else null,
         else => return null,
     }
 }

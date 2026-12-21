@@ -12,6 +12,7 @@
 //! `_xHHHH_` (`Valor Total` is `Valor_x0020_Total`), and `decodeName` reverses it.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const celltext = @import("../../exec/celltext.zig");
 const token = @import("token.zig");
 const hex = @import("../../base/hex.zig");
@@ -20,7 +21,7 @@ pub const Mode = struct { ooxml: bool = false, attr: bool = false };
 
 /// `s` as element text, or with `attr` as an attribute value inside double quotes.
 pub fn text(w: *std.Io.Writer, s: []const u8, mode: Mode) !void {
-    if (std.unicode.utf8ValidateSlice(s)) return valid(w, s, mode);
+    if (utf8.valid(s)) return valid(w, s, mode);
     var runs = celltext.Utf8Runs{ .s = s };
     while (runs.next()) |t| try valid(w, t, mode);
 }

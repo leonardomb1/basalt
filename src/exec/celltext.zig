@@ -37,7 +37,7 @@ pub const Plain = struct {
 
 /// `s` cut into valid UTF-8 runs, each byte that starts no valid sequence given as
 /// U+FFFD in its place, so a writer repairs text as it escapes it, as pyarrow reads
-/// invalid bytes. A writer asks `std.unicode.utf8ValidateSlice` first and walks
+/// invalid bytes. A writer asks `utf8.valid` first and walks
 /// runs only for text that fails it.
 pub const Utf8Runs = struct {
     s: []const u8,

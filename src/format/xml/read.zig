@@ -26,6 +26,7 @@
 //! repaired (a name is repaired). The input streams, a row at a time.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -426,7 +427,7 @@ pub const Reader = struct {
     /// `raw` decoded as `appendText` does, copied once when nothing needs decoding.
     fn textOf(self: *Reader, arena: std.mem.Allocator, raw: []const u8, entities: bool, owner: []const u8) ![]const u8 {
         if (self.enc == .utf8 and (!entities or std.mem.indexOfScalar(u8, raw, '&') == null)) {
-            if (!charset.validUtf8(raw)) return self.notUtf8(owner, raw);
+            if (!utf8.valid(raw)) return self.notUtf8(owner, raw);
             return arena.dupe(u8, raw);
         }
         var m = std.array_list.Managed(u8).init(arena);
@@ -437,7 +438,7 @@ pub const Reader = struct {
     /// `raw` decoded from the document's encoding and, unless CDATA, its entities. In a
     /// UTF-8 document, text that is not UTF-8 is refused, as a CSV cell is.
     fn appendText(self: *Reader, arena: std.mem.Allocator, out: *std.array_list.Managed(u8), raw: []const u8, entities: bool, owner: []const u8) !void {
-        if (self.enc == .utf8 and !charset.validUtf8(raw)) return self.notUtf8(owner, raw);
+        if (self.enc == .utf8 and !utf8.valid(raw)) return self.notUtf8(owner, raw);
         const s = if (self.enc == .utf8) raw else try csv.decodeField(arena, self.enc, raw);
         if (entities) try token.decodeInto(out, s, false) else try out.appendSlice(s);
     }

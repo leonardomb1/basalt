@@ -10,6 +10,7 @@
 //! base64. Text that is not valid UTF-8 is repaired, each invalid byte U+FFFD.
 
 const std = @import("std");
+const utf8 = @import("../../base/utf8.zig");
 const types = @import("../../lang/types.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
 const celltext = @import("../../exec/celltext.zig");
@@ -167,7 +168,7 @@ test "json escape covers quotes, backslash, control bytes and invalid UTF-8" {
 test "the jsontext escaper, key and Text policy equal the copies this file held" {
     const Orig = struct {
         fn oracleEscaped(out: *std.Io.Writer, s: []const u8) !void {
-            if (std.unicode.utf8ValidateSlice(s)) return oracleEscapeValid(out, s);
+            if (utf8.valid(s)) return oracleEscapeValid(out, s);
             var runs = celltext.Utf8Runs{ .s = s };
             while (runs.next()) |t| try oracleEscapeValid(out, t);
         }
