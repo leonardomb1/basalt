@@ -32,6 +32,11 @@ fn writeSkewed(a: std.mem.Allocator, path: []const u8, rows: usize) !void {
 
 /// `keys` as the rows of `writeSkewed`'s schema, 4000 rows a row group.
 fn writeKeys(a: std.mem.Allocator, path: []const u8, keys: []const ?i64) !void {
+    return writeKeysIn(a, path, keys, 4000);
+}
+
+/// `keys` as the rows of `writeSkewed`'s schema, `group_rows` rows a row group.
+fn writeKeysIn(a: std.mem.Allocator, path: []const u8, keys: []const ?i64, group_rows: usize) !void {
     const schema = basalt.types.Schema{ .fields = &.{
         .{ .name = "k", .ty = T.init(.int).asNullable() },
         .{ .name = "s", .ty = T.init(.string).asNullable() },
@@ -41,7 +46,7 @@ fn writeKeys(a: std.mem.Allocator, path: []const u8, keys: []const ?i64) !void {
         .{ .name = "i", .ty = T.init(.int).asNullable() },
     } };
     var w = try basalt.pqwrite.Writer.open(a, path, schema, .snappy, .truncate);
-    w.group_rows = 4000;
+    w.group_rows = group_rows;
     var b: [6]basalt.column.Builder = undefined;
     for (&b, schema.fields) |*x, fd| x.* = basalt.column.Builder.init(a, fd.ty);
     for (keys, 0..) |k, r| {
@@ -162,7 +167,7 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
     }
 }
 
-test "a top-k cut never reads its input again for the whole aggregate: a key on most rows is cut, a filter leaving fewer keys than the cut folds first keeps the whole aggregate" {
+test "a top-k cut never reads its input again for the whole aggregate: a key on most rows is cut; few keys, keys unique over the probe's sample and a filter leaving few rows keep the whole aggregate" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
     defer ar.deinit();
@@ -179,7 +184,16 @@ test "a top-k cut never reads its input again for the whole aggregate: a key on 
     var prng = std.Random.DefaultPrng.init(0xd0e);
     prng.random().shuffle(?i64, keys.items);
     try writeKeys(a, try std.fs.path.join(a, &.{ base, "d.parquet" }), keys.items);
+    keys.clearRetainingCapacity();
+    for (0..40_000) |r| try keys.append(@intCast((r * 7919) % 1000));
+    try writeKeysIn(a, try std.fs.path.join(a, &.{ base, "few.parquet" }), keys.items, 20_000);
+    keys.clearRetainingCapacity();
+    for (0..40_000) |r| try keys.append(@intCast(r % 5000));
+    try writeKeysIn(a, try std.fs.path.join(a, &.{ base, "cycle.parquet" }), keys.items, 20_000);
     for ([_]Case{
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/few.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 10", .path = whole_path },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/few.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 10", .path = whole_path },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/cycle.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 25", .path = whole_path },
         .{ .q = "SELECT k, count(*) AS c FROM '$B/d.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = cut_path ++ "5 by count" },
         .{ .q = "SELECT s, count(*) AS c FROM '$B/d.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 5", .path = cut_path ++ "5 by count" },
         .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE s = 's1' OR s = 's2' GROUP BY s ORDER BY c DESC LIMIT 2", .path = whole_path },

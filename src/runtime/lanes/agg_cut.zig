@@ -73,8 +73,15 @@ const keep_max: usize = cell_count >> 8;
 /// often, for a few more rows folded.
 const pick_spread: usize = 4;
 
-/// The first morsel's rows whose keys, all coming once, tell keys near unique.
+/// The first morsel's rows the probe samples, cut mid-batch: a batch's whole rows
+/// passed it, so keys unique over these read as repeating.
 const probe_rows: usize = 1 << 12;
+
+/// Keys keep coming when the sample's second half brings new keys at least a
+/// `growth_floor`th as fast as its first; slower, the keys near all came already
+/// (uniform keys: some 3000 groups) and the whole aggregate folds them for less than
+/// a second read.
+const growth_floor: usize = 2;
 
 /// A pick wider than `pick_cells_max` folds the groups of cells holding at most this
 /// share of the rows.
@@ -364,28 +371,39 @@ pub const Tap = struct {
     }
 };
 
-/// The first morsel's keys, by their hash, counted over its first `probe_rows` rows.
+/// The first morsel's keys, by their hash, counted over its first `probe_rows` rows,
+/// and how many had come by half of them (`half`).
 const Probe = struct {
     seen: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     rows: usize = 0,
+    half: usize = 0,
     done: bool = false,
 
     fn add(self: *Probe, a: std.mem.Allocator, hs: []const u64) !void {
-        for (hs) |h| {
+        for (hs[0..@min(hs.len, probe_rows - self.rows)]) |h| {
             const g = try self.seen.getOrPut(a, h);
             if (!g.found_existing) g.value_ptr.* = 0;
             g.value_ptr.* += 1;
+            self.rows += 1;
+            if (self.rows == probe_rows / 2) self.half = self.seen.count();
         }
-        self.rows += hs.len;
         if (self.rows >= probe_rows) self.done = true;
     }
 
+    /// Whether the keys keep coming past half the sample (`growth_floor`); a sample
+    /// short of half, as a filter leaving few rows gives, tells nothing.
+    fn growing(self: *const Probe) bool {
+        const mid = probe_rows / 2;
+        if (self.rows <= mid) return false;
+        return (self.seen.count() - self.half) * mid * growth_floor >= self.half * (self.rows - mid);
+    }
+
     /// Whether the keys seen have the shape a cut holds on: as many as the cells it
-    /// folds first (`keep * pick_spread`), which a filter leaving few rows falls short
-    /// of, and `keep` of them twice (not near unique). Short of either, the cut would
-    /// give up after its count.
+    /// folds first (`keep * pick_spread`), still coming (`growing`: few groups fold
+    /// cheaper than a second read), and `keep` of them twice (not near unique). Short
+    /// of any, the cut would give up after its count or not pay.
     fn cuts(self: *const Probe, keep: usize) bool {
-        if (self.seen.count() < keep * pick_spread) return false;
+        if (self.seen.count() < keep * pick_spread or !self.growing()) return false;
         var twice: usize = 0;
         var it = self.seen.valueIterator();
         while (it.next()) |v| twice += @intFromBool(v.* >= 2);
@@ -687,25 +705,43 @@ test "a pick holds the cells counting at least its floor, and the largest left o
     try std.testing.expectEqual(@as(u64, 6), p.left_max);
 }
 
-/// Whether a probe over `heavy` coming `times` times each and the keys 1 to `light`
-/// once each calls for a cut keeping `keep` groups.
-fn probeCuts(heavy: []const u64, times: usize, light: u64, keep: usize) !bool {
-    const a = std.testing.allocator;
-    var hs = std.ArrayListUnmanaged(u64).empty;
-    defer hs.deinit(a);
-    for (heavy) |h| try hs.appendNTimes(a, h, times);
-    for (1..light + 1) |k| try hs.append(a, k);
+/// A probe fed `hs` in batches of 1000 rows, as a lane's batches come.
+fn probeOf(a: std.mem.Allocator, hs: []const u64) !Probe {
     var p = Probe{};
-    defer p.seen.deinit(a);
-    try p.add(a, hs.items);
+    var i: usize = 0;
+    while (i < hs.len and !p.done) : (i += 1000) try p.add(a, hs[i..@min(hs.len, i + 1000)]);
+    return p;
+}
+
+/// Whether a probe fed `hs` calls for a cut keeping `keep` groups.
+fn probeCuts(hs: []const u64, keep: usize) !bool {
+    var p = try probeOf(std.testing.allocator, hs);
+    defer p.seen.deinit(std.testing.allocator);
     return p.cuts(keep);
 }
 
-test "the probe calls a cut only on keys enough for the cells it folds first and not near unique, one key on most rows included" {
-    try std.testing.expect(try probeCuts(&.{ 100, 101 }, 3, 40, 1));
-    try std.testing.expect(!try probeCuts(&.{100}, 3, 2, 1));
-    try std.testing.expect(!try probeCuts(&.{}, 0, 60, 1));
-    try std.testing.expect(!try probeCuts(&.{100}, 2, 60, 2));
-    try std.testing.expect(try probeCuts(&.{100}, 400, 30, 1));
-    try std.testing.expect(try probeCuts(&.{ 100, 101, 102 }, 4, 200, 3));
+test "the probe calls a cut only on keys enough for the cells it folds first, still coming past half its sample and not near unique, one key on most rows included" {
+    const a = std.testing.allocator;
+    var hs = std.ArrayListUnmanaged(u64).empty;
+    defer hs.deinit(a);
+    for (100..110) |h| try hs.appendNTimes(a, h, 50);
+    for (10_000..15_000) |k| try hs.append(a, k);
+    try std.testing.expect(try probeCuts(hs.items, 10));
+    var p = try probeOf(a, hs.items);
+    defer p.seen.deinit(a);
+    try std.testing.expectEqual(probe_rows, p.rows);
+    hs.clearRetainingCapacity();
+    for (0..5000) |i| try hs.append(a, i % 1000);
+    try std.testing.expect(!try probeCuts(hs.items, 10));
+    hs.clearRetainingCapacity();
+    for (0..5000) |k| try hs.append(a, k);
+    try std.testing.expect(!try probeCuts(hs.items, 10));
+    hs.clearRetainingCapacity();
+    try hs.appendNTimes(a, 100, 20);
+    for (10_000..10_100) |k| try hs.append(a, k);
+    try std.testing.expect(!try probeCuts(hs.items, 1));
+    hs.clearRetainingCapacity();
+    try hs.appendNTimes(a, 100, 3000);
+    for (10_000..12_000) |k| try hs.append(a, k);
+    try std.testing.expect(try probeCuts(hs.items, 1));
 }
