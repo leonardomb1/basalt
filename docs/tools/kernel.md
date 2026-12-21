@@ -95,6 +95,8 @@ Requests are NDJSON on stdin, one object per line:
 
 ```text
 {"op":"run","id":"c1","script":"SELECT ...;","params":{"days":7},"format":"arrow"}
+{"op":"run","id":"q1","script":"SELECT ...;","format":"json","max_rows":1000,"max_bytes":"1MB",
+ "timeout_ms":5000,"max_scan_bytes":"10GB","op_memory":"256MB","spill_cap":"1GB"}
 {"op":"cancel","id":"c1"}     stop that script, running or waiting; the session survives
 {"op":"complete","id":"c2","script":"SELECT erp.","pos":11}
 {"op":"check","id":"c3","script":"SELECT ...;","tables":["enrich"]}
@@ -203,7 +205,22 @@ to disk](cli.md#spilling-to-disk)), each a byte count or a size as the flags tak
 one (`"op_memory": "256MB"`). One asking more than the kernel's is refused before
 anything runs, its error naming both (`` `op_memory` 4 GB is above this kernel's
 --op-memory 2 GB ``), so a service that starts the kernel sets the most any
-request may have. A `cancel`
+request may have.
+
+`timeout_ms` and `max_scan_bytes` stop that script's run as a `cancel` stops it:
+past `timeout_ms` milliseconds, counted from where its `elapsed_ms` starts, when
+the kernel takes the request up (time spent waiting behind another run is not
+counted), or once it has read `max_scan_bytes` (a byte count or a size), counted
+as its status's `cost.bytes_read` counts ([Cost](#cost)). A thread of the run's
+own looks at both every 25 ms while it goes, so a run goes on up to that long
+past either and reads what it reads meanwhile. Its status is `ok: false` and
+`cancelled: true`, with `"limit": "timeout"` or `"limit": "max_scan_bytes"`, and
+carries what the run did before it stopped, as a cancelled run's does; a
+declaration's query (`LET t = TABLE (...)`) is stopped too, and its LET not kept.
+A run that finishes first is answered as it would be without them, and a run the
+frontend cancels names no `limit`. `max_scan_bytes` needs the process's read
+counts and is refused where the platform has none (off Linux); the WebAssembly
+host, which has no thread to watch a run with, refuses both. A `cancel`
 acts at once, even mid-script, on the `run` whose `id` it names, wherever that
 run is: a running one stops; one the kernel took but has not started yet stops
 before it starts; one still waiting its turn is dropped and answered `cancelled:
@@ -263,7 +280,8 @@ cost, for a service that meters the queries it serves:
 - `bytes_out`: the bytes of the run's `data` frames.
 - `row_groups_read`, `row_groups_skipped`: its Parquet reads' row groups.
 
-A field the platform cannot tell is left out: `bytes_read` off Linux. The
+A field the platform cannot tell is left out: `bytes_read` off Linux. A run's
+`max_scan_bytes` stops it by this same `bytes_read`, taken while it goes. The
 kernel runs one script at a time, so the counts are that run's; a `complete`
 or `hover` answered meanwhile adds its own small share of CPU time.
 

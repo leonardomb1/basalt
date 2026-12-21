@@ -498,6 +498,49 @@ def byte_cap(binary):
            p.returncode == 2 and "--max-bytes counts a result's bytes as they are written" in p.stderr, p.stderr)
 
 
+def run_limits(binary):
+    """`timeout_ms` and `max_scan_bytes` cancel a run past its deadline or once it has
+    read that many bytes, as a `cancel` does, and its status names the limit."""
+    endless = "SELECT COUNT(*) AS n FROM RANGE(100000000000);"
+    k = Kernel(binary, "--format", "json", "-j", "1")
+    t0 = time.time()
+    _, st = k.run(endless, id="slow", timeout_ms=300)
+    took = time.time() - t0
+    report("timeout_ms: a run past its deadline is cancelled and its status says timeout",
+           st.get("id") == "slow" and st["ok"] is False and st.get("cancelled") is True and st.get("limit") == "timeout"
+           and st.get("elapsed_ms", 0) >= 300 and took < 5, (took, st))
+    data, st = k.run("SELECT 1 AS v;", timeout_ms=10000)
+    report("timeout_ms: a run that finishes in time is unchanged", st["ok"] and rows(data) == [{"v": 1}] and "limit" not in st, st)
+    _, st = k.run("LET held = TABLE (SELECT COUNT(*) AS n FROM RANGE(100000000000));", timeout_ms=300)
+    _, st2 = k.run("SELECT n FROM held;")
+    report("timeout_ms: a declaration's query past its deadline is cancelled too, and its table LET is not kept",
+           st.get("cancelled") is True and st.get("limit") == "timeout" and not st2["ok"], (st, st2))
+    k.send(op="run", id="manual", script=endless, timeout_ms=60000)
+    time.sleep(0.3)
+    k.send(op="cancel", id="manual")
+    _, st = k.reply()
+    report("timeout_ms: a cancel before the deadline names no limit", st.get("cancelled") is True and "limit" not in st, st)
+
+    d = tempfile.mkdtemp()
+    src = os.path.join(d, "scan.csv")
+    with open(src, "w") as f:
+        f.write("id,grp\n" + "".join(f"{i},g{i % 5}\n" for i in range(200000)))
+    size = os.path.getsize(src)
+    t0 = time.time()
+    _, st = k.run(f"SELECT COUNT(*) AS n FROM (SELECT id FROM '{src}' UNION ALL SELECT range AS id FROM RANGE(100000000000));",
+                  max_scan_bytes=size // 2, timeout_ms=20000)
+    c = st.get("cost") or {}
+    report("max_scan_bytes: a run that has read past it is cancelled and its status says max_scan_bytes",
+           st.get("cancelled") is True and st.get("limit") == "max_scan_bytes" and c.get("bytes_read", 0) >= size // 2 and time.time() - t0 < 10, st)
+    data, st = k.run(f"SELECT COUNT(*) AS n FROM '{src}';", max_scan_bytes="1GB")
+    report("max_scan_bytes: a run that reads less than it is unchanged", st["ok"] and rows(data) == [{"n": 200000}] and "limit" not in st, st)
+    _, st = k.run("SELECT 1 AS v;", max_scan_bytes="lots")
+    report("max_scan_bytes: a size that does not parse is refused", not st["ok"] and "`max_scan_bytes` must be" in st["error"]["msg"], st)
+    data, st = k.run("SELECT 2 AS v;")
+    report("run limits: the session goes on after runs they cancelled", st["ok"] and rows(data) == [{"v": 2}], st)
+    k.close()
+
+
 def main(binary):
     k = Kernel(binary, "--format", "json", "-j", "1")
 
