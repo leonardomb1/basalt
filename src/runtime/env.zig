@@ -537,6 +537,18 @@ pub const Env = struct {
         @import("connect/catalog_cache.zig").endStatement(self);
     }
 
+    /// A copy for a thread of its own, in `arena`: every list and map held by value is
+    /// cloned, since a plain copy's entries go into the memory all the copies share.
+    pub fn forThread(self: *const Env, arena: std.mem.Allocator) !Env {
+        var out = self.*;
+        out.arena = arena;
+        inline for (@typeInfo(Env).@"struct".fields) |f| {
+            if (@typeInfo(f.type) == .@"struct" and @hasDecl(f.type, "clone"))
+                @field(out, f.name) = try @field(self, f.name).clone(arena);
+        }
+        return out;
+    }
+
     pub fn takeResult(self: *Env) arrow.ResultInfo {
         var info = self.result;
         info.statement = self.results_printed;
@@ -1017,6 +1029,28 @@ pub fn forHintIdent(hints: []const ast.Hint, key: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, h.key, key) and h.value == .ident) return h.value.ident;
     }
     return null;
+}
+
+test "forThread: what one thread's copy holds in memory or probes, neither the run nor another copy sees" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var run: Env = undefined;
+    inline for (@typeInfo(Env).@"struct".fields) |f| {
+        if (f.defaultValue()) |v| @field(run, f.name) = v;
+    }
+    const none = Materialized{ .schema = .{ .fields = &.{} }, .batches = &.{} };
+    try run.materialized.put(a, "__held_t", none);
+    try run.probes.ensureTotalCapacity(a, 4);
+    var one = try run.forThread(a);
+    var two = try run.forThread(a);
+    try one.materialized.put(a, "v", none);
+    try one.probes.append(a, .{ .key = "one", .schema = none.schema });
+    try two.probes.append(a, .{ .key = "two", .schema = none.schema });
+    try std.testing.expect(one.materialized.contains("__held_t"));
+    try std.testing.expect(!two.materialized.contains("v"));
+    try std.testing.expect(!run.materialized.contains("v"));
+    try std.testing.expectEqualStrings("one", one.probes.items[0].key);
 }
 
 test "isTransient: object-store throttling is worth a retry" {

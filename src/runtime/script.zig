@@ -531,8 +531,9 @@ const RowScope = struct {
     }
 };
 
-/// The worker Env is a copy of the run's, not a field list: listing fields once
-/// dropped `explain`, `stdout_format` and the replay label pinning in PARALLEL loops.
+/// The worker Env is a copy of the run's (`Env.forThread`), not a field list: listing
+/// fields once dropped `explain`, `stdout_format` and the replay label pinning in
+/// PARALLEL loops.
 fn forWorker(ctx: *ForCtx, _: usize) void {
     const gpa = ctx.base.gpa;
     while (true) {
@@ -548,8 +549,10 @@ fn forWorker(ctx: *ForCtx, _: usize) void {
         var w_sources = std.array_list.Managed(driver.Source).init(w_arena.allocator());
         var w_diag = Diag{};
         var w_errctx = op.ErrCtx{};
-        var w_env = ctx.base.*;
-        w_env.arena = w_arena.allocator();
+        var w_env = ctx.base.forThread(w_arena.allocator()) catch {
+            forRecordFail(ctx, row[0], rowLabel(w_arena.allocator(), ctx.needles, row), "OutOfMemory", false, false);
+            break;
+        };
         w_env.folder_memo = .empty;
         w_env.catalog_dirty = .empty;
         w_env.catalog_used = .empty;
