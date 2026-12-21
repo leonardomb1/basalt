@@ -273,7 +273,7 @@ test "a parallel ORDER BY or window past --op-memory writes runs from every lane
     try out.appendSlice("id,x\n");
     for (0..rows) |i| try out.writer().print("{d},{s}\n", .{ i, if (i == rows - 5) "oops" else "12" });
     try tmp.dir.writeFile(.{ .sub_path = "bad.csv", .data = out.items });
-    const bad = try msgfmt.allocPrint(a, "SELECT id, CAST(x AS INT) AS y FROM '{s}/bad.csv' ORDER BY y, id", .{base});
+    const bad = try msgfmt.allocPrint(a, "SELECT id, CAST(x AS INT) AS y FROM '{s}/bad.csv' WITH (all_varchar = true) ORDER BY y, id", .{base});
     try testing.expectError(error.CastFailed, resultOf(a, tmp.dir, base, "", bad, 4, opts));
     var left = try tmp.dir.openDir("spill", .{ .iterate = true });
     defer left.close();
@@ -411,7 +411,7 @@ test "a parallel map into a file stops on a lane's error, whether its morsel is 
         try out.appendSlice("id,x\n");
         for (0..rows) |i| try out.writer().print("{d},{s}\n", .{ i, if (i == bad) "oops" else "12" });
         try tmp.dir.writeFile(.{ .sub_path = "bad.csv", .data = out.items });
-        const q = try msgfmt.allocPrint(a, "SELECT id, CAST(x AS INT) + 1 AS y FROM '{s}/bad.csv'", .{base});
+        const q = try msgfmt.allocPrint(a, "SELECT id, CAST(x AS INT) + 1 AS y FROM '{s}/bad.csv' WITH (all_varchar = true)", .{base});
         for ([_]usize{ 1, 4 }) |threads| {
             try testing.expectError(error.CastFailed, resultOf(a, tmp.dir, base, "", q, threads, .{ .morsel_bytes = 4 << 10 }));
         }
