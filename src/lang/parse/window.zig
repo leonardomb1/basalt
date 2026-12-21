@@ -11,7 +11,9 @@
 //! BY / ORDER BY, each sorting its own input, and the SELECT list's projection, which
 //! evaluates an expression around a window over its hidden column. Every call writes
 //! its hidden column, renamed by that last projection, so an alias never shadows a
-//! column a window reads (`SUM(x) OVER (...) AS x`). Over a GROUP BY the windows run
+//! column a window reads (`SUM(x) OVER (...) AS x`); a column a SELECT item renames
+//! or computes over (`-x AS x`) is read under a hidden name too, the input's as SQL
+//! has it (`Lower.shadowed`). Over a GROUP BY the windows run
 //! after the aggregate and HAVING, their aggregates lifted into the aggregate stage
 //! like any other (`SUM(SUM(x)) OVER ()`).
 //!
@@ -626,6 +628,11 @@ pub const Lower = struct {
     hidden: std.array_list.Managed([]const u8),
     carries: std.array_list.Managed(ast.QualName),
     seen: std.array_list.Managed([2][]const u8),
+    /// The SELECT list's items computed beside the windows' inputs, windows left out.
+    items: []const ast.SelectItem = &.{},
+    /// Columns a window, or an expression around one, names with the FROM table
+    /// (`t.x`), which are the input's whatever an item is called.
+    own: []const []const u8 = &.{},
 
     pub fn init(p: *Parser, calls: []WinCall) Lower {
         return .{
@@ -650,10 +657,40 @@ pub const Lower = struct {
         try self.carries.append(q);
     }
 
-    /// The column a window reads for `e`: itself when a bare column, else a hidden
-    /// one computing it, shared by every equal expression.
+    /// Whether the input's column `name` comes to the windows as another item's: one
+    /// aliased so that the SELECT list shows the input to have a `name` as well, by
+    /// reading it, as GROUP BY judges an alias; a joined table's; or, as names are
+    /// told apart by case, an item whose name differs from it only so. An alias no
+    /// item proves an input column is what the window reads.
+    fn shadowed(self: *const Lower, name: []const u8) bool {
+        var alike = false;
+        for (self.items) |it| switch (it) {
+            .field => |q| if (std.mem.eql(u8, q.last(), name)) {
+                return q.parts.len > 1 and ast.nameIn(self.own, name);
+            } else if (std.ascii.eqlIgnoreCase(q.last(), name)) {
+                alike = true;
+            },
+            .computed => |c| if (std.mem.eql(u8, c.name, name)) {
+                if (c.expr.* == .field and refsName(c.expr, name)) return false;
+                if (ast.nameIn(self.own, name)) return true;
+                for (self.items) |o| switch (o) {
+                    .field => |q| if (!q.dollar and q.parts.len == 1 and std.mem.eql(u8, q.parts[0], name)) return true,
+                    .computed => |oc| if (refsName(oc.expr, name)) return true,
+                    else => {},
+                };
+                return false;
+            } else if (std.ascii.eqlIgnoreCase(c.name, name)) {
+                alike = true;
+            },
+            else => {},
+        };
+        return alike;
+    }
+
+    /// The column a window reads for `e`: itself when a bare column no item shadows,
+    /// else a hidden one computing it, shared by every equal expression.
     pub fn column(self: *Lower, e: *ast.Expr) Error!ast.QualName {
-        if (e.* == .field and !e.field.dollar and e.field.parts.len == 1) {
+        if (e.* == .field and !e.field.dollar and e.field.parts.len == 1 and !self.shadowed(e.field.parts[0])) {
             try self.carry(e.field);
             return e.field;
         }
@@ -676,13 +713,14 @@ pub const Lower = struct {
     }
 
     /// `e`, an item evaluated after the windows, with each column it reads carried
-    /// through them; a qualified one (`b.amt`) is computed into a hidden column.
+    /// through them; a qualified one (`b.amt`), or one an item shadows, is computed
+    /// into a hidden column.
     pub fn carryExpr(self: *Lower, e: *ast.Expr) Error!*ast.Expr {
         const S = struct {
             fn recur(l: *Lower, node: *const ast.Expr) Error!*ast.Expr {
                 if (node.* == .field) {
                     if (node.field.dollar) return @constCast(node);
-                    if (node.field.parts.len == 1) {
+                    if (node.field.parts.len == 1 and !l.shadowed(node.field.parts[0])) {
                         try l.carry(node.field);
                         return @constCast(node);
                     }

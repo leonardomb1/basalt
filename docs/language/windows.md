@@ -193,6 +193,13 @@ LAG(valor) OVER (...)`, `ROUND(AVG(valor) OVER (...), 2)`, `CASE WHEN RANK() OVE
 (or name its alias). Columns a window reads — keys, arguments, columns of the
 expression around it — need not be projected.
 
+A bare name a window reads is an input column first, as in SQL: `SELECT -v AS v,
+SUM(v) OVER () AS total` sums the column `v`, not its negation. The parser does not
+see a file's or table's columns, so, as in [`GROUP BY`](queries.md), it takes a name
+for the alias when no item of the `SELECT` list reads a column so named: `SELECT g
+AS v, SUM(v) OVER ()` sums the alias even when the input has a column `v`. Write
+the column with its table (`t.v`), or give such an alias another name.
+
 A window function cannot be nested in another, nor fed to an aggregate, and is
 refused in `WHERE`, `GROUP BY`, `HAVING` and `ON`, as in standard SQL: a row's window
 is known only once the rows it filters are. Filter on one through a derived table

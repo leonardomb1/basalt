@@ -2228,9 +2228,13 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     self.core_end = self.i;
     defer self.core_end = outer_end;
     const specs = try self.arena.alloc(Window.Spec, win_calls.items.len);
+    var win_own = std.array_list.Managed([]const u8).init(self.arena);
     for (win_calls.items, specs) |*c, *sp| {
         const r = try self.resolveSpec(c.spec, named.items, 0);
         try self.checkCall(c.*, r);
+        if (c.arg) |a| try ownReads(self, a, &aliases, &win_own);
+        for (r.partition) |e| try ownReads(self, e, &aliases, &win_own);
+        for (r.order) |k| try ownReads(self, k.e, &aliases, &win_own);
         if (c.arg) |a| c.arg = try self.stripExpr(try groupingIn(self, a, grouping_sets != null, group, grouping_used, group_pos), &aliases);
         const part = try self.arena.alloc(*ast.Expr, r.partition.len);
         for (r.partition, part) |e, *o| o.* = try self.stripExpr(try groupingIn(self, e, grouping_sets != null, group, grouping_used, group_pos), &aliases);
@@ -2325,6 +2329,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 .computed => |c| {
                     const stripped = try self.stripExpr(c.expr, &aliases);
                     if (Window.refsWindow(stripped, win_calls.items)) {
+                        try ownReads(self, c.expr, &aliases, &win_own);
                         try win_post.append(post.items.len);
                         try post.append(.{ .computed = .{ .name = c.name, .expr = stripped } });
                         continue;
@@ -2373,6 +2378,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
 
     if (qualify) |q| {
         const named_out = try qualifyNames(self, q, win_calls.items, post.items);
+        try ownReads(self, named_out, &aliases, &win_own);
         qualify = try self.stripExpr(named_out, &aliases);
         if (!Window.refsWindow(qualify.?, win_calls.items))
             return self.fail(qualify_pos, "QUALIFY filters on a window function's result, and this one names none — use WHERE or HAVING", .{});
@@ -2562,6 +2568,10 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
 
     if (win_calls.items.len > 0) {
         var low = Window.Lower.init(self, win_calls.items);
+        if (!agg_mode) {
+            low.items = items.items;
+            low.own = win_own.items;
+        }
         if (!agg_mode) for (win_post.items) |at| {
             const it = &post.items[at].computed;
             it.expr = try low.carryExpr(it.expr);
@@ -3089,6 +3099,14 @@ fn expandGroupingSets(self: *Parser, stages: *std.array_list.Managed(ast.Stage),
     var totals = std.array_list.Managed([]const u8).init(self.arena);
     for (sets, 0..) |set, i| if (set.len == 0) try totals.append(try std.fmt.allocPrint(self.arena, "{d}", .{i}));
     return .{ .by = try by.toOwnedSlice(), .names = try names.toOwnedSlice(), .on_empty = try totals.toOwnedSlice() };
+}
+
+/// Adds to `out` the columns `e` names with the FROM table (`t.x`), which `stripQual`
+/// leaves as bare as an alias.
+fn ownReads(self: *Parser, e: *const ast.Expr, aliases: *const AliasSet, out: *std.array_list.Managed([]const u8)) Error!void {
+    var qs = std.array_list.Managed(ast.QualName).init(self.arena);
+    try ast.fieldsOf(e, &qs);
+    for (qs.items) |q| if (!q.dollar and q.parts.len == 2 and stripQual(q, aliases).parts.len == 1) try out.append(q.parts[1]);
 }
 
 /// QUALIFY's `e` with each bare name of a window function's output, or of a SELECT

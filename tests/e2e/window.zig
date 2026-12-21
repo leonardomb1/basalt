@@ -512,6 +512,19 @@ test "a window aliased to a column a window reads yields the window, not the col
     });
 }
 
+test "a window reads the input's column past an item that takes its name, by a computation, a swap, another case, a joined side or QUALIFY" {
+    try expectCases(&.{
+        .{ .q = "SELECT id, -v AS v, SUM(v) OVER () AS s, v - LAG(v) OVER (ORDER BY id) AS d FROM '$B/s.csv' ORDER BY id", .want = "id,v,s,d\n1,-10,92,\n2,,92,\n3,-30,92,\n4,-40,92,10\n5,-5,92,-35\n6,,92,\n7,-7,92,\n" },
+        .{ .q = "SELECT id, upper(k) AS k, -t AS t, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t, id) AS r FROM '$B/s.csv' ORDER BY id", .want = "id,k,t,r\n1,A,-1,1\n2,A,-2,2\n3,A,-2,3\n4,A,-5,4\n5,B,-1,1\n6,B,-3,2\n7,B,-4,3\n" },
+        .{ .q = "SELECT id, t AS v, v AS t, SUM(v) OVER (ORDER BY id) AS s, MAX(t) OVER (PARTITION BY k) AS m FROM '$B/s.csv' ORDER BY id", .want = "id,v,t,s,m\n1,1,10,10,5\n2,2,,10,5\n3,2,30,40,5\n4,5,40,80,5\n5,1,5,85,4\n6,3,,85,4\n7,4,7,92,4\n" },
+        .{ .q = "SELECT id, k AS K, -t AS T, SUM(t) OVER (PARTITION BY k) AS s FROM '$B/s.csv' ORDER BY id", .want = "id,K,T,s\n1,a,-1,10\n2,a,-2,10\n3,a,-2,10\n4,a,-5,10\n5,b,-1,8\n6,b,-3,8\n7,b,-4,8\n" },
+        .{ .q = "SELECT id, length(k) AS t, SUM(x.t) OVER (ORDER BY id) AS s FROM '$B/s.csv' x ORDER BY id", .want = "id,t,s\n1,1,1\n2,1,3\n3,1,5\n4,1,10\n5,1,11\n6,1,14\n7,1,18\n" },
+        .{ .q = "SELECT a.id, b.t, SUM(a.t) OVER (ORDER BY a.id) AS s FROM '$B/s.csv' a JOIN '$B/s.csv' b ON a.id = b.id + 1 ORDER BY a.id", .want = "id,t,s\n2,1,2\n3,2,4\n4,2,9\n5,5,10\n6,1,13\n7,3,17\n" },
+        .{ .q = "SELECT k AS K, -v AS v FROM '$B/s.csv' QUALIFY ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) = 1 AND v > 5 ORDER BY K", .want = "K,v\na,-10\n" },
+        .{ .q = "SELECT id, upper(k) AS kk, COUNT(*) OVER (PARTITION BY kk) AS n FROM '$B/s.csv' ORDER BY id", .want = "id,kk,n\n1,A,4\n2,A,4\n3,A,4\n4,A,4\n5,B,3\n6,B,3\n7,B,3\n" },
+    });
+}
+
 test "a window without ORDER BY counts in input order beside windows that sort" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
