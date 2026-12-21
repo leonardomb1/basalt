@@ -4,6 +4,7 @@
 test {
     _ = @import("query.zig");
     _ = @import("aggregate.zig");
+    _ = @import("agg_cut.zig");
     _ = @import("window.zig");
     _ = @import("analytic.zig");
     _ = @import("parallel.zig");

@@ -33,7 +33,7 @@ pub fn next(self: *Aggregate, arena: std.mem.Allocator) anyerror!?Batch {
     self.done = true;
     const set = try self.drainSet();
     if (self.by.len != 0 and set.len == 0) return self.emitTotals(arena);
-    return try self.emitSets(arena, &.{set}, null);
+    return try self.emitSets(arena, &.{set}, try self.capSel(arena, set));
 }
 
 /// Fold the whole child into raw per-group accumulators: the parallelizable half of

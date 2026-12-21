@@ -1195,6 +1195,21 @@ pub fn buildStage(env: *Env, stage: ast.Stage, child: op.Op, schema: types.Schem
     return buildOp(env, try resolveAt(env, schema, stage), child);
 }
 
+/// The grouped aggregate a LIMIT reads straight, or through projections that only
+/// pass columns on, whose every result finishes without fail: its emit may stop at
+/// the limit, as no group past it could have changed the answer or failed.
+fn cappedAggregate(child: op.Op) ?*op.Aggregate {
+    var cur = child;
+    while (cur == .project) {
+        for (cur.project.cols) |c| if (c.source != .passthrough) return null;
+        cur = cur.project.child;
+    }
+    if (cur != .aggregate) return null;
+    const ag = cur.aggregate;
+    if (ag.by.len == 0 or !op.Aggregate.finishesAlways(ag.aggs)) return null;
+    return ag;
+}
+
 /// The operator record `r` stands for over `child`. A window's `$param` offsets and
 /// LAG/LEAD defaults are folded here, from the run's values.
 pub fn buildOp(env: *Env, r: analyze.Resolved, child: op.Op) anyerror!PipeRes {
@@ -1205,6 +1220,9 @@ pub fn buildOp(env: *Env, r: analyze.Resolved, child: op.Op) anyerror!PipeRes {
         .lookup => |lp| .{ .lookup = try @import("run/lookup.zig").build(env, r.stage.node.lookup, lp, child, r.out) },
         .limit => blk: {
             const lim = r.stage.node.limit;
+            if (!lim.with_ties and lim.count_expr == null and lim.offset_expr == null) if (cappedAggregate(child)) |ag| {
+                ag.emit_cap = lim.count +| lim.offset;
+            };
             const l = try arena.create(op.Limit);
             l.* = .{ .child = child, .remaining = lim.count, .to_skip = lim.offset };
             break :blk .{ .limit = l };

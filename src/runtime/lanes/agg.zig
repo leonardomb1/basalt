@@ -624,13 +624,13 @@ const AggSink = struct {
         const t_mrg0 = std.time.Instant.now() catch unreachable;
         try self.merge();
         const t_mrg1 = std.time.Instant.now() catch unreachable;
-        const sel = try self.topN();
         const sets = try partSets(env.arena, self.parts);
         var groups: usize = 0;
         for (sets) |st| groups += st.len;
         env.log.log(.debug, "parallel aggregate: fold {d}ms, merge {d}ms, {d} groups in {d} partitions", .{ t_mrg0.since(self.t0) / 1_000_000, t_mrg1.since(t_mrg0) / 1_000_000, groups, sets.len });
 
         const after = try chainAt(env, self.la.out_schema.*, self.tail);
+        const sel = if (try self.topN()) |s| s else try limitSel(env.arena, self.la.aggs, sets, after.recs);
         const snk = if (self.to) |t| t else try openTailSink(env, self.w, after.out.*);
         var guard = SinkGuard.init(snk);
         defer guard.abort();
@@ -703,6 +703,30 @@ const AggSink = struct {
         return kept.items;
     }
 };
+
+/// The first groups, in the order they are written, that a tail which only passes
+/// columns through and then limits keeps, when every result finishes without fail
+/// (`Aggregate.finishesAlways`): the rest are not emitted (a `GROUP BY … LIMIT 10`
+/// over two million groups emitted every one of them to keep ten).
+fn limitSel(arena: std.mem.Allocator, aggs: []const op.Aggregate.Agg, sets: []const op.Aggregate.GroupSet, tail: []const analyze.Resolved) !?[]const []const u32 {
+    if (tail.len == 0 or tail[tail.len - 1].plan != .limit or !op.Aggregate.finishesAlways(aggs)) return null;
+    for (tail[0 .. tail.len - 1]) |r| {
+        if (r.plan != .project) return null;
+        for (r.plan.project) |c| if (c.source != .passthrough) return null;
+    }
+    const lim = tail[tail.len - 1].stage.node.limit;
+    if (lim.with_ties or lim.count_expr != null or lim.offset_expr != null) return null;
+    var left = lim.count +| lim.offset;
+    const sel = try arena.alloc([]const u32, sets.len);
+    for (sets, sel) |st, *s| {
+        const n: usize = @intCast(@min(left, st.len));
+        const idx = try arena.alloc(u32, n);
+        for (idx, 0..) |*x, g| x.* = @intCast(g);
+        s.* = idx;
+        left -= n;
+    }
+    return sel;
+}
 
 /// The aggregate pipeline `shape` over `m`: the morsels through its map stages and
 /// joins into the aggregate sink. False sends it to the serial plan: a join's build

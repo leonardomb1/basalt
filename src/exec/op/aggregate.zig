@@ -65,6 +65,9 @@ pub const Aggregate = struct {
     spilled_to: ?*u8 = null,
     pairs: []Pairs = &.{},
     on_empty: []const []const u8 = &.{},
+    /// The groups a LIMIT reading this aggregate keeps, its count and offset: the
+    /// emit writes no more than that many, in the order it writes them (`capSel`).
+    emit_cap: ?u64 = null,
 
     pub const Spill = @import("aggregate/spill.zig").Spill;
     pub const spillNext = @import("aggregate/spill.zig").spillNext;
@@ -124,6 +127,30 @@ pub const Aggregate = struct {
     pub const emitTotals = @import("aggregate/accumulate.zig").emitTotals;
     pub const Layout = @import("aggregate/kernel.zig").Layout;
     pub const foldSingle = @import("aggregate/accumulate.zig").foldSingle;
+
+    /// The first `emit_cap` groups of `set`, null for all of them.
+    pub fn capSel(self: *const Aggregate, arena: std.mem.Allocator, set: GroupSet) !?[]const []const u32 {
+        const cap = self.emit_cap orelse return null;
+        if (cap >= set.len) return null;
+        const idx = try arena.alloc(u32, @intCast(cap));
+        for (idx, 0..) |*x, g| x.* = @intCast(g);
+        const sel = try arena.alloc([]const u32, 1);
+        sel[0] = idx;
+        return sel;
+    }
+
+    /// Whether every one of `aggs` finishes without fail, so a group never emitted
+    /// could not have failed the query: an integer or decimal `SUM` fails past its
+    /// range, and only the accumulators known not to are taken.
+    pub fn finishesAlways(aggs: []const Agg) bool {
+        for (aggs) |a| switch (a.func) {
+            .count, .count_if, .min, .max, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => {},
+            .avg => if ((a.arg_ty orelse return false).kind == .decimal) return false,
+            .sum => if (a.ty.kind != .float) return false,
+            else => return false,
+        };
+        return true;
+    }
 };
 
 pub const selectNth = @import("aggregate/funcs.zig").selectNth;
