@@ -164,7 +164,12 @@ The **summary** comes first:
 - **Path** is how the pipeline ran: `serial`, a parallel path and how its input
   divided (`parquet parallel aggregate, 6 row groups`, `postgres split-parallel,
   8 key ranges`), or that the source ran the aggregate or the `ORDER BY ...
-  LIMIT` itself.
+  LIMIT` itself. A parallel aggregate that folded only the groups its tail
+  keeps says how: `cut to its top 10 by count` is an `ORDER BY COUNT(*) DESC …
+  LIMIT` over a local file, read twice, once counting the rows of each key hash
+  cell and once folding only the cells that can hold the answer; `its LIMIT's
+  groups from the first key hash partition` is a `LIMIT` with no `ORDER BY`,
+  whose groups all came from the partition written first.
 - **Sink** is where the rows would have gone and how much would have moved: the
   rows, and their size in memory before the target's encoding, so a Parquet file or
   a Stream Load's body comes out at another size.
