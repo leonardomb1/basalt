@@ -123,6 +123,7 @@ pub const Aggregate = struct {
     pub const GroupStore = keytable.GroupStore(Layout);
     pub const argCast = @import("aggregate/accumulate.zig").argCast;
     pub const argColumn = @import("aggregate/accumulate.zig").argColumn;
+    pub const takesAsIs = @import("aggregate/accumulate.zig").takesAsIs;
     pub const emitSets = @import("aggregate/accumulate.zig").emitSets;
     pub const emitTotals = @import("aggregate/accumulate.zig").emitTotals;
     pub const Layout = @import("aggregate/kernel.zig").Layout;

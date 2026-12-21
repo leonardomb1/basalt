@@ -1,6 +1,7 @@
-//! End-to-end cuts of a parallel GROUP BY that keeps a few groups: the emit stopping
-//! at a LIMIT, checked against the whole emit row for row, with EXPLAIN ANALYZE
-//! showing the groups emitted.
+//! End-to-end cuts of a parallel GROUP BY that keeps a few groups (`lanes/agg_cut.zig`
+//! and the emit stopping at a LIMIT): each shape run with the cut and without, at
+//! several `-j` and past a tiny `--op-memory`, checked row for row, ties at the cut
+//! included, and EXPLAIN ANALYZE naming the path each took.
 
 const std = @import("std");
 const basalt = @import("basalt");
@@ -86,6 +87,163 @@ fn profileQ(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, base: []const u8
         return e;
     };
     return prof;
+}
+
+const no_cut = std.math.maxInt(u64);
+
+/// Each of `cases` the same row for row without the cut at -j 1 and 4, with it at
+/// -j 1, 4 and 16, and, unless groups tie (a spilled GROUP BY writes its groups in
+/// another order), with and without it past a tiny --op-memory; its path the one named.
+fn expectAlike(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, base: []const u8, cases: []const Case, ties: bool) !void {
+    const spill_dir = try std.fs.path.join(alloc, &.{ base, "spill" });
+    defer alloc.free(spill_dir);
+    for (cases) |c| {
+        errdefer std.debug.print("case: {s}\n", .{c.q});
+        const want = try runQ(alloc, tmp, base, c.q, .{ .threads = 1, .cut_min_rows = no_cut });
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.count(u8, want, "\n") > 1);
+        const runs = [_]basalt.env.RunOptions{
+            .{ .threads = 4, .cut_min_rows = no_cut },
+            .{ .threads = 1, .cut_min_rows = 0 },
+            .{ .threads = 4, .cut_min_rows = 0 },
+            .{ .threads = 16, .cut_min_rows = 0 },
+            .{ .threads = 4, .cut_min_rows = 0, .op_memory = 1 << 20, .spill_dir = spill_dir },
+            .{ .threads = 4, .cut_min_rows = no_cut, .op_memory = 1 << 20, .spill_dir = spill_dir },
+        };
+        for (runs[0 .. runs.len - @as(usize, if (ties) 2 else 0)]) |o| {
+            errdefer std.debug.print("-j {?d} cut_min_rows {d} op_memory {d}\n", .{ o.threads, o.cut_min_rows, o.op_memory });
+            const got = try runQ(alloc, tmp, base, c.q, o);
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+        const prof = try profileQ(alloc, tmp, base, c.q, .{ .threads = 4, .cut_min_rows = 0 });
+        defer alloc.free(prof);
+        errdefer std.debug.print("{s}\n", .{prof});
+        try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+    }
+}
+
+const Case = struct { q: []const u8, path: []const u8 };
+
+const cut_path = "Path: parquet parallel aggregate cut to its top ";
+const whole_path = "Path: parquet parallel aggregate, ";
+
+test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and writes the whole aggregate's rows: int, text, NULL and composite keys, a filter, an offset, a reordering projection" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(ar.allocator(), ".");
+    try writeSkewed(ar.allocator(), try std.fs.path.join(ar.allocator(), &.{ base, "t.parquet" }), 40_000);
+    try expectAlike(alloc, &tmp, base, &.{
+        .{ .q = "SELECT k, count(*) AS c, sum(v) AS sv, min(v) AS mn, max(s) AS mx FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 10", .path = cut_path ++ "10 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY s ORDER BY c DESC, s LIMIT 7 OFFSET 3", .path = cut_path ++ "10 by count" },
+        .{ .q = "SELECT k, g, count(*) AS c, max(v) AS mv FROM '$B/t.parquet' GROUP BY k, g ORDER BY c DESC, k, g LIMIT 12", .path = cut_path ++ "12 by count" },
+        .{ .q = "SELECT count(*) AS c, k FROM '$B/t.parquet' GROUP BY k ORDER BY count(*) DESC LIMIT 5", .path = cut_path ++ "5 by count" },
+        .{ .q = "SELECT g, count(*) AS c FROM '$B/t.parquet' GROUP BY g ORDER BY c DESC, g LIMIT 50", .path = whole_path },
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 1000", .path = whole_path },
+        .{ .q = "SELECT i, count(*) AS c FROM '$B/t.parquet' GROUP BY i ORDER BY c DESC, i LIMIT 5", .path = whole_path },
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = whole_path },
+        .{ .q = "SELECT k, count(*) AS c, sum(v) AS sv FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 3 OFFSET 2", .path = whole_path },
+    }, false);
+}
+
+/// The aggregate's partition of a group keyed by the one INT `k`, or the one text `s`
+/// (strings place by their own hash, `keytable.StrId.h`).
+fn intPart(k: i64) usize {
+    return basalt.op.Aggregate.partOf(basalt.op.Aggregate.fixedHash(&.{k}, 0));
+}
+
+fn textPart(s: []const u8) usize {
+    const h: i64 = @bitCast(std.hash.Wyhash.hash(0x5bd1e995, s));
+    return basalt.op.Aggregate.partOf(basalt.op.Aggregate.fixedHash(&.{h}, 0));
+}
+
+test "groups tied at the cut's last count come in hash-partition order, as the whole aggregate writes them, at every -j" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+
+    const int_tied = try tiedKeys(a, intPart);
+    try writeTies(a, try std.fs.path.join(a, &.{ base, "ties.parquet" }), int_tied);
+    try writeTies(a, try std.fs.path.join(a, &.{ base, "tiet.parquet" }), try tiedKeys(a, textOf));
+    try expectAlike(alloc, &tmp, base, &.{
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/ties.parquet' GROUP BY k ORDER BY c DESC LIMIT 6", .path = cut_path ++ "6 by count" },
+        .{ .q = "SELECT k, count(*) AS c FROM '$B/ties.parquet' GROUP BY k ORDER BY c DESC LIMIT 4 OFFSET 5", .path = cut_path ++ "9 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/tiet.parquet' GROUP BY s ORDER BY c DESC LIMIT 7", .path = cut_path ++ "7 by count" },
+    }, true);
+    const got = try runQ(alloc, &tmp, base, "SELECT k, count(*) AS c FROM '$B/ties.parquet' GROUP BY k ORDER BY c DESC LIMIT 6", .{ .threads = 4, .cut_min_rows = 0 });
+    defer alloc.free(got);
+    const want = try std.fmt.allocPrint(a, "k,c\n1,600\n2,540\n3,480\n{d},300\n{d},300\n{d},300\n", .{ int_tied[0], int_tied[1], int_tied[2] });
+    try std.testing.expectEqualStrings(want, got);
+}
+
+fn textOf(k: i64) usize {
+    var buf: [24]u8 = undefined;
+    return textPart(std.fmt.bufPrint(&buf, "s{d}", .{k}) catch unreachable);
+}
+
+/// Eight keys whose groups fall in eight partitions by `part`, in partition order.
+fn tiedKeys(a: std.mem.Allocator, comptime part: fn (i64) usize) ![]i64 {
+    var tied = std.array_list.Managed(i64).init(a);
+    var taken: [basalt.op.Aggregate.fold_parts]bool = @splat(false);
+    var k: i64 = 100;
+    while (tied.items.len < 8) : (k += 1) {
+        if (taken[part(k)]) continue;
+        taken[part(k)] = true;
+        try tied.append(k);
+    }
+    const Ord = struct {
+        fn less(_: void, x: i64, y: i64) bool {
+            return part(x) < part(y);
+        }
+    };
+    std.sort.pdq(i64, tied.items, {}, Ord.less);
+    return tied.items;
+}
+
+/// Keys 1, 2 and 3 600, 540 and 480 times, each of `tied` 300 times, first met in the
+/// order given, and single keys up to 24000 rows, shuffled.
+fn writeTies(a: std.mem.Allocator, path: []const u8, tied: []const i64) !void {
+    var keys = std.array_list.Managed(?i64).init(a);
+    for (tied) |t| try keys.append(t);
+    var rest = std.array_list.Managed(?i64).init(a);
+    for ([_]i64{ 1, 2, 3 }, [_]usize{ 600, 540, 480 }) |h, n| for (0..n) |_| try rest.append(h);
+    for (tied) |t| for (0..299) |_| try rest.append(t);
+    var light: i64 = 100_000;
+    while (rest.items.len < 24_000) : (light += 1) try rest.append(light);
+    var prng = std.Random.DefaultPrng.init(0x71e5);
+    prng.random().shuffle(?i64, rest.items);
+    try keys.appendSlice(rest.items);
+    try writeKeys(a, path, keys.items);
+}
+
+test "an aggregate argument that could fail on a row the cut skips keeps the whole aggregate, and its failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var csv = std.array_list.Managed(u8).init(alloc);
+    defer csv.deinit();
+    try csv.appendSlice("k,x\n");
+    for (0..40_000) |r| {
+        const key: usize = if (r % 13 == 0) r % 7 else 1000 + r;
+        if (r == 5) try csv.writer().print("{d},oops\n", .{key}) else try csv.writer().print("{d},{d}\n", .{ key, r % 11 });
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "x.csv", .data = csv.items });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    for ([_]usize{ 1, 4 }) |j| {
+        const res = runQ(alloc, &tmp, base, "SELECT k, count(*) AS c, sum(x) AS sx FROM '$B/x.csv' GROUP BY k ORDER BY c DESC LIMIT 3", .{ .threads = j, .cut_min_rows = 0, .morsel_bytes = 16 << 10 });
+        if (res) |out| {
+            alloc.free(out);
+            return error.TestExpectedError;
+        } else |_| {}
+    }
 }
 
 test "GROUP BY with a LIMIT and no ORDER BY emits only the groups the limit keeps, the rows the whole emit gives, and still fails a SUM past its range" {

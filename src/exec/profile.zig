@@ -162,15 +162,16 @@ pub const Profile = struct {
         return .{ .gpa = gpa };
     }
 
+    fn freeNode(self: *Profile, n: *Node) void {
+        n.lanes.deinit(self.gpa);
+        n.facts.deinit(self.gpa);
+        self.gpa.free(n.children);
+        self.gpa.free(n.note);
+        self.gpa.free(n.label);
+    }
+
     pub fn deinit(self: *Profile) void {
-        var it = self.nodes.iterator();
-        while (it.next()) |e| {
-            e.value_ptr.lanes.deinit(self.gpa);
-            e.value_ptr.facts.deinit(self.gpa);
-            self.gpa.free(e.value_ptr.children);
-            self.gpa.free(e.value_ptr.note);
-            self.gpa.free(e.value_ptr.label);
-        }
+        for (self.nodes.values()) |*n| self.freeNode(n);
         self.nodes.deinit(self.gpa);
         self.roots.deinit(self.gpa);
         self.threads.deinit(self.gpa);
@@ -380,6 +381,27 @@ pub const Profile = struct {
         }
     }
 
+    /// The nodes made so far, for `dropSince`.
+    pub fn mark(self: *Profile) usize {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        return self.nodes.count();
+    }
+
+    /// Forget the nodes made since `at` and the roots among them: a pass whose result
+    /// was thrown away, the run then making it again another way.
+    pub fn dropSince(self: *Profile, at: usize) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        if (at >= self.nodes.count()) return;
+        for (self.nodes.values()[at..]) |*n| self.freeNode(n);
+        self.nodes.shrinkRetainingCapacity(at);
+        var i: usize = 0;
+        while (i < self.roots.items.len) {
+            if (self.nodes.contains(self.roots.items[i])) i += 1 else _ = self.roots.orderedRemove(i);
+        }
+    }
+
     /// Fold a finished chain into the profile, on the lane of the calling thread, and
     /// return its root's id.
     pub fn absorb(self: *Profile, root: op.Op) !Id {
@@ -436,13 +458,22 @@ pub const Profile = struct {
     /// Put the chain rooted at `below` under the leaf of the chain rooted at `above`:
     /// a parallel aggregate's merged groups are the scan its tail reads.
     pub fn graftLeaf(self: *Profile, above: Id, below: Id) !void {
+        return self.graftUnder(above, below, false);
+    }
+
+    /// `graftLeaf` for a chain the leaf pulls itself, its time inside the leaf's.
+    pub fn graftPulled(self: *Profile, above: Id, below: Id) !void {
+        return self.graftUnder(above, below, true);
+    }
+
+    fn graftUnder(self: *Profile, above: Id, below: Id, nested: bool) !void {
         self.mtx.lock();
         defer self.mtx.unlock();
         var cur = above;
         while (self.nodes.getPtr(cur)) |n| {
             if (n.children.len == 0) {
                 const kids = try self.gpa.alloc(Child, 1);
-                kids[0] = .{ .id = below, .role = .input, .nested = false };
+                kids[0] = .{ .id = below, .role = .input, .nested = nested };
                 n.children = kids;
                 self.dropRoot(below);
                 return;

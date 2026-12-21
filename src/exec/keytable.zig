@@ -361,26 +361,83 @@ pub fn hashBatch(cols: []const column.Column, idx: []const usize, n: usize, prob
 /// does, so only a table whose every row is hashed here may use it.
 pub fn hashColumns(cols: []const column.Column, idx: []const usize, n: usize, hashes: []u64) void {
     const hs = hashes[0..n];
-    @memset(hs, 0x9E3779B97F4A7C15);
-    for (idx) |ci| {
-        const c = cols[ci];
-        switch (c.data) {
-            .i64 => |xs| if (c.ty.kind == .int) mixWords(i64, hs, c, xs, intWord) else mixWords(i64, hs, c, xs, rawWord),
-            .f64 => |xs| mixWords(f64, hs, c, xs, floatWord),
-            .i32 => |xs| mixWords(i32, hs, c, xs, dateWord),
-            .b => |xs| mixWords(bool, hs, c, xs, boolWord),
-            .bytes => |bs| for (hs, 0..) |*h, r| {
-                const s = if (!c.validity.get(r)) null else if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else bs.at(r);
-                h.* = mix(h.*, if (s) |x| std.hash.Wyhash.hash(0, x) else null_word);
-            },
-            else => for (hs, 0..) |*h, r| {
-                var w = std.hash.Wyhash.init(0);
-                keyhash.hashValue(&w, c.getValue(r));
-                h.* = mix(h.*, w.final());
-            },
-        }
+    @memset(hs, hash_seed);
+    for (idx) |ci| mixColumn(hs, cols[ci]);
+}
+
+const hash_seed: u64 = 0x9E3779B97F4A7C15;
+
+fn mixColumn(hs: []u64, c: column.Column) void {
+    switch (c.data) {
+        .i64 => |xs| if (c.ty.kind == .int) mixWords(i64, hs, c, xs, intWord) else mixWords(i64, hs, c, xs, rawWord),
+        .f64 => |xs| mixWords(f64, hs, c, xs, floatWord),
+        .i32 => |xs| mixWords(i32, hs, c, xs, dateWord),
+        .b => |xs| mixWords(bool, hs, c, xs, boolWord),
+        .bytes => |bs| for (hs, 0..) |*h, r| {
+            const s = if (!c.validity.get(r)) null else if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else bs.at(r);
+            h.* = mix(h.*, if (s) |x| textWord(x) else null_word);
+        },
+        else => for (hs, 0..) |*h, r| {
+            var w = std.hash.Wyhash.init(0);
+            keyhash.hashValue(&w, c.getValue(r));
+            h.* = mix(h.*, w.final());
+        },
     }
 }
+
+fn textWord(s: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, s);
+}
+
+/// `hashColumns` for batch after batch, the same hashes: a text column with a
+/// dictionary has each entry hashed once and its rows read through their codes, the
+/// entries' hashes kept per key column while its dictionary stays the one last seen
+/// (by its id; one without an id is hashed a row at a time), as a chunk's batches
+/// share theirs.
+pub const ColumnHasher = struct {
+    memo: []Memo,
+
+    const Memo = struct { id: u64 = 0, hs: []u64 = &.{} };
+
+    pub fn init(a: std.mem.Allocator, nkeys: usize) !ColumnHasher {
+        const memo = try a.alloc(Memo, nkeys);
+        @memset(memo, .{});
+        return .{ .memo = memo };
+    }
+
+    pub fn deinit(self: ColumnHasher, a: std.mem.Allocator) void {
+        for (self.memo) |m| a.free(m.hs);
+        a.free(self.memo);
+    }
+
+    pub fn hash(self: ColumnHasher, a: std.mem.Allocator, cols: []const column.Column, idx: []const usize, n: usize, hashes: []u64) !void {
+        const hs = hashes[0..n];
+        @memset(hs, hash_seed);
+        for (idx, self.memo) |ci, *m| {
+            const c = cols[ci];
+            const d = c.dict orelse {
+                mixColumn(hs, c);
+                continue;
+            };
+            if (c.data != .bytes or d.id == 0) {
+                mixColumn(hs, c);
+                continue;
+            }
+            if (m.id != d.id) {
+                a.free(m.hs);
+                m.* = .{};
+                const ents = try a.alloc(u64, d.values.len);
+                for (ents, d.values) |*e, v| e.* = textWord(v);
+                m.* = .{ .id = d.id, .hs = ents };
+            }
+            if (c.validity.allSet(n)) {
+                for (hs, d.codes[0..n]) |*h, k| h.* = mix(h.*, m.hs[k]);
+            } else for (hs, d.codes[0..n], 0..) |*h, k, r| {
+                h.* = mix(h.*, if (c.validity.get(r)) m.hs[k] else null_word);
+            }
+        }
+    }
+};
 
 const null_word: u64 = 0x5851F42D4C957F2D;
 
@@ -1638,6 +1695,24 @@ test "hashColumns: equal keys hash alike across INT and FLOAT, coded and spelled
     hashColumns(&floats, &.{ 0, 1 }, 3, &hf);
     try std.testing.expectEqualSlices(u64, &hi, &hf);
     try std.testing.expect(hi[0] != hi[1] and hi[1] != hi[2] and hi[0] != hi[2]);
+
+    const ids = try a.create(column.Column.Dict);
+    ids.* = .{ .values = dict.values, .codes = dict.codes, .id = 7 };
+    var held = coded;
+    held.dict = ids;
+    var told = spelled;
+    told.dict = ids;
+    const memoed = [_]column.Column{ floats[0], held };
+    const viewed = [_]column.Column{ floats[0], told };
+    var hasher = try ColumnHasher.init(std.testing.allocator, 2);
+    defer hasher.deinit(std.testing.allocator);
+    for (0..2) |_| {
+        var hm: [3]u64 = undefined;
+        try hasher.hash(std.testing.allocator, &memoed, &.{ 0, 1 }, 3, &hm);
+        try std.testing.expectEqualSlices(u64, &hi, &hm);
+        try hasher.hash(std.testing.allocator, &viewed, &.{ 0, 1 }, 3, &hm);
+        try std.testing.expectEqualSlices(u64, &hi, &hm);
+    }
 }
 
 test "KeyBytes: equal keys encode alike, NULL apart from empty text, text split apart" {

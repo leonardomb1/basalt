@@ -55,13 +55,18 @@ pub fn argColumn(self: *Aggregate, arena: std.mem.Allocator, agg: Agg, e: *const
     }
     if (e.* == .field) {
         if (b.schema.resolve(e.field.parts)) |ci| {
-            const ck = b.columns[ci].ty.kind;
-            const ak = want.kind;
-            if (agg.func == .count or ck == ak or (ck.isNumeric() and ak.isNumeric())) return b.columns[ci];
+            if (takesAsIs(agg, b.columns[ci].ty.kind)) return b.columns[ci];
         }
     }
     const col = eval.evalColumn(arena, e, b, want) catch |err| return inAggregate(self, err);
     return read.castText(arena, agg.func, agg.ty, col) catch |err| inAggregate(self, err);
+}
+
+/// Whether `argColumn` hands `agg` a stored column of kind `ck` as it stands, neither
+/// copied nor cast, so reading it cannot fail.
+pub fn takesAsIs(agg: Agg, ck: types.TypeKind) bool {
+    const ak = (argCast(agg) orelse agg.ty).kind;
+    return agg.func == .count or ck == ak or (ck.isNumeric() and ak.isNumeric());
 }
 
 /// `err`, its message noted as raised in an aggregate.

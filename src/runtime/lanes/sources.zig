@@ -4,6 +4,7 @@
 
 const Env = @import("../env.zig").Env;
 const PqItem = @import("morsels.zig").PqItem;
+const groupRows = @import("morsels.zig").groupRows;
 const Morsels = @import("morsels.zig").Morsels;
 const Batch = @import("../../exec/batch.zig").Batch;
 const Slicer = @import("../../exec/batch.zig").Slicer;
@@ -129,7 +130,7 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
             defer if (k != 0) r.close();
             if (k != 0) if (pqdecode.schemaMismatch(arena, schema, r.schema, project)) |why|
                 return planErr(env.diag, pqdecode.mismatchMessage(arena, root.?, f, files[0], why));
-            for (0..r.md.row_groups.len) |g| try items.append(.{ .file = @intCast(k), .rg = @intCast(g), .rg_end = @intCast(g + 1) });
+            for (r.md.row_groups, 0..) |rg, g| try items.append(.{ .file = @intCast(k), .rg = @intCast(g), .rg_end = @intCast(g + 1), .rows = groupRows(r, rg, bounds) });
         }
         if (items.items.len < 2) return null;
         if (root == null) like = probe;
@@ -200,7 +201,7 @@ fn tableSplit(env: *Env, layout: *const pqdecode.Layout, path: []const u8, rd: a
             }
         }
         if (by_file) continue;
-        for (0..r.md.row_groups.len) |g| try items.append(.{ .file = @intCast(k), .rg = @intCast(g), .rg_end = @intCast(g + 1) });
+        for (r.md.row_groups, 0..) |rg, g| try items.append(.{ .file = @intCast(k), .rg = @intCast(g), .rg_end = @intCast(g + 1), .rows = groupRows(r, rg, bounds) });
     }
     if (items.items.len < 2) return null;
     env.forgetFolder(path);

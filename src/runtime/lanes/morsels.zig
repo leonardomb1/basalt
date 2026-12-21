@@ -71,12 +71,43 @@ pub const Morsels = union(enum) {
         var m = self.*;
         if (m != .csv) return m;
         const body = m.csv.mapped.body;
-        const head = body[0..@min(body.len, head_bytes)];
-        const lines = std.mem.count(u8, head, "\n");
-        if (lines == 0) return m;
-        const want = body.len / @max(rows * (head.len / lines), 1) + 1;
+        const row_bytes = headRowBytes(body) orelse return m;
+        const want = body.len / @max(rows * row_bytes, 1) + 1;
         m.csv.count = std.math.clamp(want, @min(coarse_min, m.csv.count), m.csv.count);
         return m;
+    }
+
+    /// The rows the morsels hold at most: a Parquet source's as its footers count them
+    /// past the row groups its bounds rule out, a CSV's judged by the bytes a row takes
+    /// in its first `head_bytes`; null for a source that cannot tell without reading.
+    pub fn rowsBound(self: *const Morsels, scratch: std.mem.Allocator) !?u64 {
+        switch (self.*) {
+            .parquet => |*m| {
+                var held: ?HeldFile = null;
+                defer if (held) |h| h.r.close();
+                var n: u64 = 0;
+                for (m.items, 0..) |it, i| {
+                    if (it.rows) |k| {
+                        n +|= k;
+                        continue;
+                    }
+                    const r = (try openItem(m, scratch, &held, i)) orelse continue;
+                    const end = it.rg_end orelse r.md.row_groups.len;
+                    for (r.md.row_groups[it.rg..end]) |g| n +|= groupRows(r, g, m.bounds);
+                }
+                return n;
+            },
+            .csv => |c| {
+                const row_bytes = headRowBytes(c.mapped.body) orelse return 0;
+                return c.mapped.body.len / @max(row_bytes, 1);
+            },
+            .mem => |x| {
+                var n: u64 = 0;
+                for (x.batches) |b| n += b.len;
+                return n;
+            },
+            .sql, .parts => return null,
+        }
     }
 
     pub fn count(self: *const Morsels) usize {
@@ -151,6 +182,20 @@ pub const Morsels = union(enum) {
         }
     }
 };
+
+/// The rows row group `g` of `r` holds, none when `bounds` rule it out.
+pub fn groupRows(r: *const pqdecode.Reader, g: anytype, bounds: []const pqdecode.Bound) u64 {
+    if (bounds.len > 0 and !pqdecode.groupMayMatch(r.md.schema, r.leaves, g, bounds)) return 0;
+    return std.math.cast(u64, g.num_rows) orelse 0;
+}
+
+/// The bytes a row takes in `body`'s first `head_bytes`, null when they hold no newline.
+fn headRowBytes(body: []const u8) ?usize {
+    const head = body[0..@min(body.len, head_bytes)];
+    const lines = std.mem.count(u8, head, "\n");
+    if (lines == 0) return null;
+    return head.len / lines;
+}
 
 /// A worker's reading state across the morsels it claims: the Parquet file it has
 /// open (reopening a file per row group re-parsed its footer) and its slicer, and
@@ -358,7 +403,10 @@ pub const PqMorsels = struct {
     view: ?*const pqdecode.View = null,
 };
 
-pub const PqItem = struct { file: u32, rg: u32, rg_end: ?u32 };
+/// A Parquet morsel: row groups `rg` to `rg_end` of a file (the whole file when null),
+/// and the rows they hold past the row groups its bounds rule out, when planning read
+/// its footer.
+pub const PqItem = struct { file: u32, rg: u32, rg_end: ?u32, rows: ?u64 = null };
 
 pub const HeldFile = struct { file: u32, r: *pqdecode.Reader };
 

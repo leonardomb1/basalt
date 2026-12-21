@@ -197,6 +197,10 @@ pub const RunOptions = struct {
     stdin_free: bool = false,
     /// The bytes of a CSV, NDJSON or record file one morsel covers; tests shrink it.
     morsel_bytes: usize = 4 << 20,
+    /// The rows a parallel aggregate's input must hold, by its footers or its size,
+    /// before a cut that reads it twice is tried (`lanes/agg_cut.zig`): over fewer the
+    /// whole aggregate costs less than a second read. Tests shrink it.
+    cut_min_rows: u64 = 1 << 21,
     /// A session's catalog answers, kept across its runs (the kernel's, the REPL's);
     /// null gives the run one of its own.
     catalog_cache: ?*CatalogCache = null,

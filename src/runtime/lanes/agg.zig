@@ -68,6 +68,7 @@ const trace = @import("../../exec/trace.zig");
 const topNTail = @import("topn.zig").topNTail;
 const types = @import("../../lang/types.zig");
 const agg_spill = @import("agg_spill.zig");
+const agg_cut = @import("agg_cut.zig");
 const Flip = @import("join.zig").Flip;
 const flipFirstJoin = @import("join.zig").flipFirstJoin;
 const narrowHead = @import("join.zig").narrowHead;
@@ -192,6 +193,22 @@ const LaneAgg = struct {
             _ = try p.absorb(.{ .aggregate = &agg });
         }
         return sets;
+    }
+
+    /// The serial aggregate of the same keys and accumulators, its input and state left
+    /// for the caller to give it.
+    fn serial(self: LaneAgg) op.Aggregate {
+        return .{
+            .strs = self.strs,
+            .child = undefined,
+            .in_schema = self.in_schema,
+            .by = self.by,
+            .aggs = self.aggs,
+            .out_schema = self.out_schema,
+            .err = self.err,
+            .state = undefined,
+            .gpa = undefined,
+        };
     }
 
     fn emitter(self: LaneAgg, env: *Env) op.Aggregate {
@@ -772,6 +789,7 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
     env.sink_name = sinkLabel(env, w);
 
     const lane_local = exact(la.aggs);
+    if (flip == null and joins.len == 0) if (try agg_cut.run(env, m, pre_recs, la.serial(), shape.tail, w, opts, stats, lanes_used)) return true;
     const mm = if (lane_local) m.* else m.coarser();
     const drains = joins.len > 0 and joins[0].shared_matched != null;
     const slots = if (lane_local) mm.workers(opts.lanes()) else mm.count();
@@ -926,7 +944,7 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
 /// variance. Per-morsel partials, merged in morsel order, keep the rest the same at
 /// every `-j`, at the cost of a partial per morsel (a spread-key GROUP BY merged six
 /// times the records of one partial per lane).
-fn exact(aggs: []const op.Aggregate.Agg) bool {
+pub fn exact(aggs: []const op.Aggregate.Agg) bool {
     for (aggs) |a| switch (a.func) {
         .count, .count_if, .min, .max, .median, .bool_and, .bool_or, .bit_and, .bit_or, .bit_xor => {},
         .sum, .avg => if ((a.arg_ty orelse return false).kind == .float) return false,

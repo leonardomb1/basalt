@@ -382,6 +382,7 @@ test "an aggregate's lane shape takes a HAVING tail and a distinct tail, over jo
 
 test {
     _ = @import("lanes/agg.zig");
+    _ = @import("lanes/agg_cut.zig");
     _ = @import("lanes/distinct.zig");
     _ = @import("lanes/join.zig");
     _ = @import("lanes/map.zig");
