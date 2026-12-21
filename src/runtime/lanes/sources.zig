@@ -3,7 +3,10 @@
 //! open Parquet reader.
 
 const Env = @import("../env.zig").Env;
+const HeldFile = @import("morsels.zig").HeldFile;
 const PqItem = @import("morsels.zig").PqItem;
+const PqMorsels = @import("morsels.zig").PqMorsels;
+const openItem = @import("morsels.zig").openItem;
 const groupRows = @import("morsels.zig").groupRows;
 const Morsels = @import("morsels.zig").Morsels;
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -307,6 +310,27 @@ pub fn passingRows(env: *Env, pre: []const ast.Stage, w: ast.Write, opts: RunOpt
     const n = seen.load(.monotonic);
     if (n == 0) return total;
     return @intCast(std.math.mulWide(u64, kept, total) / n);
+}
+
+/// Whether `keys` rule out at least a quarter of the row groups `m`'s own filters
+/// leave, by the footers a local read or a single remote file has at hand; a remote
+/// folder's or a table read file by file are not opened for it, and answer false.
+pub fn keysRuleOut(env: *Env, m: *const PqMorsels, keys: []const pqdecode.KeyBound) !bool {
+    if (keys.len == 0) return false;
+    var held: ?HeldFile = null;
+    defer if (held) |h| h.r.close();
+    var total: usize = 0;
+    var out: usize = 0;
+    for (m.items, 0..) |it, i| {
+        const end = it.rg_end orelse return false;
+        const r = m.like orelse (try openItem(m, env.arena, &held, i)) orelse return false;
+        for (r.md.row_groups[it.rg..end]) |g| {
+            if (!pqdecode.groupMayMatch(r.md.schema, r.leaves, g, m.bounds)) continue;
+            total += 1;
+            if (!pqdecode.groupMayHoldKeys(r.md.schema, r.leaves, g, keys)) out += 1;
+        }
+    }
+    return out > 0 and out >= total / 4;
 }
 
 /// The rows a table's morsels reach, summed over the files' log entries; null for

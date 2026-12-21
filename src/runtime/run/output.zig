@@ -21,6 +21,7 @@ const catalog = @import("../connect/catalog_cache.zig");
 const driver = @import("../../exec/driver.zig");
 const pqheld = @import("../connect/pqheld.zig");
 const prefetch = @import("../connect/prefetch.zig");
+const keyed_side = @import("keyed_side.zig");
 const scan_cache = @import("scan_cache.zig");
 const descendLeadingWhere = @import("../plan.zig").descendLeadingWhere;
 const buildPipelineLateLead = @import("../plan.zig").buildPipelineLateLead;
@@ -707,21 +708,27 @@ fn memLanes(env: *Env, opts: RunOptions, stages: []const ast.Stage, w: ast.Write
 
 /// Under `EXPLAIN ANALYZE`, a run inside the pipeline's (an input read into memory
 /// first) is profiled in its own scope, its operators apart from the pipeline's
-/// built from the same stages; returns the scope to restore.
-fn enterScope(env: *Env, what: []const u8) u64 {
-    const p = env.profile orelse return 0;
-    const outer = p.scope;
-    p.scope = std.hash.Wyhash.hash(outer, what);
+/// built from the same stages, those its lanes build named by its own stages;
+/// returns the scope to restore.
+pub fn enterScope(env: *Env, what: []const u8) Scope {
+    const p = env.profile orelse return .{};
+    const outer = Scope{ .id = p.scope, .fallback = p.fallback };
+    p.scope = std.hash.Wyhash.hash(outer.id, what);
+    p.fallback = .initFill(0);
     return outer;
 }
 
-fn leaveScope(env: *Env, outer: u64) void {
-    if (env.profile) |p| p.scope = outer;
+pub fn leaveScope(env: *Env, outer: Scope) void {
+    const p = env.profile orelse return;
+    p.scope = outer.id;
+    p.fallback = outer.fallback;
 }
+
+const Scope = struct { id: u64 = 0, fallback: @FieldType(profile.Profile, "fallback") = .initFill(0) };
 
 /// Under `EXPLAIN ANALYZE`, the path names the input read into memory first and how,
 /// until the pipeline over it names its own, and the scan at `pos` over it is named.
-fn notePrelude(env: *Env, what: []const u8, pos: ast.Pos) !void {
+pub fn notePrelude(env: *Env, what: []const u8, pos: ast.Pos) !void {
     const p = env.profile orelse return;
     p.path = try msgfmt.allocPrint(env.arena, "{s} read into memory first ({s}), then serial", .{ what, p.path });
     try p.describe(profile.keyOf(pos), .scan, try msgfmt.allocPrint(env.arena, "{s}, in memory", .{what}));
@@ -1378,6 +1385,11 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         stages = try descendLeadingWhere(env, pj);
         pushed_join = true;
     }
+
+    if (!pushed_join) if (try keyed_side.apply(env, opts, stages, lanes_used, batch_arena)) |k| {
+        defer k.drop(env);
+        return runPlanned(env, opts, k.stages, last, stats, lanes_used, batch_arena);
+    };
 
     var head_stages = stages;
     var inlined: usize = 0;

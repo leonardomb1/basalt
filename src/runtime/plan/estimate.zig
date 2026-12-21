@@ -74,7 +74,7 @@ pub fn ofSide(env: *Env, stages_in: []const ast.Stage) Estimate {
     const stages = inlineHeadBindings(env, stages_in) catch return .{};
     var est: Estimate = switch (stages[0].node) {
         .read => |rd| ofRead(env, rd, stages[0].hints),
-        .ref => |name| if (env.materialized.get(name)) |m| blk: {
+        .ref => |name| if (env.materialized.get(name)) |m| m.stands_for orelse blk: {
             var n: u64 = 0;
             for (m.batches) |b| n += b.len;
             break :blk .{ .rows = n };

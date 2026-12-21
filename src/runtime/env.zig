@@ -559,7 +559,14 @@ pub const PipeRes = struct { op: op.Op, schema: types.Schema };
 
 pub const ScanCache = @import("run/scan_cache.zig").ScanCache;
 
-pub const Materialized = struct { schema: types.Schema, batches: []const Batch };
+/// Rows held in memory under a binding's name. `stands_for` is the estimate of the
+/// read they were cut from, when joins are to be laid out as they are over that read
+/// (`run/keyed_side.zig`); else they count for the rows they are.
+pub const Materialized = struct {
+    schema: types.Schema,
+    batches: []const Batch,
+    stands_for: ?@import("plan/estimate.zig").Estimate = null,
+};
 
 pub const MemSink = struct {
     arena: std.mem.Allocator,

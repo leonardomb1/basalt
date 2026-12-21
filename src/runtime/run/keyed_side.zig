@@ -1,0 +1,221 @@
+//! A join's Parquet right side read for the left side's keys, on the lanes, before the
+//! join runs. As written the lanes index such a side whole, no left key known yet, and
+//! a side past `--op-memory` is then read again on one thread, as it is when a sort or
+//! a window after the join keeps the pipeline serial (`path.choose`).
+//!
+//! The left side is read into memory first, once, while it stays as small as a serial
+//! join's read-ahead (`op.default_prefetch_rows`). Where its keys rule out a good part
+//! of the right side's row groups by their statistics (`lanes/sources.zig` `keysRuleOut`), the right
+//! side is run as a semi join on them, which the lanes read skipping those groups
+//! (`lanes/join.zig` `narrowMorsels`), and only the rows some left row matches are
+//! held. The join then runs as written over the two sides in memory.
+//!
+//! The rows the join emits, and their order, are the written join's: a right row no
+//! left row matches is never emitted by the kinds taken here (`keypush.rightMayNarrow`),
+//! both sides keep their file's order and count for the rows they were estimated at
+//! (`Materialized.stands_for`), so the join order chosen is the one a serial run
+//! chooses, and `NOT IN`, which a null on its right side
+//! decides, is left alone, as is a join under `WITH (key_pushdown = false)`. A lane
+//! aggregate over the join is left alone too: it holds the left side and streams the
+//! right one already (`lanes/join.zig` `flipFirstJoin`).
+
+const std = @import("std");
+const Batch = @import("../../exec/batch.zig").Batch;
+const Env = env_mod.Env;
+const RunOptions = env_mod.RunOptions;
+const analyze = @import("../analyze.zig");
+const ast = @import("../../lang/ast.zig");
+const column = @import("../../exec/column.zig");
+const env_mod = @import("../env.zig");
+const estimate = @import("../plan/estimate.zig");
+const joinorder = @import("../plan/joinorder.zig");
+const keypush = @import("../plan/keypush.zig");
+const changes = @import("../connect/changes.zig");
+const classifyLaneShape = @import("../lanes/shape.zig").classify;
+const keysRuleOut = @import("../lanes/sources.zig").keysRuleOut;
+const narrowHead = @import("../lanes/join.zig").narrowHead;
+const parquetSplit = @import("../lanes/sources.zig").parquetSplit;
+const msgfmt = @import("../../base/msgfmt.zig");
+const op = @import("../../exec/op.zig");
+const output = @import("output.zig");
+const plan = @import("../plan.zig");
+const profileKey = @import("../../exec/profile.zig").keyOf;
+const types = @import("../../lang/types.zig");
+
+/// The right side's rows from which reading it for the keys first is worth a run of
+/// its own.
+const min_rows: u64 = 1 << 16;
+
+/// The pipeline over the two sides held in memory, which `drop` lets go of once it ran.
+pub const Keyed = struct {
+    stages: []const ast.Stage,
+    rows: *std.heap.ArenaAllocator,
+    names: [3][]const u8,
+
+    pub fn drop(self: *const Keyed, env: *Env) void {
+        forget(env, &self.names);
+        self.rows.deinit();
+    }
+};
+
+fn forget(env: *Env, names: []const []const u8) void {
+    for (names) |n| {
+        _ = env.materialized.remove(n);
+        _ = env.bindings.remove(n);
+    }
+}
+
+/// `stages` (filters already at the reads they narrow, the write last) with their first
+/// join's sides held in memory, the right one cut to the left one's keys; null when the
+/// pipeline is to run as it stands. A left side past its limits, or right rows past the
+/// join's memory, are dropped and leave it as it stands too.
+pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!?Keyed {
+    if (opts.lanes() < 2 or env.out_order_free) return null;
+    const ji = firstJoin(env, stages) orelse return null;
+    const st = stages[ji];
+    const j = st.node.join;
+    if (keypush.disabled(st.hints) or !keypush.rightMayNarrow(j)) return null;
+    if (classifyLaneShape(stages)) |s| if (s == .sink) return null;
+    const right = try plan.rightStagesFor(env, j, stages[ji + 1 .. stages.len - 1]);
+    if (!try keypush.parquetSide(env, right) or right[0].hints.len > 0) return null;
+    const right_est = estimate.ofSide(env, right);
+    const right_rows = right_est.rows orelse return null;
+    if (right_rows < min_rows) return null;
+    const left_est = estimate.ofSide(env, stages[0..ji]);
+    const left_rows = left_est.rows orelse return null;
+    if (left_rows > @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio)) return null;
+
+    const rows = try env.arena.create(std.heap.ArenaAllocator);
+    rows.* = .init(env.gpa);
+    var held = Keyed{ .stages = &.{}, .rows = rows, .names = undefined };
+    for (&held.names, [_][]const u8{ "left", "keys", "right" }) |*n, what|
+        n.* = try msgfmt.allocPrint(env.arena, "__keyed_{s}_{x}", .{ what, @intFromPtr(stages.ptr) });
+    var done = false;
+    defer if (!done) held.drop(env);
+    const cache = env.scan_cache;
+    env.scan_cache = null;
+    defer env.scan_cache = cache;
+
+    const left = try env.arena.dupe(ast.Stage, stages[0..ji]);
+    if (left[0].hints.len == 0) left[0] = try narrowHead(env, left[0], stages[1 .. stages.len - 1]);
+    const lm = (try hold(env, opts, left, held.names[0], left_est, .{ .rows = op.default_prefetch_rows, .bytes = op.default_prefetch_bytes }, rows, lanes_used, batch_arena)) orelse return null;
+    const semi = (try semiOnKeys(env, opts, st, lm, right, held.names[1], stages[0].pos)) orelse return null;
+    const cut = try std.mem.concat(env.arena, ast.Stage, &.{ right, &.{.{ .node = .{ .join = semi }, .pos = st.pos }} });
+    const side = if (j.alias.len > 0) j.alias else j.binding;
+    if (env.profile) |p| {
+        const scope = output.enterScope(env, held.names[2]);
+        defer output.leaveScope(env, scope);
+        try p.describe(profileKey(stages[0].pos), .scan, "the left side's keys, in memory");
+    }
+    if (try hold(env, opts, cut, held.names[2], right_est, .{ .bytes = try plan.joinSpillAt(env, st.hints) }, rows, lanes_used, batch_arena) == null) {
+        env.log.log(.debug, "the rows of `{s}` that match the left side are past the join's memory; it runs as written", .{side});
+        return null;
+    }
+    try output.notePrelude(env, try msgfmt.allocPrint(env.arena, "the rows of `{s}` with the left side's keys", .{side}), right[0].pos);
+    if (env.profile) |p| try p.describe(profileKey(stages[0].pos), .scan, "the left side, in memory");
+
+    const out = try env.arena.dupe(ast.Stage, stages[ji - 1 ..]);
+    out[0] = .{ .node = .{ .ref = held.names[0] }, .pos = stages[0].pos };
+    out[1].node.join.binding = held.names[2];
+    out[1].node.join.alias = side;
+    out[1].node.join.right_filter = null;
+    held.stages = out;
+    done = true;
+    return held;
+}
+
+/// Where the first join of `stages` is: past a file read, but a change feed's, or rows
+/// held in memory, and filters and selects alone.
+fn firstJoin(env: *const Env, stages: []const ast.Stage) ?usize {
+    switch (stages[0].node) {
+        .read => |rd| if (rd.form != .path or changes.asked(stages[0].hints)) return null,
+        .ref => |name| if (!env.materialized.contains(name)) return null,
+        else => return null,
+    }
+    for (stages[1..], 1..) |st, i| {
+        if (st.node == .join) return i;
+        if (!analyze.isMap(st.node, false)) return null;
+    }
+    return null;
+}
+
+const Limits = struct { rows: ?u64 = null, bytes: u64 };
+
+/// `stages`, estimated at `est`, run into memory in `arena` and bound to `name`; null
+/// past `lim`.
+fn hold(env: *Env, opts: RunOptions, stages: []const ast.Stage, name: []const u8, est: estimate.Estimate, lim: Limits, arena: *std.heap.ArenaAllocator, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) !?env_mod.Materialized {
+    const a = arena.allocator();
+    var ms = env_mod.MemSink{ .arena = a, .batches = std.array_list.Managed(Batch).init(a), .cap_rows = lim.rows, .cap_bytes = lim.bytes, .keep_rels = true };
+    output.runInto(env, opts, stages, name, lanes_used, batch_arena, &ms) catch |e| {
+        if (e != error.PastMemCap) return e;
+        return null;
+    };
+    const m = env_mod.Materialized{ .schema = ms.schema, .batches = ms.batches.items, .stands_for = est };
+    try bind(env, name, m, stages[0].pos);
+    return m;
+}
+
+fn bind(env: *Env, name: []const u8, m: env_mod.Materialized, pos: ast.Pos) !void {
+    const one = try env.arena.dupe(ast.Stage, &.{.{ .node = .{ .ref = name }, .pos = pos }});
+    try env.bindings.put(name, .{ .stages = one, .pos = pos });
+    try env.materialized.put(env.arena, name, m);
+}
+
+/// The semi join that keeps, of the right side `right` of the join `st`, the rows
+/// whose key one of the left rows `left` holds, the keys bound to `name` at `pos`;
+/// null when no key is a column of the file as it is, when they rule out too few of
+/// its row groups, and for a join that does not resolve, which its plan then says. The
+/// keys are those of the pairs whose right column the file holds: fewer pairs only
+/// keep more rows.
+fn semiOnKeys(env: *Env, opts: RunOptions, st: ast.Stage, left: env_mod.Materialized, right: []const ast.Stage, name: []const u8, pos: ast.Pos) !?ast.Join {
+    const arena = env.arena;
+    const j = st.node.join;
+    const w = ast.Write{ .connector = "", .form = null, .target = "", .mode = .append };
+    const scan = env.scan;
+    env.scan = null;
+    defer env.scan = scan;
+    const m = (try parquetSplit(env, right[0].node.read, right[0].hints, right[1..], w, opts)) orelse return null;
+    const right_schema = (try plan.chainAt(env, m.schema().*, right[1..])).out.*;
+    var ad = analyze.Diag{};
+    const jr = analyze.resolveJoin(arena, left.schema, right_schema, j, env.params_expr, &ad) catch |e|
+        return if (e == error.OutOfMemory) e else null;
+
+    var lks = std.array_list.Managed(usize).init(arena);
+    var cols = std.array_list.Managed(?[]const u8).init(arena);
+    var lnames = std.array_list.Managed(ast.QualName).init(arena);
+    var rnames = std.array_list.Managed(ast.QualName).init(arena);
+    var fields = std.array_list.Managed(types.Schema.Field).init(arena);
+    for (jr.plan.lks, jr.plan.rks) |lk, rk| {
+        if (rk >= right_schema.fields.len) continue;
+        const rname = right_schema.fields[rk].name;
+        const col = (try keypush.plainColumns(arena, &.{try keypush.traceKey(arena, right[1..], rname)}))[0] orelse continue;
+        const kname = try msgfmt.allocPrint(arena, "k{d}", .{lks.items.len});
+        try lks.append(lk);
+        try cols.append(col);
+        try lnames.append(.{ .parts = try arena.dupe([]const u8, &.{rname}) });
+        try rnames.append(.{ .parts = try arena.dupe([]const u8, &.{kname}) });
+        try fields.append(.{ .name = kname, .ty = jr.left.out.fields[lk].ty });
+    }
+    if (lks.items.len == 0) return null;
+
+    const schema = try arena.create(types.Schema);
+    schema.* = .{ .fields = fields.items };
+    var src = env_mod.MemSource{ .m = left };
+    var head = op.Scan{ .src = src.source() };
+    const chain = try plan.chainOps(arena, env.errctx, jr.left.recs, .{ .scan = &head });
+    var batches = std.array_list.Managed(Batch).init(arena);
+    while (try chain.next(arena)) |b| {
+        const ks = try arena.alloc(column.Column, lks.items.len);
+        for (ks, lks.items) |*c, lk| c.* = b.columns[lk];
+        try batches.append(.{ .schema = schema, .columns = ks, .len = b.len });
+    }
+    const at = try arena.alloc(usize, lks.items.len);
+    for (at, 0..) |*x, i| x.* = i;
+    const keys = try op.collectKeys(arena, batches.items, at, op.default_push_cap, false);
+    if (!try keysRuleOut(env, &m.parquet, try keypush.keyBounds(arena, cols.items, keys))) return null;
+    try bind(env, name, .{ .schema = schema.*, .batches = batches.items }, pos);
+
+    const pins = try arena.alloc(ast.KeyPin, lks.items.len);
+    @memset(pins, .{ .left = true, .right = true });
+    return .{ .kind = .semi, .binding = name, .alias = name, .left_keys = lnames.items, .right_keys = rnames.items, .pins = pins };
+}

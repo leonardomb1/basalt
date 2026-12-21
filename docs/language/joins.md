@@ -393,18 +393,27 @@ after it) reads them all.
 A Parquet file or folder, local or remote (`https://`, `s3://`, `az://`, SFTP,
 SMB), takes keys on the same terms, when no SQL side does: on the right of the
 join from the left side's read-ahead, and on the left once the right side is
-indexed. A Parquet left side skips under `-j` too, in every lane, whether the join's
-rows are written or aggregated, and there by the keys of every join over it that
-drops its unmatched rows, where a serial run takes the first join's alone; a
-Parquet right side skips only on a serial run. It reads no less of a row group it
-reads, but skips
-each row group whose min/max statistics hold none of the key values (or, past
-1,000 of them, no part of their range); a remote file's skipped row groups are
-never fetched. Only a key that is one of the file's columns as it is counts: a
-key computed from them, or a row group without statistics, never skips. A text
-key counts where the file's footer orders the column by its type, as basalt and
-Arrow-based writers record it; a file with no such order, or only the older
-`min`/`max` statistics, keeps every row group for a text key.
+indexed. A Parquet left side skips under `-j` too, in every lane, whether the
+join's rows are written or aggregated, and there by the keys of every join over
+it that drops its unmatched rows, where a serial run takes the first join's
+alone. A Parquet right side skips under `-j` in two ways. Turned around (see
+[Which side is held in memory](#which-side-is-held-in-memory)), it is the side
+the lanes stream, skipping as a left one does. Otherwise, as when the query
+keeps its rows' order, the left side is read into memory first and the lanes
+read the right side for its keys, holding only the rows that match one; the join
+then runs over the two, the same rows in the same order. That takes a single
+Parquet file, or a local Delta or Iceberg table, of 65,536 rows or more, a left
+side estimated at a quarter of its rows or fewer and within the read-ahead's
+limits, and keys that rule out a quarter of its row groups; matching rows past
+`--op-memory` run the join as written. No side reads less of a row group it
+reads: each one skips the row groups whose min/max statistics hold none of the
+key values (or, past 1,000 of them, no part of their range); a remote file's
+skipped row groups are never fetched. Only a key that is one of the file's
+columns as it is counts: a key computed from them, or a row group without
+statistics, never skips. A text key counts where the file's footer orders the
+column by its type, as basalt and Arrow-based writers record it; a file with no
+such order, or only the older `min`/`max` statistics, keeps every row group for
+a text key.
 
 ```sql
 SELECT o.id, o.amount, c.name
