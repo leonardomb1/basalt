@@ -110,7 +110,8 @@ pub fn parseStatement(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Err
 }
 
 /// `DESCRIBE <source|query>;`, lowered to a describe-mode EXPLAIN over `read | write
-/// stdout`, so everything that walks an EXPLAIN carries it. A table read asks for no rows.
+/// stdout`, so everything that walks an EXPLAIN carries it, after the bindings its
+/// source made (a view's or table function's body). A table read asks for no rows.
 pub fn parseDescribe(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!void {
     const pos = self.curPos();
     _ = self.advance();
@@ -127,6 +128,10 @@ pub fn parseDescribe(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Erro
             try self.parseWithHints(&hints);
         }
         try self.settleExt(hints.items);
+        if (self.pending_bindings.items.len > 0) {
+            try out.appendSlice(self.pending_bindings.items);
+            self.pending_bindings.clearRetainingCapacity();
+        }
         if (node == .read and (node.read.form == .table or node.read.form == .query)) node.read.where = "1 = 0";
         try stages.append(.{ .node = node, .hints = try hints.toOwnedSlice(), .pos = pos });
     }

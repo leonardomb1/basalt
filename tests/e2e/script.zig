@@ -3204,3 +3204,27 @@ test "a WHERE over Parquet string columns read as dictionary codes keeps the row
         try std.testing.expect(std.mem.indexOf(u8, prof, "24,000") != null or std.mem.indexOf(u8, prof, "24000") != null);
     }
 }
+
+test "DESCRIBE of a view or a table function shows the columns DESCRIBE of a query over it shows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "a,b\n1,x\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const decl = try std.fmt.allocPrint(alloc, "CREATE VIEW v AS SELECT * FROM '{s}/t.csv';\nCREATE FUNCTION f(n INT) RETURNS TABLE AS SELECT a + $n AS a, b FROM v;\n", .{base});
+    defer alloc.free(decl);
+    for ([_][2][]const u8{ .{ "DESCRIBE v;", "DESCRIBE SELECT * FROM v;" }, .{ "DESCRIBE f(1);", "DESCRIBE SELECT * FROM f(1);" } }) |pair| {
+        errdefer std.debug.print("case: {s}\n", .{pair[0]});
+        const direct = try std.mem.concat(alloc, u8, &.{ decl, pair[0] });
+        defer alloc.free(direct);
+        const over = try std.mem.concat(alloc, u8, &.{ decl, pair[1] });
+        defer alloc.free(over);
+        const got = try runToStdout(alloc, tmp.dir, direct, .{});
+        defer alloc.free(got);
+        const want = try runToStdout(alloc, tmp.dir, over, .{});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, got);
+        try std.testing.expect(std.mem.indexOf(u8, got, "string") != null);
+    }
+}

@@ -308,6 +308,8 @@ const allowed = [_][]const u8{
     "SELECT x FROM v WHERE x IN (SELECT x FROM w);",
     "SELECT (SELECT count(*) FROM v) AS n;",
     "EXPLAIN SELECT * FROM v;",
+    "DESCRIBE v;",
+    "DESCRIBE f(1);",
     "SELECT * FROM v; -- FROM '/etc/passwd'",
     "SELECT * FROM v /* env('HOME') */ LIMIT 1;",
     "SELECT envelope, secretive FROM v;",
