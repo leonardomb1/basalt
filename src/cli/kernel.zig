@@ -117,10 +117,10 @@
 //! A LET holds the value the script that declares it gave it, not one a later
 //! script computes again, and holds it whether or not the rest of that script
 //! succeeds. A table LET (`LET t = TABLE (...)`) holds its rows so, in memory while
-//! the session's tables fit in the run's operator memory (`--op-memory`, 2 GiB) and past it in a spill
-//! file under `$TMPDIR`, until it is declared anew or the session resets or ends;
-//! `declared` marks it `"table": true` with the `rows` it holds, and `check`,
-//! `complete` and `hover` know its columns. A declaration keeps the comment above it
+//! the session's tables fit in the run's operator memory (`--op-memory`, 2 GiB) and
+//! past it in a spill file under `$TMPDIR`, until it is declared anew or the session
+//! resets or ends; `declared` marks it `"table": true` with the `rows` it holds, and
+//! `check`, `complete` and `hover` know its columns. A declaration keeps the comment above it
 //! and where its name stood in the script that made it, the request's `id` with it:
 //! what `hover` and `definition` answer for it.
 
@@ -1571,7 +1571,8 @@ fn watchFailed(a: std.mem.Allocator, e: anyerror) !ErrorInfo {
 /// build): each request answered at once, its status frame written to `frames`. A
 /// `run` writes its results straight to stdout in the format asked, so no `data` or
 /// `result` frames come, and nothing cancels it: a run asking `timeout_ms` or
-/// `max_scan_bytes` is refused. Requests read no connection's catalog. Call `init` on the Host where it will stay: the session points into it.
+/// `max_scan_bytes` is refused. Requests read no connection's catalog. Call `init`
+/// on the Host where it will stay: the session points into it.
 pub const Host = struct {
     gpa: std.mem.Allocator,
     decls: cli.DeclStore,

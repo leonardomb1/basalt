@@ -184,7 +184,8 @@ pub const RunOptions = struct {
     line_base: u32 = 0,
     on_result: ?ResultHook = null,
     max_rows: ?u64 = null,
-    /// The bytes of a shown result's output past which its rows stop (`driver.RowCap`).
+    /// The bytes a shown result's output may hold: its rows stop at the last that
+    /// keeps it within them (`driver.RowCap`).
     max_bytes: ?u64 = null,
     progress_hook: ?obs.Progress.EventHook = null,
     on_let: ?LetHook = null,

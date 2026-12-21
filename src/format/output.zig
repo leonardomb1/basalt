@@ -108,7 +108,7 @@ pub const Output = struct {
     /// as compressed so far); null for an upload, whose writer does not count them.
     pub fn bytesWritten(self: *Output) ?u64 {
         return switch (self.backend) {
-            .file => self.fw.pos - self.end + self.fw.interface.end,
+            .file => (self.fw.pos -| self.end) + self.fw.interface.end,
             .memory => |m| m.written().len,
             .object => null,
         };
