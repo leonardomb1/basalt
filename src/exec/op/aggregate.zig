@@ -50,6 +50,9 @@ pub const Aggregate = struct {
     /// A lane's partial asks after each batch whether the lanes' partials are past their
     /// budget, failing the fold with `AggregatePastMemory` once they are.
     past: ?Past = null,
+    /// Shown each batch a fold takes before it folds the batch, and before `past`
+    /// asks: a lane's first read for a cut counts its keys (`lanes/agg_cut.zig`).
+    seen: ?Seen = null,
     table_gpa: ?std.mem.Allocator = null,
     strs: ?*StrTable = null,
     str_cache: keytable.StrCache = .{},
@@ -82,6 +85,10 @@ pub const Aggregate = struct {
         pub fn check(self: Past) error{AggregatePastMemory}!void {
             if (self.f(self.ctx)) return error.AggregatePastMemory;
         }
+    };
+    pub const Seen = struct {
+        ctx: *anyopaque,
+        f: *const fn (*anyopaque, Batch) anyerror!void,
     };
     pub const destOf = @import("aggregate/spill.zig").destOf;
     pub const Pairs = @import("aggregate/pairs.zig").Pairs;

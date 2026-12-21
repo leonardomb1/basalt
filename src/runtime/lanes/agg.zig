@@ -169,7 +169,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -183,6 +183,7 @@ const LaneAgg = struct {
             .part_state = &parts.allocs,
             .table_gpa = parts.backing(),
             .past = past,
+            .seen = seen,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         const sets = try agg.drainParts();
@@ -401,6 +402,9 @@ const AggSink = struct {
     budget: usize,
     /// Where the groups go in place of the write's own sink (`runSpilledGlobal`).
     to: ?driver.Sink = null,
+    /// The first read of a top-k cut this fold carries (`agg_cut.Count`): once it
+    /// cuts, the lanes stop folding and only count, and nothing is written here.
+    cut: ?*agg_cut.Count = null,
     held: std.atomic.Value(usize) = .init(0),
     /// What the partials still folding hold, as each last told it (`Probe`).
     live: std.atomic.Value(usize) = .init(0),
@@ -453,7 +457,7 @@ const AggSink = struct {
 
     /// Fold morsel (or worker) `i` into partial `i`, whose fold tables go once it is
     /// sealed, then merge what each partition not busy can take in order.
-    fn sink(ptr: *anyopaque, local: *anyopaque, i: usize, chain: op.Op, _: *const usize) anyerror!void {
+    fn sink(ptr: *anyopaque, local: *anyopaque, i: usize, chain: op.Op, at: *const usize) anyerror!void {
         const self: *AggSink = @ptrCast(@alignCast(ptr));
         const mem: *LaneMem = @ptrCast(@alignCast(local));
         const gpa = self.env.gpa;
@@ -463,7 +467,16 @@ const AggSink = struct {
         self.partials[i] = ls;
         var probe = Probe{ .g = self, .ls = ls };
         defer probe.sealed();
-        ls.sets = try self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, if (self.budget > 0) probe.past() else null);
+        var tap: ?agg_cut.Tap = if (self.cut) |c| try c.tap(mem.gpa.allocator(), at) else null;
+        defer if (tap) |*t| t.deinit();
+        const past = if (self.budget > 0 or self.cut != null) probe.past() else null;
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null) catch |e| {
+            if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
+            try tap.?.drain(chain, &mem.batch);
+            try tap.?.finish();
+            return;
+        };
+        if (tap) |*t| try t.finish();
         for (ls.sets) |*st| if (st.table) |t| {
             t.deinit();
             st.table = null;
@@ -499,6 +512,8 @@ const AggSink = struct {
 
         fn f(ctx: *anyopaque) bool {
             const self: *Probe = @ptrCast(@alignCast(ctx));
+            if (self.g.cut) |c| if (c.cutting()) return true;
+            if (self.g.budget == 0) return false;
             const now = self.ls.bytes();
             const grew = now -| self.told;
             self.told = @max(self.told, now);
@@ -629,6 +644,7 @@ const AggSink = struct {
 
     fn finalize(ptr: *anyopaque) anyerror!void {
         const self: *AggSink = @ptrCast(@alignCast(ptr));
+        if (self.cut) |c| if (c.cutting()) return;
         const env = self.env;
         if (self.unmatched.len > 0) {
             var mem: LaneMem = .{};
@@ -788,44 +804,91 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
     if (m.* != .sql) env.src_name = m.label();
     env.sink_name = sinkLabel(env, w);
 
+    const fold = Fold{ .m = m, .la = la, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = if (flip) |f| f.read_at else 0, .src_base = src_base };
+    const cut = if (flip == null and joins.len == 0) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
+    switch (try foldAll(env, fold, cut, env.rows_read)) {
+        .written => return true,
+        .serial => return false,
+        .cut => {},
+    }
+    if (try agg_cut.finish(env, cut.?, m, pre_recs, la.serial(), shape.tail, w, opts, stats, lanes_used)) return true;
+    var again = fold;
+    var plain = m.*;
+    if (plain == .parquet) plain.parquet.tally = null;
+    again.m = &plain;
+    var unseen = obs.RowCounter{};
+    return switch (try foldAll(env, again, null, &unseen)) {
+        .written => true,
+        .serial => false,
+        .cut => unreachable,
+    };
+}
+
+/// What `foldAll` folds: the aggregate `la` over `m`'s morsels through `pre_recs` and
+/// `joins`, written through `shape`'s tail into `w`.
+const Fold = struct {
+    m: *const Morsels,
+    la: LaneAgg,
+    pre_recs: []const analyze.Resolved,
+    joins: []const LaneJoin,
+    shape: SinkShape,
+    w: ast.Write,
+    opts: RunOptions,
+    stats: *Stats,
+    lanes_used: *usize,
+    read_at: u64,
+    src_base: usize,
+};
+
+/// `f` folded on the lanes and written (`written`), or handed to the serial plan
+/// (`serial`); with `cut`, left to `agg_cut.finish` once its first read decided to cut
+/// (`cut`). The rows read are counted on `rows_read`.
+fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter) !enum { written, serial, cut } {
+    const la = f.la;
+    const m = f.m;
     const lane_local = exact(la.aggs);
-    if (flip == null and joins.len == 0) if (try agg_cut.run(env, m, pre_recs, la.serial(), shape.tail, w, opts, stats, lanes_used)) return true;
     const mm = if (lane_local) m.* else m.coarser();
-    const drains = joins.len > 0 and joins[0].shared_matched != null;
-    const slots = if (lane_local) mm.workers(opts.lanes()) else mm.count();
-    var g = try AggSink.init(env, la, slots + @intFromBool(drains), shape.tail, w, opts.lanes(), stats);
+    const drains = f.joins.len > 0 and f.joins[0].shared_matched != null;
+    const slots = if (lane_local) mm.workers(f.opts.lanes()) else mm.count();
+    var g = try AggSink.init(env, la, slots + @intFromBool(drains), f.shape.tail, f.w, f.opts.lanes(), f.stats);
     g.whole = lane_local;
-    if (drains) g.unmatched = joins;
+    g.cut = cut;
+    if (drains) g.unmatched = f.joins;
     var g_live = true;
     defer if (g_live) g.deinit();
-    const p: Pipeline = .{ .m = &mm, .recs = pre_recs, .joins = joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = lane_local, .read_at = if (flip) |f| f.read_at else 0 };
-    const read0 = env.rows_read.load(.monotonic);
-    const used = drive(env.arena, p, g.parallelSink(), opts.lanes()) catch |e| {
+    const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at };
+    const read0 = rows_read.load(.monotonic);
+    const mark = if (env.profile) |pr| pr.mark() else 0;
+    const used = drive(env.arena, p, g.parallelSink(), f.opts.lanes()) catch |e| {
         if (e != error.AggregatePastMemory) return e;
         if (la.by.len == 0) if (try agg_spill.globalSplit(env.arena, la.aggs, la.in_schema)) |gs| {
             g.deinit();
             g_live = false;
-            return runSpilledGlobal(env, p, la, gs, shape.tail, w, opts, stats, lanes_used, env.rows_read.load(.monotonic) - read0);
+            return if (try runSpilledGlobal(env, p, la, gs, f.shape.tail, f.w, f.opts, f.stats, f.lanes_used, rows_read.load(.monotonic) - read0)) .written else .serial;
         };
         if (la.by.len == 0) {
-            for (env.sources.items[src_base..]) |sc| sc.close();
-            env.sources.shrinkRetainingCapacity(src_base);
+            for (env.sources.items[f.src_base..]) |sc| sc.close();
+            env.sources.shrinkRetainingCapacity(f.src_base);
             env.log.log(.info, "the aggregate's partials are past {d} bytes (--op-memory); it runs serially, where it can spill to disk", .{env.op_memory});
-            return false;
+            return .serial;
         }
         g.deinit();
         g_live = false;
-        return runSpilled(env, p, la, shape.tail, w, opts, stats, lanes_used, env.rows_read.load(.monotonic) - read0);
+        return if (try runSpilled(env, p, la, f.shape.tail, f.w, f.opts, f.stats, f.lanes_used, rows_read.load(.monotonic) - read0)) .written else .serial;
     };
-    lanes_used.* = @max(lanes_used.*, used);
+    f.lanes_used.* = @max(f.lanes_used.*, used);
+    if (cut) |c| if (c.cutting()) {
+        if (env.profile) |pr| pr.dropSince(mark);
+        return .cut;
+    };
     if (env.profile) |pr| {
-        for (joins) |lj| if (lj.build_root) |b| try pr.graftBuild(lj.at, b);
+        for (f.joins) |lj| if (lj.build_root) |b| try pr.graftBuild(lj.at, b);
         if (m.* == .sql) {
             pr.path = try msgfmt.allocPrint(env.arena, "{s} split-parallel aggregate, {d} {s}", .{ m.label(), m.count(), m.unitName() });
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));
-        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}, {d} {s}", .{ m.label(), if (joins.len > 0) " over joins" else "", mm.count(), m.unitName() });
+        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", mm.count(), m.unitName() });
     }
-    return true;
+    return .written;
 }
 
 /// A global aggregate whose DISTINCT values passed --op-memory, read again twice:
@@ -886,7 +949,7 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     defer guard.abort();
     try writeTailFrom(env, snk, one.source(), after.recs, stats, .aggregate);
     try guard.close();
-    _ = env.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
+    _ = p.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
     lanes_used.* = @max(lanes_used.*, used);
     if (env.profile) |pr| pr.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate partitioned to disk by its distinct values, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
     return true;
@@ -933,7 +996,7 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
     defer guard.abort();
     const used = try agg_spill.run(env, pp, template, opts.lanes(), snk, after.recs, stats);
     try guard.close();
-    _ = env.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
+    _ = p.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
     lanes_used.* = @max(lanes_used.*, used);
     if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate partitioned to disk, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
     return true;

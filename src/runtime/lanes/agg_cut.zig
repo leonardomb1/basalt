@@ -1,6 +1,5 @@
 //! A cut of a parallel GROUP BY whose tail keeps a few groups by their count, so the
-//! lanes fold only the groups the answer can hold (`lanes/agg.zig` tries it ahead of
-//! its own sink and runs that sink when it declines).
+//! lanes fold only the groups the answer can hold (`lanes/agg.zig`).
 //!
 //! Under `ORDER BY COUNT(*) DESC … LIMIT k OFFSET o` a first read counts the rows of
 //! each of `cell_count` cells the keys' hash picks; a cell's count bounds the count of
@@ -9,7 +8,13 @@
 //! order. The cut is exact once the (o+k)-th largest count among the groups folded
 //! passes the count of every cell left out: no group left out reaches the answer or
 //! ties with its last group. Short of that it widens once, to every cell counting at
-//! least that count, which makes it hold, or declines.
+//! least that count, which makes it hold, or the whole aggregate runs after all.
+//!
+//! The first read is the whole aggregate's own: its lanes fold and count (`Count`,
+//! through the fold's `seen`) until the first morsel's first `probe_rows` rows tell
+//! keys near unique, fewer than `keep` of them twice, and the fold carries on, its
+//! count dropped; else the lanes stop folding and only count, their partials dropped.
+//! A cut decided against costs no read, one decided for a batch's fold a lane.
 //!
 //! The answer is the whole aggregate's. Only aggregates whose result does not follow
 //! the order rows add in are taken, and only arguments read as the column they name,
@@ -20,11 +25,10 @@
 //! the whole aggregate leaves to the lanes' timing, by first appearance in input
 //! order, the same at every `-j`.
 //!
-//! It declines up front a source not read twice alike (only local files and rows held
+//! It is not tried over a source not read twice alike (only local files and rows held
 //! in memory are), an input too small for a second read to pay
-//! (`RunOptions.cut_min_rows`) and fixed-width keys under a filter (`pays`); in the
-//! first read, keys near unique: the first morsel's come once each, which stops it,
-//! or the cells it would fold hold most rows.
+//! (`RunOptions.cut_min_rows`) or fixed-width keys under a filter (`pays`); after the
+//! first read it gives up when the cells it would fold hold most rows.
 
 const std = @import("std");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -198,64 +202,127 @@ fn kthLargest(a: std.mem.Allocator, xs: []const u64, k: usize) !u64 {
     return if (heap.count() < k) 0 else heap.peek().?;
 }
 
-/// The first read: every worker counts its rows into cells of its own, added up as
-/// it finishes. The worker reading the first morsel also counts its first
-/// `probe_rows` rows by key, and stops every worker once fewer than `keep` keys came
-/// twice there.
-const CountSink = struct {
+/// The first read's count, which the lanes' taps add up, and whether the lanes cut:
+/// `undecided` until the first morsel's probe tells, then `cut` (they only count) or
+/// `whole` (they fold, and count no more).
+pub const Count = struct {
+    cut: TopK,
     by: []const usize,
-    keep: usize,
     cells: []u64,
     rows: u64 = 0,
     mtx: std.Thread.Mutex = .{},
     /// A worker counted past what its cells hold.
     over: bool = false,
-    unique: std.atomic.Value(bool) = .init(false),
+    mode: std.atomic.Value(Mode) = .init(.undecided),
+    t0: std.time.Instant,
 
-    const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
+    pub const Mode = enum(u8) { undecided, cut, whole };
 
-    fn parallelSink(self: *CountSink) ParallelSink {
-        return .{ .ptr = self, .vtable = &vtable };
+    /// Whether the lanes stop folding and only count.
+    pub fn cutting(self: *const Count) bool {
+        return self.mode.load(.acquire) == .cut;
     }
 
-    fn initLocal(_: *anyopaque, mem: *LaneMem) anyerror!*anyopaque {
-        return mem;
+    fn decide(self: *Count, m: Mode) void {
+        _ = self.mode.cmpxchgStrong(.undecided, m, .acq_rel, .acquire);
     }
 
-    fn combine(_: *anyopaque, _: *anyopaque) anyerror!void {}
+    /// A tap for one worker's rows, `at` the morsel they come from, its memory `gpa`'s.
+    pub fn tap(self: *Count, gpa: std.mem.Allocator, at: *const usize) !Tap {
+        return .{ .count = self, .gpa = gpa, .at = at, .hasher = try keytable.ColumnHasher.init(gpa, self.by.len) };
+    }
+};
 
-    fn finalize(_: *anyopaque) anyerror!void {}
+/// The row hashes a tap keeps before the lanes decide, rather than cells of its own: a
+/// lane deciding against the cut never makes its cells.
+const pending_max: usize = 1 << 16;
 
-    fn sink(ptr: *anyopaque, local: *anyopaque, _: usize, chain: op.Op, at: *const usize) anyerror!void {
-        const self: *CountSink = @ptrCast(@alignCast(ptr));
-        const mem: *LaneMem = @ptrCast(@alignCast(local));
-        const gpa = mem.gpa.allocator();
-        const mine = try gpa.alloc(u32, cell_count);
-        defer gpa.free(mine);
-        @memset(mine, 0);
-        var hasher = try keytable.ColumnHasher.init(gpa, self.by.len);
-        defer hasher.deinit(gpa);
-        var probe = Probe{};
-        defer probe.seen.deinit(gpa);
-        var n: u64 = 0;
-        while (!self.unique.load(.monotonic)) {
-            defer _ = mem.batch.reset(.retain_capacity);
-            const b = (try chain.next(mem.batch.allocator())) orelse break;
-            const hs = try mem.batch.allocator().alloc(u64, b.len);
-            try hasher.hash(gpa, b.columns, self.by, b.len, hs);
-            for (hs) |h| mine[cellOf(h)] += 1;
-            n += b.len;
-            if (!probe.done) {
-                if (at.* == 0) try probe.add(gpa, hs) else probe.done = true;
-                if (probe.done and probe.unique(self.keep)) self.unique.store(true, .monotonic);
-            }
+/// One worker's side of a `Count`: its cells, its keys' hasher, and on the worker that
+/// reads the first morsel the probe that decides. `finish` adds its cells to the count.
+pub const Tap = struct {
+    count: *Count,
+    gpa: std.mem.Allocator,
+    at: *const usize,
+    mine: []u32 = &.{},
+    pending: std.ArrayListUnmanaged(u64) = .empty,
+    hasher: keytable.ColumnHasher,
+    probe: Probe = .{},
+    n: u64 = 0,
+    scratch: std.ArrayListUnmanaged(u64) = .empty,
+
+    pub fn deinit(self: *Tap) void {
+        self.gpa.free(self.mine);
+        self.pending.deinit(self.gpa);
+        self.hasher.deinit(self.gpa);
+        self.probe.seen.deinit(self.gpa);
+        self.scratch.deinit(self.gpa);
+    }
+
+    pub fn seen(self: *Tap) op.Aggregate.Seen {
+        return .{ .ctx = self, .f = seenFn };
+    }
+
+    fn seenFn(ctx: *anyopaque, b: Batch) anyerror!void {
+        const self: *Tap = @ptrCast(@alignCast(ctx));
+        return self.add(b);
+    }
+
+    fn add(self: *Tap, b: Batch) !void {
+        const c = self.count;
+        const mode = c.mode.load(.monotonic);
+        if (mode == .whole) return;
+        try self.scratch.resize(self.gpa, b.len);
+        const hs = self.scratch.items;
+        try self.hasher.hash(self.gpa, b.columns, c.by, b.len, hs);
+        self.n += b.len;
+        if (mode == .undecided and self.mine.len == 0 and self.pending.items.len + hs.len <= pending_max) {
+            try self.pending.appendSlice(self.gpa, hs);
+        } else try self.tally(hs);
+        if (self.probe.done) return;
+        if (self.at.* != 0) return self.judge();
+        try self.probe.add(self.gpa, hs);
+        if (self.probe.done) self.judge();
+    }
+
+    /// `hs` into the worker's cells, made with the hashes kept so far the first time.
+    fn tally(self: *Tap, hs: []const u64) !void {
+        if (self.mine.len == 0) {
+            self.mine = try self.gpa.alloc(u32, cell_count);
+            @memset(self.mine, 0);
+            for (self.pending.items) |h| self.mine[cellOf(h)] += 1;
+            self.pending.clearAndFree(self.gpa);
         }
-        if (!probe.done and probe.rows > 0 and probe.unique(self.keep)) self.unique.store(true, .monotonic);
-        self.mtx.lock();
-        defer self.mtx.unlock();
-        if (n > std.math.maxInt(u32)) self.over = true;
-        self.rows += n;
-        for (self.cells, mine) |*c, x| c.* += x;
+        for (hs) |h| self.mine[cellOf(h)] += 1;
+    }
+
+    /// The probe closed: a worker that read the first morsel's rows decides, any
+    /// other only stops looking.
+    fn judge(self: *Tap) void {
+        self.probe.done = true;
+        if (self.probe.rows == 0) return;
+        self.count.decide(if (self.probe.unique(self.count.cut.keep)) .whole else .cut);
+    }
+
+    /// The rest of the worker's rows counted, once its fold stopped for the cut.
+    pub fn drain(self: *Tap, chain: op.Op, arena: *std.heap.ArenaAllocator) !void {
+        while (try chain.next(arena.allocator())) |b| {
+            defer _ = arena.reset(.retain_capacity);
+            try self.add(b);
+        }
+    }
+
+    /// The worker's rows all in: a probe still open decides, and unless the lanes fold
+    /// the whole aggregate, the worker's cells go to the count.
+    pub fn finish(self: *Tap) !void {
+        if (!self.probe.done) self.judge();
+        const c = self.count;
+        if (c.mode.load(.acquire) == .whole) return;
+        try self.tally(&.{});
+        c.mtx.lock();
+        defer c.mtx.unlock();
+        if (self.n > std.math.maxInt(u32)) c.over = true;
+        c.rows += self.n;
+        for (c.cells, self.mine) |*x, y| x.* += y;
     }
 };
 
@@ -443,44 +510,42 @@ fn partitionOrder(arena: std.mem.Allocator, set: *const op.Aggregate.GroupSet) !
     return order;
 }
 
-/// Run the top-k cut of `plan` over `m`, whose rows reach it through `recs`, and write
-/// its groups through `tail` into `w`; false when it declines, nothing written.
-pub fn run(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: op.Aggregate, tail: []const ast.Stage, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) !bool {
+/// The count a lane aggregate's first read carries when its tail asks for top groups
+/// by count and the cut could pay; null when it is not tried.
+pub fn prepare(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: op.Aggregate, tail: []const ast.Stage, opts: RunOptions) !?*Count {
     const arena = env.arena;
-    if (!foldsAsWhole(plan) or !rereads(m) or !pays(plan, recs)) return false;
+    if (!foldsAsWhole(plan) or !rereads(m) or !pays(plan, recs)) return null;
     const after = try chainAt(env, plan.out_schema.*, tail);
-    const cut = (try topK(arena, plan, after.recs)) orelse return false;
-    if (!op.Aggregate.finishesAlways(plan.aggs) and topNTail(tail) == null) return false;
+    const cut = (try topK(arena, plan, after.recs)) orelse return null;
+    if (!op.Aggregate.finishesAlways(plan.aggs) and topNTail(tail) == null) return null;
     var scratch = std.heap.ArenaAllocator.init(env.gpa);
     defer scratch.deinit();
-    const bound = (try m.rowsBound(scratch.allocator())) orelse return false;
-    if (bound < opts.cut_min_rows) return false;
-
-    const t0 = std.time.Instant.now() catch unreachable;
-    var tally = driver.ScanTally{};
-    var first = m.*;
-    if (first == .parquet) first.parquet.tally = if (env.scan != null) &tally else null;
-    var read1 = obs.RowCounter{};
+    const bound = (try m.rowsBound(scratch.allocator())) orelse return null;
+    if (bound < opts.cut_min_rows) return null;
     const cells = try arena.alloc(u64, cell_count);
     @memset(cells, 0);
-    var counts = CountSink{ .by = plan.by, .keep = cut.keep, .cells = cells };
-    var used = try drive(arena, .{ .m = &first, .recs = recs, .errctx = env.errctx, .rows_read = &read1, .per_lane = true }, counts.parallelSink(), opts.lanes());
-    lanes_used.* = @max(lanes_used.*, used);
+    const c = try arena.create(Count);
+    c.* = .{ .cut = cut, .by = plan.by, .cells = cells, .t0 = std.time.Instant.now() catch unreachable };
+    return c;
+}
+
+/// The cut's second read, after a first that `c` counted and decided to cut: fold the
+/// groups of the cells picked over `m` (through `recs`), prove them, and write them
+/// through `tail` into `w`; false when it gives up, nothing written.
+pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Resolved, plan: op.Aggregate, tail: []const ast.Stage, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) !bool {
+    const arena = env.arena;
     const t1 = std.time.Instant.now() catch unreachable;
-    if (counts.unique.load(.monotonic)) {
-        env.log.log(.debug, "top-{d} cut: the first morsel's keys come once each; the whole aggregate runs", .{cut.keep});
-        return false;
-    }
-    if (counts.over) return false;
-    const n = counts.rows;
-    const floor = try kthLargest(arena, cells, cut.keep * pick_spread);
+    const after = try chainAt(env, plan.out_schema.*, tail);
+    const cut = c.cut;
+    if (c.over) return false;
+    const n = c.rows;
+    const floor = try kthLargest(arena, c.cells, cut.keep * pick_spread);
     if (floor == 0) return false;
-    var pick = try Pick.atLeast(arena, cells, floor);
+    var pick = try Pick.atLeast(arena, c.cells, floor);
 
     var again = m.*;
     if (again == .parquet) again.parquet.tally = null;
     var widened = false;
-    var t2 = t1;
     while (true) {
         if (pick.rows * fold_share > n) {
             env.log.log(.debug, "top-{d} cut: the cells it would fold hold {d} of {d} rows; the whole aggregate runs", .{ cut.keep, pick.rows, n });
@@ -498,7 +563,7 @@ pub fn run(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: o
         defer cs.deinit();
         const mark = if (env.profile) |p| p.mark() else 0;
         cs.prof = env.profile;
-        used = drive(arena, .{ .m = &again, .recs = recs, .errctx = env.errctx, .rows_read = &read2 }, cs.parallelSink(), opts.lanes()) catch |e| {
+        const used = drive(arena, .{ .m = &again, .recs = recs, .errctx = env.errctx, .rows_read = &read2 }, cs.parallelSink(), opts.lanes()) catch |e| {
             if (e != error.AggregatePastMemory) return e;
             if (env.profile) |p| p.dropSince(mark);
             return false;
@@ -509,23 +574,18 @@ pub fn run(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: o
             return false;
         };
         const got = try arena.alloc(u64, set.len);
-        for (got, 0..) |*c, g| c.* = @intCast((try set.finish(g, cut.count_at)).int);
+        for (got, 0..) |*x, g| x.* = @intCast((try set.finish(g, cut.count_at)).int);
         const last = try kthLargest(arena, got, cut.keep);
-        t2 = std.time.Instant.now() catch unreachable;
+        const t2 = std.time.Instant.now() catch unreachable;
         if (last > pick.left_max or pick.left_max == 0) {
             if (env.profile) |p| if (cs.top) |top| if (cs.below) |below| try p.graftPulled(top, below);
             try write(env, plan, set, after, w, stats);
-            _ = env.rows_read.fetchAdd(read1.load(.monotonic), .monotonic);
-            if (env.scan) |s| {
-                driver.ScanTally.add(&s.row_groups, tally.row_groups.load(.monotonic));
-                driver.ScanTally.add(&s.row_groups_skipped, tally.row_groups_skipped.load(.monotonic));
-            }
             var picked: usize = 0;
             for (pick.bits) |x| picked += @popCount(x);
             env.log.log(.info, "top-{d} groups by count: {d} rows of {d} key hash cells of {d} folded, {d} groups", .{ cut.keep, pick.rows, picked, cell_count, set.len });
             if (env.profile) |p| {
                 p.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate cut to its top {d} by count, {d} of {d} key hash cells folded ({d} of {d} rows), {d} {s}", .{ m.label(), cut.keep, picked, cell_count, pick.rows, n, m.count(), m.unitName() });
-                try p.phase("count the rows of each key hash cell", t1.since(t0));
+                try p.phase("count the rows of each key hash cell", t1.since(c.t0));
                 try p.phase("fold the groups of the cells picked", t2.since(t1));
                 try p.phase("write the groups", (std.time.Instant.now() catch t2).since(t2));
             }
@@ -537,7 +597,7 @@ pub fn run(env: *Env, m: *const Morsels, recs: []const analyze.Resolved, plan: o
             return false;
         }
         widened = true;
-        pick = try Pick.atLeast(arena, cells, last);
+        pick = try Pick.atLeast(arena, c.cells, last);
     }
 }
 
