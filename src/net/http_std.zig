@@ -1901,10 +1901,11 @@ pub fn connectProxied(
             .proxied_host = proxied_host,
             .proxied_port = proxied_port,
         });
-        errdefer {
-            connection.closing = true;
-            client.connection_pool.release(connection);
-        }
+        var held: ?*Connection = connection;
+        errdefer if (held) |c| {
+            c.closing = true;
+            client.connection_pool.release(c);
+        };
 
         const auth = [_]http.Header{.{ .name = "proxy-authorization", .value = proxy.authorization orelse "" }};
         var req = client.request(.CONNECT, .{
@@ -1944,6 +1945,7 @@ pub fn connectProxied(
             client.connection_pool.used.remove(&connection.pool_node);
         }
         const plain: *Connection.Plain = @alignCast(@fieldParentPtr("connection", connection));
+        held = null;
         plain.destroy();
         const tc = Connection.Tls.create(client, proxied_host, proxied_port, stream) catch |err| {
             stream.close();
@@ -2400,7 +2402,7 @@ fn offlineRequest(in: *Reader, conn: *Connection, method: http.Method, redirects
     };
 }
 
-test "a TLS handshake the connection is lost in says so, a silent one times out, a refused one fails as TLS" {
+test "a TLS handshake the connection is lost in says so, a silent one times out, a refused one fails as TLS, direct or through a proxy" {
     const HelloServer = @import("../testing/http_fake.zig").HelloServer;
     const cases = [_]struct { HelloServer.How, anyerror }{
         .{ .close, error.TlsHandshakeInterrupted },
@@ -2409,7 +2411,7 @@ test "a TLS handshake the connection is lost in says so, a silent one times out,
         .{ .alert, error.TlsInitializationFailed },
         .{ .quiet, error.ConnectionTimedOut },
     };
-    for ([_]bool{false}) |proxied| for (cases) |c| {
+    for ([_]bool{ false, true }) |proxied| for (cases) |c| {
         var server: HelloServer = undefined;
         try server.start(c[0], proxied);
         defer server.stop();
