@@ -42,8 +42,8 @@
 //! group without statistics of the key's own kind (a text one's count only where
 //! the footer orders the column by its type, `groupMayHoldKeys`), keeps every
 //! group. A SQL side
-//! takes before a Parquet one, so two sides never wait on each other's keys. On lanes
-//! a Parquet right side takes them ahead of the join (`run/keyed_side.zig`).
+//! takes before a Parquet one, so two sides never wait on each other's keys. A large
+//! Parquet right side takes them ahead of the join (`run/keyed_side.zig`).
 
 const Env = @import("../env.zig").Env;
 const Value = @import("../../exec/value.zig").Value;

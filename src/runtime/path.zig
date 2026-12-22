@@ -118,7 +118,7 @@ pub fn chunkCopy(stages: []const ast.Stage, f: Facts) bool {
 /// lanes' merge knows nothing of a grand total owed over no rows, so the first
 /// aggregate, the one the lanes fold, may not owe one; a later one runs serially over
 /// the merged groups, as a ROLLUP's sets over its pre-aggregate do.
-fn foldsInInputOrder(stages: []const ast.Stage) bool {
+pub fn foldsInInputOrder(stages: []const ast.Stage) bool {
     var first = true;
     for (stages) |st| if (st.node == .aggregate) {
         if (first and st.node.aggregate.on_empty.len > 0) return true;

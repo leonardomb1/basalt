@@ -91,6 +91,7 @@ const SinkShape = @import("../lanes.zig").SinkShape;
 const MapJoinShape = @import("../lanes.zig").MapJoinShape;
 const runParallelMap = @import("../lanes/map.zig").runParallelMap;
 const runParallelAgg = @import("../lanes/agg.zig").runParallelAgg;
+const joinSpillAt = @import("../plan.zig").joinSpillAt;
 const rightStagesFor = @import("../plan.zig").rightStagesFor;
 const joinorder = @import("../plan/joinorder.zig");
 const estimate = @import("../plan/estimate.zig");
@@ -242,6 +243,50 @@ fn materializeBinding(env: *Env, opts: RunOptions, stages: []const ast.Stage, la
     if (!try materializeNamed(env, opts, name, lanes_used, batch_arena, held)) return null;
     try notePrelude(env, name, stages[0].pos);
     return name;
+}
+
+/// A derived table or CTE at the head that groups a file, or keeps its distinct rows,
+/// run into memory before the join over it, at any `-j`, when how many rows it leaves
+/// decides how the join runs: which side is held (`joinorder.choose`), or whether the
+/// right side is read for its keys (`keyed_side`). Only running it tells its size, and
+/// without one the join held the whole right side however large. Past the memory the
+/// join may hold it is dropped and the pipeline runs as it stands. A left side the
+/// lanes ran into memory already (`materializeBinding`) is sized by it.
+fn sizeLeftSide(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8)) anyerror!void {
+    if (stages[0].node != .ref) return;
+    const name = stages[0].node.ref;
+    if (env.materialized.contains(name)) return;
+    const ji = keyed_side.firstJoin(stages[1..]) orelse return;
+    const st = stages[1..][ji];
+    const left = try inlineHeadBindings(env, stages[0..1]);
+    if (!groupsFile(env, left)) return;
+    const after = stages[ji + 2 .. stages.len - 1];
+    const right = try rightStagesFor(env, st.node.join, after);
+    if (estimate.ofSide(env, right).rows == null) return;
+    if (!(joinorder.flippable(st) and joinorder.orderFreeIn(env, after)) and !try keyed_side.reads(env, st, right)) return;
+
+    var ms = env_mod.MemSink{ .arena = env.arena, .batches = std.array_list.Managed(Batch).init(env.arena), .cap_bytes = try joinSpillAt(env, st.hints) };
+    runInto(env, opts, left, name, lanes_used, batch_arena, &ms) catch |e| {
+        if (e != error.PastMemCap) return e;
+        env.log.log(.debug, "`{s}` is past the join's memory; it is read as written", .{name});
+        return;
+    };
+    try env.materialized.put(env.arena, name, .{ .schema = ms.schema, .batches = ms.batches.items });
+    try held.append(name);
+    try notePrelude(env, name, stages[0].pos);
+}
+
+/// Whether `stages` read a file, or rows held in memory, and group them or keep the
+/// distinct ones.
+fn groupsFile(env: *const Env, stages: []const ast.Stage) bool {
+    switch (stages[0].node) {
+        .read => |rd| if (rd.form != .path) return false,
+        .ref => |name| if (!env.materialized.contains(name)) return false,
+        else => return false,
+    }
+    return for (stages[1..]) |st| {
+        if (st.node == .aggregate or st.node == .distinct) break true;
+    } else false;
 }
 
 /// Join sides that aggregate by the join's key, their input first cut to the keys the
@@ -672,15 +717,24 @@ fn unionToMemory(env: *Env, opts: RunOptions, stages_in: []const ast.Stage, lane
 /// A pipeline whose head is a binding held in memory of `lanes.mem_lane_rows` rows or
 /// more, breaking them (an aggregate, DISTINCT, top-N, sort or window), run on lanes
 /// over its batches, a large one cut into views of that many rows: over a CTE run
-/// into memory first, the rest of a report ran on one thread.
+/// into memory first, the rest of a report ran on one thread. However few they are,
+/// an aggregate over a join that turns around (`lanes/join.zig` `flipFirstJoin`) runs
+/// on the lanes reading that join's right side.
 fn memLanes(env: *Env, opts: RunOptions, stages: []const ast.Stage, w: ast.Write, stats: *Stats, lanes_used: *usize) anyerror!bool {
     if (opts.lanes() < 2 or stages.len < 3 or stages[0].node != .ref) return false;
     const mat = env.materialized.get(stages[0].node.ref) orelse return false;
     var rows: usize = 0;
     for (mat.batches) |b| rows += b.len;
-    if (rows < lane_paths.mem_lane_rows) return false;
     const shape = lane_paths.classifyLaneShape(stages) orelse return false;
     if (!lane_paths.memLaneShape(shape) or !lane_paths.shapeLaneSafe(shape)) return false;
+    const before = if (env.profile) |p| p.path else "";
+    const turned = shape == .sink and shape.sink.joins.len > 0 and !path.foldsInInputOrder(stages) and
+        try runParallelAgg(env, null, stages[0], shape.sink, w, opts, stats, lanes_used);
+    if (turned) {
+        try nameAfterPrelude(env, before);
+        return true;
+    }
+    if (rows < lane_paths.mem_lane_rows) return false;
     var pieces = std.array_list.Managed(Batch).init(env.arena);
     for (mat.batches) |b| {
         var lo: usize = 0;
@@ -697,13 +751,17 @@ fn memLanes(env: *Env, opts: RunOptions, stages: []const ast.Stage, w: ast.Write
     }
     const sch = try env.arena.create(types.Schema);
     sch.* = mat.schema;
-    const before = if (env.profile) |p| p.path else "";
     if (!try lane_paths.runMemLane(env, .{ .mem = .{ .batches = pieces.items, .schema = sch } }, shape, w, opts, stats, lanes_used)) return false;
-    if (env.profile) |p| {
-        if (std.mem.endsWith(u8, before, "then serial"))
-            p.path = try msgfmt.allocPrint(env.arena, "{s}{s}", .{ before[0 .. before.len - "serial".len], p.path });
-    }
+    try nameAfterPrelude(env, before);
     return true;
+}
+
+/// The path the pipeline over an input read into memory first took, named after what
+/// `notePrelude` said of that input (`before`).
+fn nameAfterPrelude(env: *Env, before: []const u8) !void {
+    const p = env.profile orelse return;
+    if (std.mem.endsWith(u8, before, "then serial"))
+        p.path = try msgfmt.allocPrint(env.arena, "{s}{s}", .{ before[0 .. before.len - "serial".len], p.path });
 }
 
 /// Under `EXPLAIN ANALYZE`, a run inside the pipeline's (an input read into memory
@@ -1299,6 +1357,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     }
     if (try unionToMemory(env, opts, stages, lanes_used, batch_arena, &run_first)) |s| stages = s;
     _ = try materializeBinding(env, opts, stages, lanes_used, batch_arena, &run_first);
+    try sizeLeftSide(env, opts, stages, lanes_used, batch_arena, &run_first);
     try materializeJoinSides(env, opts, stages, lanes_used, batch_arena, &run_first);
     stages = try inlineHeadBindings(env, stages);
     stages = try scan_cache.apply(env, opts, stages, lanes_used, batch_arena, &run_first, &swapped);

@@ -234,9 +234,15 @@ statistics (PostgreSQL's `pg_class.reltuples`, MySQL, StarRocks and Doris's
 `information_schema.TABLES.TABLE_ROWS`, SQL Server's `sys.partitions`), asked once
 per run. A side's `WHERE` keeps its table's estimate. Rows are compared with
 rows, else bytes with bytes; a side that cannot be estimated — a remote file
-that is not Parquet, a plain folder, a SQL query, a REST read, a side that aggregates or joins before this
-join, a table never analyzed — keeps the join as written. A left side whose
+that is not Parquet, a plain folder, a SQL query, a REST read, a right side that aggregates, a side that joins
+before this join, a table never analyzed — keeps the join as written. A left side whose
 estimated bytes pass the join's spill threshold is not moved into memory.
+
+A left side that groups a file or keeps its distinct rows (a CTE or a subquery
+with `GROUP BY` or `DISTINCT`) has no size until it has run. When the right side's
+is known it is run first, into memory, and counted, at any `-j`; `EXPLAIN ANALYZE`
+says `read into memory first`. Past the join's spill threshold its rows are dropped
+and the join runs as written.
 
 Inner, left, right and full joins are turned around; a `LEFT JOIN` run that way
 indexes its left rows, streams the right side through them, and emits the left
@@ -396,16 +402,16 @@ join from the left side's read-ahead, and on the left once the right side is
 indexed. A Parquet left side skips under `-j` too, in every lane, whether the
 join's rows are written or aggregated, and there by the keys of every join over
 it that drops its unmatched rows, where a serial run takes the first join's
-alone. A Parquet right side skips under `-j` in two ways. Turned around (see
+alone. A Parquet right side skips in two ways. Turned around (see
 [Which side is held in memory](#which-side-is-held-in-memory)), it is the side
-the lanes stream, skipping as a left one does. Otherwise, as when the query
-keeps its rows' order, the left side is read into memory first and the lanes
-read the right side for its keys, holding only the rows that match one; the join
-then runs over the two, the same rows in the same order. That takes a single
-Parquet file, or a local Delta or Iceberg table, of 65,536 rows or more, a left
-side estimated at a quarter of its rows or fewer and within the read-ahead's
-limits, and keys that rule out a quarter of its row groups; matching rows past
-`--op-memory` run the join as written. No side reads less of a row group it
+that streams, on the lanes if any, skipping as a left one does. Otherwise, as when the query
+keeps its rows' order, the left side is read into memory first and the right side
+is read for its keys, holding only the rows that match one, whether or not a row
+group can be skipped; the join
+then runs over the two, the same rows in the same order at any `-j`. That takes a single
+Parquet file, or a local Delta or Iceberg table, of 65,536 rows or more, and a left
+side of a quarter of its rows or fewer, within the read-ahead's
+limits; matching rows past `--op-memory` run the join as written. No side reads less of a row group it
 reads: each one skips the row groups whose min/max statistics hold none of the
 key values (or, past 1,000 of them, no part of their range); a remote file's
 skipped row groups are never fetched. Only a key that is one of the file's

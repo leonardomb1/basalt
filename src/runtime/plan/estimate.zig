@@ -13,7 +13,8 @@
 //! and a materialized binding by its rows. Between the read and the join only
 //! filters, selects and a limit may stand: a filter keeps the raw estimate (its
 //! selectivity is not modelled), a limit caps it, and anything else (a join, an
-//! aggregate, a union) makes the side unknown. A remote file of another format, a SQL
+//! aggregate, a union) makes the side unknown, but a left side that groups a file is
+//! run into memory first and counted (`run/output.zig` `sizeLeftSide`). A remote file of another format, a SQL
 //! query, a REST read or a plain folder is unknown too.
 //!
 //! A catalog answer is a statistic, not a count: a table never analyzed reports

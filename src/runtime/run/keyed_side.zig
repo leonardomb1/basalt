@@ -1,14 +1,16 @@
-//! A join's Parquet right side read for the left side's keys, on the lanes, before the
-//! join runs. As written the lanes index such a side whole, no left key known yet, and
-//! a side past `--op-memory` is then read again on one thread, as it is when a sort or
-//! a window after the join keeps the pipeline serial (`path.choose`).
+//! A join's Parquet right side read for the left side's keys before the join runs. As
+//! written the join holds such a side whole but the row groups no left key falls in,
+//! and past `--op-memory` it spills it; the lanes, which know no left key yet as they
+//! index it, then read it again on one thread, as they do when a sort or a window after
+//! the join keeps the pipeline serial (`path.choose`).
 //!
 //! The left side is read into memory first, once, while it stays as small as a serial
-//! join's read-ahead (`op.default_prefetch_rows`). Where its keys rule out a good part
-//! of the right side's row groups by their statistics (`lanes/sources.zig` `keysRuleOut`), the right
-//! side is run as a semi join on them, which the lanes read skipping those groups
-//! (`lanes/join.zig` `narrowMorsels`), and only the rows some left row matches are
-//! held. The join then runs as written over the two sides in memory.
+//! join's read-ahead (`op.default_prefetch_rows`). The right side is then run as a semi
+//! join on its keys, on the lanes when there are any, skipping the row groups that hold
+//! none of them (`lanes/join.zig` `narrowMorsels`), and only the rows some left row
+//! matches are held. The join then runs as written over the two sides in memory. One
+//! rule at every `-j`: where `-j 1` spilled what `-j 8` did not, their rows came in two
+//! orders.
 //!
 //! The rows the join emits, and their order, are the written join's: a right row no
 //! left row matches is never emitted by the kinds taken here (`keypush.rightMayNarrow`),
@@ -32,7 +34,6 @@ const joinorder = @import("../plan/joinorder.zig");
 const keypush = @import("../plan/keypush.zig");
 const changes = @import("../connect/changes.zig");
 const classifyLaneShape = @import("../lanes/shape.zig").classify;
-const keysRuleOut = @import("../lanes/sources.zig").keysRuleOut;
 const narrowHead = @import("../lanes/join.zig").narrowHead;
 const parquetSplit = @import("../lanes/sources.zig").parquetSplit;
 const msgfmt = @import("../../base/msgfmt.zig");
@@ -70,17 +71,20 @@ fn forget(env: *Env, names: []const []const u8) void {
 /// pipeline is to run as it stands. A left side past its limits, or right rows past the
 /// join's memory, are dropped and leave it as it stands too.
 pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator) anyerror!?Keyed {
-    if (opts.lanes() < 2 or env.out_order_free) return null;
-    const ji = firstJoin(env, stages) orelse return null;
+    if (env.out_order_free) return null;
+    switch (stages[0].node) {
+        .read => |rd| if (rd.form != .path or changes.asked(stages[0].hints)) return null,
+        .ref => |name| if (!env.materialized.contains(name)) return null,
+        else => return null,
+    }
+    const ji = 1 + (firstJoin(stages[1..]) orelse return null);
     const st = stages[ji];
     const j = st.node.join;
-    if (keypush.disabled(st.hints) or !keypush.rightMayNarrow(j)) return null;
     if (classifyLaneShape(stages)) |s| if (s == .sink) return null;
     const right = try plan.rightStagesFor(env, j, stages[ji + 1 .. stages.len - 1]);
-    if (!try keypush.parquetSide(env, right) or right[0].hints.len > 0) return null;
+    if (!try reads(env, st, right)) return null;
     const right_est = estimate.ofSide(env, right);
     const right_rows = right_est.rows orelse return null;
-    if (right_rows < min_rows) return null;
     const left_est = estimate.ofSide(env, stages[0..ji]);
     const left_rows = left_est.rows orelse return null;
     if (left_rows > @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio)) return null;
@@ -124,15 +128,18 @@ pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used:
     return held;
 }
 
-/// Where the first join of `stages` is: past a file read, but a change feed's, or rows
-/// held in memory, and filters and selects alone.
-fn firstJoin(env: *const Env, stages: []const ast.Stage) ?usize {
-    switch (stages[0].node) {
-        .read => |rd| if (rd.form != .path or changes.asked(stages[0].hints)) return null,
-        .ref => |name| if (!env.materialized.contains(name)) return null,
-        else => return null,
-    }
-    for (stages[1..], 1..) |st, i| {
+/// Whether the right side `right` of the join `st` is one this reads for the left
+/// side's keys, once the left side is known to be small: a large Parquet file or table
+/// under a join that takes keys.
+pub fn reads(env: *Env, st: ast.Stage, right: []const ast.Stage) !bool {
+    if (keypush.disabled(st.hints) or !keypush.rightMayNarrow(st.node.join)) return false;
+    if (!try keypush.parquetSide(env, right) or right[0].hints.len > 0) return false;
+    return (estimate.ofSide(env, right).rows orelse 0) >= min_rows;
+}
+
+/// Where the first join of `stages` is, past filters and selects alone.
+pub fn firstJoin(stages: []const ast.Stage) ?usize {
+    for (stages, 0..) |st, i| {
         if (st.node == .join) return i;
         if (!analyze.isMap(st.node, false)) return null;
     }
@@ -163,10 +170,9 @@ fn bind(env: *Env, name: []const u8, m: env_mod.Materialized, pos: ast.Pos) !voi
 
 /// The semi join that keeps, of the right side `right` of the join `st`, the rows
 /// whose key one of the left rows `left` holds, the keys bound to `name` at `pos`;
-/// null when no key is a column of the file as it is, when they rule out too few of
-/// its row groups, and for a join that does not resolve, which its plan then says. The
-/// keys are those of the pairs whose right column the file holds: fewer pairs only
-/// keep more rows.
+/// null when no key is a column of the right side, and for a join that does not
+/// resolve, which its plan then says. A pair whose right key the join computes is left
+/// out: fewer pairs only keep more rows.
 fn semiOnKeys(env: *Env, opts: RunOptions, st: ast.Stage, left: env_mod.Materialized, right: []const ast.Stage, name: []const u8, pos: ast.Pos) !?ast.Join {
     const arena = env.arena;
     const j = st.node.join;
@@ -181,17 +187,14 @@ fn semiOnKeys(env: *Env, opts: RunOptions, st: ast.Stage, left: env_mod.Material
         return if (e == error.OutOfMemory) e else null;
 
     var lks = std.array_list.Managed(usize).init(arena);
-    var cols = std.array_list.Managed(?[]const u8).init(arena);
     var lnames = std.array_list.Managed(ast.QualName).init(arena);
     var rnames = std.array_list.Managed(ast.QualName).init(arena);
     var fields = std.array_list.Managed(types.Schema.Field).init(arena);
     for (jr.plan.lks, jr.plan.rks) |lk, rk| {
         if (rk >= right_schema.fields.len) continue;
         const rname = right_schema.fields[rk].name;
-        const col = (try keypush.plainColumns(arena, &.{try keypush.traceKey(arena, right[1..], rname)}))[0] orelse continue;
         const kname = try msgfmt.allocPrint(arena, "k{d}", .{lks.items.len});
         try lks.append(lk);
-        try cols.append(col);
         try lnames.append(.{ .parts = try arena.dupe([]const u8, &.{rname}) });
         try rnames.append(.{ .parts = try arena.dupe([]const u8, &.{kname}) });
         try fields.append(.{ .name = kname, .ty = jr.left.out.fields[lk].ty });
@@ -209,10 +212,6 @@ fn semiOnKeys(env: *Env, opts: RunOptions, st: ast.Stage, left: env_mod.Material
         for (ks, lks.items) |*c, lk| c.* = b.columns[lk];
         try batches.append(.{ .schema = schema, .columns = ks, .len = b.len });
     }
-    const at = try arena.alloc(usize, lks.items.len);
-    for (at, 0..) |*x, i| x.* = i;
-    const keys = try op.collectKeys(arena, batches.items, at, op.default_push_cap, false);
-    if (!try keysRuleOut(env, &m.parquet, try keypush.keyBounds(arena, cols.items, keys))) return null;
     try bind(env, name, .{ .schema = schema.*, .batches = batches.items }, pos);
 
     const pins = try arena.alloc(ast.KeyPin, lks.items.len);

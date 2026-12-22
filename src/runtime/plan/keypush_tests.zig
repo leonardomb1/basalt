@@ -211,7 +211,14 @@ const pq_schema = types.Schema{ .fields = &.{
 
 /// `body` (its `$B` the folder `base`) run on `threads` lanes: its rows, and the row
 /// groups its reads skipped.
-fn skipping(a: std.mem.Allocator, tmp: *std.testing.TmpDir, body: []const u8, threads: usize) !struct { out: []const u8, skipped: u64, lanes: usize } {
+fn skipping(a: std.mem.Allocator, tmp: *std.testing.TmpDir, body: []const u8, threads: usize) !Skipped {
+    return skippingIn(a, tmp, body, threads, 2 << 30);
+}
+
+const Skipped = struct { out: []const u8, skipped: u64, lanes: usize };
+
+/// `skipping` with `op_memory` bytes for what an operator holds.
+fn skippingIn(a: std.mem.Allocator, tmp: *std.testing.TmpDir, body: []const u8, threads: usize, op_memory: usize) !Skipped {
     const base = try tmp.dir.realpathAlloc(a, ".");
     const q = try std.mem.replaceOwned(u8, a, body, "$B", base);
     const script = try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
@@ -222,7 +229,7 @@ fn skipping(a: std.mem.Allocator, tmp: *std.testing.TmpDir, body: []const u8, th
     };
     var diag = env_mod.Diag{};
     var summary = obs.Summary{ .run_id = 0 };
-    _ = run(testing.allocator, prog, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag) catch |e| {
+    _ = run(testing.allocator, prog, .{ .threads = threads, .op_memory = op_memory, .spill_dir = base, .log = .{ .quiet = true }, .summary_out = &summary }, &diag) catch |e| {
         std.debug.print("{s}: {s}\n", .{ q, diag.msg });
         return e;
     };
@@ -354,6 +361,62 @@ test "on lanes a large Parquet right side is read for the left side's keys: the 
         .{ .q = "SELECT s.q FROM '$B/s.csv' s WHERE NOT EXISTS (SELECT 1 FROM '$B/r.parquet' r WHERE r.id = s.k)", .out = "q\nn\ne\n", .skipped = 37 },
         .{ .q = "SELECT s.q FROM '$B/s.csv' s WHERE s.k IN (SELECT id FROM '$B/r.parquet')", .out = "q\na\nb\nc\nd\nf\n", .skipped = 37 },
     });
+}
+
+test "a left side that groups a file or keeps its distinct rows is sized before its join: the lanes read the large right side, and tied rows come in one order at any -j" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeGroupsOf(a, try std.fs.path.join(a, &.{ base, "r.parquet" }), 0, 40, 2048);
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = "k,q\n70001,a\n5,b\n,n\n40000,c\n5,d\n900000,e\n40001,f\n" });
+
+    const Case = struct { q: []const u8, out: []const u8, skipped: u64 = 37 };
+    for ([_]Case{
+        .{ .q = "SELECT count(*) AS n, count(DISTINCT r.v) AS d FROM (SELECT DISTINCT k FROM '$B/s.csv') s JOIN '$B/r.parquet' r ON r.id = s.k", .out = "n,d\n4,4\n" },
+        .{ .q = "SELECT sum(s.n) AS n, max(r.v) AS v FROM (SELECT k, count(*) AS n FROM '$B/s.csv' GROUP BY k) s JOIN '$B/r.parquet' r ON r.id = s.k", .out = "n,v\n5,v70001\n" },
+        .{ .q = "WITH u AS (SELECT k, count(*) AS n FROM '$B/s.csv' GROUP BY k), s AS (SELECT DISTINCT k, n FROM u WHERE n = 1) SELECT count(*) AS n, min(r.v) AS v FROM s JOIN '$B/r.parquet' r ON r.id = s.k", .out = "n,v\n3,v40000\n", .skipped = 38 },
+        .{ .q = "SELECT count(*) AS n, count(r.id) AS m FROM (SELECT DISTINCT k FROM '$B/s.csv') s LEFT JOIN '$B/r.parquet' r ON r.id = s.k", .out = "n,m\n6,4\n" },
+        .{ .q = "SELECT r.v FROM (SELECT DISTINCT k FROM '$B/s.csv') s JOIN '$B/r.parquet' r ON r.id = s.k", .out = "v\nv70001\nv5\nv40000\nv40001\n" },
+        .{ .q = "SELECT r.v FROM (SELECT DISTINCT k FROM '$B/s.csv') s JOIN '$B/r.parquet' r ON r.id = s.k ORDER BY r.id % 1", .out = "v\nv5\nv40000\nv40001\nv70001\n" },
+        .{ .q = "SELECT r.v FROM (SELECT k, count(*) AS n FROM '$B/s.csv' GROUP BY k) s JOIN '$B/r.parquet' r ON r.id = s.k ORDER BY r.id % 1 LIMIT 3", .out = "v\nv5\nv40000\nv40001\n" },
+    }) |c| for ([_]usize{ 1, 2, 8 }) |threads| {
+        errdefer std.debug.print("-j {d}: {s}\n", .{ threads, c.q });
+        const r = try skipping(a, &tmp, c.q, threads);
+        try testing.expectEqualStrings(c.out, r.out);
+        if (threads > 1) try testing.expect(r.lanes > 1);
+        if (threads > 1) try testing.expectEqual(c.skipped, r.skipped);
+    };
+}
+
+test "a right side whose every row group holds a left key is read on the lanes for the keys too, never held whole" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeGroupsOf(a, try std.fs.path.join(a, &.{ base, "r.parquet" }), 0, 40, 2048);
+    var keys = std.Io.Writer.Allocating.init(a);
+    var want = std.Io.Writer.Allocating.init(a);
+    try keys.writer.writeAll("k\n");
+    try want.writer.writeAll("k,v\n");
+    for (0..40) |g| {
+        const k = (39 - g) * 2048 + 7;
+        try keys.writer.print("{d}\n", .{k});
+        try want.writer.print("{d},v{d}\n", .{ k, k });
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = keys.written() });
+    for ([_][]const u8{ "r.id = s.k", "r.id + 1 = s.k + 1" }) |on| for ([_]usize{ 1, 2, 8 }) |threads| {
+        errdefer std.debug.print("-j {d}: {s}\n", .{ threads, on });
+        const q = try msgfmt.allocPrint(a, "SELECT s.k, r.v FROM '$B/s.csv' s JOIN '$B/r.parquet' r ON {s}", .{on});
+        const r = try skippingIn(a, &tmp, q, threads, 1 << 20);
+        try testing.expectEqualStrings(want.written(), r.out);
+        try testing.expectEqual(@as(u64, 0), r.skipped);
+        if (threads > 1) try testing.expect(r.lanes > 1);
+    };
 }
 
 test "a Parquet left side, a file or a folder, serial or in lanes, skips the row groups no right key falls in" {
