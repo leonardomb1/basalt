@@ -4,22 +4,27 @@ Usage: python3 tests/integration/kernel.py <basalt binary>
 Prints PASS/FAIL lines; exits non-zero on any failure. Standard library only.
 """
 
+import hashlib
+import http.server
 import json
 import os
+import re
 import signal
 import tempfile
+import threading
 import subprocess
 import sys
 import time
 
 
 class Kernel:
-    def __init__(self, binary, *args, stderr=subprocess.PIPE):
+    def __init__(self, binary, *args, stderr=subprocess.PIPE, env=None):
         self.p = subprocess.Popen(
             [binary, "kernel", *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=stderr,
+            env=env,
         )
 
     def send(self, **req):
@@ -452,6 +457,95 @@ def scan_cache_selective(binary, lanes):
            and rows(got2) == rows(want2) and counts(st2) == (1, 0, 1), (st, ost, st2))
     small.close()
     o.close()
+
+
+class Store:
+    """An S3 endpoint over folder `root`: HEAD and ranged GET, each answer with an ETag
+    of the object as it stands. `log` has the method of every request."""
+
+    def __init__(self, root):
+        self.log = log = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *a):
+                pass
+
+            def do_HEAD(self):
+                self.answer(False)
+
+            def do_GET(self):
+                self.answer(True)
+
+            def answer(self, body):
+                log.append(self.command)
+                with open(os.path.join(root, os.path.basename(self.path)), "rb") as f:
+                    data = f.read()
+                m = re.match(r"bytes=(\d*)-(\d*)$", self.headers.get("Range") or "")
+                a, b = 0, len(data) - 1
+                if m:
+                    a, b = (int(m[1]), int(m[2])) if m[1] else (max(0, len(data) - int(m[2])), b)
+                self.send_response(206 if m else 200)
+                if m:
+                    self.send_header("Content-Range", f"bytes {a}-{b}/{len(data)}")
+                self.send_header("Content-Length", str(b - a + 1))
+                self.send_header("ETag", '"' + hashlib.md5(data).hexdigest() + '"')
+                self.end_headers()
+                if body:
+                    self.wfile.write(data[a:b + 1])
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.env = dict(os.environ, AWS_ENDPOINT_URL=f"http://127.0.0.1:{self.server.server_port}",
+                        AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="y", AWS_REGION="auto")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def scan_cache_requests(binary, lanes):
+    """`--scan-cache` over an object store asks for an object's ETag by itself only when
+    it holds the object, and a read's own requests bring it otherwise."""
+    tag = f"scan cache -j {lanes} over a store"
+    d = tempfile.mkdtemp()
+    o = Kernel(binary, "--format", "json", "-j", lanes)
+
+    def write(by):
+        _, st = o.run(f"LOAD INTO '{d}/t.parquet' AS SELECT range AS id, range * {by} % 4294967296 AS v FROM RANGE(1000000);")
+        return st["ok"]
+
+    def want(script):
+        return rows(o.run(script.replace("s3://data/", d + "/"))[0])
+
+    wrote = write(2654435761)
+    store = Store(d)
+    k = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB", env=store.env)
+
+    def read(script):
+        store.log.clear()
+        got, st = k.run(script)
+        c = st.get("scan_cache") or {}
+        return rows(got) == want(script), store.log.count("HEAD"), store.log.count("GET"), c.get("misses"), c.get("hits")
+
+    one = "SELECT v FROM 's3://data/t.parquet' WHERE id = 123456;"
+    past = [read(one) for _ in range(2)]
+    report(f"{tag}: a read that goes past the cache sends no HEAD, the first time or later",
+           wrote and all(r[0] and r[1] == 0 and r[2] >= 1 and r[3:] == (0, 0) for r in past), past)
+    whole = "SELECT count(*) AS n, sum(v) AS s FROM 's3://data/t.parquet';"
+    miss, hit = read(whole), read(whole)
+    report(f"{tag}: a read held anew sends no HEAD, one served by the cache nothing else",
+           miss[0] and miss[1] == 0 and miss[3:] == (1, 0) and hit == (True, 1, 0, 0, 1), (miss, hit))
+    wrote = write(2654435769)
+    anew, again = read(whole), read(whole)
+    report(f"{tag}: an object written again is read anew, then held",
+           wrote and anew[0] and anew[1] == 1 and anew[3:] == (1, 0) and again == (True, 1, 0, 0, 1), (anew, again))
+    k.close()
+    o.close()
+    store.close()
 
 
 def scan_cache_remote(binary, base):
@@ -1298,6 +1392,8 @@ def main(binary):
     scan_cache(binary, "4")
     scan_cache_selective(binary, "1")
     scan_cache_selective(binary, "4")
+    scan_cache_requests(binary, "1")
+    scan_cache_requests(binary, "4")
     cost(binary)
     result_columns(binary)
     sandbox(binary)

@@ -76,8 +76,8 @@ script run again with other values reads nothing.
   both sets anew into one entry.
 - **Never stale:** the source's version is checked on every read: a local file's
   size, modification time and inode (each file's, for a folder), an S3 or Azure
-  object's ETag (one HEAD request per read), a lake table's snapshot as the read
-  resolves it. A source that changed is read anew; nothing ages out by time.
+  object's ETag (a HEAD request, or for a Parquet file the cache does not hold the
+  request that opens it), a lake table's snapshot as the read resolves it. A source that changed is read anew; nothing ages out by time.
 - **Memory:** the entries share the size given and never spill. A Parquet file
   whose footer shows that the query's columns cannot fit is read as before, with
   nothing tried; any other read whose rows pass the size is abandoned and read as

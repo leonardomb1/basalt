@@ -12,7 +12,7 @@
 //! Key and validity: an entry is the source's path and hints, the source's version
 //! and the top-level columns it holds. The version is checked on every read, never
 //! aged out: a local file's size, mtime and inode (each file of a plain folder), an
-//! S3 or Azure object's ETag by a HEAD, a lake table's resolved snapshot (its label
+//! S3 or Azure object's ETag by a HEAD, or by the open of a Parquet one, a lake table's resolved snapshot (its label
 //! and live files, resolved per statement as any read resolves it). An entry of an
 //! older version is dropped when the read finds a newer one.
 //!
@@ -167,6 +167,12 @@ pub const ScanCache = struct {
             self.removeAt(i);
         }
         return null;
+    }
+
+    /// Whether an entry holds `key` at some version.
+    fn holds(self: *const ScanCache, key: []const u8) bool {
+        for (self.entries.items) |e| if (std.mem.eql(u8, e.key, key)) return true;
+        return false;
     }
 
     fn tooBig(self: *const ScanCache, key: []const u8, version: u64) bool {
@@ -340,7 +346,7 @@ fn serve(env: *Env, opts: RunOptions, st: ast.Stage, after: []const ast.Stage, a
     const key = (try keyOf(env.arena, rd.form.path, st.hints)) orelse return null;
     const need = try needed(env, rd, st.hints, after);
     if (need) |n| if (n.len == 0) return null;
-    const version = (try versionOf(env, rd.form.path, st.hints)) orelse return null;
+    const version = (try versionOf(env, rd.form.path, st.hints, cache.holds(key))) orelse return null;
     if (cache.tooBig(key, version)) return null;
     const found = cache.find(key, version);
     if (found) |e| if (covers(e, need)) {
@@ -508,8 +514,10 @@ fn leastHeld(kind: types.TypeKind, rows: u64, plain: u64) u64 {
     };
 }
 
-/// The version of the source at `path`, or null when the cache cannot tell one.
-fn versionOf(env: *Env, path: []const u8, hints: []const ast.Hint) !?u64 {
+/// The version of the source at `path`, or null when the cache cannot tell one. A
+/// Parquet object none of whose versions is `held` will be read whatever its ETag, so
+/// that is taken from its open.
+fn versionOf(env: *Env, path: []const u8, hints: []const ast.Hint, held: bool) !?u64 {
     var h = std.hash.Wyhash.init(0);
     if (lake.isTablePath(path)) {
         const fr = (try resolveFolder(env, path, hints)) orelse return null;
@@ -529,9 +537,11 @@ fn versionOf(env: *Env, path: []const u8, hints: []const ast.Hint) !?u64 {
     }
     if (std.mem.indexOf(u8, path, "://") != null) {
         if (!objstore.isUrl(path)) return null;
-        const tag = (objstore.etagOf(env.arena, path) catch return null) orelse return null;
+        const opened = pqheld.etag(env, path, !held);
+        if (pqheld.failed(env, path)) return null;
+        const tag = opened orelse (objstore.etagOf(env.arena, path) catch return null) orelse return null;
         h.update(path);
-        h.update(tag);
+        h.update(objstore.bareTag(tag));
         return h.final();
     }
     return if (try statInto(&h, path)) h.final() else null;
