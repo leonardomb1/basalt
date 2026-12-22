@@ -133,13 +133,13 @@ pub const Conn = struct {
             n += 1;
         }
         const ro: HttpClient.RequestOptions = .{ .headers = .{ .accept_encoding = .omit, .content_type = .{ .override = "text/plain; charset=utf-8" } }, .privileged_headers = hs[0..n] };
-        x.req = self.client.request(.POST, uri, ro) catch |e| blk: {
-            if (e != error.TlsInitializationFailed) return e;
-            if (!self.tls_repaired and http_client.repairClient(&self.client, uri)) {
+        x.req = self.client.request(.POST, uri, ro) catch |first| blk: {
+            var e: anyerror = first;
+            if (e == error.TlsInitializationFailed and !self.tls_repaired and http_client.repairClient(&self.client, uri)) {
                 self.tls_repaired = true;
-                if (self.client.request(.POST, uri, ro)) |r| break :blk r else |e2| if (e2 != error.TlsInitializationFailed) return e2;
+                if (self.client.request(.POST, uri, ro)) |r| break :blk r else |again| e = again;
             }
-            self.setError(trust.handshakeWhy(x.arena.allocator()));
+            self.setError(trust.handshakeWhy(x.arena.allocator(), e) orelse return e);
             netconn.explain(e, self.last_error);
             return e;
         };

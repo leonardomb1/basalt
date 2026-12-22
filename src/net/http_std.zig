@@ -32,6 +32,9 @@
 //! - A body of known length that stops short of it fails (`HttpBodyTruncated`), as a
 //!   chunked one does; std took what had come for the whole body. `bodyErr` also
 //!   names a failure of the connection under the body.
+//! - A TLS handshake that failed because the connection was lost says so
+//!   (`TlsHandshakeInterrupted`), or that it timed out; std called every failure
+//!   `TlsInitializationFailed`.
 //! - A response that cannot carry a body reads as an empty reader of its own;
 //!   std handed out `Reader.ending`, a const cast writable, so reading it faulted.
 //!
@@ -364,7 +367,7 @@ pub const Connection = struct {
             remote_host: []const u8,
             port: u16,
             stream: net.Stream,
-        ) error{ OutOfMemory, TlsInitializationFailed }!*Tls {
+        ) (error{OutOfMemory} || HandshakeError)!*Tls {
             const gpa = client.allocator;
             const alloc_len = allocLen(client, remote_host.len);
             const base = try gpa.alignedAlloc(u8, .of(Tls), alloc_len);
@@ -400,9 +403,24 @@ pub const Connection = struct {
                         .write_buffer = socket_write_buffer,
                         .allow_truncation_attacks = true,
                     },
-                ) catch return error.TlsInitializationFailed,
+                ) catch |e| return tls.handshakeFailed(e),
             };
             return tls;
+        }
+
+        /// What a handshake `init` failed with `e` is to the caller: worth another try
+        /// where the socket was lost or went quiet under it, not where the two sides
+        /// did not agree or the certificate does not verify.
+        fn handshakeFailed(tls: *Tls, e: anyerror) HandshakeError {
+            const c = &tls.connection;
+            return switch (e) {
+                error.TlsConnectionTruncated => error.TlsHandshakeInterrupted,
+                error.ReadFailed, error.WriteFailed => if (netconn.ioTimedOut(&c.stream_reader, &c.stream_writer))
+                    netconn.loginTimedOut(tls.host(), c.port, "TLS handshake", c.client.io_timeout_s)
+                else
+                    error.TlsHandshakeInterrupted,
+                else => error.TlsInitializationFailed,
+            };
         }
 
         fn destroy(tls: *Tls) void {
@@ -1733,7 +1751,14 @@ pub fn loadRoots(client: *Client) error{CertificateBundleLoadFailure}!void {
     @atomicStore(bool, &client.next_https_rescan_certs, false, .release);
 }
 
-pub const ConnectTcpError = Allocator.Error || error{
+pub const HandshakeError = error{
+    TlsInitializationFailed,
+    /// The connection was lost before the handshake ended.
+    TlsHandshakeInterrupted,
+    ConnectionTimedOut,
+};
+
+pub const ConnectTcpError = Allocator.Error || HandshakeError || error{
     ConnectionRefused,
     NetworkUnreachable,
     ConnectionTimedOut,
@@ -1743,7 +1768,6 @@ pub const ConnectTcpError = Allocator.Error || error{
     UnknownHostName,
     HostLacksNetworkAddresses,
     UnexpectedConnectFailure,
-    TlsInitializationFailed,
     TunnelNotSupported,
     /// The proxy asked for credentials (HTTP 407): none in its URL, or not these.
     ProxyAuthenticationRequired,
@@ -2373,6 +2397,29 @@ fn offlineRequest(in: *Reader, conn: *Connection, method: http.Method, redirects
         .headers = .{},
         .extra_headers = &.{},
         .privileged_headers = &.{},
+    };
+}
+
+test "a TLS handshake the connection is lost in says so, a silent one times out, a refused one fails as TLS" {
+    const HelloServer = @import("../testing/http_fake.zig").HelloServer;
+    const cases = [_]struct { HelloServer.How, anyerror }{
+        .{ .close, error.TlsHandshakeInterrupted },
+        .{ .reset, error.TlsHandshakeInterrupted },
+        .{ .half_record, error.TlsHandshakeInterrupted },
+        .{ .alert, error.TlsInitializationFailed },
+        .{ .quiet, error.ConnectionTimedOut },
+    };
+    for ([_]bool{false}) |proxied| for (cases) |c| {
+        var server: HelloServer = undefined;
+        try server.start(c[0], proxied);
+        defer server.stop();
+        var client: Client = .{ .allocator = std.testing.allocator, .io_timeout_s = if (c[0] == .quiet) 1 else 30 };
+        defer client.deinit();
+        const port = server.listener.listen_address.getPort();
+        var proxy: Proxy = .{ .protocol = .plain, .host = "127.0.0.1", .authorization = null, .port = port, .supports_connect = true };
+        const got = if (proxied) client.connectProxied(&proxy, "example.invalid", 443, .tls) else client.connectTcp("127.0.0.1", port, .tls);
+        try std.testing.expectError(c[1], got);
+        if (c[0] == .quiet) try std.testing.expect(mem.endsWith(u8, netconn.noteFor(error.ConnectionTimedOut), ": TLS handshake did not answer within 1 s"));
     };
 }
 

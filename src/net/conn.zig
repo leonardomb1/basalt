@@ -240,6 +240,7 @@ pub fn classify(e: anyerror) Class {
         error.ServerClosedConnection,
         error.ConnectionIoFailed,
         error.HttpBodyTruncated,
+        error.TlsHandshakeInterrupted,
         error.SmbDisconnected,
         error.SshConnectionLost,
         => .net,
@@ -374,6 +375,11 @@ test "classify: transientNet keeps its socket set and transientRun matches the r
     try testing.expectEqual(Class.lookup, classify(error.UnknownHostName));
     try testing.expectEqual(Class.busy, classify(error.S3Throttled));
     try testing.expectEqual(Class.other, classify(error.HttpConnectionClosing));
+    for ([_]anyerror{ error.HttpBodyTruncated, error.TlsHandshakeInterrupted }) |e| {
+        try testing.expectEqual(Class.net, classify(e));
+        try testing.expect(env.isTransient(e));
+    }
+    try testing.expectEqual(Class.other, classify(error.TlsInitializationFailed));
 }
 
 test "transientStatus retries 408, 429 and every 5xx but 501, 505 and 511, alike on every HTTP path and in the exit code" {

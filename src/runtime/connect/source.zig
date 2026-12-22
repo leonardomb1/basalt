@@ -415,8 +415,8 @@ fn httpOpenFailed(env: *Env, e: anyerror, url: []const u8) anyerror {
     if (e == error.Aborted) return e;
     const msg = if (eval.takeFailure(e)) |why|
         try msgfmt.allocPrint(env.arena, "http read failed: {s} ({s})", .{ why, @errorName(e) })
-    else if (e == error.TlsInitializationFailed or e == error.CertificateBundleLoadFailure)
-        try msgfmt.allocPrint(env.arena, "http read failed for `{s}` ({s}: {s})", .{ url, @errorName(e), trust.handshakeWhy(env.arena) })
+    else if (trust.handshakeWhy(env.arena, e)) |why|
+        try msgfmt.allocPrint(env.arena, "http read failed for `{s}` ({s}: {s})", .{ url, @errorName(e), why })
     else
         try msgfmt.allocPrint(env.arena, "http read failed for `{s}` ({s})", .{ url, @errorName(e) });
     return planErrT(env.diag, e, msg);

@@ -43,6 +43,12 @@ pub fn contentLength(head: []const u8) usize {
     return 0;
 }
 
+/// Makes the close of `stream` a reset rather than an end of stream.
+fn resetOnClose(stream: std.net.Stream) void {
+    const linger = extern struct { onoff: c_int, secs: c_int }{ .onoff = 1, .secs = 0 };
+    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger)) catch {};
+}
+
 /// Set by a test once it is done with a `serveThenHang` server, so the hung
 /// connection closes and the thread can be joined.
 pub var hang_released = std.atomic.Value(bool).init(false);
@@ -137,8 +143,7 @@ pub const FakeServer = struct {
             if (next) |text| {
                 conn.stream.writeAll(text) catch {};
             } else {
-                const linger = extern struct { onoff: c_int, secs: c_int }{ .onoff = 1, .secs = 0 };
-                std.posix.setsockopt(conn.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&linger)) catch {};
+                resetOnClose(conn.stream);
             }
         }
     }
@@ -163,6 +168,54 @@ pub const FakeServer = struct {
             const hl = @min(end, self.heads[k].len);
             @memcpy(self.heads[k][0..hl], head[0..hl]);
             self.head_lens[k] = hl;
+        }
+    }
+};
+
+/// A server, or a `CONNECT` proxy in front of one, that reads one client's TLS hello
+/// and ends the handshake there as `how` says; a `quiet` one waits for the client to
+/// give up.
+pub const HelloServer = struct {
+    listener: std.net.Server,
+    how: How,
+    proxy: bool,
+    thread: std.Thread = undefined,
+
+    pub const How = enum { close, reset, half_record, alert, quiet };
+
+    pub fn start(self: *HelloServer, how: How, proxy: bool) !void {
+        self.* = .{ .listener = try listen(4), .how = how, .proxy = proxy };
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    pub fn stop(self: *HelloServer) void {
+        wake(&self.listener);
+        self.thread.join();
+        self.listener.deinit();
+    }
+
+    fn serve(self: *HelloServer) void {
+        const stream = (self.listener.accept() catch return).stream;
+        defer stream.close();
+        self.answer(stream) catch return;
+        if (self.how == .reset) return resetOnClose(stream);
+        if (self.how != .quiet) std.posix.shutdown(stream.handle, .send) catch return;
+        var sink: [4096]u8 = undefined;
+        while ((stream.read(&sink) catch 0) > 0) {}
+    }
+
+    fn answer(self: *HelloServer, stream: std.net.Stream) !void {
+        var buf: [8192]u8 = undefined;
+        var n: usize = 0;
+        if (self.proxy) {
+            _ = try readHead(stream, &buf, &n);
+            try stream.writeAll("HTTP/1.1 200 OK\r\n\r\n");
+        }
+        _ = try stream.read(&buf);
+        switch (self.how) {
+            .half_record => try stream.writeAll("\x16\x03\x03\x00\x7a\x02\x00"),
+            .alert => try stream.writeAll("\x15\x03\x03\x00\x02\x02\x28"),
+            .close, .reset, .quiet => {},
         }
     }
 };

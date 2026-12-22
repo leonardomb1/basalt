@@ -263,9 +263,15 @@ pub fn envBundle(gpa: std.mem.Allocator) ?EnvBundle {
     return null;
 }
 
-/// Why a TLS handshake most likely failed, for an error message: no CA certificate
-/// where this process looks for them, or a server chain the ones found do not verify.
-pub fn handshakeWhy(gpa: std.mem.Allocator) []const u8 {
+/// Why a TLS handshake that failed with `e` most likely did, for an error message: the
+/// connection lost, no CA certificate where this process looks for them, or a server
+/// chain the ones found do not verify. Null when `e` is no handshake's.
+pub fn handshakeWhy(gpa: std.mem.Allocator, e: anyerror) ?[]const u8 {
+    switch (e) {
+        error.TlsHandshakeInterrupted => return "the connection was lost before the TLS handshake ended",
+        error.TlsInitializationFailed, error.CertificateBundleLoadFailure => {},
+        else => return null,
+    }
     if (rootCount(gpa) > 0)
         return "the TLS handshake failed, most often because the server's certificate chain does not verify against the trusted CA certificates; a private CA's PEM file goes in BASALT_CA_BUNDLE";
     return "no CA certificates were found to verify the server with (the system's are read from /etc/ssl/certs/ca-certificates.crt and the other usual places); install the ca-certificates package, or name a PEM file in BASALT_CA_BUNDLE or SSL_CERT_FILE";

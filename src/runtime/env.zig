@@ -103,6 +103,7 @@ pub fn isTransient(e: anyerror) bool {
         error.ServerClosedConnection,
         error.ConnectionIoFailed,
         error.HttpBodyTruncated,
+        error.TlsHandshakeInterrupted,
         error.SmbDisconnected,
         error.SshConnectionLost,
         error.S3Throttled,
@@ -872,8 +873,7 @@ pub fn pathFail(arena: std.mem.Allocator, path: []const u8, e: anyerror) ![]cons
     if (eval.takeFailure(e)) |why| return arena.dupe(u8, why);
     if (connectorNote(e, path)) |n| return msgfmt.allocPrint(arena, "{s}: {s}: {s}", .{ n.layer, @errorName(e), n.why });
     const layer = pathLayer(path);
-    if (e == error.TlsInitializationFailed or e == error.CertificateBundleLoadFailure)
-        return msgfmt.allocPrint(arena, "{s}: {s}: {s}", .{ layer, @errorName(e), trust.handshakeWhy(arena) });
+    if (trust.handshakeWhy(arena, e)) |why| return msgfmt.allocPrint(arena, "{s}: {s}: {s}", .{ layer, @errorName(e), why });
     if (e == error.FileNotFound and std.mem.eql(u8, layer, "local file")) if (missingFolder(path)) |dir|
         return msgfmt.allocPrint(arena, "local file: the folder `{s}` does not exist", .{dir});
     return msgfmt.allocPrint(arena, "{s}: {s}", .{ layer, @errorName(e) });
@@ -1083,13 +1083,15 @@ test "a plan error naming a URL with a login shows it without the user and passw
     try std.testing.expect(std.mem.indexOf(u8, diag.msg, "ana") == null);
 }
 
-test "pathFail: a failed TLS handshake says what is likely wrong, missing CA certificates or a chain they do not verify" {
+test "pathFail: a failed TLS handshake says what is likely wrong, missing CA certificates, a chain they do not verify or a lost connection" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const words = try pathFail(ar.allocator(), "https://example.org/x.csv", error.TlsInitializationFailed);
     try std.testing.expect(std.mem.startsWith(u8, words, "http: TlsInitializationFailed: "));
     try std.testing.expect(std.mem.indexOf(u8, words, "CA certificates") != null);
     try std.testing.expect(std.mem.indexOf(u8, words, "BASALT_CA_BUNDLE") != null);
+    const lost = try pathFail(ar.allocator(), "https://example.org/x.csv", error.TlsHandshakeInterrupted);
+    try std.testing.expectEqualStrings("http: TlsHandshakeInterrupted: the connection was lost before the TLS handshake ended", lost);
 }
 
 test "terminate: the first signal aborts the run, a second exits" {
