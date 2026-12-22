@@ -204,11 +204,11 @@ UPDATE 'clientes.ndjson' c SET email = n.email FROM 'novos.csv' n WHERE c.id = n
 
 A single file takes the three statements too: a CSV (or TSV), NDJSON or JSON
 array, Parquet, Avro or Arrow file, or one sheet of an Excel workbook, gzipped
-or not, local or on S3, Azure, SFTP or SMB. Its read options follow its name, as
-in a `SELECT`: `delimiter`, `encoding`, `sheet`, `format`. The `WHERE`, its
-subqueries and an `UPDATE`'s `FROM` are those of a table's statement, evaluated
-by basalt as on a Delta table, and a row two `FROM` rows match is an error here
-too.
+or not, local or on S3, Azure, SFTP or SMB; an Arrow file is read, so changed,
+only where it is local. Its read options follow its name, as in a `SELECT`:
+`delimiter`, `encoding`, `sheet`, `format`. The `WHERE`, its subqueries and an
+`UPDATE`'s `FROM` are those of a table's statement, evaluated by basalt as on a
+Delta table, and a row two `FROM` rows match is an error here too.
 
 A `DELETE` or `UPDATE` writes the file again whole and puts it in place of the
 old one in one step, a local file's new copy renamed over it and a remote one's
