@@ -103,14 +103,19 @@ dictionary's codes, and its text written out only for the rows the filter keeps.
 A chunk of PLAIN pages is tested row by row, with the same answers. A
 remote `.parquet` (`https://...`, `az://...`, `s3://...`) is read the same way, by HTTP
 range request, so a projected query transfers only the chunks it decodes. The
+first request asks for the file's last 512 KiB, which bring its length and nearly
+always the whole footer, or all of a smaller file, then read with no other. The
 chunks a row group needs are fetched together, nearby ones in one request, and
 under `-j` a file with several row groups is read on lanes, each over its own
-connection, as a local file is. A server that ignores `Range` falls back to one
-whole-object fetch, read on one lane. Every answer is held to the version of the
-file the first one was of, by its ETag, or by the file's length where the server
-sends none; a file on disk, SFTP or SMB is held to its size and modification time
-as each lane opens it. So a file replaced halfway through a read fails the run as
-[transient](../tools/cli.md#exit-codes), never giving rows of two versions.
+connection, as a local file is. A connection is kept for the next file read from
+the same host. Azure, and a server that does not read a range
+counted from the end, are asked for the length first; one that ignores `Range`
+sends the whole file once, which the lanes then share. Every answer is held to the
+version of the file the first one was of, by its ETag, or by the file's length
+where the server sends none; a file on disk, SFTP or SMB is held to its size and
+modification time as each lane opens it. So a file replaced halfway through a read
+fails the run as [transient](../tools/cli.md#exit-codes), never giving rows of two
+versions.
 Parquet writes
 store `DECIMAL` in the narrowest physical type its precision allows — INT32 to 9
 digits, INT64 to 18, FIXED_LEN_BYTE_ARRAY up to 38; past 38 digits (the engine's

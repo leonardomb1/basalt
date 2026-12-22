@@ -168,20 +168,24 @@ pub const FakeServer = struct {
 };
 
 /// An HTTP/1.1 server of one file's bytes for range-read tests: HEAD answers its
-/// length, a GET with `Range: bytes=a-b` its slice as a 206, or the whole file as a
-/// 200 when `ignore_range` is set, as some servers do. One request per connection,
-/// served in turn. Counts the HEADs answered and the 206 and 200 bodies sent. With
+/// length, a GET with `Range: bytes=a-b` or `bytes=-n` its slice as a 206, or the whole
+/// file as a 200 when `ignore_range` is set, as some servers do, `ignore_suffix` doing
+/// so for the second form alone. One request per connection,
+/// served in turn. Counts the HEADs answered and the 206 and 200 bodies sent, those of
+/// a `bytes=-n` also as `ends`. With
 /// `tagged` each answer carries an ETag of the bytes it is of, and from request
 /// `swap_at` on they are `later`'s, as when another writer replaces the file.
 pub const RangeServer = struct {
     listener: std.net.Server,
     data: []const u8,
     ignore_range: bool,
+    ignore_suffix: bool = false,
     thread: std.Thread = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     heads: std.atomic.Value(usize) = .init(0),
     partial: std.atomic.Value(usize) = .init(0),
     whole: std.atomic.Value(usize) = .init(0),
+    ends: std.atomic.Value(usize) = .init(0),
     tagged: bool = false,
     later: ?[]const u8 = null,
     swap_at: usize = 0,
@@ -216,8 +220,7 @@ pub const RangeServer = struct {
         var n: usize = 0;
         const end = try readHead(stream, &head, &n);
         var hdr: [256]u8 = undefined;
-        const seen = self.heads.load(.seq_cst) + self.partial.load(.seq_cst) + self.whole.load(.seq_cst);
-        const data = if (self.later) |l| (if (seen >= self.swap_at) l else self.data) else self.data;
+        const data = if (self.later) |l| (if (self.requests() >= self.swap_at) l else self.data) else self.data;
         var tag_buf: [64]u8 = undefined;
         const tag = if (self.tagged) try std.fmt.bufPrint(&tag_buf, "etag: \"{x:0>16}\"\r\n", .{std.hash.Wyhash.hash(0, data)}) else "";
         if (std.mem.startsWith(u8, head[0..end], "HEAD ")) {
@@ -225,7 +228,8 @@ pub const RangeServer = struct {
             const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n{s}accept-ranges: bytes\r\nconnection: close\r\n\r\n", .{ data.len, tag });
             return stream.writeAll(text);
         }
-        if (!self.ignore_range) if (rangeOf(head[0..end])) |r| if (r[0] <= r[1] and r[1] < data.len) {
+        if (std.mem.indexOf(u8, head[0..end], "bytes=-") != null) _ = self.ends.fetchAdd(1, .seq_cst);
+        if (!self.ignore_range) if (self.rangeOf(head[0..end], data.len)) |r| if (r[0] <= r[1] and r[1] < data.len) {
             _ = self.partial.fetchAdd(1, .seq_cst);
             const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {d}-{d}/{d}\r\ncontent-length: {d}\r\n{s}connection: close\r\n\r\n", .{ r[0], r[1], data.len, r[1] - r[0] + 1, tag });
             try stream.writeAll(text);
@@ -237,7 +241,11 @@ pub const RangeServer = struct {
         return stream.writeAll(data);
     }
 
-    fn rangeOf(head: []const u8) ?[2]usize {
+    pub fn requests(self: *RangeServer) usize {
+        return self.heads.load(.seq_cst) + self.partial.load(.seq_cst) + self.whole.load(.seq_cst);
+    }
+
+    fn rangeOf(self: *const RangeServer, head: []const u8, len: usize) ?[2]usize {
         var it = std.mem.splitSequence(u8, head, "\r\n");
         while (it.next()) |h| {
             const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
@@ -245,11 +253,65 @@ pub const RangeServer = struct {
             const v = std.mem.trim(u8, h[colon + 1 ..], " ");
             if (!std.mem.startsWith(u8, v, "bytes=")) return null;
             const dash = std.mem.indexOfScalar(u8, v, '-') orelse return null;
+            if (dash == 6) {
+                if (self.ignore_suffix or len == 0) return null;
+                const n = std.fmt.parseInt(usize, v[7..], 10) catch return null;
+                return .{ len -| n, len - 1 };
+            }
             const lo = std.fmt.parseInt(usize, v[6..dash], 10) catch return null;
             const hi = std.fmt.parseInt(usize, v[dash + 1 ..], 10) catch return null;
             return .{ lo, hi };
         }
         return null;
+    }
+};
+
+/// A server that keeps its connections, answering `per` requests on each with `x` and
+/// then closing it without a word, as one does that drops an idle client. Counts the
+/// connections taken and the requests answered.
+pub const KeepServer = struct {
+    listener: std.net.Server,
+    per: usize,
+    thread: std.Thread = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    at: std.atomic.Value(std.posix.socket_t) = .init(-1),
+    conns: std.atomic.Value(usize) = .init(0),
+    count: std.atomic.Value(usize) = .init(0),
+
+    pub fn start(self: *KeepServer, per: usize) !void {
+        self.* = .{ .listener = try listen(64), .per = per };
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    pub fn url(self: *KeepServer, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+        return urlOf(arena, &self.listener, path);
+    }
+
+    pub fn stop(self: *KeepServer) void {
+        self.stopping.store(true, .seq_cst);
+        const open = self.at.load(.seq_cst);
+        if (open >= 0) std.posix.shutdown(open, .both) catch {};
+        wake(&self.listener);
+        self.thread.join();
+        self.listener.deinit();
+    }
+
+    fn serve(self: *KeepServer) void {
+        while (true) {
+            const conn = self.listener.accept() catch return;
+            defer conn.stream.close();
+            self.at.store(conn.stream.handle, .seq_cst);
+            defer self.at.store(-1, .seq_cst);
+            if (self.stopping.load(.seq_cst)) return;
+            _ = self.conns.fetchAdd(1, .seq_cst);
+            for (0..self.per) |_| {
+                var head: [8192]u8 = undefined;
+                var n: usize = 0;
+                _ = readHead(conn.stream, &head, &n) catch break;
+                _ = self.count.fetchAdd(1, .seq_cst);
+                conn.stream.writeAll("HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/1\r\ncontent-length: 1\r\n\r\nx") catch break;
+            }
+        }
     }
 };
 

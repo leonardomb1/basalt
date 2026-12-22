@@ -332,6 +332,7 @@ pub const Located = struct {
 
 pub fn locate(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, sheet: ?[]const u8) !Located {
     var one = Book{ .arena = arena, .path = path };
+    defer one.close();
     const book = &one;
     const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
@@ -381,6 +382,7 @@ pub const Layout = struct {
 
 pub fn layout(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, sheet: []const u8) !Layout {
     var one = Book{ .arena = arena, .path = path };
+    defer one.close();
     const book = &one;
     const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
@@ -445,6 +447,7 @@ pub const Reader = struct {
         self.gpa = gpa;
         self.book = .{ .arena = arena, .path = path };
         const book = &self.book;
+        errdefer book.close();
         self.part = null;
         self.seen = 0;
         self.pending = null;
@@ -583,6 +586,7 @@ pub const Reader = struct {
     pub fn close(self: *Reader) void {
         if (self.part) |*p| closePart(p);
         self.part = null;
+        self.book.close();
         self.row_cells.deinit();
         self.row_arena.deinit();
     }
@@ -660,6 +664,7 @@ pub const Reader = struct {
 
 pub fn sheetNames(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8) ![]const []const u8 {
     var one = Book{ .arena = arena, .path = path };
+    defer one.close();
     const book = &one;
     const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
@@ -1016,19 +1021,51 @@ test "a workbook replaced between two of its parts is refused, never one version
     try srv.start(@embedFile("../testdata/duckdb.xlsx"), false);
     defer srv.stop();
     srv.tagged = true;
+    var pad = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pad.deinit();
+    srv.data = try padded(pad.allocator(), srv.data);
     {
         var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer ar.deinit();
         (try Reader.open(ar.allocator(), std.testing.allocator, try srv.url(ar.allocator(), "/f.xlsx"), .{})).close();
     }
-    const all = srv.heads.load(.seq_cst) + srv.partial.load(.seq_cst);
+    const all = srv.requests();
+    try std.testing.expect(all > 4);
     srv.later = @embedFile("../testdata/openpyxl.xlsx");
-    for (2..all) |k| {
+    for (1..all) |k| {
         var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer ar.deinit();
-        srv.swap_at = srv.heads.load(.seq_cst) + srv.partial.load(.seq_cst) + k;
+        srv.swap_at = srv.requests() + k;
         try std.testing.expectError(error.FileChanged, Reader.open(ar.allocator(), std.testing.allocator, try srv.url(ar.allocator(), "/f.xlsx"), .{}));
     }
+}
+
+/// The archive `zip` with a megabyte between its members and its directory, so none of
+/// them comes with it.
+fn padded(arena: std.mem.Allocator, zip: []const u8) ![]const u8 {
+    const by = 1 << 20;
+    const end = std.mem.lastIndexOf(u8, zip, &std.zip.end_record_sig).?;
+    const cd = std.mem.readInt(u32, zip[end + 16 ..][0..4], .little);
+    const out = try arena.alloc(u8, zip.len + by);
+    @memset(out, 0);
+    @memcpy(out[0..cd], zip[0..cd]);
+    @memcpy(out[cd + by ..], zip[cd..]);
+    std.mem.writeInt(u32, out[by + end + 16 ..][0..4], cd + by, .little);
+    return out;
+}
+
+test "a small workbook over HTTP is read in one request, all its parts" {
+    const http_fake = @import("../../testing/http_fake.zig");
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(@embedFile("../testdata/duckdb.xlsx"), false);
+    defer srv.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const r = try Reader.open(a, std.testing.allocator, try srv.url(a, "/f.xlsx"), .{});
+    defer r.close();
+    while (try r.next(a)) |_| {}
+    try std.testing.expectEqual(@as(usize, 1), srv.requests());
 }
 
 /// `name:type,...` then one `|`-joined line per row, null as `∅`, for tests.

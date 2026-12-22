@@ -73,8 +73,8 @@ pub const ReaderSource = struct {
 
 /// Open `rd`'s parquet input as splittable, or null. Local files split at row groups,
 /// each footer checked here; a remote folder splits at files; a single remote file
-/// splits at row groups when it has two or more and its server honours range
-/// requests, each lane on its own connection over the footer read here.
+/// splits at row groups when it has two or more, each lane over the footer read here
+/// and on its own connection, or over the file's bytes when all of them came with it.
 /// `push_stages` stops before a map path's join, whose names are the join's.
 pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stages: []const ast.Stage, w: ast.Write, opts: RunOptions) anyerror!?Morsels {
     const arena = env.arena;
@@ -115,8 +115,9 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
 
     var items = std.array_list.Managed(PqItem).init(arena);
     var like: ?*const pqdecode.Reader = null;
+    const here = single and pqheld.arrived(env, path);
     if (single) {
-        if (!probe.src.rangesHonoured() or probe.md.row_groups.len < 2) {
+        if ((probe.src.arrived() and !here) or probe.md.row_groups.len < 2) {
             hold = pqheld.giveBack(env, probe);
             return null;
         }
@@ -151,7 +152,7 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
         .project = project,
         .bounds = bounds,
         .src_schema = try schemaPtr(arena, schema),
-        .max_lanes = if (!remote) std.math.maxInt(usize) else if (sftp.isUrl(path)) 4 else 8,
+        .max_lanes = if (!remote or here) std.math.maxInt(usize) else if (sftp.isUrl(path)) 4 else 8,
         .check_in_lane = remote and root != null,
         .like = like,
         .codes_only = try codesOnlyColumns(arena, push_stages),

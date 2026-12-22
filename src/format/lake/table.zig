@@ -292,11 +292,7 @@ pub inline fn refuse(comptime fmt: []const u8, args: anytype) anyerror {
 pub fn readWhole(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
     const span = trace.begin(.log_read, path);
     defer span.finish();
-    const src = try Bytes.open(arena, path);
-    defer src.close();
-    const n = std.math.cast(usize, src.size()) orelse return error.FileTooBig;
-    if (n == 0) return "";
-    return src.range(arena, 0, n);
+    return Bytes.readAll(arena, path);
 }
 
 /// `%XX` escapes decoded, as a log's URI paths need; a malformed escape is kept.

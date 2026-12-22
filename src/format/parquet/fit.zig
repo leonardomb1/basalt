@@ -288,7 +288,7 @@ pub const Layout = struct {
     /// read as their raw int64 so a copy keeps every digit.
     fn openFile(self: *const Layout, arena: std.mem.Allocator, file: File, names: []const []const u8, tree: *?*const vcol.SNode) !*Reader {
         if (self.mapping == null and self.variant_types.len == 0) return Reader.openAs(arena, file.path, .sized(file.size), names);
-        const src = try Bytes.openAs(arena, file.path, .sized(file.size));
+        const src = try Bytes.openEnd(arena, file.path, .sized(file.size));
         errdefer src.close();
         var footer_start: u64 = 0;
         var md = try parseFooterOf(arena, src, file.path, &footer_start);
@@ -309,7 +309,7 @@ pub const Layout = struct {
 /// projected to `names`: what reads a data or delete file's own columns aside
 /// from the table's scan.
 pub fn openMapped(arena: std.mem.Allocator, path: []const u8, size: ?u64, mapping: *const Mapping, names: []const []const u8) !*Reader {
-    const src = try Bytes.openAs(arena, path, .sized(size));
+    const src = try Bytes.openEnd(arena, path, .sized(size));
     errdefer src.close();
     var footer_start: u64 = 0;
     var md = try parseFooterOf(arena, src, path, &footer_start);

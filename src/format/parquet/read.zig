@@ -194,7 +194,7 @@ pub const Reader = struct {
     /// `openProjected` of the version `was` (`Bytes.openAs`), or of the size a table's
     /// log gave, which spares a remote file the request asking for it.
     pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version, want: ?[]const []const u8) !*Reader {
-        const src = try Bytes.openAs(arena, path, was);
+        const src = try Bytes.openEnd(arena, path, was);
         errdefer src.close();
         var footer_start: u64 = 0;
         const md = try parseFooterOf(arena, src, path, &footer_start);
@@ -268,11 +268,12 @@ pub const Reader = struct {
         return self;
     }
 
-    /// A reader of `path` over the footer and projection `like` already parsed, on
-    /// its own connection: a lane of a split file, which then asks for neither the
-    /// size nor the footer again, and is refused a file put in its place since.
+    /// A reader of `path` over the footer and projection `like` already parsed, and
+    /// over the bytes it has in memory: a lane of a split file, which then asks for
+    /// neither the size nor the footer again, and is refused a file put in its place
+    /// since.
     pub fn openLike(arena: std.mem.Allocator, path: []const u8, like: *const Reader) !*Reader {
-        const src = try Bytes.openAs(arena, path, like.src.version());
+        const src = try like.src.share(arena) orelse try Bytes.openAs(arena, path, like.src.version());
         errdefer src.close();
         const self = try arena.create(Reader);
         self.* = .{
@@ -595,6 +596,26 @@ test "data page v2 with DELTA encodings decodes to the same values as v1" {
     try testing.expectEqualStrings("row-59", b.columns[1].getValue(59).string);
     try testing.expectEqual(@as(f64, 88.5), b.columns[2].getValue(59).float);
     try testing.expectEqual(true, b.columns[3].getValue(0).bool);
+}
+
+test "a small remote file is read by every lane from the one request that opened it" {
+    const http_fake = @import("../../testing/http_fake.zig");
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(fx_v2, false);
+    defer srv.stop();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const r = try Reader.open(a, try srv.url(a, "/v2.parquet"));
+    defer r.close();
+    const lane = try Reader.openLike(a, r.path, r);
+    defer lane.close();
+    for ([_]*Reader{ r, lane }) |x| {
+        const b = (try x.next(a)).?;
+        try testing.expectEqual(@as(usize, 60), b.len);
+        try testing.expectEqualStrings("row-59", b.columns[1].getValue(59).string);
+    }
+    try testing.expectEqual(@as(usize, 1), srv.requests());
 }
 
 test "a lane's reader refuses a file put in place of the one its footer came from" {

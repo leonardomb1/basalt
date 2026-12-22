@@ -93,8 +93,7 @@ pub const Response = struct {
     retry_after_ms: ?u64 = null,
     content_length: ?u64 = null,
     modified_ms: ?i64 = null,
-    /// The whole object's length, as a 206's `Content-Range` gives it.
-    total: ?u64 = null,
+    range: ?ContentRange = null,
 
     /// `head`'s status and the headers kept of it, copied into `arena`: reading the
     /// body invalidates the head's strings.
@@ -105,7 +104,7 @@ pub const Response = struct {
             if (std.ascii.eqlIgnoreCase(h.name, "etag")) out.etag = try arena.dupe(u8, h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) out.retry_after_ms = retryAfterMs(h.value);
             if (std.ascii.eqlIgnoreCase(h.name, "last-modified")) out.modified_ms = httpDateMs(h.value);
-            if (std.ascii.eqlIgnoreCase(h.name, "content-range")) out.total = rangeTotal(h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "content-range")) out.range = ContentRange.parse(h.value);
         }
         return out;
     }
@@ -115,12 +114,25 @@ pub const Response = struct {
     }
 };
 
-/// The length after the `/` of a `Content-Range` (`bytes 0-9/100`, `bytes */100`),
-/// null for `*`.
-fn rangeTotal(value: []const u8) ?u64 {
-    const at = std.mem.lastIndexOfScalar(u8, value, '/') orelse return null;
-    return std.fmt.parseInt(u64, std.mem.trim(u8, value[at + 1 ..], " \t"), 10) catch null;
-}
+/// A 206's `Content-Range` (`bytes 0-9/100`): the first and last byte sent and the
+/// whole object's length, null where the server gives `*` for it.
+pub const ContentRange = struct {
+    from: u64,
+    to: u64,
+    total: ?u64,
+
+    fn parse(value: []const u8) ?ContentRange {
+        const v = std.mem.trim(u8, value, " \t");
+        if (!std.ascii.startsWithIgnoreCase(v, "bytes ")) return null;
+        const dash = std.mem.indexOfScalar(u8, v, '-') orelse return null;
+        const slash = std.mem.indexOfScalarPos(u8, v, dash, '/') orelse return null;
+        return .{
+            .from = std.fmt.parseInt(u64, std.mem.trimLeft(u8, v[6..dash], " "), 10) catch return null,
+            .to = std.fmt.parseInt(u64, v[dash + 1 .. slash], 10) catch return null,
+            .total = std.fmt.parseInt(u64, v[slash + 1 ..], 10) catch null,
+        };
+    }
+};
 
 /// An HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`, the form stores send) as
 /// milliseconds since the epoch; null for any other text.
@@ -566,6 +578,8 @@ pub fn listPages(arena: std.mem.Allocator, spec: ListSpec, ctx: anytype, comptim
 pub const Provider = struct {
     scheme: scheme.Scheme,
     empty_prefix: anyerror,
+    /// Whether the store reads `Range: bytes=-n` as an object's last `n` bytes.
+    suffix_ranges: bool = true,
     vtable: *const VTable,
 
     pub const VTable = struct {
@@ -721,14 +735,18 @@ pub fn writer(w: anytype) Writer {
     return .{ .io = &w.interface, .ptr = w, .vtable = &Adapter.vt };
 }
 
-/// The ETag of the object at `url` as it stands, by a HEAD on a client of its own;
+/// An ETag as versions are compared by it: a weak one as its strong form, as a store
+/// may answer a HEAD with one and a GET with the other.
+pub fn bareTag(etag: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, etag, "W/")) etag[2..] else etag;
+}
+
+/// The ETag of the object at `url` as it stands, by a HEAD on the shared client;
 /// null for a path that is no object or a store that gives none.
 pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
     if (!isUrl(url)) return null;
     const obj = try parse(arena, url);
-    var client = http_client.initClient(platform.gpa);
-    defer client.deinit();
-    return obj.etag(arena, &client);
+    return obj.etag(arena, http_client.shared());
 }
 
 /// The error an upload made under `If-Match` meets when the store holds another

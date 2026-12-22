@@ -23,6 +23,10 @@
 //!   reader overflowed adding the chunk's CRLF to it.
 //! - A chunk size is hex digits only, at least one, within u64; std read the
 //!   letters g-z as digits 16-35 and let some 17-digit sizes wrap.
+//! - A redirect from `http` to `https` loads the CA roots first, as a request that
+//!   starts at `https` does; std handshook with none.
+//! - A kept connection the server closed or spoke on while it was idle, or idle past
+//!   `idle_max_ms`, is dropped rather than sent a request; std found out by losing it.
 //! - A response that cannot carry a body reads as an empty reader of its own;
 //!   std handed out `Reader.ending`, a const cast writable, so reading it faulted.
 //!
@@ -34,6 +38,7 @@ const std = @import("std");
 const TlsClient = @import("tls_client.zig");
 const driver = @import("../exec/driver.zig");
 const netconn = @import("conn.zig");
+const platform = @import("../base/platform.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 const http = std.http;
@@ -96,6 +101,10 @@ https_proxy: ?*Proxy = null,
 /// written) or `*` for every host.
 no_proxy: []const []const u8 = &.{},
 
+/// The longest a kept connection stays idle and is still sent a request. A path that
+/// drops it (NAT, a balancer) may say nothing, which would only show as a timeout.
+const idle_max_ms = 60_000;
+
 /// A Least-Recently-Used cache of open connections to be reused.
 pub const ConnectionPool = struct {
     mutex: std.Thread.Mutex = .{},
@@ -121,13 +130,22 @@ pub const ConnectionPool = struct {
         pool.mutex.lock();
         defer pool.mutex.unlock();
 
+        const now = std.time.milliTimestamp();
         var next = pool.free.last;
-        while (next) |node| : (next = node.prev) {
+        while (next) |node| {
+            next = node.prev;
             const connection: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             if (connection.protocol != criteria.protocol) continue;
             if (connection.port != criteria.port) continue;
 
             if (!std.ascii.eqlIgnoreCase(connection.host(), criteria.host)) continue;
+
+            if (!connection.usable(now)) {
+                pool.free.remove(node);
+                pool.free_len -= 1;
+                connection.destroy();
+                continue;
+            }
 
             pool.acquireUnsafe(connection);
             return connection;
@@ -171,6 +189,7 @@ pub const ConnectionPool = struct {
             popped.destroy();
         }
 
+        connection.freed_ms = std.time.milliTimestamp();
         if (connection.proxied) {
             pool.free.prepend(&connection.pool_node);
         } else {
@@ -273,6 +292,8 @@ pub const Connection = struct {
     proxied: bool,
     closing: bool,
     protocol: Protocol,
+    /// When it was last put back in the pool.
+    freed_ms: i64 = 0,
 
     const Plain = struct {
         connection: Connection,
@@ -412,6 +433,16 @@ pub const Connection = struct {
 
     fn getStream(c: *Connection) net.Stream {
         return c.stream_reader.getStream();
+    }
+
+    /// Whether a connection idle since `freed_ms` can carry a request at `now`: not past
+    /// `idle_max_ms`, nor with anything to read, be it its end or bytes that answer no
+    /// request.
+    pub fn usable(c: *Connection, now: i64) bool {
+        if (now -| c.freed_ms > idle_max_ms) return false;
+        if (comptime !platform.net) return true;
+        var fds = [_]std.posix.pollfd{.{ .fd = c.getStream().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        return (std.posix.poll(&fds, 0) catch 1) == 0;
     }
 
     fn host(c: *Connection) []u8 {
@@ -1347,6 +1378,7 @@ pub const Request = struct {
         HttpChunkTruncated,
         HttpHeadersOversize,
         UnsupportedUriScheme,
+        CertificateBundleLoadFailure,
 
         /// Sending the request failed. Error code can be found on the
         /// `Connection` object.
@@ -1485,6 +1517,7 @@ pub const Request = struct {
             return error.RedirectRequiresResend;
         }
 
+        if (protocol == .tls) try r.client.loadRoots();
         const new_connection = try r.client.connect(new_host, uriPort(new_uri, protocol), protocol);
         r.uri = new_uri;
         r.connection = new_connection;
@@ -1631,6 +1664,18 @@ pub const basic_authorization = struct {
         try out.print("Basic {b64}", .{w.buffered()});
     }
 };
+
+/// Loads the system's CA roots into the bundle unless it has its certificates already.
+///
+/// Threadsafe.
+pub fn loadRoots(client: *Client) error{CertificateBundleLoadFailure}!void {
+    if (!@atomicLoad(bool, &client.next_https_rescan_certs, .acquire)) return;
+    client.ca_bundle_mutex.lock();
+    defer client.ca_bundle_mutex.unlock();
+    if (!client.next_https_rescan_certs) return;
+    client.ca_bundle.rescan(client.allocator) catch return error.CertificateBundleLoadFailure;
+    @atomicStore(bool, &client.next_https_rescan_certs, false, .release);
+}
 
 pub const ConnectTcpError = Allocator.Error || error{
     ConnectionRefused,
@@ -2001,16 +2046,7 @@ pub fn request(
 
     if (protocol == .tls) {
         if (disable_tls) unreachable;
-        if (@atomicLoad(bool, &client.next_https_rescan_certs, .acquire)) {
-            client.ca_bundle_mutex.lock();
-            defer client.ca_bundle_mutex.unlock();
-
-            if (client.next_https_rescan_certs) {
-                client.ca_bundle.rescan(client.allocator) catch
-                    return error.CertificateBundleLoadFailure;
-                @atomicStore(bool, &client.next_https_rescan_certs, false, .release);
-            }
-        }
+        try client.loadRoots();
     }
 
     const connection = options.connection orelse c: {

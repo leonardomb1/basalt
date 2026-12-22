@@ -240,7 +240,7 @@ pub fn load(arena: std.mem.Allocator, r: *const Ref, rows: u64) !roaring.Bitmap 
 /// A stored deletion vector's bytes (magic and bitmap), its framing checked.
 fn stored(arena: std.mem.Allocator, r: *const Ref) ![]const u8 {
     const path = try location(arena, r.root, r.d);
-    const src = Bytes.open(arena, path) catch |e| {
+    const src = Bytes.openEnd(arena, path, null) catch |e| {
         if (e == error.OutOfMemory) return e;
         return bad(r, "file `{s}` could not be opened ({s})", .{ below(path, r.root), @errorName(e) });
     };

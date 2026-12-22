@@ -70,9 +70,7 @@ pub fn listRaw(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
         const names = if (sftp.isUrl(path)) try sftp.listPrefix(arena, path) else try smb.listPrefix(arena, path);
         for (names) |n| try out.append(try std.mem.concat(arena, u8, &.{ path, n }));
     } else if (objstore.isUrl(path)) {
-        var client = http_client.initClient(arena);
-        defer client.deinit();
-        try out.appendSlice(try objstore.listPrefix(arena, &client, path));
+        try out.appendSlice(try objstore.listPrefix(arena, http_client.shared(), path));
     } else {
         var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
         defer dir.close();

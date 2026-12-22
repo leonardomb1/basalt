@@ -121,6 +121,31 @@ pub const Bytes = union(enum) {
         return .{ .file = .{ .f = f, .version = now } };
     }
 
+    /// `openAs` for a reader that starts at the file's end (`Remote.openEnd`).
+    pub fn openEnd(arena: std.mem.Allocator, path: []const u8, was: ?Version) !Bytes {
+        if (comptime !platform.net) return openAs(arena, path, was);
+        return if (isRemote(path)) .{ .remote = try Remote.openEnd(arena, path, was) } else openAs(arena, path, was);
+    }
+
+    /// Another reader of the same version of the file, for any thread, with its own
+    /// `close`: over the bytes in memory, a remote file's rest over requests of its
+    /// own. Null when it needs a source of its own (`openAs`).
+    pub fn share(self: Bytes, arena: std.mem.Allocator) !?Bytes {
+        return switch (self) {
+            .memory => self,
+            .remote => |r| .{ .remote = try r.share(arena) orelse return null },
+            else => null,
+        };
+    }
+
+    /// All of the file at `path`, over HTTP in one request.
+    pub fn readAll(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+        if (comptime platform.net) if (isRemote(path)) return Remote.readAll(arena, path);
+        const b = try open(arena, path);
+        defer b.close();
+        return b.range(arena, 0, std.math.cast(usize, b.size()) orelse return error.FileTooBig);
+    }
+
     /// What the file is so far known to be, for a later `openAs`.
     pub fn version(self: Bytes) Version {
         return switch (self) {
@@ -137,16 +162,17 @@ pub const Bytes = union(enum) {
     pub fn coalesces(self: Bytes) bool {
         return switch (self) {
             .memory, .file => false,
-            .remote, .sftp, .smb => true,
+            .remote => |r| !r.whole,
+            .sftp, .smb => true,
         };
     }
 
-    /// Whether ranges are read as ranges: false once a server answered a range
-    /// request with the whole file, which a second reader would download again.
-    pub fn rangesHonoured(self: Bytes) bool {
+    /// Whether every byte has come over the network already: a small file's with its
+    /// end, any file's from a server that answers a range with all of it.
+    pub fn arrived(self: Bytes) bool {
         return switch (self) {
-            .remote => |r| r.whole == null,
-            else => true,
+            .remote => |r| r.whole,
+            else => false,
         };
     }
 
@@ -193,12 +219,16 @@ pub const Bytes = union(enum) {
         switch (self) {
             .memory => {},
             .file => |x| x.f.close(),
-            .remote => |r| r.client.deinit(),
+            .remote => |r| r.close(),
             .sftp => |f| f.close(),
             .smb => |f| f.close(),
         }
     }
 };
+
+/// How much of its end an open asks for when that is what is read first: a Parquet
+/// footer or an archive's directory nearly always, and a small file whole.
+const end_len = 512 << 10;
 
 pub const Remote = struct {
     arena: std.mem.Allocator,
@@ -210,8 +240,17 @@ pub const Remote = struct {
     total: u64,
     /// The ETag every answer must carry, once one has.
     etag: ?[]const u8 = null,
-    whole: ?[]const u8 = null,
-    repaired: bool = false,
+    /// The bytes already here, those from `here_from` on: the file's end, or all of
+    /// it once `whole`. They live in `mem`, or in that of the reader `from`, which
+    /// stays open for them.
+    here: []const u8 = "",
+    here_from: u64 = 0,
+    whole: bool = false,
+    mem: std.heap.ArenaAllocator = .init(platform.gpa),
+    from: ?*Remote = null,
+    readers: std.atomic.Value(u32) = .init(1),
+    /// The client in place of the shared one after a failed TLS handshake.
+    own: ?*HttpClient = null,
     sleep: objstore.Sleep = std.Thread.sleep,
 
     /// Sizes the object by HEAD; without a length it fetches the whole object once.
@@ -221,43 +260,145 @@ pub const Remote = struct {
 
     /// `open` of the version `was`, taking its size rather than asking for it.
     pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version) !*Remote {
-        const client = try arena.create(HttpClient);
-        client.* = http_client.initClient(arena);
+        const self = try init(arena, path, was);
+        errdefer self.close();
+        if (was == null) try self.measure(arena);
+        return self;
+    }
+
+    /// `openAs` with the file's last `end_len` bytes, in one request where its length
+    /// can come with them: a range counted from the end, which a few servers do not
+    /// read so and are then asked for the length first.
+    pub fn openEnd(arena: std.mem.Allocator, path: []const u8, was: ?Version) !*Remote {
+        const self = try init(arena, path, was);
+        errdefer self.close();
+        if (was == null) {
+            if ((if (self.object) |o| o.provider.suffix_ranges else true) and try self.fetchSuffix()) return self;
+            try self.measure(arena);
+        }
+        const n: usize = @intCast(@min(self.total, end_len));
+        if (self.whole or n == 0) return self;
+        const end = try self.read(self.mem.allocator(), self.total - n, n);
+        if (!self.whole) self.keep(end, self.total - n);
+        return self;
+    }
+
+    fn init(arena: std.mem.Allocator, path: []const u8, was: ?Version) !*Remote {
         const self = try arena.create(Remote);
-        self.* = .{ .arena = arena, .client = client, .url = path, .path = path, .total = 0 };
+        self.* = .{ .arena = arena, .client = undefined, .url = path, .path = path, .total = 0 };
+        if (was) |w| {
+            self.total = w.size;
+            self.etag = w.etag;
+        }
         if (objstore.isUrl(path)) {
             const o = try objstore.parse(arena, path);
             self.object = o;
             self.url = o.url;
         }
+        self.client = http_client.shared();
+        return self;
+    }
 
-        if (was) |w| {
-            self.total = w.size;
-            self.etag = w.etag;
-            return self;
-        }
+    pub fn close(self: *Remote) void {
+        if (self.readers.fetchSub(1, .acq_rel) != 1) return;
+        if (self.own) |c| c.deinit();
+        self.mem.deinit();
+        if (self.from) |r| r.close();
+    }
+
+    /// Another reader of the same version, over the bytes already here and the same
+    /// client. A closed reader shares those of the one it was shared from; null once
+    /// that is closed too.
+    fn share(self: *Remote, arena: std.mem.Allocator) !?*Remote {
+        var r = self;
+        while (r.readers.load(.acquire) == 0) r = r.from orelse return null;
+        const n = try arena.create(Remote);
+        n.* = .{
+            .arena = arena,
+            .client = r.client,
+            .url = r.url,
+            .path = r.path,
+            .object = r.object,
+            .total = r.total,
+            .etag = r.etag,
+            .here = r.here,
+            .here_from = r.here_from,
+            .whole = r.whole,
+            .from = r,
+        };
+        _ = r.readers.fetchAdd(1, .acq_rel);
+        return n;
+    }
+
+    fn keep(self: *Remote, bytes: []const u8, from: u64) void {
+        self.here = bytes;
+        self.here_from = from;
+        self.whole = from == 0;
+    }
+
+    pub fn readAll(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+        const self = try init(arena, path, null);
+        defer self.close();
+        return self.fetchWhole(arena);
+    }
+
+    fn fetchWhole(self: *Remote, arena: std.mem.Allocator) ![]const u8 {
+        const res = try self.send(arena, .GET, "", null);
+        if (res.code != 200) return self.statusError(res.code, res.body);
+        try self.sameVersion(res);
+        return res.body;
+    }
+
+    fn measure(self: *Remote, arena: std.mem.Allocator) !void {
         if (self.contentLength(arena)) |n| {
             self.total = n;
         } else |e| {
             if (objstore.transient(e)) return e;
-            const body = try self.fetchWhole(arena);
-            self.whole = body;
+            const body = try self.fetchWhole(self.mem.allocator());
+            self.keep(body, 0);
             self.total = body.len;
         }
-        return self;
     }
 
-    /// Slices `whole` once a 200 supplied it, never past its real length, which may
-    /// disagree with HEAD's.
+    /// Asks for the end and learns the length with it; false when the server answers
+    /// with anything else, its body then not read past `end_len`.
+    fn fetchSuffix(self: *Remote) !bool {
+        const range = std.fmt.comptimePrint("bytes=-{d}", .{end_len});
+        const res = self.send(self.mem.allocator(), .GET, range, end_len) catch |e| return if (e == error.HttpBodyTooLarge) false else e;
+        switch (res.code) {
+            200 => {
+                self.total = res.body.len;
+                self.keep(res.body, 0);
+            },
+            206 => {
+                const r = res.range orelse return false;
+                const n = r.total orelse return false;
+                if (r.to +| 1 != n or r.from +| res.body.len != n) return false;
+                self.total = n;
+                self.keep(res.body, r.from);
+            },
+            401, 403, 404 => return self.statusError(res.code, res.body),
+            else => return false,
+        }
+        try self.sameVersion(res);
+        return true;
+    }
+
+    /// `len` bytes from `off` when they are here already, borrowed until `close`. All
+    /// of a `whole` file is, and nothing past its real length, which may disagree with
+    /// a HEAD's.
+    pub fn held(self: *const Remote, off: u64, len: usize) !?[]const u8 {
+        if (off < self.here_from or !fits(off - self.here_from, len, self.here.len))
+            return if (self.whole) error.ByteRangeOutOfFile else null;
+        return self.here[@intCast(off - self.here_from)..][0..len];
+    }
+
     pub fn read(self: *Remote, arena: std.mem.Allocator, off: u64, len: usize) ![]const u8 {
         if (len == 0) return "";
-        if (self.whole) |w| {
-            if (!fits(off, len, w.len)) return error.ByteRangeOutOfFile;
-            return w[@intCast(off)..][0..len];
-        }
+        if (try self.held(off, len)) |b| return arena.dupe(u8, b);
 
         const hdr = try msgfmt.allocPrint(arena, "bytes={d}-{d}", .{ off, off + len - 1 });
-        const res = try self.send(arena, .GET, hdr);
+        const res = try self.send(arena, .GET, hdr, null);
         switch (res.code) {
             206 => {
                 try self.sameVersion(res);
@@ -266,10 +407,8 @@ pub const Remote = struct {
             },
             200 => {
                 try self.sameVersion(res);
-                const kept = try self.arena.dupe(u8, res.body);
-                self.whole = kept;
-                if (!fits(off, len, kept.len)) return error.ByteRangeOutOfFile;
-                return kept[@intCast(off)..][0..len];
+                self.keep(try self.mem.allocator().dupe(u8, res.body), 0);
+                return self.read(arena, off, len);
             },
             else => return self.statusError(res.code, res.body),
         }
@@ -280,10 +419,10 @@ pub const Remote = struct {
     /// an ETag names the version.
     pub fn sameVersion(self: *Remote, res: objstore.Response) !void {
         if (res.etag.len == 0) {
-            if (res.total) |n| if (n != self.total) return changed(self.path);
+            if (res.range) |r| if (r.total) |n| if (n != self.total) return changed(self.path);
             return;
         }
-        const tag = if (std.mem.startsWith(u8, res.etag, "W/")) res.etag[2..] else res.etag;
+        const tag = objstore.bareTag(res.etag);
         const was = self.etag orelse {
             self.etag = try self.arena.dupe(u8, tag);
             return;
@@ -291,24 +430,23 @@ pub const Remote = struct {
         if (!std.mem.eql(u8, was, tag)) return changed(self.path);
     }
 
-    fn fetchWhole(self: *Remote, arena: std.mem.Allocator) ![]const u8 {
-        const res = try self.send(arena, .GET, "");
-        if (res.code != 200) return self.statusError(res.code, res.body);
-        try self.sameVersion(res);
-        return res.body;
-    }
-
-    /// A failed TLS handshake is retried once after repairing the CA bundle.
+    /// A failed TLS handshake is retried once on a client of the reader's own, its CA
+    /// bundle repaired.
     fn send(
         self: *Remote,
         arena: std.mem.Allocator,
         method: std.http.Method,
         range_hdr: []const u8,
+        max_body: ?usize,
     ) !objstore.Response {
-        return self.retrying(arena, method, range_hdr) catch |e| switch (e) {
+        return self.retrying(arena, method, range_hdr, max_body) catch |e| switch (e) {
             error.TlsInitializationFailed => {
-                if (!http_client.repairOnce(self.client, &self.repaired, self.url)) return e;
-                return self.retrying(arena, method, range_hdr);
+                if (self.own != null) return e;
+                const c = try self.arena.create(HttpClient);
+                c.* = http_client.repaired(platform.gpa, self.url) orelse return e;
+                self.own = c;
+                self.client = c;
+                return self.retrying(arena, method, range_hdr, max_body);
             },
             else => e,
         };
@@ -323,20 +461,22 @@ pub const Remote = struct {
         arena: std.mem.Allocator,
         method: std.http.Method,
         range_hdr: []const u8,
+        max_body: ?usize,
     ) !objstore.Response {
         var out: objstore.Response = undefined;
         var prng = objstore.jitterPrng();
-        const Ctx = struct { r: *Remote, arena: std.mem.Allocator, method: std.http.Method, range_hdr: []const u8, out: *objstore.Response };
+        const Ctx = struct { r: *Remote, arena: std.mem.Allocator, method: std.http.Method, range_hdr: []const u8, max_body: ?usize, out: *objstore.Response };
         try objstore.retry(.{ .rand = prng.random(), .sleep = self.sleep }, Ctx{
             .r = self,
             .arena = arena,
             .method = method,
             .range_hdr = range_hdr,
+            .max_body = max_body,
             .out = &out,
         }, struct {
             fn attempt(c: Ctx) !objstore.Verdict {
                 const extra = try c.r.headers(c.arena, c.method, c.range_hdr);
-                const resp = try objstore.exchange(c.arena, c.r.client, .{ .method = c.method, .url = c.r.url, .headers = extra, .identity = true });
+                const resp = try objstore.exchange(c.arena, c.r.client, .{ .method = c.method, .url = c.r.url, .headers = extra, .identity = true, .max_body = c.max_body });
                 c.out.* = resp;
                 if (objstore.retriable(resp.code)) return resp.failed(c.r.statusError(resp.code, resp.body));
                 return .done;
@@ -360,7 +500,7 @@ pub const Remote = struct {
     }
 
     fn contentLength(self: *Remote, arena: std.mem.Allocator) !u64 {
-        const r = try self.send(arena, .HEAD, "");
+        const r = try self.send(arena, .HEAD, "", null);
         if (r.code != 200) return error.HeadUnsupported;
         const n = r.content_length orelse return error.HeadUnsupported;
         try self.sameVersion(r);
@@ -411,6 +551,114 @@ test "a remote file replaced between two reads is refused by its ETag, or by its
         defer b.close();
         try testing.expectEqualStrings("3456", try b.range(a, 3, 4));
         try testing.expectError(error.FileChanged, b.range(a, 3, 4));
+    }
+}
+
+test "a file opened at its end costs one request: the end, the length and the version" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const data = try a.alloc(u8, end_len + 1000);
+    for (data, 0..) |*x, i| x.* = @truncate(i *% 31 >> 3);
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(data, false);
+    defer srv.stop();
+    srv.tagged = true;
+    const url = try srv.url(a, "/x.parquet");
+    const b = try Bytes.openEnd(a, url, null);
+    defer b.close();
+    try testing.expectEqual(@as(u64, data.len), b.size());
+    try testing.expect(b.version().etag != null and !b.arrived());
+    try testing.expectEqualSlices(u8, data[1000..], try b.range(a, 1000, end_len));
+    try testing.expectEqual(@as(usize, 1), srv.requests());
+    try testing.expectEqualSlices(u8, data[990..1010], try b.range(a, 990, 20));
+    try testing.expectEqual(@as(usize, 2), srv.requests());
+
+    const known = try Bytes.openEnd(a, url, b.version());
+    defer known.close();
+    try testing.expectEqualSlices(u8, data[1000..], try known.range(a, 1000, end_len));
+    try testing.expectEqual(@as(usize, 3), srv.requests());
+    try testing.expectEqual(@as(usize, 0), srv.heads.load(.seq_cst));
+}
+
+test "files opened at one host take over each other's connection, and one the server closed is not sent a request" {
+    const http_std = @import("../net/http_std.zig");
+    for ([_]struct { per: usize, conns: usize }{ .{ .per = 8, .conns = 1 }, .{ .per = 2, .conns = 3 } }) |c| {
+        var ar = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var srv: http_fake.KeepServer = undefined;
+        try srv.start(c.per);
+        defer srv.stop();
+        for (0..5) |i| {
+            const b = try Bytes.openEnd(a, try srv.url(a, try std.fmt.allocPrint(a, "/{d}", .{i})), null);
+            defer b.close();
+            try testing.expectEqualStrings("x", try b.range(a, 0, 1));
+            if (srv.count.load(.seq_cst) % c.per == 0) std.Thread.sleep(20 * std.time.ns_per_ms);
+        }
+        try testing.expectEqual(c.conns, srv.conns.load(.seq_cst));
+        try testing.expectEqual(@as(usize, 5), srv.count.load(.seq_cst));
+    }
+
+    var srv: http_fake.KeepServer = undefined;
+    try srv.start(8);
+    defer srv.stop();
+    var client = http_client.initClient(testing.allocator);
+    defer client.deinit();
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const url = try srv.url(a, "/x");
+    _ = try objstore.exchange(a, &client, .{ .method = .GET, .url = url });
+    const kept: *http_std.Connection = @alignCast(@fieldParentPtr("pool_node", client.connection_pool.free.first.?));
+    try testing.expect(kept.usable(std.time.milliTimestamp()));
+    try testing.expect(!kept.usable(std.time.milliTimestamp() + 61_000));
+
+    var once: http_fake.KeepServer = undefined;
+    try once.start(1);
+    defer once.stop();
+    for (0..3) |_| {
+        _ = try objstore.exchange(a, &client, .{ .method = .GET, .url = try once.url(a, "/x") });
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    try testing.expectEqual(@as(usize, 3), once.conns.load(.seq_cst));
+}
+
+test "a small file comes whole with its end, for every reader that shares it; one server reads no suffix, another no range at all" {
+    const small = "0123456789";
+    const large = "0123456789" ** (end_len / 8);
+    for ([_]struct { data: []const u8, ignore_range: bool, ignore_suffix: bool, opened: usize, whole: bool }{
+        .{ .data = small, .ignore_range = false, .ignore_suffix = false, .opened = 1, .whole = true },
+        .{ .data = small, .ignore_range = false, .ignore_suffix = true, .opened = 1, .whole = true },
+        .{ .data = small, .ignore_range = true, .ignore_suffix = true, .opened = 1, .whole = true },
+        .{ .data = large, .ignore_range = false, .ignore_suffix = true, .opened = 3, .whole = false },
+        .{ .data = large, .ignore_range = true, .ignore_suffix = true, .opened = 3, .whole = true },
+        .{ .data = "", .ignore_range = false, .ignore_suffix = false, .opened = 1, .whole = true },
+    }) |c| {
+        var ar = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var srv: http_fake.RangeServer = undefined;
+        try srv.start(c.data, c.ignore_range);
+        defer srv.stop();
+        srv.ignore_suffix = c.ignore_suffix;
+        const b = try Bytes.openEnd(a, try srv.url(a, "/x"), null);
+        try testing.expectEqual(c.opened, srv.requests());
+        try testing.expectEqual(@as(u64, c.data.len), b.size());
+        try testing.expectEqual(c.whole, b.arrived());
+        const r = (try b.share(a)).?;
+        b.close();
+        try testing.expectEqual(c.whole, r.arrived());
+        const end = @min(c.data.len, end_len);
+        try testing.expectEqualStrings(c.data[c.data.len - end ..], try r.range(a, c.data.len - end, end));
+        try testing.expectError(error.ByteRangeOutOfFile, r.range(a, 1, c.data.len));
+        const last = (try r.share(a)).?;
+        r.close();
+        const again = (try r.share(a)).?;
+        last.close();
+        again.close();
+        try testing.expect(try r.share(a) == null);
+        try testing.expectEqual(c.opened, srv.requests());
     }
 }
 
@@ -468,7 +716,8 @@ test "a remote whole-body read refuses to slice past the body it was given" {
         .client = &client,
         .url = "http://example/x.parquet",
         .total = 100000,
-        .whole = "0123456789",
+        .here = "0123456789",
+        .whole = true,
     };
     try testing.expectEqualStrings("234", try r.read(a, 2, 3));
     try testing.expectError(error.ByteRangeOutOfFile, r.read(a, 99992, 8));

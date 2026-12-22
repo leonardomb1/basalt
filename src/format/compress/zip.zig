@@ -85,10 +85,6 @@ fn isMax(v: anytype) bool {
     return v == std.math.maxInt(@TypeOf(v));
 }
 
-fn openBytes(arena: std.mem.Allocator, path: []const u8) !pqdecode.Bytes {
-    return pqdecode.Bytes.open(arena, path);
-}
-
 /// Every data member in central-directory order; directory entries are dropped.
 /// Zip64 widens only the fields that overflowed, in a fixed order.
 fn directory(arena: std.mem.Allocator, src: pqdecode.Bytes) ![]const Entry {
@@ -175,7 +171,7 @@ fn directory(arena: std.mem.Allocator, src: pqdecode.Bytes) ![]const Entry {
 }
 
 pub fn names(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
-    const src = try openBytes(arena, path);
+    const src = try pqdecode.Bytes.openEnd(arena, path, null);
     defer src.close();
     const entries = try directory(arena, src);
     const out = try arena.alloc([]const u8, entries.len);
@@ -186,26 +182,35 @@ pub fn names(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
 /// Open `want` inside `path`, or the archive's only member when `want` is null.
 pub fn openMember(arena: std.mem.Allocator, path: []const u8, want: ?[]const u8) !*Member {
     var one = Archive{ .arena = arena, .path = path };
+    defer one.close();
     return one.member(arena, want);
 }
 
 /// An archive read member by member: its directory is read once, by the first, and
 /// a later member out of another version of the file is refused (`bytes.Version`),
-/// as a workbook's parts are of no use mixed. `arena` outlives every member.
+/// as a workbook's parts are of no use mixed. What comes with the directory of one over
+/// HTTP, all of a small one, is kept for the other members. `arena` outlives every member.
 pub const Archive = struct {
     arena: std.mem.Allocator,
     path: []const u8,
+    here: ?pqdecode.Bytes = null,
     seen: ?struct { version: pqdecode.Version, entries: []const Entry } = null,
 
     /// Opens `want`, or the only member when it is null, on `arena`.
     pub fn member(self: *Archive, arena: std.mem.Allocator, want: ?[]const u8) !*Member {
-        const src = try pqdecode.Bytes.openAs(arena, self.path, if (self.seen) |s| s.version else null);
+        const src = if (self.here) |b| (try b.share(arena)).? else if (self.seen) |s| try pqdecode.Bytes.openAs(arena, self.path, s.version) else try pqdecode.Bytes.openEnd(self.arena, self.path, null);
         errdefer src.close();
         if (self.seen == null) {
             const entries = try directory(self.arena, src);
             self.seen = .{ .version = try src.version().dupe(self.arena), .entries = entries };
+            self.here = try src.share(self.arena);
         }
         return memberOf(arena, src, self.seen.?.entries, want);
+    }
+
+    pub fn close(self: *Archive) void {
+        if (self.here) |b| b.close();
+        self.here = null;
     }
 };
 
@@ -242,10 +247,9 @@ fn memberOf(arena: std.mem.Allocator, src: pqdecode.Bytes, entries: []const Entr
             break :blk &m.body.file.interface;
         },
         .remote => |rm| blk: {
-            if (rm.whole != null or e.compressed_size == 0) {
-                const w = rm.whole orelse "";
-                if (e.compressed_size > 0 and !fits(data_off, e.compressed_size, w.len)) return Error.ZipBadFileOffset;
-                m.body = .{ .fixed = .fixed(if (e.compressed_size == 0) "" else w[@intCast(data_off)..][0..@intCast(e.compressed_size)]) };
+            const here = if (e.compressed_size == 0) "" else if (std.math.cast(usize, e.compressed_size)) |n| rm.held(data_off, n) catch return Error.ZipBadFileOffset else null;
+            if (here) |w| {
+                m.body = .{ .fixed = .fixed(w) };
                 break :blk &m.body.fixed;
             }
             break :blk try streamRange(arena, m, rm, data_off, e.compressed_size);
@@ -326,7 +330,10 @@ fn streamRange(arena: std.mem.Allocator, m: *Member, rm: *pqdecode.Remote, off: 
     m.body = .{ .http = .{ .req = undefined, .response = undefined, .redirect_buf = undefined } };
     const h = &m.body.http;
     h.req = try rm.client.request(.GET, uri, .{ .privileged_headers = extra, .headers = .{ .accept_encoding = .omit } });
-    errdefer h.req.deinit();
+    errdefer {
+        if (h.req.connection) |c| c.closing = true;
+        h.req.deinit();
+    }
     try h.req.sendBodiless();
     h.response = try h.req.receiveHead(&h.redirect_buf);
     const head = try objstore.Response.ofHead(arena, &h.response.head);
@@ -444,8 +451,12 @@ test "openMember: an archive replaced after its directory was read is refused, n
     const at = std.mem.indexOf(u8, other, "1,x").?;
     other[at + 2] = 'z';
     srv.later = other;
-    srv.swap_at = 3;
-    try std.testing.expectError(error.FileChanged, openMember(a, try srv.url(a, "/t.zip"), "a.csv"));
+    srv.swap_at = 1;
+    var book = Archive{ .arena = a, .path = try srv.url(a, "/t.zip") };
+    defer book.close();
+    (try book.member(a, "a.csv")).close();
+    book.close();
+    try std.testing.expectError(error.FileChanged, book.member(a, "a.csv"));
 }
 
 /// An object store whose every request carries a credential, so a test can see

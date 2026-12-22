@@ -877,6 +877,7 @@ test "prefix URLs may have an empty prefix" {
 pub const provider = objstore.Provider{
     .scheme = .az,
     .empty_prefix = Error.AzureEmptyPrefix,
+    .suffix_ranges = false,
     .vtable = &.{
         .parse = vtParse,
         .list_prefix = vtListPrefix,

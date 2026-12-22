@@ -241,7 +241,6 @@ test "VACUUM deletes only files below the table's folder, whatever its store lis
     try srv.start(&.{
         reply("200 OK", "", blobs ++ "</Blobs><NextMarker/></EnumerationResults>"),
         reply("200 OK", "", commit),
-        reply("200 OK", "", commit),
         reply("200 OK", "", blobs ++ "<Blob><Name>t/live.parquet</Name></Blob><Blob><Name>other/victim.parquet</Name></Blob></Blobs><NextMarker/></EnumerationResults>"),
         reply("200 OK", "last-modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n", ""),
         reply("202 Accepted", "", ""),
@@ -251,7 +250,7 @@ test "VACUUM deletes only files below the table's folder, whatever its store lis
     const v = try vacuum(a, "az://vacuum_listing/ctr/t/", null, std.time.milliTimestamp(), false);
     try testing.expectEqual(@as(usize, 0), v.deleted);
     try testing.expectEqual(@as(usize, 1), v.kept);
-    try testing.expectEqual(@as(usize, 4), srv.requests());
+    try testing.expectEqual(@as(usize, 3), srv.requests());
 }
 
 pub const Restored = struct { from: u64, to: u64, removed: usize, added: usize };

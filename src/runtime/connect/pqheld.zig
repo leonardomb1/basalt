@@ -1,8 +1,9 @@
 //! The Parquet files a statement reads over a network, each sized and its footer
 //! read once however many times it is opened: the estimates that choose a join's
 //! held side count its rows, the lanes decide how to split it, and the read goes on
-//! over the same connection and footer. A server that ignores ranges sent the whole
-//! file with the footer, so those bytes are kept for the read, never asked for again.
+//! over the same footer. What came over HTTP with it, all of a small file or of any
+//! from a server that ignores ranges, is kept for every reader and lane, never asked
+//! for again; over SFTP and SMB the next reader takes the open file.
 //!
 //! The files live in the outermost pipeline's `Files` (`Env.Pipe.pq_files`), which
 //! the pipelines run into memory within it share, and are closed as it ends: a later
@@ -15,8 +16,8 @@ const bytes = @import("../../format/bytes.zig");
 const parseFooterOf = @import("../../format/parquet/folder.zig").parseFooterOf;
 const pqdecode = @import("../../format/parquet/read.zig");
 
-/// One file's footer and version. `src` is the connection it was read over until a
-/// reader takes it.
+/// One file's footer and version. `src` is what it was read over: readers share it,
+/// or the first takes it.
 const Footer = struct {
     md: @FieldType(pqdecode.Reader, "md"),
     start: u64,
@@ -48,7 +49,7 @@ pub const Files = struct {
         const f = try arena.create(File);
         f.* = .{ .path = path, .footer = null };
         try self.list.append(arena, f);
-        const src = try Bytes.open(arena, path);
+        const src = try Bytes.openEnd(arena, path, null);
         errdefer src.close();
         var start: u64 = 0;
         const md = try parseFooterOf(arena, src, path, &start);
@@ -73,6 +74,22 @@ pub fn counts(env: *Env, path: []const u8) ?Counts {
     return .{ .rows = std.math.cast(u64, ft.md.num_rows), .bytes = ft.version.size };
 }
 
+/// The ETag of the Parquet file `path` as its open found it, which every read of it in
+/// the statement is held to; null when it is no such file, or came with none, or is
+/// not open yet and `reads` does not say that the statement will read it.
+pub fn etag(env: *Env, path: []const u8, reads: bool) ?[]const u8 {
+    const files = filesFor(env, path) orelse return null;
+    const f = files.find(path) orelse if (reads) files.add(env.arena, path) catch return null else return null;
+    return if (f.footer) |ft| ft.version.etag else null;
+}
+
+/// Whether the whole of `path` is kept here for its readers to share.
+pub fn arrived(env: *Env, path: []const u8) bool {
+    const files = filesFor(env, path) orelse return false;
+    const f = files.find(path) orelse return false;
+    return if (f.footer) |ft| if (ft.src) |s| s.arrived() else false else false;
+}
+
 /// Whether `path` already failed to open in this statement.
 pub fn failed(env: *Env, path: []const u8) bool {
     const files = filesFor(env, path) orelse return false;
@@ -80,22 +97,24 @@ pub fn failed(env: *Env, path: []const u8) bool {
     return f.footer == null;
 }
 
-/// A reader of the Parquet file `path`, over the footer and, for the first reader,
-/// the connection an earlier open of it left.
+/// A reader of the Parquet file `path`, over the footer and what an earlier open of
+/// it left.
 pub fn open(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecode.Reader {
     const files = filesFor(env, path) orelse return pqdecode.Reader.openProjected(env.arena, path, project);
     const f = files.find(path) orelse try files.add(env.arena, path);
     if (f.footer) |*ft| {
-        const src = ft.src orelse try Bytes.openAs(env.arena, path, ft.version);
-        ft.src = null;
+        const src = if (ft.src) |s| try s.share(env.arena) orelse blk: {
+            ft.src = null;
+            break :blk s;
+        } else try Bytes.openAs(env.arena, path, ft.version);
         errdefer src.close();
         return pqdecode.Reader.openParsed(env.arena, src, ft.md, ft.start, path, project);
     }
     return pqdecode.Reader.openProjected(env.arena, path, project);
 }
 
-/// Hands back the connection of a reader opened only to look at the file, for the
-/// next one to read on; false when nothing keeps it, and it is the caller's to close.
+/// Hands back the open file of a reader that only looked at it, for the next one to
+/// read on; false when nothing keeps it, and it is the caller's to close.
 pub fn giveBack(env: *Env, r: *const pqdecode.Reader) bool {
     const files = filesFor(env, r.path) orelse return false;
     const f = files.find(r.path) orelse return false;

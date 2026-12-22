@@ -137,20 +137,11 @@ pub fn repairBundle(gpa: std.mem.Allocator, bundle: *std.crypto.Certificate.Bund
     return trust.grow(gpa, bundle, ders[0..cap.count], std.time.timestamp());
 }
 
-/// After a failed TLS handshake, the system's CA roots loaded when the client never
-/// loaded them, else its bundle grown from the chain `uri`'s host presents (see
-/// `repairBundle`); true when a replay may now succeed. The std client loads the
-/// roots only for a request that starts at an `https` URL, so a plain `http` one
-/// redirected to `https` handshakes with none.
+/// After a failed TLS handshake, the client's CA bundle grown from the chain `uri`'s
+/// host presents (see `repairBundle`); true when a replay may now succeed.
 pub fn repairClient(client: *HttpClient, uri: std.Uri) bool {
     const h = uriHost(uri) orelse return false;
-    if (client.next_https_rescan_certs) {
-        client.ca_bundle_mutex.lock();
-        defer client.ca_bundle_mutex.unlock();
-        client.ca_bundle.rescan(client.allocator) catch return false;
-        client.next_https_rescan_certs = false;
-        return true;
-    }
+    client.loadRoots() catch return false;
     return repairBundle(client.allocator, &client.ca_bundle, h, uri.port orelse 443);
 }
 
@@ -466,6 +457,32 @@ pub fn initClient(gpa: std.mem.Allocator) HttpClient {
     trust.roots(gpa, &client.ca_bundle, env.path) catch return client;
     client.next_https_rescan_certs = false;
     return client;
+}
+
+/// The client every ranged read of the process goes through, whatever its thread, so a
+/// file opened after another at the same host takes over its connection. It is never
+/// closed, and its CA bundle must not be repaired, as others may be reading it: a read
+/// that needs that takes a client of its own.
+pub fn shared() *HttpClient {
+    shared_once.call();
+    return &shared_client;
+}
+
+var shared_client: HttpClient = undefined;
+var shared_once = std.once(initShared);
+
+fn initShared() void {
+    shared_client = initClient(platform.gpa);
+}
+
+/// A client of the caller's own for `url`, whose TLS handshake failed on `shared`, with
+/// the CA bundle that one lacks (`repairClient`); null when there is no more to trust.
+pub fn repaired(gpa: std.mem.Allocator, url: []const u8) ?HttpClient {
+    const uri = std.Uri.parse(url) catch return null;
+    var client = initClient(gpa);
+    if (repairClient(&client, uri)) return client;
+    client.deinit();
+    return null;
 }
 
 /// The environment's proxies, read once: `HTTPS_PROXY` (else `ALL_PROXY`) for HTTPS,
@@ -2769,13 +2786,22 @@ test "repairOnce tries once per flag, and a URL with no host repairs nothing" {
     try std.testing.expectEqual(@as(usize, 0), client.ca_bundle.bytes.items.len);
 }
 
-test "repairClient loads the system roots a client never loaded, as an http request redirected to https needs, then grows the bundle only from a reachable host" {
+test "an http request redirected to https loads the system's CA roots before it connects" {
+    var srv: http_fake.FakeServer = undefined;
+    const reply = http_fake.FakeServer.reply;
+    try srv.start(&.{reply("302 Found", "location: https://127.0.0.1:1/x\r\n", "")});
+    defer srv.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
     var client = HttpClient{ .allocator = std.testing.allocator };
     defer client.deinit();
-    const uri = try std.Uri.parse("http://127.0.0.1:1/x");
-    try std.testing.expect(repairClient(&client, uri));
+    var req = try client.request(.GET, try std.Uri.parse(try srv.url(ar.allocator(), "/x")), .{});
+    defer req.deinit();
+    try req.sendBodiless();
+    try std.testing.expect(client.next_https_rescan_certs);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectError(error.ConnectionRefused, req.receiveHead(&buf));
     try std.testing.expect(!client.next_https_rescan_certs);
-    try std.testing.expect(!repairClient(&client, uri));
 }
 
 test "HTTP() names 408 busy like the object stores do, and 501, 505, 511 and 6xx a plain failure" {

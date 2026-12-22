@@ -729,7 +729,7 @@ pub fn readVector(arena: std.mem.Allocator, name: []const u8, file: []const u8, 
     const off = std.math.cast(u64, x.offset orelse return fd.bad("names no offset of its deletion vector", .{})) orelse return fd.bad("names a negative deletion vector offset", .{});
     const len = std.math.cast(usize, x.length orelse return fd.bad("names no length of its deletion vector", .{})) orelse return fd.bad("names a negative deletion vector length", .{});
     if (len < 12) return fd.bad("names a deletion vector of {d} bytes", .{len});
-    const src = try Bytes.open(arena, x.path);
+    const src = try Bytes.openEnd(arena, x.path, null);
     defer src.close();
     if (off + len > src.size()) return fd.bad("names a deletion vector past the end of `{s}`", .{baseName(x.path)});
     const blob = try src.range(arena, off, len);

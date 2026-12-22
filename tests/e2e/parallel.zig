@@ -1146,12 +1146,22 @@ test "parallel parquet: an aggregate after DISTINCT and a HAVING both fan out an
     try std.testing.expectEqualStrings("g,c\n0,1250\n3,1250\n", having);
 }
 
-test "a remote Parquet file splits at row groups over coalesced ranged reads, sized once, and is downloaded once, serially, when its server ignores ranges" {
+/// Four row groups whose strings barely compress: a file several times what its open
+/// brings along, so most of its row groups take a request each, the last, a short one,
+/// none.
+const remote_rows = "SELECT range AS id, range % 7 AS g, 'v' || CAST(range * 2654435761 % 4294967296 AS VARCHAR) AS s FROM RANGE(350000)";
+
+/// The HEADs, ranges and whole bodies `srv` was asked for.
+fn expectRequests(srv: *basalt.http_fake.RangeServer, want: [3]usize) !void {
+    try std.testing.expectEqual(want, .{ srv.heads.load(.seq_cst), srv.partial.load(.seq_cst), srv.whole.load(.seq_cst) });
+}
+
+test "a remote Parquet file splits at row groups over coalesced ranged reads, opened by the first, and is downloaded once when its server ignores ranges" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const harness = @import("harness.zig");
-    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, range % 7 AS g, 'v' || CAST(range % 13 AS VARCHAR) AS s FROM RANGE(350000);", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
     const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
     defer alloc.free(data);
 
@@ -1173,14 +1183,7 @@ test "a remote Parquet file splits at row groups over coalesced ranged reads, si
             const remote = try std.mem.replaceOwned(u8, a, q, "{s}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
             try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote}), 4, &.{});
             try harness.expectFile(&tmp, "got.csv", want);
-            try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
-            if (ignore) {
-                try std.testing.expectEqual(@as(usize, 1), srv.whole.load(.seq_cst));
-            } else {
-                try std.testing.expectEqual(@as(usize, 0), srv.whole.load(.seq_cst));
-                const ranges = srv.partial.load(.seq_cst);
-                try std.testing.expect(ranges >= 4 and ranges <= 4 + 1);
-            }
+            try expectRequests(&srv, if (ignore) .{ 1, 0, 2 } else .{ 0, 1 + 3, 0 });
         }
     }
 }
@@ -1190,7 +1193,7 @@ test "a join's keys skip a remote Parquet file's row groups, which are then neve
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const harness = @import("harness.zig");
-    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, 'v' || CAST(range % 13 AS VARCHAR) AS s FROM RANGE(350000);", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
     try tmp.dir.writeFile(.{ .sub_path = "k.csv", .data = "id,tag\n200007,a\n250001,b\n299999,c\n" });
     const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
     defer alloc.free(data);
@@ -1203,7 +1206,7 @@ test "a join's keys skip a remote Parquet file's row groups, which are then neve
     const local = try std.mem.replaceOwned(u8, a, join, "{s}", "'$B/t.parquet'");
     try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/want.csv' AS {s};", .{local}), 1, &.{});
     const want = try tmp.dir.readFileAlloc(a, "want.csv", 1 << 16);
-    try std.testing.expectEqualStrings("id,s,tag\n200007,v2,a\n250001,v11,b\n299999,v11,c\n", want);
+    try std.testing.expectEqualStrings("id,s,tag\n200007,v530824471,a\n250001,v492748097,b\n299999,v2482480175,c\n", want);
 
     for ([_]usize{ 1, 4 }) |threads| {
         var fetched: [2]usize = undefined;
@@ -1216,16 +1219,16 @@ test "a join's keys skip a remote Parquet file's row groups, which are then neve
             if (q.ptr == join.ptr) try harness.expectFile(&tmp, "got.csv", want);
             count.* = srv.partial.load(.seq_cst);
         }
-        try std.testing.expect(fetched[0] + 3 <= fetched[1]);
+        try std.testing.expectEqual([2]usize{ 1 + 1, 1 + 3 }, fetched);
     }
 }
 
-test "a small file joined to a remote Parquet one is the side held, by the rows its footer counts, and the file is sized, its footer read and each kept row group fetched once" {
+test "a small file joined to a remote Parquet one is the side held, by the rows its footer counts, and its footer and each kept row group are fetched once" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const harness = @import("harness.zig");
-    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, 'v' || CAST(range % 13 AS VARCHAR) AS s FROM RANGE(350000);", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
     try tmp.dir.writeFile(.{ .sub_path = "k.csv", .data = "id,tag\n200007,a\n250001,b\n299999,c\n" });
     const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
     defer alloc.free(data);
@@ -1248,18 +1251,16 @@ test "a small file joined to a remote Parquet one is the side held, by the rows 
         const remote = try std.mem.replaceOwned(u8, a, q, "{s}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
         try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote}), threads, &.{});
         try harness.expectFile(&tmp, "got.csv", want);
-        try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
-        try std.testing.expectEqual(@as(usize, if (ignore) 1 else 0), srv.whole.load(.seq_cst));
-        if (!ignore) try std.testing.expectEqual(@as(usize, 2), srv.partial.load(.seq_cst));
+        try expectRequests(&srv, if (ignore) .{ 1, 0, 2 } else .{ 0, 1 + 1, 0 });
     };
 }
 
-test "a query that keeps its rows' order reads a remote Parquet right side once, for the left side's keys: its size, its footer and each kept row group" {
+test "a query that keeps its rows' order reads a remote Parquet right side once, for the left side's keys: its footer and each kept row group" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const harness = @import("harness.zig");
-    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, 'v' || CAST(range % 13 AS VARCHAR) AS s FROM RANGE(350000);", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
     try tmp.dir.writeFile(.{ .sub_path = "k.csv", .data = "id,tag\n299999,c\n200007,a\n250001,b\n" });
     const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
     defer alloc.free(data);
@@ -1283,17 +1284,16 @@ test "a query that keeps its rows' order reads a remote Parquet right side once,
         const remote = try std.mem.replaceOwned(u8, a, q, "{s}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
         try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote}), threads, &.{});
         try harness.expectFile(&tmp, "got.csv", want);
-        try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
-        try std.testing.expectEqual(@as(usize, 2), srv.partial.load(.seq_cst));
+        try expectRequests(&srv, .{ 0, 1 + 1, 0 });
     };
 }
 
-test "a remote Parquet file a statement reads twice is sized and its footer read once" {
+test "a remote Parquet file a statement reads twice has its footer read once" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const harness = @import("harness.zig");
-    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, range % 7 AS g FROM RANGE(350000);", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
     const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
     defer alloc.free(data);
     const q = "SELECT a.g, count(*) AS n, sum(b.id) AS t FROM {s} AS a JOIN {s} AS b ON a.id = b.id WHERE a.id % 1000 = 3 GROUP BY a.g ORDER BY a.g";
@@ -1311,9 +1311,10 @@ test "a remote Parquet file a statement reads twice is sized and its footer read
         const script = try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{remote});
         try harness.checkAndRun(alloc, &tmp, script, threads, &.{});
         try harness.expectFile(&tmp, "got.csv", want);
-        try std.testing.expectEqual(@as(usize, 1), srv.heads.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.ends.load(.seq_cst));
         try harness.checkAndRun(alloc, &tmp, script, threads, &.{});
-        try std.testing.expectEqual(@as(usize, 2), srv.heads.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.ends.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), srv.heads.load(.seq_cst));
     }
 }
 
