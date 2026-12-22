@@ -269,15 +269,29 @@ const Around = struct { stages: []const ast.Stage, side: ?[]const u8 = null };
 /// The filters on the read `at` places, wherever the statement wrote them, as the
 /// bounds its row groups and files are skipped by.
 fn boundsOn(env: *Env, at: Around) ![]const Bound {
-    var stages = try lowered(env, at.stages);
-    if (at.side) |name| {
-        const j = for (stages) |st| {
-            if (st.node == .join and std.mem.eql(u8, st.node.join.binding, name)) break st.node.join;
-        } else return &.{};
-        stages = try rightStagesFor(env, j, null);
-    }
+    const stages = try placed(env, at);
     if (stages.len == 0 or stages[0].node != .read) return &.{};
     return filterBounds(env, stages[1..]);
+}
+
+/// The stages from the head `at` places on, each filter at the read or the join side
+/// it holds for; none when the join of `at.side` is gone.
+fn placed(env: *Env, at: Around) ![]const ast.Stage {
+    const stages = try lowered(env, at.stages);
+    const name = at.side orelse return stages;
+    const j = for (stages) |st| {
+        if (st.node == .join and std.mem.eql(u8, st.node.join.binding, name)) break st.node.join;
+    } else return &.{};
+    return rightStagesFor(env, j, null);
+}
+
+/// Where the head of a binding's `stages` stands when `at` places a reference to it:
+/// ahead of the stages that follow the reference, unless the plan put the binding's
+/// own in its place already. A binding of a window's stays a reference.
+fn through(env: *Env, at: Around, stages: []const ast.Stage) !Around {
+    const out = try placed(env, at);
+    if (out.len == 0 or out[0].node != .ref) return .{ .stages = out };
+    return .{ .stages = try std.mem.concat(env.arena, ast.Stage, &.{ stages, out[1..] }) };
 }
 
 /// `stages` with its parameters' values in its filters, each at the read or the join
@@ -297,7 +311,8 @@ fn applyAt(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *
         out = copy;
     };
     for (out) |st| switch (st.node) {
-        .ref => |name| try applyBinding(env, opts, name, lanes_used, batch_arena, held, swapped, at, depth),
+        .ref => |name| if (!env.materialized.contains(name)) if (env.bindings.get(name)) |b|
+            try applyBinding(env, opts, name, lanes_used, batch_arena, held, swapped, try through(env, at, b.stages), depth),
         .join => |j| try applyBinding(env, opts, j.binding, lanes_used, batch_arena, held, swapped, .{ .stages = stages, .side = j.binding }, depth),
         else => {},
     };

@@ -402,6 +402,9 @@ def scan_cache_selective(binary, lanes):
         "a WHERE on a joined side": f"SELECT p.id, b.w FROM (VALUES ('{one}', 1), ('zz', 2)) b(k, w) JOIN '{pq}' p ON b.k = p.k WHERE p.k = '{one}';",
         "a CTE's WHERE": f"WITH c AS (SELECT id, k FROM '{pq}' WHERE k = '{one}') SELECT id FROM c;",
         "a WHERE on a CTE": f"WITH c AS (SELECT id, k FROM '{pq}') SELECT id FROM c WHERE k = '{one}';",
+        "a windowed CTE's WHERE": f"WITH c AS (SELECT id, row_number() OVER (ORDER BY id) AS r FROM '{pq}' WHERE k = '{one}') SELECT id, r FROM c WHERE r = 1;",
+        "a WHERE under a windowed CTE of a CTE": f"WITH b AS (SELECT id, k FROM '{pq}'), c AS (SELECT id, sum(id) OVER () AS s FROM b WHERE k = '{one}') SELECT id, s FROM c WHERE s > 0;",
+        "the WHERE of a windowed CTE under a joined one": f"WITH c AS (SELECT id, k, sum(id) OVER () AS s FROM '{pq}' WHERE k = '{one}'), e AS (SELECT id, k FROM c WHERE s > 0) SELECT e.id, b.w FROM (VALUES ('{one}', 1), ('zz', 2)) b(k, w) JOIN e ON e.k = b.k;",
     }
     for name, script in shapes.items():
         k = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB")
