@@ -27,6 +27,8 @@
 //!   starts at `https` does; std handshook with none.
 //! - A kept connection the server closed or spoke on while it was idle, or idle past
 //!   `idle_max_ms`, is dropped rather than sent a request; std found out by losing it.
+//! - A request without a body that a kept connection lost before any of its answer
+//!   came is sent once more on another (`Request.resend`); std failed it.
 //! - A response that cannot carry a body reads as an empty reader of its own;
 //!   std handed out `Reader.ending`, a const cast writable, so reading it faulted.
 //!
@@ -148,6 +150,7 @@ pub const ConnectionPool = struct {
             }
 
             pool.acquireUnsafe(connection);
+            connection.reused = true;
             return connection;
         }
 
@@ -294,6 +297,8 @@ pub const Connection = struct {
     protocol: Protocol,
     /// When it was last put back in the pool.
     freed_ms: i64 = 0,
+    /// Whether it carried a request before this one, so may have been closed since.
+    reused: bool = false,
 
     const Plain = struct {
         connection: Connection,
@@ -1185,8 +1190,49 @@ pub const Request = struct {
 
     /// Sends and flushes a complete request as only HTTP head, no body.
     pub fn sendBodiless(r: *Request) Writer.Error!void {
+        while (true) return r.sendBodilessOnce() catch |e| if (r.resend(e)) continue else e;
+    }
+
+    fn sendBodilessOnce(r: *Request) Writer.Error!void {
         try sendBodilessUnflushed(r);
         try r.connection.?.flush();
+    }
+
+    /// Whether the request is now on another connection, for its caller to send again,
+    /// having failed with `e`: only one without a body, on a kept connection, with none
+    /// of its answer read, which is how a server that closes an idle connection as the
+    /// request leaves looks (RFC 9112 9.3.1). A connection dialed for it is not `reused`,
+    /// so its failure stands.
+    fn resend(r: *Request, e: anyerror) bool {
+        const lost = r.connection orelse return false;
+        if (!lost.reused or r.transfer_encoding != .none or r.method.requestHasBody() or r.method == .CONNECT) return false;
+        if (r.reader.in.bufferedLen() != 0) return false;
+        switch (e) {
+            error.HttpConnectionClosing, error.WriteFailed => {},
+            error.ReadFailed => switch (lost.getReadError() orelse return false) {
+                error.ConnectionResetByPeer, error.TlsConnectionTruncated => {},
+                else => return false,
+            },
+            else => return false,
+        }
+        const protocol = Protocol.fromUri(r.uri) orelse return false;
+        var host_name_buffer: [Uri.host_name_max]u8 = undefined;
+        const host_name = r.uri.getHost(&host_name_buffer) catch return false;
+        const next = r.client.connect(host_name, uriPort(r.uri, protocol), protocol) catch return false;
+        lost.closing = true;
+        r.client.connection_pool.release(lost);
+        r.attach(next);
+        return true;
+    }
+
+    fn attach(r: *Request, connection: *Connection) void {
+        r.connection = connection;
+        r.reader = .{
+            .in = connection.reader(),
+            .state = .ready,
+            .interface = undefined,
+            .max_head_len = r.client.read_buffer_size,
+        };
     }
 
     /// Sends but does not flush a complete request as only HTTP head, no body.
@@ -1406,7 +1452,11 @@ pub const Request = struct {
     pub fn receiveHead(r: *Request, redirect_buffer: []u8) ReceiveHeadError!Response {
         var aux_buf = redirect_buffer;
         while (true) {
-            const head_buffer = try r.reader.receiveHead();
+            const head_buffer = r.reader.receiveHead() catch |e| {
+                if (!r.resend(e)) return e;
+                try r.sendBodiless();
+                continue;
+            };
             const response: Response = .{
                 .request = r,
                 .head = Response.Head.parse(head_buffer) catch return error.HttpHeadersInvalid,
@@ -1520,13 +1570,7 @@ pub const Request = struct {
         if (protocol == .tls) try r.client.loadRoots();
         const new_connection = try r.client.connect(new_host, uriPort(new_uri, protocol), protocol);
         r.uri = new_uri;
-        r.connection = new_connection;
-        r.reader = .{
-            .in = new_connection.reader(),
-            .state = .ready,
-            .interface = undefined,
-            .max_head_len = r.client.read_buffer_size,
-        };
+        r.attach(new_connection);
         r.redirect_behavior.subtractOne();
     }
 

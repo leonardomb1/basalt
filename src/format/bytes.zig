@@ -621,6 +621,16 @@ test "files opened at one host take over each other's connection, and one the se
         std.Thread.sleep(20 * std.time.ns_per_ms);
     }
     try testing.expectEqual(@as(usize, 3), once.conns.load(.seq_cst));
+
+    var deaf: http_fake.KeepServer = undefined;
+    try deaf.start(1);
+    defer deaf.stop();
+    deaf.deaf = true;
+    for (0..3) |_| {
+        const res = try objstore.exchange(a, &client, .{ .method = .GET, .url = try deaf.url(a, "/x") });
+        try testing.expectEqualStrings("x", res.body);
+    }
+    try testing.expectEqual(@as(usize, 3), deaf.conns.load(.seq_cst));
 }
 
 test "a small file comes whole with its end, for every reader that shares it; one server reads no suffix, another no range at all" {

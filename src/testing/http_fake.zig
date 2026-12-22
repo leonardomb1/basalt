@@ -267,11 +267,13 @@ pub const RangeServer = struct {
 };
 
 /// A server that keeps its connections, answering `per` requests on each with `x` and
-/// then closing it without a word, as one does that drops an idle client. Counts the
+/// then closing it without a word, as one does that drops an idle client. A `deaf` one
+/// closes it on reading the next request, as when the two cross. Counts the
 /// connections taken and the requests answered.
 pub const KeepServer = struct {
     listener: std.net.Server,
     per: usize,
+    deaf: bool = false,
     thread: std.Thread = undefined,
     stopping: std.atomic.Value(bool) = .init(false),
     at: std.atomic.Value(std.posix.socket_t) = .init(-1),
@@ -304,6 +306,11 @@ pub const KeepServer = struct {
             defer self.at.store(-1, .seq_cst);
             if (self.stopping.load(.seq_cst)) return;
             _ = self.conns.fetchAdd(1, .seq_cst);
+            defer if (self.deaf) {
+                var head: [8192]u8 = undefined;
+                var n: usize = 0;
+                _ = readHead(conn.stream, &head, &n) catch 0;
+            };
             for (0..self.per) |_| {
                 var head: [8192]u8 = undefined;
                 var n: usize = 0;
