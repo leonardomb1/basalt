@@ -106,7 +106,12 @@ range request, so a projected query transfers only the chunks it decodes. The
 chunks a row group needs are fetched together, nearby ones in one request, and
 under `-j` a file with several row groups is read on lanes, each over its own
 connection, as a local file is. A server that ignores `Range` falls back to one
-whole-object fetch, read on one lane. Parquet writes
+whole-object fetch, read on one lane. Every answer is held to the version of the
+file the first one was of, by its ETag, or by the file's length where the server
+sends none; a file on disk, SFTP or SMB is held to its size and modification time
+as each lane opens it. So a file replaced halfway through a read fails the run as
+[transient](../tools/cli.md#exit-codes), never giving rows of two versions.
+Parquet writes
 store `DECIMAL` in the narrowest physical type its precision allows — INT32 to 9
 digits, INT64 to 18, FIXED_LEN_BYTE_ARRAY up to 38; past 38 digits (the engine's
 own ceiling) a value is refused rather than silently truncated.
@@ -1296,5 +1301,5 @@ Two consequences worth knowing:
   the chunks the query wants — and neither a codec nor an archive member offers
   that. Both are refused at plan time rather than quietly expanded somewhere.
 
-Reading an archive over HTTP is not supported yet: a zip's index sits at the end of
-the file, so it needs a ranged fetch before anything else can happen.
+An archive over HTTP, S3 or Azure is read by range too: its index, which sits at the
+end of the file, then the one member, never the whole archive.

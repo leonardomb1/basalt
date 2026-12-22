@@ -265,7 +265,8 @@ mid-query (`ServerClosedConnection`, `ConnectionIoFailed`), or said it is
 ending it (an administrator's kill, a shutdown, an idle timeout) — and a
 statement the database rolled back under contention and asked to run again
 (`LockConflict`: a deadlock victim, a serialization failure, a lock wait that
-timed out).
+timed out) — and a file replaced while it was read by range (`FileChanged`: a
+Parquet file, an archive or a workbook), which the next run reads whole.
 
 Before that, basalt retries in place, with backoff and jitter (at most 5 tries
 and 30 s of waiting): an HTTP source; a database login that failed on the

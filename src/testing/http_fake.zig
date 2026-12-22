@@ -170,7 +170,9 @@ pub const FakeServer = struct {
 /// An HTTP/1.1 server of one file's bytes for range-read tests: HEAD answers its
 /// length, a GET with `Range: bytes=a-b` its slice as a 206, or the whole file as a
 /// 200 when `ignore_range` is set, as some servers do. One request per connection,
-/// served in turn. Counts the HEADs answered and the 206 and 200 bodies sent.
+/// served in turn. Counts the HEADs answered and the 206 and 200 bodies sent. With
+/// `tagged` each answer carries an ETag of the bytes it is of, and from request
+/// `swap_at` on they are `later`'s, as when another writer replaces the file.
 pub const RangeServer = struct {
     listener: std.net.Server,
     data: []const u8,
@@ -180,6 +182,9 @@ pub const RangeServer = struct {
     heads: std.atomic.Value(usize) = .init(0),
     partial: std.atomic.Value(usize) = .init(0),
     whole: std.atomic.Value(usize) = .init(0),
+    tagged: bool = false,
+    later: ?[]const u8 = null,
+    swap_at: usize = 0,
 
     pub fn start(self: *RangeServer, data: []const u8, ignore_range: bool) !void {
         self.* = .{ .listener = try listen(64), .data = data, .ignore_range = ignore_range };
@@ -211,20 +216,23 @@ pub const RangeServer = struct {
         var n: usize = 0;
         const end = try readHead(stream, &head, &n);
         var hdr: [256]u8 = undefined;
-        const data = self.data;
+        const seen = self.heads.load(.seq_cst) + self.partial.load(.seq_cst) + self.whole.load(.seq_cst);
+        const data = if (self.later) |l| (if (seen >= self.swap_at) l else self.data) else self.data;
+        var tag_buf: [64]u8 = undefined;
+        const tag = if (self.tagged) try std.fmt.bufPrint(&tag_buf, "etag: \"{x:0>16}\"\r\n", .{std.hash.Wyhash.hash(0, data)}) else "";
         if (std.mem.startsWith(u8, head[0..end], "HEAD ")) {
             _ = self.heads.fetchAdd(1, .seq_cst);
-            const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\naccept-ranges: bytes\r\nconnection: close\r\n\r\n", .{data.len});
+            const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n{s}accept-ranges: bytes\r\nconnection: close\r\n\r\n", .{ data.len, tag });
             return stream.writeAll(text);
         }
         if (!self.ignore_range) if (rangeOf(head[0..end])) |r| if (r[0] <= r[1] and r[1] < data.len) {
             _ = self.partial.fetchAdd(1, .seq_cst);
-            const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {d}-{d}/{d}\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{ r[0], r[1], data.len, r[1] - r[0] + 1 });
+            const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {d}-{d}/{d}\r\ncontent-length: {d}\r\n{s}connection: close\r\n\r\n", .{ r[0], r[1], data.len, r[1] - r[0] + 1, tag });
             try stream.writeAll(text);
             return stream.writeAll(data[r[0] .. r[1] + 1]);
         };
         _ = self.whole.fetchAdd(1, .seq_cst);
-        const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n", .{data.len});
+        const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n{s}connection: close\r\n\r\n", .{ data.len, tag });
         try stream.writeAll(text);
         return stream.writeAll(data);
     }

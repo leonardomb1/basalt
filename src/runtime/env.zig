@@ -83,7 +83,8 @@ pub fn terminate() bool {
 }
 
 /// Connection, network and throttling failures, worth a retry. An unknown host
-/// counts too: DNS may not know a host that is still coming up.
+/// counts too: DNS may not know a host that is still coming up; so does a file
+/// replaced halfway through its read, whole again for the next run.
 pub fn isTransient(e: anyerror) bool {
     return switch (e) {
         error.ConnectionRefused,
@@ -106,6 +107,7 @@ pub fn isTransient(e: anyerror) bool {
         error.S3Throttled,
         error.AzureThrottled,
         error.LockConflict,
+        error.FileChanged,
         => true,
         else => false,
     };

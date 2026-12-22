@@ -93,11 +93,34 @@ pub const Response = struct {
     retry_after_ms: ?u64 = null,
     content_length: ?u64 = null,
     modified_ms: ?i64 = null,
+    /// The whole object's length, as a 206's `Content-Range` gives it.
+    total: ?u64 = null,
+
+    /// `head`'s status and the headers kept of it, copied into `arena`: reading the
+    /// body invalidates the head's strings.
+    pub fn ofHead(arena: std.mem.Allocator, head: *const HttpClient.Response.Head) !Response {
+        var out = Response{ .code = @intFromEnum(head.status), .body = "", .content_length = head.content_length };
+        var it = head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "etag")) out.etag = try arena.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) out.retry_after_ms = retryAfterMs(h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "last-modified")) out.modified_ms = httpDateMs(h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "content-range")) out.total = rangeTotal(h.value);
+        }
+        return out;
+    }
 
     pub fn failed(self: Response, err: anyerror) Verdict {
         return .{ .failed = .{ .code = self.code, .err = err, .retry_after_ms = self.retry_after_ms } };
     }
 };
+
+/// The length after the `/` of a `Content-Range` (`bytes 0-9/100`, `bytes */100`),
+/// null for `*`.
+fn rangeTotal(value: []const u8) ?u64 {
+    const at = std.mem.lastIndexOfScalar(u8, value, '/') orelse return null;
+    return std.fmt.parseInt(u64, std.mem.trim(u8, value[at + 1 ..], " \t"), 10) catch null;
+}
 
 /// An HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`, the form stores send) as
 /// milliseconds since the epoch; null for any other text.
@@ -214,14 +237,10 @@ fn exchangeOnce(arena: std.mem.Allocator, client: *HttpClient, call: Call, locat
     }
 
     var resp = try req.receiveHead(&.{});
-    var out = Response{ .code = @intFromEnum(resp.head.status), .body = "", .content_length = resp.head.content_length };
-    var it = resp.head.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "etag")) out.etag = try arena.dupe(u8, h.value);
-        if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) out.retry_after_ms = retryAfterMs(h.value);
-        if (std.ascii.eqlIgnoreCase(h.name, "last-modified")) out.modified_ms = httpDateMs(h.value);
-        if (std.ascii.eqlIgnoreCase(h.name, "location") and isRedirect(out.code)) location.* = try arena.dupe(u8, h.value);
-    }
+    var out = try Response.ofHead(arena, &resp.head);
+    if (isRedirect(out.code)) if (resp.head.location) |l| {
+        location.* = try arena.dupe(u8, l);
+    };
     if (location.* != null) {
         if (req.connection) |c| c.closing = true;
         return out;

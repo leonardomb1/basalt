@@ -116,6 +116,7 @@ const wanted = @import("stats.zig").wanted;
 pub const leafType = @import("stats.zig").leafType;
 pub const Bytes = @import("../bytes.zig").Bytes;
 pub const Remote = @import("../bytes.zig").Remote;
+pub const Version = @import("../bytes.zig").Version;
 pub const Folder = @import("folder.zig").Folder;
 pub const Fit = @import("fit.zig").Fit;
 pub const Layout = @import("fit.zig").Layout;
@@ -187,13 +188,13 @@ pub const Reader = struct {
     /// `open`, decoding only the named columns. An unknown name is ignored; an empty
     /// projection (COUNT(*)) keeps the narrowest column so batches carry a row count.
     pub fn openProjected(arena: std.mem.Allocator, path: []const u8, want: ?[]const []const u8) !*Reader {
-        return openSized(arena, path, null, want);
+        return openAs(arena, path, null, want);
     }
 
-    /// `openProjected` with the file's size when a table's log already gave it, which
-    /// spares a remote file the request asking for it.
-    pub fn openSized(arena: std.mem.Allocator, path: []const u8, size: ?u64, want: ?[]const []const u8) !*Reader {
-        const src = try Bytes.openSized(arena, path, size);
+    /// `openProjected` of the version `was` (`Bytes.openAs`), or of the size a table's
+    /// log gave, which spares a remote file the request asking for it.
+    pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version, want: ?[]const []const u8) !*Reader {
+        const src = try Bytes.openAs(arena, path, was);
         errdefer src.close();
         var footer_start: u64 = 0;
         const md = try parseFooterOf(arena, src, path, &footer_start);
@@ -269,9 +270,9 @@ pub const Reader = struct {
 
     /// A reader of `path` over the footer and projection `like` already parsed, on
     /// its own connection: a lane of a split file, which then asks for neither the
-    /// size nor the footer again.
+    /// size nor the footer again, and is refused a file put in its place since.
     pub fn openLike(arena: std.mem.Allocator, path: []const u8, like: *const Reader) !*Reader {
-        const src = try Bytes.openSized(arena, path, like.src.size());
+        const src = try Bytes.openAs(arena, path, like.src.version());
         errdefer src.close();
         const self = try arena.create(Reader);
         self.* = .{
@@ -594,6 +595,22 @@ test "data page v2 with DELTA encodings decodes to the same values as v1" {
     try testing.expectEqualStrings("row-59", b.columns[1].getValue(59).string);
     try testing.expectEqual(@as(f64, 88.5), b.columns[2].getValue(59).float);
     try testing.expectEqual(true, b.columns[3].getValue(0).bool);
+}
+
+test "a lane's reader refuses a file put in place of the one its footer came from" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "v2.parquet", .data = fx_v2 });
+    const path = try tmp.dir.realpathAlloc(a, "v2.parquet");
+    const r = try Reader.open(a, path);
+    defer r.close();
+    (try Reader.openLike(a, path, r)).close();
+    try tmp.dir.writeFile(.{ .sub_path = "new.parquet", .data = fx_v2 });
+    try tmp.dir.rename("new.parquet", "v2.parquet");
+    try testing.expectError(error.FileChanged, Reader.openLike(a, path, r));
 }
 
 fn deleteRow5(_: *const anyopaque, _: std.mem.Allocator, _: u64) anyerror!roaring.Bitmap {

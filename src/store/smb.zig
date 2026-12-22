@@ -834,7 +834,7 @@ pub const Session = struct {
         return .confirmed;
     }
 
-    pub const Handle = struct { tree: u32, id: [16]u8, size: u64, directory: bool };
+    pub const Handle = struct { tree: u32, id: [16]u8, size: u64, written: ?i128 = null, directory: bool };
 
     /// SMB2 CREATE ([MS-SMB2] 2.2.13); `path` uses backslashes from the share's root.
     pub fn open(self: *Session, share: []const u8, path: []const u8, access: u32, disposition: u32, options: u32) Error!Handle {
@@ -865,7 +865,7 @@ pub const Session = struct {
         if (m.status != Status.success) return self.fileFailed(m.status, share, path);
         const r = m.body();
         if (r.len < 80) return fail(error.SmbProtocol, "short CREATE response", .{});
-        var h = Handle{ .tree = t, .id = undefined, .size = std.mem.readInt(u64, r[48..56], .little), .directory = std.mem.readInt(u32, r[56..60], .little) & attr_directory != 0 };
+        var h = Handle{ .tree = t, .id = undefined, .size = std.mem.readInt(u64, r[48..56], .little), .written = std.mem.readInt(u64, r[24..32], .little), .directory = std.mem.readInt(u32, r[56..60], .little) & attr_directory != 0 };
         @memcpy(&h.id, r[64..80]);
         return h;
     }

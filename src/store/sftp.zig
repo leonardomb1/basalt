@@ -263,7 +263,7 @@ pub const Client = struct {
         try self.statusOf(try self.replyFor(id));
     }
 
-    fn sizeOf(self: *Client, handle: ?[]const u8, path: []const u8) !u64 {
+    fn attrsOf(self: *Client, handle: ?[]const u8, path: []const u8) !Attrs {
         const id = try self.begin(if (handle != null) fxp.fstat else fxp.stat);
         try self.out.str(handle orelse path);
         try self.finish();
@@ -273,8 +273,7 @@ pub const Client = struct {
             return error.SftpProtocol;
         }
         var c = ssh.Cursor{ .p = r[5..] };
-        const a = try readAttrs(&c);
-        return a.size orelse error.SftpUnsupported;
+        return readAttrs(&c);
     }
 
     fn readRange(self: *Client, handle: []const u8, off: u64, out: []u8) !usize {
@@ -443,7 +442,7 @@ pub const Client = struct {
     }
 };
 
-const Attrs = struct { size: ?u64 = null, perms: ?u32 = null };
+const Attrs = struct { size: ?u64 = null, perms: ?u32 = null, mtime: ?u32 = null };
 
 fn readAttrs(c: *ssh.Cursor) !Attrs {
     var a = Attrs{};
@@ -456,7 +455,7 @@ fn readAttrs(c: *ssh.Cursor) !Attrs {
     if (f & 0x4 != 0) a.perms = try c.int(u32);
     if (f & 0x8 != 0) {
         _ = try c.int(u32);
-        _ = try c.int(u32);
+        a.mtime = try c.int(u32);
     }
     if (f & 0x80000000 != 0) {
         const n = try c.int(u32);
@@ -479,7 +478,7 @@ pub const listPrefix = Fs.listPrefix;
 const Proto = struct {
     pub const Link = Client;
     pub const Login = ssh.Config;
-    pub const Handle = struct { id: []const u8, size: u64 = 0, open: bool = true };
+    pub const Handle = struct { id: []const u8, size: u64 = 0, written: ?i128 = null, open: bool = true };
     pub const Target = struct { cfg: ssh.Config, path: []const u8 };
     pub const stream_chunk = 1 << 20;
     pub const upload_buffer = 1 << 20;
@@ -586,15 +585,18 @@ const Proto = struct {
         return e;
     }
 
+    /// `e` for a file whose handle `id` is closed again.
+    fn unopened(c: *Client, id: []const u8, e: anyerror) anyerror {
+        const err = noted(c, e);
+        c.closeHandle(id) catch {};
+        c.gpa.free(id);
+        return err;
+    }
+
     pub fn openRead(c: *Client, t: Target) !Handle {
         const id = c.openHandle(t.path, flags.read) catch |e| return noted(c, e);
-        const size = c.sizeOf(id, t.path) catch |e| {
-            const err = noted(c, e);
-            c.closeHandle(id) catch {};
-            c.gpa.free(id);
-            return err;
-        };
-        return .{ .id = id, .size = size };
+        const at = c.attrsOf(id, t.path) catch |e| return unopened(c, id, e);
+        return .{ .id = id, .size = at.size orelse return unopened(c, id, error.SftpUnsupported), .written = if (at.mtime) |m| m else null };
     }
 
     pub fn openWrite(c: *Client, _: Target, part: []const u8) !Handle {

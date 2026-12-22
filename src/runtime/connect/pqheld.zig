@@ -15,12 +15,12 @@ const bytes = @import("../../format/bytes.zig");
 const parseFooterOf = @import("../../format/parquet/folder.zig").parseFooterOf;
 const pqdecode = @import("../../format/parquet/read.zig");
 
-/// One file's footer and size. `src` is the connection it was read over until a
+/// One file's footer and version. `src` is the connection it was read over until a
 /// reader takes it.
 const Footer = struct {
     md: @FieldType(pqdecode.Reader, "md"),
     start: u64,
-    size: u64,
+    version: bytes.Version,
     src: ?Bytes,
 };
 
@@ -52,7 +52,7 @@ pub const Files = struct {
         errdefer src.close();
         var start: u64 = 0;
         const md = try parseFooterOf(arena, src, path, &start);
-        f.footer = .{ .md = md, .start = start, .size = src.size(), .src = src };
+        f.footer = .{ .md = md, .start = start, .version = src.version(), .src = src };
         return f;
     }
 };
@@ -70,7 +70,7 @@ pub fn counts(env: *Env, path: []const u8) ?Counts {
     const files = filesFor(env, path) orelse return null;
     const f = files.find(path) orelse files.add(env.arena, path) catch return null;
     const ft = f.footer orelse return null;
-    return .{ .rows = std.math.cast(u64, ft.md.num_rows), .bytes = ft.size };
+    return .{ .rows = std.math.cast(u64, ft.md.num_rows), .bytes = ft.version.size };
 }
 
 /// Whether `path` already failed to open in this statement.
@@ -86,7 +86,7 @@ pub fn open(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecod
     const files = filesFor(env, path) orelse return pqdecode.Reader.openProjected(env.arena, path, project);
     const f = files.find(path) orelse try files.add(env.arena, path);
     if (f.footer) |*ft| {
-        const src = ft.src orelse try Bytes.openSized(env.arena, path, ft.size);
+        const src = ft.src orelse try Bytes.openAs(env.arena, path, ft.version);
         ft.src = null;
         errdefer src.close();
         return pqdecode.Reader.openParsed(env.arena, src, ft.md, ft.start, path, project);

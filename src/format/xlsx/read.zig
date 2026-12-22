@@ -242,11 +242,12 @@ const Stats = struct {
     }
 };
 
-const Part = struct { arena: std.mem.Allocator, path: []const u8, member: *zipsrc.Member, tk: xml.Tokenizer };
+const Part = struct { arena: std.mem.Allocator, member: *zipsrc.Member, tk: xml.Tokenizer };
+const Book = zipsrc.Archive;
 
-fn openPart(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, name: []const u8) !Part {
-    const m = try zipsrc.openMember(arena, path, name);
-    return .{ .arena = arena, .path = path, .member = m, .tk = xml.Tokenizer.init(gpa, m.reader) };
+fn openPart(arena: std.mem.Allocator, gpa: std.mem.Allocator, book: *Book, name: []const u8) !Part {
+    const m = try book.member(arena, name);
+    return .{ .arena = arena, .member = m, .tk = xml.Tokenizer.init(gpa, m.reader) };
 }
 
 fn closePart(p: *Part) void {
@@ -283,8 +284,8 @@ const Rel = struct { id: []const u8, kind: []const u8, target: []const u8 };
 
 /// The relationships in `rels`, targets resolved against `base`. A part that is not
 /// there has none.
-fn readRels(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, rels: []const u8, base: []const u8) ![]Rel {
-    var p = openPart(arena, gpa, path, rels) catch |e| switch (e) {
+fn readRels(arena: std.mem.Allocator, gpa: std.mem.Allocator, book: *Book, rels: []const u8, base: []const u8) ![]Rel {
+    var p = openPart(arena, gpa, book, rels) catch |e| switch (e) {
         error.ZipMemberNotFound => return &.{},
         else => return e,
     };
@@ -330,14 +331,16 @@ pub const Located = struct {
 };
 
 pub fn locate(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, sheet: ?[]const u8) !Located {
-    const root = try readRels(arena, gpa, path, "_rels/.rels", "");
+    var one = Book{ .arena = arena, .path = path };
+    const book = &one;
+    const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
-    const wb_rels = try readRels(arena, gpa, path, try relsOf(arena, wb_part), wb_part);
+    const wb_rels = try readRels(arena, gpa, book, try relsOf(arena, wb_part), wb_part);
     var chosen: ?[]const u8 = null;
     var chosen_name: []const u8 = "";
     var date1904 = false;
     var others = std.array_list.Managed([]const u8).init(arena);
-    var p = try openPart(arena, gpa, path, wb_part);
+    var p = try openPart(arena, gpa, book, wb_part);
     defer closePart(&p);
     while (try p.tk.next()) |t| switch (t) {
         .open => |o| if (std.mem.eql(u8, o.name, "workbookPr")) {
@@ -377,10 +380,12 @@ pub const Layout = struct {
 };
 
 pub fn layout(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, sheet: []const u8) !Layout {
-    const root = try readRels(arena, gpa, path, "_rels/.rels", "");
+    var one = Book{ .arena = arena, .path = path };
+    const book = &one;
+    const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
     const rels_part = try relsOf(arena, wb_part);
-    const wb_rels = try readRels(arena, gpa, path, rels_part, wb_part);
+    const wb_rels = try readRels(arena, gpa, book, rels_part, wb_part);
     const loc: ?Located = locate(arena, gpa, path, sheet) catch |e| switch (e) {
         error.XlsxSheetNotFound => null,
         else => return e,
@@ -388,7 +393,7 @@ pub fn layout(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8
     var taken = false;
     var date1904 = if (loc) |l| l.date1904 else false;
     if (loc == null) {
-        var p = try openPart(arena, gpa, path, wb_part);
+        var p = try openPart(arena, gpa, book, wb_part);
         defer closePart(&p);
         while (try p.tk.next()) |t| switch (t) {
             .open => |o| if (std.mem.eql(u8, o.name, "workbookPr")) {
@@ -413,7 +418,7 @@ pub fn layout(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8
 pub const Reader = struct {
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
-    path: []const u8,
+    book: Book,
     sheet_part: []const u8,
     strings: []const []const u8,
     styles: []const Fmt,
@@ -438,7 +443,8 @@ pub const Reader = struct {
         self.* = undefined;
         self.arena = arena;
         self.gpa = gpa;
-        self.path = path;
+        self.book = .{ .arena = arena, .path = path };
+        const book = &self.book;
         self.part = null;
         self.seen = 0;
         self.pending = null;
@@ -448,14 +454,14 @@ pub const Reader = struct {
         self.row_arena = std.heap.ArenaAllocator.init(gpa);
         errdefer self.row_arena.deinit();
 
-        const root = try readRels(arena, gpa, path, "_rels/.rels", "");
+        const root = try readRels(arena, gpa, book, "_rels/.rels", "");
         const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
-        const wb_rels = try readRels(arena, gpa, path, try relsOf(arena, wb_part), wb_part);
+        const wb_rels = try readRels(arena, gpa, book, try relsOf(arena, wb_part), wb_part);
 
         var chosen: ?[]const u8 = null;
         self.date1904 = false;
         {
-            var p = try openPart(arena, gpa, path, wb_part);
+            var p = try openPart(arena, gpa, book, wb_part);
             defer closePart(&p);
             while (try p.tk.next()) |t| switch (t) {
                 .open => |o| if (std.mem.eql(u8, o.name, "workbookPr")) {
@@ -476,8 +482,8 @@ pub const Reader = struct {
         }
         self.sheet_part = chosen orelse return error.XlsxSheetNotFound;
 
-        self.strings = if (relKind(wb_rels, "sharedStrings")) |sp| try readStrings(arena, gpa, path, sp) else &.{};
-        self.styles = if (relKind(wb_rels, "styles")) |sp| try readStyles(arena, gpa, path, sp) else &.{};
+        self.strings = if (relKind(wb_rels, "sharedStrings")) |sp| try readStrings(arena, gpa, book, sp) else &.{};
+        self.styles = if (relKind(wb_rels, "styles")) |sp| try readStyles(arena, gpa, book, sp) else &.{};
         try self.firstPass(opts);
         return self;
     }
@@ -485,7 +491,7 @@ pub const Reader = struct {
     fn firstPass(self: *Reader, opts: Options) !void {
         const a = self.arena;
         var stats = std.array_list.Managed(Stats).init(a);
-        var p = try openPart(a, self.gpa, self.path, self.sheet_part);
+        var p = try openPart(a, self.gpa, &self.book, self.sheet_part);
         defer closePart(&p);
         var row_cells = std.array_list.Managed(Cell).init(self.gpa);
         defer row_cells.deinit();
@@ -586,7 +592,7 @@ pub const Reader = struct {
     pub fn next(self: *Reader, arena: std.mem.Allocator) !?Batch {
         if (self.done or self.last_row == 0) return null;
         if (self.part == null) {
-            self.part = try openPart(self.arena, self.gpa, self.path, self.sheet_part);
+            self.part = try openPart(self.arena, self.gpa, &self.book, self.sheet_part);
             self.next_row = self.first_row;
         }
         const n = self.c1 - self.c0 + 1;
@@ -653,11 +659,13 @@ pub const Reader = struct {
 };
 
 pub fn sheetNames(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8) ![]const []const u8 {
-    const root = try readRels(arena, gpa, path, "_rels/.rels", "");
+    var one = Book{ .arena = arena, .path = path };
+    const book = &one;
+    const root = try readRels(arena, gpa, book, "_rels/.rels", "");
     const wb_part = relKind(root, "officeDocument") orelse return error.NotXlsx;
-    const wb_rels = try readRels(arena, gpa, path, try relsOf(arena, wb_part), wb_part);
+    const wb_rels = try readRels(arena, gpa, book, try relsOf(arena, wb_part), wb_part);
     var names = std.array_list.Managed([]const u8).init(arena);
-    var p = try openPart(arena, gpa, path, wb_part);
+    var p = try openPart(arena, gpa, book, wb_part);
     defer closePart(&p);
     while (try p.tk.next()) |t| switch (t) {
         .open => |o| if (std.mem.eql(u8, o.name, "sheet")) {
@@ -840,8 +848,8 @@ fn collectText(tk: *xml.Tokenizer, open: xml.Tag, arena: std.mem.Allocator, runs
     return error.BadXml;
 }
 
-fn readStrings(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, part: []const u8) ![]const []const u8 {
-    var p = openPart(arena, gpa, path, part) catch |e| switch (e) {
+fn readStrings(arena: std.mem.Allocator, gpa: std.mem.Allocator, book: *Book, part: []const u8) ![]const []const u8 {
+    var p = openPart(arena, gpa, book, part) catch |e| switch (e) {
         error.ZipMemberNotFound => return &.{},
         else => return e,
     };
@@ -862,8 +870,8 @@ fn readStrings(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u
 
 /// Per cell format (`cellXfs`, by index), what its number format makes of a number.
 /// `cellStyleXfs` is skipped: cells point into `cellXfs`.
-fn readStyles(arena: std.mem.Allocator, gpa: std.mem.Allocator, path: []const u8, part: []const u8) ![]const Fmt {
-    var p = openPart(arena, gpa, path, part) catch |e| switch (e) {
+fn readStyles(arena: std.mem.Allocator, gpa: std.mem.Allocator, book: *Book, part: []const u8) ![]const Fmt {
+    var p = openPart(arena, gpa, book, part) catch |e| switch (e) {
         error.ZipMemberNotFound => return &.{},
         else => return e,
     };
@@ -1000,6 +1008,27 @@ test "relationship targets resolve against their part" {
     try std.testing.expectEqualStrings("xl/worksheets/sheet1.xml", try resolveTarget(a, "xl/workbook.xml", "/xl/worksheets/sheet1.xml"));
     try std.testing.expectEqualStrings("xl/sharedStrings.xml", try resolveTarget(a, "xl/sub/workbook.xml", "../sharedStrings.xml"));
     try std.testing.expectEqualStrings("xl/_rels/workbook.xml.rels", try relsOf(a, "xl/workbook.xml"));
+}
+
+test "a workbook replaced between two of its parts is refused, never one version's strings under another's cells" {
+    const http_fake = @import("../../testing/http_fake.zig");
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(@embedFile("../testdata/duckdb.xlsx"), false);
+    defer srv.stop();
+    srv.tagged = true;
+    {
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        (try Reader.open(ar.allocator(), std.testing.allocator, try srv.url(ar.allocator(), "/f.xlsx"), .{})).close();
+    }
+    const all = srv.heads.load(.seq_cst) + srv.partial.load(.seq_cst);
+    srv.later = @embedFile("../testdata/openpyxl.xlsx");
+    for (2..all) |k| {
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        srv.swap_at = srv.heads.load(.seq_cst) + srv.partial.load(.seq_cst) + k;
+        try std.testing.expectError(error.FileChanged, Reader.open(ar.allocator(), std.testing.allocator, try srv.url(ar.allocator(), "/f.xlsx"), .{}));
+    }
 }
 
 /// `name:type,...` then one `|`-joined line per row, null as `∅`, for tests.

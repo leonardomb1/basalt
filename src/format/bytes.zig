@@ -12,6 +12,7 @@ const smb = @import("../store/smb.zig");
 const std = @import("std");
 const platform = @import("../base/platform.zig");
 const driver = @import("../exec/driver.zig");
+const explain = @import("../exec/eval/support.zig").explain;
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const testing = std.testing;
@@ -57,29 +58,78 @@ fn rangedClose(p: *anyopaque) void {
     b.close();
 }
 
+/// The version of a file an open found: its ETag over HTTP, elsewhere when it was
+/// last written, and a local file's inode. An open `as` a version refuses any other
+/// (`error.FileChanged`), and every ranged answer is held to the first one's, as a
+/// file replaced halfway through would else give rows of both. What is null is not
+/// compared: a length out of a table's log says nothing of the version.
+pub const Version = struct {
+    size: u64,
+    etag: ?[]const u8 = null,
+    written: ?i128 = null,
+    inode: std.fs.File.INode = 0,
+
+    pub fn sized(n: ?u64) ?Version {
+        return .{ .size = n orelse return null };
+    }
+
+    pub fn dupe(self: Version, arena: std.mem.Allocator) !Version {
+        var out = self;
+        if (self.etag) |t| out.etag = try arena.dupe(u8, t);
+        return out;
+    }
+
+    fn refuse(self: Version, now: Version, path: []const u8) !void {
+        const was = self.written orelse return;
+        const is = now.written orelse return;
+        if (was != is or self.inode != now.inode or self.size != now.size) return changed(path);
+    }
+};
+
+fn changed(path: []const u8) anyerror {
+    var buf: [1024]u8 = undefined;
+    return explain(error.FileChanged, msgfmt.clipPrint(&buf, "`{s}` was replaced while it was read, so its rows would be of two versions; run it again", .{path}));
+}
+
 pub const Bytes = union(enum) {
     memory: []const u8,
-    file: struct { f: std.fs.File, size: u64 },
+    file: struct { f: std.fs.File, version: Version },
     remote: platform.Net(*Remote),
     sftp: platform.Net(*sftp.File),
     smb: platform.Net(*smb.File),
 
     pub fn open(arena: std.mem.Allocator, path: []const u8) !Bytes {
-        return openSized(arena, path, null);
+        return openAs(arena, path, null);
     }
 
-    /// `open`, with the size already known from an earlier open: a remote file is
-    /// then not asked for it again.
-    pub fn openSized(arena: std.mem.Allocator, path: []const u8, known: ?u64) !Bytes {
+    /// `open` of a file an earlier open found to be `was`, and refused as another
+    /// (`Version`); an HTTP file is then not asked for its size again.
+    pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version) !Bytes {
         if (overNetwork(path)) {
             if (comptime !platform.net) return error.NetworkNotBuiltIn;
-            if (sftp.isUrl(path)) return .{ .sftp = try sftp.File.open(arena, path) };
-            if (smb.isUrl(path)) return .{ .smb = try smb.File.open(arena, path) };
-            return .{ .remote = try Remote.openSized(arena, path, known) };
+            if (!sftp.isUrl(path) and !smb.isUrl(path)) return .{ .remote = try Remote.openAs(arena, path, was) };
+            const b: Bytes = if (sftp.isUrl(path)) .{ .sftp = try sftp.File.open(arena, path) } else .{ .smb = try smb.File.open(arena, path) };
+            errdefer b.close();
+            if (was) |w| try w.refuse(b.version(), path);
+            return b;
         }
         const f = try std.fs.cwd().openFile(path, .{});
         errdefer f.close();
-        return .{ .file = .{ .f = f, .size = (try f.stat()).size } };
+        const st = try f.stat();
+        const now = Version{ .size = st.size, .written = st.mtime, .inode = st.inode };
+        if (was) |w| try w.refuse(now, path);
+        return .{ .file = .{ .f = f, .version = now } };
+    }
+
+    /// What the file is so far known to be, for a later `openAs`.
+    pub fn version(self: Bytes) Version {
+        return switch (self) {
+            .memory => |m| .{ .size = m.len },
+            .file => |x| x.version,
+            .remote => |r| .{ .size = r.total, .etag = r.etag },
+            .sftp => |f| .{ .size = f.size, .written = f.written },
+            .smb => |f| .{ .size = f.size, .written = f.written },
+        };
     }
 
     /// Whether each read is a request over a network, so a reader should ask for
@@ -101,13 +151,7 @@ pub const Bytes = union(enum) {
     }
 
     pub fn size(self: Bytes) u64 {
-        return switch (self) {
-            .memory => |m| m.len,
-            .file => |x| x.size,
-            .remote => |r| r.total,
-            .sftp => |f| f.size,
-            .smb => |f| f.size,
-        };
+        return self.version().size;
     }
 
     /// Owned by `arena` for file and remote sources, borrowed for memory; read-only.
@@ -118,7 +162,7 @@ pub const Bytes = union(enum) {
                 return m[@intCast(off)..][0..len];
             },
             .file => |x| {
-                if (!fits(off, len, x.size)) return error.ByteRangeOutOfFile;
+                if (!fits(off, len, x.version.size)) return error.ByteRangeOutOfFile;
                 const buf = try arena.alloc(u8, len);
                 const n = try x.f.preadAll(buf, off);
                 if (n != len) return error.ByteRangeOutOfFile;
@@ -160,31 +204,36 @@ pub const Remote = struct {
     arena: std.mem.Allocator,
     client: *HttpClient,
     url: []const u8,
+    /// The path as the script names it.
+    path: []const u8 = "",
     object: ?objstore.Object = null,
     total: u64,
+    /// The ETag every answer must carry, once one has.
+    etag: ?[]const u8 = null,
     whole: ?[]const u8 = null,
     repaired: bool = false,
     sleep: objstore.Sleep = std.Thread.sleep,
 
     /// Sizes the object by HEAD; without a length it fetches the whole object once.
     pub fn open(arena: std.mem.Allocator, path: []const u8) !*Remote {
-        return openSized(arena, path, null);
+        return openAs(arena, path, null);
     }
 
-    /// `open`, taking the size when it is `known` rather than asking for it.
-    pub fn openSized(arena: std.mem.Allocator, path: []const u8, known: ?u64) !*Remote {
+    /// `open` of the version `was`, taking its size rather than asking for it.
+    pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version) !*Remote {
         const client = try arena.create(HttpClient);
         client.* = http_client.initClient(arena);
         const self = try arena.create(Remote);
-        self.* = .{ .arena = arena, .client = client, .url = path, .total = 0 };
+        self.* = .{ .arena = arena, .client = client, .url = path, .path = path, .total = 0 };
         if (objstore.isUrl(path)) {
             const o = try objstore.parse(arena, path);
             self.object = o;
             self.url = o.url;
         }
 
-        if (known) |n| {
-            self.total = n;
+        if (was) |w| {
+            self.total = w.size;
+            self.etag = w.etag;
             return self;
         }
         if (self.contentLength(arena)) |n| {
@@ -211,10 +260,12 @@ pub const Remote = struct {
         const res = try self.send(arena, .GET, hdr);
         switch (res.code) {
             206 => {
+                try self.sameVersion(res);
                 if (res.body.len != len) return error.ByteRangeOutOfFile;
                 return res.body;
             },
             200 => {
+                try self.sameVersion(res);
                 const kept = try self.arena.dupe(u8, res.body);
                 self.whole = kept;
                 if (!fits(off, len, kept.len)) return error.ByteRangeOutOfFile;
@@ -224,9 +275,26 @@ pub const Remote = struct {
         }
     }
 
+    /// Holds an answer to the version the ones before it were of: by its ETag, weak
+    /// or strong, else by the file's length where a 206 gives it. The first to carry
+    /// an ETag names the version.
+    pub fn sameVersion(self: *Remote, res: objstore.Response) !void {
+        if (res.etag.len == 0) {
+            if (res.total) |n| if (n != self.total) return changed(self.path);
+            return;
+        }
+        const tag = if (std.mem.startsWith(u8, res.etag, "W/")) res.etag[2..] else res.etag;
+        const was = self.etag orelse {
+            self.etag = try self.arena.dupe(u8, tag);
+            return;
+        };
+        if (!std.mem.eql(u8, was, tag)) return changed(self.path);
+    }
+
     fn fetchWhole(self: *Remote, arena: std.mem.Allocator) ![]const u8 {
         const res = try self.send(arena, .GET, "");
         if (res.code != 200) return self.statusError(res.code, res.body);
+        try self.sameVersion(res);
         return res.body;
     }
 
@@ -294,7 +362,9 @@ pub const Remote = struct {
     fn contentLength(self: *Remote, arena: std.mem.Allocator) !u64 {
         const r = try self.send(arena, .HEAD, "");
         if (r.code != 200) return error.HeadUnsupported;
-        return r.content_length orelse error.HeadUnsupported;
+        const n = r.content_length orelse return error.HeadUnsupported;
+        try self.sameVersion(r);
+        return n;
     }
 
     pub fn statusError(self: *Remote, code: u16, body: []const u8) anyerror {
@@ -324,6 +394,57 @@ test "an HTTP:// URL in capitals is fetched, not opened as a local file" {
     const r = try Remote.open(a, url);
     try testing.expectEqual(@as(u64, 10), r.total);
     try testing.expectEqualStrings("3456", try r.read(a, 3, 4));
+}
+
+test "a remote file replaced between two reads is refused by its ETag, or by its size where the server gives none" {
+    for ([_]bool{ true, false }) |tagged| {
+        var ar = std.heap.ArenaAllocator.init(testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var srv: http_fake.RangeServer = undefined;
+        try srv.start("0123456789", false);
+        defer srv.stop();
+        srv.tagged = tagged;
+        srv.later = if (tagged) "abcdefghij" else "abcdefghijk";
+        srv.swap_at = 2;
+        const b = try Bytes.open(a, try srv.url(a, "/x.parquet"));
+        defer b.close();
+        try testing.expectEqualStrings("3456", try b.range(a, 3, 4));
+        try testing.expectError(error.FileChanged, b.range(a, 3, 4));
+    }
+}
+
+test "a file opened again as the version read before is refused once another is there" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start("0123456789", false);
+    defer srv.stop();
+    srv.tagged = true;
+    srv.later = "abcdefghij";
+    srv.swap_at = 2;
+    const url = try srv.url(a, "/x.parquet");
+    const one = try Bytes.open(a, url);
+    defer one.close();
+    const two = try Bytes.openAs(a, url, one.version());
+    defer two.close();
+    try testing.expectEqualStrings("0", try two.range(a, 0, 1));
+    const three = try Bytes.openAs(a, url, one.version());
+    defer three.close();
+    try testing.expectError(error.FileChanged, three.range(a, 0, 1));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "x", .data = "0123456789" });
+    const path = try tmp.dir.realpathAlloc(a, "x");
+    const was = try Bytes.open(a, path);
+    defer was.close();
+    (try Bytes.openAs(a, path, was.version())).close();
+    try tmp.dir.writeFile(.{ .sub_path = "y", .data = "abcdefghij" });
+    try tmp.dir.rename("y", "x");
+    try testing.expectError(error.FileChanged, Bytes.openAs(a, path, was.version()));
+    (try Bytes.openAs(a, path, .{ .size = 3 })).close();
 }
 
 test "a Bytes range refuses to read past the end" {

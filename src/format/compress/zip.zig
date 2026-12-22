@@ -29,6 +29,7 @@ const pqdecode = @import("../parquet/read.zig");
 const sftp = @import("../../store/sftp.zig");
 const smb = @import("../../store/smb.zig");
 const scheme = @import("../../store/scheme.zig");
+const objstore = @import("../../store/objstore.zig");
 const fits = @import("../bytes.zig").fits;
 const inflate = @import("../../base/inflate.zig");
 const Crc32 = @import("../../base/crc32.zig").Crc32;
@@ -184,11 +185,34 @@ pub fn names(arena: std.mem.Allocator, path: []const u8) ![]const []const u8 {
 
 /// Open `want` inside `path`, or the archive's only member when `want` is null.
 pub fn openMember(arena: std.mem.Allocator, path: []const u8, want: ?[]const u8) !*Member {
-    const m = try arena.create(Member);
-    m.src = try openBytes(arena, path);
-    errdefer m.src.close();
+    var one = Archive{ .arena = arena, .path = path };
+    return one.member(arena, want);
+}
 
-    const entries = try directory(arena, m.src);
+/// An archive read member by member: its directory is read once, by the first, and
+/// a later member out of another version of the file is refused (`bytes.Version`),
+/// as a workbook's parts are of no use mixed. `arena` outlives every member.
+pub const Archive = struct {
+    arena: std.mem.Allocator,
+    path: []const u8,
+    seen: ?struct { version: pqdecode.Version, entries: []const Entry } = null,
+
+    /// Opens `want`, or the only member when it is null, on `arena`.
+    pub fn member(self: *Archive, arena: std.mem.Allocator, want: ?[]const u8) !*Member {
+        const src = try pqdecode.Bytes.openAs(arena, self.path, if (self.seen) |s| s.version else null);
+        errdefer src.close();
+        if (self.seen == null) {
+            const entries = try directory(self.arena, src);
+            self.seen = .{ .version = try src.version().dupe(self.arena), .entries = entries };
+        }
+        return memberOf(arena, src, self.seen.?.entries, want);
+    }
+};
+
+/// `want` among `entries` of the archive `src`, which the member closes with itself.
+fn memberOf(arena: std.mem.Allocator, src: pqdecode.Bytes, entries: []const Entry, want: ?[]const u8) !*Member {
+    const m = try arena.create(Member);
+    m.src = src;
     const e = if (want) |w| blk: {
         for (entries) |e| if (std.mem.eql(u8, e.name, w)) break :blk e;
         return Error.ZipMemberNotFound;
@@ -305,8 +329,10 @@ fn streamRange(arena: std.mem.Allocator, m: *Member, rm: *pqdecode.Remote, off: 
     errdefer h.req.deinit();
     try h.req.sendBodiless();
     h.response = try h.req.receiveHead(&h.redirect_buf);
+    const head = try objstore.Response.ofHead(arena, &h.response.head);
+    if (head.code == 206 or head.code == 200) try rm.sameVersion(head);
     const rdr = h.response.reader(try arena.alloc(u8, 64 * 1024));
-    switch (@intFromEnum(h.response.head.status)) {
+    switch (head.code) {
         206 => {},
         200 => try rdr.discardAll64(off),
         else => |code| return rm.statusError(code, ""),
@@ -405,10 +431,26 @@ test "openMember: an HTTP:// archive in capitals streams its member by range" {
     try std.testing.expectEqualStrings("id,v\n1,x\n2,y\n", try m.reader.allocRemaining(a, .limited(1 << 20)));
 }
 
+test "openMember: an archive replaced after its directory was read is refused, not read at the old one's offsets" {
+    const http_fake = @import("../../testing/http_fake.zig");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(fx_two, false);
+    defer srv.stop();
+    srv.tagged = true;
+    const other = try a.dupe(u8, fx_two);
+    const at = std.mem.indexOf(u8, other, "1,x").?;
+    other[at + 2] = 'z';
+    srv.later = other;
+    srv.swap_at = 3;
+    try std.testing.expectError(error.FileChanged, openMember(a, try srv.url(a, "/t.zip"), "a.csv"));
+}
+
 /// An object store whose every request carries a credential, so a test can see
 /// which hosts it reaches; only the calls a ranged read makes are implemented.
 const signed_store = struct {
-    const objstore = @import("../../store/objstore.zig");
     const provider: objstore.Provider = .{ .scheme = .s3, .empty_prefix = error.Unsupported, .vtable = &.{
         .parse = parse,
         .list_prefix = listPrefix,

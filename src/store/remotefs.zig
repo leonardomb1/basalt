@@ -165,6 +165,9 @@ pub fn RemoteFs(comptime P: type) type {
             lease: Lease,
             handle: Handle,
             size: u64,
+            /// When the file was last written, in the server's own units; null when
+            /// it does not say.
+            written: ?i128,
             healthy: bool = true,
 
             pub fn open(arena: std.mem.Allocator, url: []const u8) !*File {
@@ -175,7 +178,7 @@ pub fn RemoteFs(comptime P: type) type {
                     checkin(l, P.protocolOk(e));
                     return e;
                 };
-                self.* = .{ .lease = l, .handle = h, .size = h.size };
+                self.* = .{ .lease = l, .handle = h, .size = h.size, .written = h.written };
                 return self;
             }
 
