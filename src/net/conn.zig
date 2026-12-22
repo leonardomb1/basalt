@@ -239,6 +239,7 @@ pub fn classify(e: anyerror) Class {
         error.TemporaryNameServerFailure,
         error.ServerClosedConnection,
         error.ConnectionIoFailed,
+        error.HttpBodyTruncated,
         error.SmbDisconnected,
         error.SshConnectionLost,
         => .net,

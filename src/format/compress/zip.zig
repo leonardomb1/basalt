@@ -25,6 +25,7 @@ const HttpClient = @import("../../net/http_std.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const eval = @import("../../exec/eval.zig");
 const zip = std.zip;
+const platform = @import("../../base/platform.zig");
 const pqdecode = @import("../parquet/read.zig");
 const sftp = @import("../../store/sftp.zig");
 const smb = @import("../../store/smb.zig");
@@ -69,6 +70,12 @@ pub const Member = struct {
             .file, .fixed, .sftp, .smb => {},
         }
         self.src.close();
+    }
+
+    /// How the transfer of its bytes failed, or null when it did not.
+    pub fn broke(self: *const Member) ?anyerror {
+        if (comptime !platform.net) return null;
+        return if (self.body == .http) self.body.http.response.bodyErr() else null;
     }
 };
 
@@ -310,7 +317,15 @@ const Checked = struct {
                 const msg = msgfmt.clipPrint(&buf, "zip member `{s}` does not match its CRC-32 and size: the archive is corrupt", .{self.name});
                 return @errorCast(eval.explain(error.ReadFailed, msg));
             },
-            else => |x| return x,
+            else => |x| {
+                const m: *const Member = @alignCast(@fieldParentPtr("checked", self));
+                if (m.broke()) |why| {
+                    var buf: [320]u8 = undefined;
+                    const msg = msgfmt.clipPrint(&buf, "zip member `{s}`: the connection was lost before the whole of it arrived ({s}); run it again", .{ self.name, @errorName(why) });
+                    return @errorCast(eval.explain(error.ReadFailed, msg));
+                }
+                return x;
+            },
         };
         self.crc.update(data[0..k]);
         self.n += k;
@@ -325,26 +340,49 @@ const Checked = struct {
 /// credentials, and the Range with them, as `objstore.exchange` does.
 fn streamRange(arena: std.mem.Allocator, m: *Member, rm: *pqdecode.Remote, off: u64, len: u64) !*std.Io.Reader {
     const range = try msgfmt.allocPrint(arena, "bytes={d}-{d}", .{ off, off + len - 1 });
-    const extra = try rm.headers(arena, .GET, range);
-    const uri = scheme.parseUri(rm.url) catch return error.InvalidUrl;
     m.body = .{ .http = .{ .req = undefined, .response = undefined, .redirect_buf = undefined } };
-    const h = &m.body.http;
-    h.req = try rm.client.request(.GET, uri, .{ .privileged_headers = extra, .headers = .{ .accept_encoding = .omit } });
-    errdefer {
-        if (h.req.connection) |c| c.closing = true;
-        h.req.deinit();
-    }
-    try h.req.sendBodiless();
-    h.response = try h.req.receiveHead(&h.redirect_buf);
-    const head = try objstore.Response.ofHead(arena, &h.response.head);
-    if (head.code == 206 or head.code == 200) try rm.sameVersion(head);
-    const rdr = h.response.reader(try arena.alloc(u8, 64 * 1024));
-    switch (head.code) {
-        206 => {},
-        200 => try rdr.discardAll64(off),
-        else => |code| return rm.statusError(code, ""),
-    }
+    var prng = objstore.jitterPrng();
+    var opening: RangeOpen = .{ .arena = arena, .h = &m.body.http, .rm = rm, .range = range };
+    try objstore.retry(.{ .rand = prng.random(), .sleep = rm.sleep }, &opening, RangeOpen.attempt);
+    errdefer drop(&m.body.http.req);
+    const rdr = m.body.http.response.reader(try arena.alloc(u8, 64 * 1024));
+    if (opening.whole) try rdr.discardAll64(off);
     return rdr;
+}
+
+/// One try at the answer's head, signed afresh and held to the archive's version. A
+/// failed one drops its connection, the body it leaves unread with it.
+const RangeOpen = struct {
+    arena: std.mem.Allocator,
+    h: *@FieldType(@FieldType(Member, "body"), "http"),
+    rm: *pqdecode.Remote,
+    range: []const u8,
+    whole: bool = false,
+
+    fn attempt(self: *RangeOpen) !objstore.Verdict {
+        const h = self.h;
+        const uri = scheme.parseUri(self.rm.url) catch return error.InvalidUrl;
+        const extra = try self.rm.headers(self.arena, .GET, self.range);
+        h.req = try self.rm.client.request(.GET, uri, .{ .privileged_headers = extra, .headers = .{ .accept_encoding = .omit } });
+        errdefer drop(&h.req);
+        try h.req.sendBodiless();
+        h.response = try h.req.receiveHead(&h.redirect_buf);
+        const head = try objstore.Response.ofHead(self.arena, &h.response.head);
+        switch (head.code) {
+            200, 206 => try self.rm.sameVersion(head),
+            else => |code| {
+                drop(&h.req);
+                return head.failed(self.rm.statusError(code, ""));
+            },
+        }
+        self.whole = head.code == 200;
+        return .done;
+    }
+};
+
+fn drop(req: *HttpClient.Request) void {
+    if (req.connection) |c| c.closing = true;
+    req.deinit();
 }
 
 const fx_two = @embedFile("../testdata/two_members.zip");

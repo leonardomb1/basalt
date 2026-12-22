@@ -158,6 +158,18 @@ pub const Stream = struct {
         closeBackend(self.backend);
     }
 
+    /// What ends a read that failed with `e`: `e`, unless the connection the bytes came
+    /// over broke off, which a decoder or parser then met as a corrupt or short file.
+    pub fn failure(self: *const Stream, e: anyerror) anyerror {
+        if (comptime !platform.net) return e;
+        const why = switch (self.backend) {
+            .http => |hf| hf.response.bodyErr(),
+            .member => |m| m.broke(),
+            else => null,
+        } orelse return e;
+        return http_client.brokeOff(self.name, why);
+    }
+
     fn stopAhead(self: *Stream) void {
         if (self.ahead) |a| a.stop();
     }

@@ -102,6 +102,7 @@ pub fn isTransient(e: anyerror) bool {
         error.HttpTransportFailed,
         error.ServerClosedConnection,
         error.ConnectionIoFailed,
+        error.HttpBodyTruncated,
         error.SmbDisconnected,
         error.SshConnectionLost,
         error.S3Throttled,

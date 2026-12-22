@@ -1188,6 +1188,39 @@ test "a remote Parquet file splits at row groups over coalesced ranged reads, op
     }
 }
 
+test "a file whose connection is lost part way fails the run, whatever its format, and never answers from the part that came" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    const rows = "SELECT 100000 + range AS iiiid FROM RANGE(200001)";
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "t.csv", "t.csv.gz", "t.ndjson", "t.json", "t.xml", "t.avro", "t.zip :: t.csv" }) |name| {
+        const file = name[0 .. std.mem.indexOf(u8, name, " ::") orelse name.len];
+        if (std.mem.endsWith(u8, file, ".zip")) {
+            var aw = std.Io.Writer.Allocating.init(a);
+            const z = try basalt.zipwrite.Writer.init(a, &aw.writer);
+            try z.addStored("t.csv", try tmp.dir.readFileAlloc(a, "t.csv", 1 << 26));
+            try z.finish();
+            try tmp.dir.writeFile(.{ .sub_path = file, .data = aw.written() });
+        } else try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/{s}' AS {s};", .{ name, rows }), 1, &.{});
+        const data = try tmp.dir.readFileAlloc(a, file, 1 << 26);
+        for ([_]usize{ 1, 4 }) |threads| {
+            var srv: basalt.http_fake.RangeServer = undefined;
+            try srv.start(data, false);
+            defer srv.stop();
+            const query = try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS SELECT count(*) AS n FROM '{s}{s}';", .{ try srv.url(a, "/"), name });
+            try harness.checkAndRun(alloc, &tmp, query, threads, &.{});
+            try harness.expectFile(&tmp, "got.csv", "n\n200001\n");
+            srv.cut_after.store(if (file.len < name.len) 2 else 0, .seq_cst);
+            srv.cut.store(1000, .seq_cst);
+            try harness.expectRunRefuses(alloc, &tmp, query, threads, "the connection was lost before the whole");
+        }
+    }
+}
+
 test "a LIMIT the first row group of a remote Parquet file satisfies asks for no other" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

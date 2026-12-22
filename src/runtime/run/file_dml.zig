@@ -376,7 +376,7 @@ fn rewriteText(env: *Env, w: ast.Write, path: []const u8, kind: Kind, which: Op,
     defer if (!ok) out.abort();
     if (guard.etag) |e| out.ifMatch(e);
     try out.compress(path);
-    var cp = Copy{ .in = in.reader, .out = out.writer() };
+    var cp = Copy{ .from = in, .in = in.reader, .out = out.writer() };
     var n: u64 = 0;
     var last: ?u64 = null;
     var line = std.heap.ArenaAllocator.init(env.gpa);
@@ -449,6 +449,7 @@ fn lineEnding(record: []const u8) []const u8 {
 
 /// A decoded stream copied to the rewrite up to a byte, or passed over.
 const Copy = struct {
+    from: *const stream.Stream,
     in: *std.Io.Reader,
     out: *std.Io.Writer,
     at: u64 = 0,
@@ -457,7 +458,7 @@ const Copy = struct {
         while (self.at < pos) {
             const k = self.in.stream(self.out, .limited64(pos - self.at)) catch |e| switch (e) {
                 error.EndOfStream => return,
-                else => |x| return x,
+                else => return self.from.failure(e),
             };
             self.at += k;
         }
@@ -473,14 +474,14 @@ const Copy = struct {
             while (left > 0) {
                 const k = self.in.discard(.limited64(left)) catch |e| switch (e) {
                     error.EndOfStream => break,
-                    else => |x| return x,
+                    else => return self.from.failure(e),
                 };
                 left -= k;
                 self.at += k;
             }
         }
         const want: usize = @intCast(@min(n, 2));
-        t.len = try self.in.readSliceShort(t.b[0..want]);
+        t.len = self.in.readSliceShort(t.b[0..want]) catch |e| return self.from.failure(e);
         self.at += t.len;
         return t;
     }
@@ -491,7 +492,7 @@ const Copy = struct {
         while (true) {
             const c = self.in.peekByte() catch |e| switch (e) {
                 error.EndOfStream => return,
-                else => |x| return x,
+                else => return self.from.failure(e),
             };
             switch (c) {
                 ' ', '\t' => {},
@@ -521,13 +522,13 @@ const Copy = struct {
     fn take(self: *Copy, a: std.mem.Allocator, pos: u64) ![]const u8 {
         if (pos <= self.at) return "";
         const buf = try a.alloc(u8, @intCast(pos - self.at));
-        const got = try self.in.readSliceShort(buf);
+        const got = self.in.readSliceShort(buf) catch |e| return self.from.failure(e);
         self.at += got;
         return buf[0..got];
     }
 
     fn rest(self: *Copy) !void {
-        self.at += try self.in.streamRemaining(self.out);
+        self.at += self.in.streamRemaining(self.out) catch |e| return self.from.failure(e);
     }
 };
 

@@ -29,6 +29,9 @@
 //!   `idle_max_ms`, is dropped rather than sent a request; std found out by losing it.
 //! - A request without a body that a kept connection lost before any of its answer
 //!   came is sent once more on another (`Request.resend`); std failed it.
+//! - A body of known length that stops short of it fails (`HttpBodyTruncated`), as a
+//!   chunked one does; std took what had come for the whole body. `bodyErr` also
+//!   names a failure of the connection under the body.
 //! - A response that cannot carry a body reads as an empty reader of its own;
 //!   std handed out `Reader.ending`, a const cast writable, so reading it faulted.
 //!
@@ -530,6 +533,8 @@ pub const Connection = struct {
 };
 
 pub const Response = struct {
+    pub const BodyError = http.Reader.BodyError || Connection.ReadError || error{HttpBodyTruncated};
+
     request: *Request,
     /// Pointers in this struct are invalidated when the response body stream
     /// is initialized.
@@ -835,7 +840,7 @@ pub const Response = struct {
     fn lengthStream(io_r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
         const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
         const left = lengthLeft(hr) orelse return error.EndOfStream;
-        const n = try hr.in.stream(w, limit.min(.limited64(left)));
+        const n = hr.in.stream(w, limit.min(.limited64(left))) catch |e| return if (e == error.EndOfStream) chunkFailed(hr, error.HttpChunkTruncated) else e;
         hr.state.body_remaining_content_length = left - n;
         return n;
     }
@@ -843,7 +848,7 @@ pub const Response = struct {
     fn lengthDiscard(io_r: *Reader, limit: std.Io.Limit) Reader.Error!usize {
         const hr: *http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
         const left = lengthLeft(hr) orelse return error.EndOfStream;
-        const n = try hr.in.discard(limit.min(.limited64(left)));
+        const n = hr.in.discard(limit.min(.limited64(left))) catch |e| return if (e == error.EndOfStream) chunkFailed(hr, error.HttpChunkTruncated) else e;
         hr.state.body_remaining_content_length = left - n;
         return n;
     }
@@ -1051,9 +1056,16 @@ pub const Response = struct {
 
     /// After receiving `error.ReadFailed` from the `Reader` returned by
     /// `reader` or `readerDecompressing`, this function accesses the
-    /// more specific error code.
-    pub fn bodyErr(response: *const Response) ?http.Reader.BodyError {
-        return response.request.reader.body_err;
+    /// more specific error code: how the body broke its framing, or how the connection
+    /// under it failed; `HttpBodyTruncated` when the body only stopped short of its end.
+    /// Null when the transfer did not fail, but a decoder reading it.
+    pub fn bodyErr(response: *const Response) ?BodyError {
+        const r = response.request;
+        const e: BodyError = if (r.reader.body_err) |framing| framing else (r.connection orelse return null).getReadError() orelse return null;
+        return switch (e) {
+            error.HttpChunkTruncated, error.TlsConnectionTruncated => error.HttpBodyTruncated,
+            else => e,
+        };
     }
 
     pub fn iterateTrailers(response: *const Response) http.HeaderIterator {
@@ -2164,7 +2176,7 @@ pub const FetchResult = struct {
     status: http.Status,
 };
 
-pub const FetchError = Uri.ParseError || RequestError || Request.ReceiveHeadError || error{
+pub const FetchError = Uri.ParseError || RequestError || Request.ReceiveHeadError || Response.BodyError || error{
     StreamTooLong,
     /// TODO provide optional diagnostics when this occurs or break into more error codes
     WriteFailed,
@@ -2213,7 +2225,7 @@ pub fn fetch(client: *Client, options: FetchOptions) FetchError!FetchResult {
     const response_writer = options.response_writer orelse {
         const reader = response.reader(&.{});
         _ = reader.discardRemaining() catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         };
         return .{ .status = response.head.status };
     };
@@ -2231,7 +2243,7 @@ pub fn fetch(client: *Client, options: FetchOptions) FetchError!FetchResult {
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
 
     _ = reader.streamRemaining(response_writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         else => |e| return e,
     };
 
@@ -2377,6 +2389,22 @@ test "a body of known length read in pieces ends at its length, asked again afte
     try std.testing.expectEqualStrings("hello", piece[0..5]);
     try std.testing.expectEqual(@as(usize, 0), try body.readSliceShort(&piece));
     try std.testing.expectError(error.EndOfStream, body.discardAll(1));
+}
+
+test "a body that stops short of its length fails, read or discarded, never taken for the whole one" {
+    for ([_]bool{ true, false }) |keep| {
+        var in_buf: [256]u8 = undefined;
+        var src = std.testing.Reader.init(&in_buf, &.{.{ .buffer = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nhello" }});
+        var conn: Connection = undefined;
+        var req = offlineRequest(&src.interface, &conn, .GET, .not_allowed);
+        var resp = try req.receiveHead(&.{});
+        var transfer: [64]u8 = undefined;
+        const body = resp.framedReader(&transfer);
+        var out: [16]u8 = undefined;
+        var w = std.Io.Writer.fixed(&out);
+        try std.testing.expectError(error.ReadFailed, if (keep) body.streamRemaining(&w) else body.discardRemaining());
+        try std.testing.expectEqual(@as(?Response.BodyError, error.HttpBodyTruncated), resp.bodyErr());
+    }
 }
 
 test "a chunk claiming a size within two bytes of 2^64 fails the body, never overflows" {

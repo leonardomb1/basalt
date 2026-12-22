@@ -266,7 +266,8 @@ ending it (an administrator's kill, a shutdown, an idle timeout) — and a
 statement the database rolled back under contention and asked to run again
 (`LockConflict`: a deadlock victim, a serialization failure, a lock wait that
 timed out) — and a file replaced while it was read by range (`FileChanged`: a
-Parquet file, an archive or a workbook), which the next run reads whole.
+Parquet file, an archive or a workbook), which the next run reads whole — and a
+file whose connection was lost before all of it came (`HttpBodyTruncated`).
 
 Before that, basalt retries in place, with backoff and jitter (at most 5 tries
 and 30 s of waiting): an HTTP source; a database login that failed on the
@@ -275,8 +276,11 @@ it had was dropped; and every SQL write, as each one is a statement of its own
 whose failure left nothing behind — a batch of INSERT or UPSERT rows and a bulk
 segment (sent again on a fresh connection), and each step of a REPLACE (its
 staging table made again, its cutover clearing the target and copying from
-staging again). A read cut off after rows came is not retried, as they were
-used. Past that, the exit code hands the decision to whatever scheduled the
+staging again). A range of a remote file (Parquet, a zip archive, a workbook) that
+comes short is asked for again. A read cut off after rows came is not retried, as
+they were used: a CSV, NDJSON, JSON, XML or Avro file read over HTTP or from an
+object store fails the run where its connection is lost, and a `DELETE` or
+`UPDATE` of it writes nothing. Past that, the exit code hands the decision to whatever scheduled the
 run. A `FOR EACH` whose failed items are all transient exits `75` too. The same
 end-of-file or write failure on a local file stays permanent.
 

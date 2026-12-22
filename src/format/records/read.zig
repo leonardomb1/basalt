@@ -234,7 +234,7 @@ pub const RecordSource = struct {
         var recs = try column.BytesAppender.init(arena, batch_rows);
         var len: usize = 0;
         while (len < batch_rows and recs.values.items.len < batch_bytes) : (len += 1) {
-            const r = (try self.split.next()) orelse break;
+            const r = (self.split.next() catch |e| return if (self.stream) |s| s.failure(e) else e) orelse break;
             ns[len] = @intCast(self.split.count);
             offs[len] = @intCast(r.offset);
             try recs.push(r.bytes);

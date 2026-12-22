@@ -399,6 +399,14 @@ pub fn encodeSpaces(arena: std.mem.Allocator, url: []const u8) ![]const u8 {
 
 pub const decompress_direct: []u8 = &.{};
 
+/// Ends a read of `path` whose transfer failed with `e` part way (`Response.bodyErr`)
+/// as `HttpBodyTruncated`, a transient failure, saying so.
+pub fn brokeOff(path: []const u8, e: anyerror) error{HttpBodyTruncated} {
+    var url_buf: [512]u8 = undefined;
+    var buf: [1024]u8 = undefined;
+    return @errorCast(eval.explain(error.HttpBodyTruncated, msgfmt.clipPrint(&buf, "`{s}`: the connection was lost before the whole file arrived ({s}); run it again", .{ redactUrl(&url_buf, path), @errorName(e) })));
+}
+
 /// A response's body with its `Content-Encoding` undone by basalt's own decoders:
 /// gzip (concatenated members read as one), deflate (a zlib stream, as RFC 9110 has
 /// it) and zstd, each decoder and its window in `arena`. The body is read by its

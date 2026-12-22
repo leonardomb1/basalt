@@ -174,7 +174,8 @@ pub const FakeServer = struct {
 /// served in turn. Counts the HEADs answered and the 206 and 200 bodies sent, those of
 /// a `bytes=-n` also as `ends`. With
 /// `tagged` each answer carries an ETag of the bytes it is of, and from request
-/// `swap_at` on they are `later`'s, as when another writer replaces the file.
+/// `swap_at` on they are `later`'s, as when another writer replaces the file. Past
+/// the next `cut_after` bodies, `cut` stop half way, the connection closed under them.
 pub const RangeServer = struct {
     listener: std.net.Server,
     data: []const u8,
@@ -189,6 +190,8 @@ pub const RangeServer = struct {
     tagged: bool = false,
     later: ?[]const u8 = null,
     swap_at: usize = 0,
+    cut: std.atomic.Value(usize) = .init(0),
+    cut_after: std.atomic.Value(usize) = .init(0),
 
     pub fn start(self: *RangeServer, data: []const u8, ignore_range: bool) !void {
         self.* = .{ .listener = try listen(64), .data = data, .ignore_range = ignore_range };
@@ -233,12 +236,23 @@ pub const RangeServer = struct {
             _ = self.partial.fetchAdd(1, .seq_cst);
             const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes {d}-{d}/{d}\r\ncontent-length: {d}\r\n{s}connection: close\r\n\r\n", .{ r[0], r[1], data.len, r[1] - r[0] + 1, tag });
             try stream.writeAll(text);
-            return stream.writeAll(data[r[0] .. r[1] + 1]);
+            return self.send(stream, data[r[0] .. r[1] + 1]);
         };
         _ = self.whole.fetchAdd(1, .seq_cst);
         const text = try std.fmt.bufPrint(&hdr, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\n{s}connection: close\r\n\r\n", .{ data.len, tag });
         try stream.writeAll(text);
-        return stream.writeAll(data);
+        return self.send(stream, data);
+    }
+
+    fn send(self: *RangeServer, stream: std.net.Stream, body: []const u8) !void {
+        const spared = self.cut_after.load(.seq_cst);
+        if (spared > 0) {
+            self.cut_after.store(spared - 1, .seq_cst);
+            return stream.writeAll(body);
+        }
+        const left = self.cut.load(.seq_cst);
+        if (left > 0) self.cut.store(left - 1, .seq_cst);
+        return stream.writeAll(if (left > 0) body[0 .. body.len / 2] else body);
     }
 
     pub fn requests(self: *RangeServer) usize {

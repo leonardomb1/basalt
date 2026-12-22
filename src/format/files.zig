@@ -35,7 +35,7 @@ pub fn Files(comptime R: type, comptime O: type) type {
 
         pub fn on(arena: std.mem.Allocator, gpa: std.mem.Allocator, s: *Stream, rest: []const []const u8, opts: O) !*Self {
             const self = try arena.create(Self);
-            const r = try R.open(arena, gpa, s.reader, opts);
+            const r = R.open(arena, gpa, s.reader, opts) catch |e| return s.failure(e);
             self.* = .{ .arena = arena, .gpa = gpa, .stream = s, .rest = rest, .reader = r, .schema = r.schema, .opts = opts };
             self.opts.schema = r.schema;
             return self;
@@ -45,14 +45,14 @@ pub fn Files(comptime R: type, comptime O: type) type {
         pub fn next(self: *Self, arena: std.mem.Allocator) !?Batch {
             while (true) {
                 const r = self.reader orelse return null;
-                if (try r.next(arena)) |b| return b;
+                if (r.next(arena) catch |e| return self.stream.failure(e)) |b| return b;
                 if (self.rest.len == 0) return null;
                 r.close();
                 self.reader = null;
                 try self.stream.reopen(self.rest[0]);
                 if (@hasField(O, "source_name")) self.opts.source_name = self.rest[0];
                 self.rest = self.rest[1..];
-                self.reader = try R.open(self.arena, self.gpa, self.stream.reader, self.opts);
+                self.reader = R.open(self.arena, self.gpa, self.stream.reader, self.opts) catch |e| return self.stream.failure(e);
             }
         }
 

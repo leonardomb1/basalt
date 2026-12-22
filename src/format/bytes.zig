@@ -465,7 +465,7 @@ pub const Remote = struct {
         var out: objstore.Response = undefined;
         var prng = objstore.jitterPrng();
         const Ctx = struct { r: *Remote, arena: std.mem.Allocator, method: std.http.Method, range_hdr: []const u8, max_body: ?usize, out: *objstore.Response };
-        try objstore.retry(.{ .rand = prng.random(), .sleep = self.sleep }, Ctx{
+        objstore.retry(.{ .rand = prng.random(), .sleep = self.sleep }, Ctx{
             .r = self,
             .arena = arena,
             .method = method,
@@ -480,7 +480,7 @@ pub const Remote = struct {
                 if (objstore.retriable(resp.code)) return resp.failed(c.r.statusError(resp.code, resp.body));
                 return .done;
             }
-        }.attempt);
+        }.attempt) catch |e| return if (e == error.HttpBodyTruncated) http_client.brokeOff(self.path, e) else e;
         return out;
     }
 
@@ -631,6 +631,31 @@ test "files opened at one host take over each other's connection, and one the se
         try testing.expectEqualStrings("x", res.body);
     }
     try testing.expectEqual(@as(usize, 3), deaf.conns.load(.seq_cst));
+}
+
+test "a ranged answer cut short is asked for again, and one that never comes whole fails naming the file" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var data: [end_len + 5000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31);
+    var srv: http_fake.RangeServer = undefined;
+    try srv.start(&data, false);
+    defer srv.stop();
+    const url = try srv.url(a, "/x.parquet");
+    const r = try Remote.init(a, url, null);
+    defer r.close();
+    r.sleep = noSleep;
+    srv.cut.store(2, .seq_cst);
+    try testing.expect(try r.fetchSuffix());
+    try testing.expectEqual(@as(u64, data.len), r.total);
+    try testing.expectEqual(@as(usize, 3), srv.requests());
+    srv.cut.store(1, .seq_cst);
+    try testing.expectEqualSlices(u8, data[7..4007], try r.read(a, 7, 4000));
+    srv.cut.store(100, .seq_cst);
+    try testing.expectError(error.HttpBodyTruncated, r.read(a, 7, 4000));
+    const why = @import("../exec/eval.zig").takeFailure(error.HttpBodyTruncated).?;
+    try testing.expect(std.mem.indexOf(u8, why, "/x.parquet`: the connection was lost before the whole file arrived") != null);
 }
 
 test "a small file comes whole with its end, for every reader that shares it; one server reads no suffix, another no range at all" {

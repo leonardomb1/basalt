@@ -463,7 +463,8 @@ pub const CsvReader = struct {
     }
 
     fn readFailed(self: *CsvReader) anyerror {
-        if (self.stream.codec == .none) return error.ReadFailed;
+        const e = self.stream.failure(error.ReadFailed);
+        if (e != error.ReadFailed or self.stream.codec == .none) return e;
         return explainf(error.ReadFailed, "`{s}`: the {s} stream is truncated or corrupt (it broke after line {d})", .{ self.path, @tagName(self.stream.codec), self.line_no });
     }
 };
