@@ -122,6 +122,7 @@ pub const Fit = @import("fit.zig").Fit;
 pub const Layout = @import("fit.zig").Layout;
 pub const View = @import("fit.zig").View;
 pub const Deletes = @import("fit.zig").Deletes;
+pub const Ahead = @import("ahead.zig").Ahead;
 const roaring = @import("../lake/roaring.zig");
 const source_vtable = driver.sourceVTable(Reader);
 const chunkEnd = @import("folder.zig").chunkEnd;
@@ -158,6 +159,8 @@ pub const Reader = struct {
     path: []const u8 = "",
     /// The current row group's chunks, fetched in a few coalesced ranges.
     held: []const Held = &.{},
+    /// Fetches the row groups after the one read, for every reader of the file.
+    ahead: ?*Ahead = null,
     /// Set when the file is one of a table's whose schema governs it (`fit.zig`).
     fit: ?*const Fit = null,
     /// The rows the table deletes from this file, loaded into `deleted` when the
@@ -285,6 +288,7 @@ pub const Reader = struct {
             .outputs = like.outputs,
             .boundaries = like.boundaries,
             .path = path,
+            .ahead = like.ahead,
         };
         return self;
     }
@@ -302,9 +306,7 @@ pub const Reader = struct {
             const rows = std.math.cast(usize, g.num_rows) orelse return Error.CorruptParquetPage;
             if (rows == 0) continue;
             if (self.tally) |t| driver.ScanTally.add(&t.row_groups, 1);
-            if ((self.bounds.len > 0 and !groupMayMatch(self.md.schema, self.leaves, g, self.bounds)) or
-                (self.keys.len > 0 and !groupMayHoldKeys(self.md.schema, self.leaves, g, self.keys)))
-            {
+            if (!self.wants(gi)) {
                 self.groups_skipped += 1;
                 if (self.tally) |t| driver.ScanTally.add(&t.row_groups_skipped, 1);
                 continue;
@@ -326,7 +328,10 @@ pub const Reader = struct {
                 if (n > 0) gone = bm;
                 kept = rows - n;
             }
-            if (self.src.coalesces()) self.held = try self.fetchGroup(arena, g, self.leaves);
+            if (self.src.coalesces()) {
+                const early = if (self.threshold == null) if (self.ahead) |a| try a.take(self, gi, arena) else null else null;
+                self.held = early orelse try self.fetchGroup(arena, g, self.leaves);
+            }
             const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
             for (self.outputs, 0..) |o, ci| switch (o) {
                 .leaf => |li| {
@@ -373,6 +378,14 @@ pub const Reader = struct {
             return if (self.fit) |f| try f.apply(arena, b) else b;
         }
         return null;
+    }
+
+    /// Whether row group `gi` has rows, and any its bounds and keys may keep.
+    pub fn wants(self: *const Reader, gi: usize) bool {
+        const g = self.md.row_groups[gi];
+        if (g.num_rows == 0) return false;
+        if (self.bounds.len > 0 and !groupMayMatch(self.md.schema, self.leaves, g, self.bounds)) return false;
+        return self.keys.len == 0 or groupMayHoldKeys(self.md.schema, self.leaves, g, self.keys);
     }
 
     /// The rows the table deletes from this file, loaded into the reader's own
@@ -426,7 +439,7 @@ pub const Reader = struct {
 
     pub const Chunk = struct { bytes: []const u8, meta: parquet.ColumnMetaData, start: u64 };
 
-    const Held = struct { start: u64, bytes: []const u8 };
+    pub const Held = struct { start: u64, bytes: []const u8 };
 
     /// A gap between two chunks read through rather than paying another request:
     /// about a round trip's worth of transfer.
@@ -437,7 +450,7 @@ pub const Reader = struct {
     /// Fetches the chunks of `g` for `leaves` as a few ranges, adjacent and nearby
     /// chunks merged into one: each request over a network costs a round trip and
     /// restarts a cold transfer, so one range per chunk ran several times slower.
-    fn fetchGroup(self: *Reader, arena: std.mem.Allocator, g: parquet.RowGroup, leaves: []const Leaf) ![]const Held {
+    pub fn fetchGroup(self: *const Reader, arena: std.mem.Allocator, g: parquet.RowGroup, leaves: []const Leaf) ![]const Held {
         var spans = std.array_list.Managed([2]u64).init(arena);
         for (leaves) |lf| {
             if (lf.chunk_idx >= g.columns.len) return Error.CorruptParquetPage;
@@ -463,6 +476,18 @@ pub const Reader = struct {
             try held.append(.{ .start = lo, .bytes = try self.src.range(arena, lo, @intCast(hi - lo)) });
         }
         return held.toOwnedSlice();
+    }
+
+    /// The bytes of row group `gi`'s chunks for the columns read, as its footer has them.
+    pub fn groupBytes(self: *const Reader, gi: usize) u64 {
+        var n: u64 = 0;
+        const g = self.md.row_groups[gi];
+        for (self.leaves) |lf| {
+            const meta = (if (lf.chunk_idx < g.columns.len) g.columns[lf.chunk_idx].meta else null) orelse continue;
+            const start = std.math.cast(u64, meta.startOffset()) orelse continue;
+            n +|= chunkEnd(self.boundaries, start) -| start;
+        }
+        return n;
     }
 
     /// A decode failure's account, prefixed with this file, which a folder read needs.

@@ -241,8 +241,8 @@ pub const Remote = struct {
     /// The ETag every answer must carry, once one has.
     etag: ?[]const u8 = null,
     /// The bytes already here, those from `here_from` on: the file's end, or all of
-    /// it once `whole`. They live in `mem`, or in that of the reader `from`, which
-    /// stays open for them.
+    /// it once `whole`. They live in `mem`, or in that of the reader `from`, the first
+    /// of those that share them, which stays open for the others.
     here: []const u8 = "",
     here_from: u64 = 0,
     whole: bool = false,
@@ -306,12 +306,13 @@ pub const Remote = struct {
         if (self.from) |r| r.close();
     }
 
-    /// Another reader of the same version, over the bytes already here and the same
-    /// client. A closed reader shares those of the one it was shared from; null once
-    /// that is closed too.
+    /// Another reader of the same version, over the bytes that came with the first and
+    /// its client, whether or not this one is closed; null once all are.
     fn share(self: *Remote, arena: std.mem.Allocator) !?*Remote {
-        var r = self;
-        while (r.readers.load(.acquire) == 0) r = r.from orelse return null;
+        const r = self.from orelse self;
+        var k = r.readers.load(.acquire);
+        while (k != 0) k = r.readers.cmpxchgWeak(k, k + 1, .acq_rel, .acquire) orelse break else return null;
+        errdefer r.close();
         const n = try arena.create(Remote);
         n.* = .{
             .arena = arena,
@@ -326,7 +327,6 @@ pub const Remote = struct {
             .whole = r.whole,
             .from = r,
         };
-        _ = r.readers.fetchAdd(1, .acq_rel);
         return n;
     }
 
@@ -407,21 +407,20 @@ pub const Remote = struct {
             },
             200 => {
                 try self.sameVersion(res);
-                self.keep(try self.mem.allocator().dupe(u8, res.body), 0);
+                const own = self.mem.allocator();
+                self.keep(if (arena.ptr == own.ptr) res.body else try own.dupe(u8, res.body), 0);
                 return self.read(arena, off, len);
             },
             else => return self.statusError(res.code, res.body),
         }
     }
 
-    /// Holds an answer to the version the ones before it were of: by its ETag, weak
-    /// or strong, else by the file's length where a 206 gives it. The first to carry
-    /// an ETag names the version.
+    /// Holds an answer to the version the ones before it were of: by the file's length
+    /// where a 206 gives it, and by its ETag, weak or strong. The first to carry an
+    /// ETag names the version.
     pub fn sameVersion(self: *Remote, res: objstore.Response) !void {
-        if (res.etag.len == 0) {
-            if (res.range) |r| if (r.total) |n| if (n != self.total) return changed(self.path);
-            return;
-        }
+        if (res.range) |r| if (r.total) |n| if (n != self.total) return changed(self.path);
+        if (res.etag.len == 0) return;
         const tag = objstore.bareTag(res.etag);
         const was = self.etag orelse {
             self.etag = try self.arena.dupe(u8, tag);
@@ -681,6 +680,9 @@ test "a file opened again as the version read before is refused once another is 
     const three = try Bytes.openAs(a, url, one.version());
     defer three.close();
     try testing.expectError(error.FileChanged, three.range(a, 0, 1));
+    const sized = try Bytes.openAs(a, url, .sized(7));
+    defer sized.close();
+    try testing.expectError(error.FileChanged, sized.range(a, 0, 1));
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

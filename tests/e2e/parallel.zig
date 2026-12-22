@@ -1188,6 +1188,25 @@ test "a remote Parquet file splits at row groups over coalesced ranged reads, op
     }
 }
 
+test "a LIMIT the first row group of a remote Parquet file satisfies asks for no other" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    var srv: basalt.http_fake.RangeServer = undefined;
+    try srv.start(data, false);
+    defer srv.stop();
+    const url = try srv.url(ar.allocator(), "/t.parquet");
+    try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(ar.allocator(), "LOAD INTO '$B/got.csv' AS SELECT id, s FROM '{s}' LIMIT 2;", .{url}), 1, &.{});
+    try harness.expectFile(&tmp, "got.csv", "id,s\n0,v0\n1,v2654435761\n");
+    try expectRequests(&srv, .{ 0, 1 + 1, 0 });
+}
+
 test "a join's keys skip a remote Parquet file's row groups, which are then never fetched" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

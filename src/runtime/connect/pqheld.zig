@@ -31,8 +31,11 @@ const File = struct { path: []const u8, footer: ?Footer };
 
 pub const Files = struct {
     list: std.ArrayListUnmanaged(*File) = .empty,
+    aheads: std.ArrayListUnmanaged(*pqdecode.Ahead) = .empty,
 
     pub fn close(self: *Files) void {
+        for (self.aheads.items) |a| a.close();
+        self.aheads.clearRetainingCapacity();
         for (self.list.items) |f| if (f.footer) |*ft| {
             if (ft.src) |s| s.close();
             ft.src = null;
@@ -108,7 +111,14 @@ pub fn open(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecod
             break :blk s;
         } else try Bytes.openAs(env.arena, path, ft.version);
         errdefer src.close();
-        return pqdecode.Reader.openParsed(env.arena, src, ft.md, ft.start, path, project);
+        const r = try pqdecode.Reader.openParsed(env.arena, src, ft.md, ft.start, path, project);
+        if (src == .remote and !src.arrived() and ft.md.row_groups.len > 2) {
+            try files.aheads.ensureUnusedCapacity(env.arena, 1);
+            r.ahead = try env.arena.create(pqdecode.Ahead);
+            r.ahead.?.* = .{};
+            files.aheads.appendAssumeCapacity(r.ahead.?);
+        }
+        return r;
     }
     return pqdecode.Reader.openProjected(env.arena, path, project);
 }
