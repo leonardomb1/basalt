@@ -499,9 +499,11 @@ fn planLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []
 
 /// The planned join's index, `build` drained (for a split build side, read on the
 /// lanes, each under the runtime filter wired into its stand-in), and its lane
-/// recipe; null as `resolveLaneJoin` says.
+/// recipe; null as `resolveLaneJoin` says. The index holds the rows from here on, so
+/// what `build` keeps (an aggregate's groups, a sort's spill) is released.
 fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, spill_parts: usize) anyerror!?LaneJoinPlan {
     const arena = env.arena;
+    defer if (pj.split == null) build.release();
     const j = pj.j;
     const jr = pj.jr;
     const cap = try laneJoinCap(env, j, pj.hints);
@@ -718,6 +720,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
     const probe_kinds = try arena.alloc(types.TypeKind, jr.plan.rks.len);
     for (probe_kinds, jr.plan.rks) |*x, k| x.* = jr.right.out.fields[k].ty.kind;
     const build_chain = try chainOps(arena, env.errctx, jr.left.recs, lp.op);
+    defer build_chain.release();
     const index = op.JoinIndex.createMeeting(arena, build_chain, jr.left.out, jr.plan.lks, probe_kinds, cap, env.pipe.threads) catch |e| {
         if (e == error.JoinBuildTooLarge) return null;
         return e;

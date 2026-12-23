@@ -277,6 +277,26 @@ test "a DATE bound skips row groups however its value is written: a literal, a C
     }
 }
 
+test "a lane join gives back what the side it held had grouped or sorted, whichever side that is" {
+    const alloc = std.testing.allocator;
+    const harness = @import("harness.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/f.parquet' AS SELECT range AS id, range % 10 AS k FROM RANGE(600000);", 1, &.{});
+    const grouped = "(SELECT k % 7 AS k, count(*) AS c FROM d WHERE k < 20 GROUP BY k % 7)";
+    for ([_][2][]const u8{
+        .{ "'$B/f.parquet' f JOIN " ++ grouped ++ " g ON f.k = g.k", "n,s\n420000,1200000\n" },
+        .{ grouped ++ " g JOIN '$B/f.parquet' f ON f.k = g.k", "n,s\n420000,1200000\n" },
+        .{ "'$B/f.parquet' f CROSS JOIN (SELECT count(*) AS c FROM d WHERE k < 5) g", "n,s\n600000,3000000\n" },
+        .{ "'$B/f.parquet' f JOIN (SELECT k, k AS c FROM d WHERE k < 9 ORDER BY k DESC LIMIT 3) g ON f.k = g.k", "n,s\n180000,1260000\n" },
+    }) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const query = try std.fmt.allocPrint(alloc, "LET d = TABLE (SELECT range AS k FROM RANGE(100)); LOAD INTO '$B/out.csv' AS SELECT count(*) AS n, sum(g.c) AS s FROM {s};", .{c[0]});
+        defer alloc.free(query);
+        try harness.checkAndRun(alloc, &tmp, query, threads, &.{});
+        try harness.expectFile(&tmp, "out.csv", c[1]);
+    };
+}
+
 test "a top-N hands its running bound only to its own Parquet read, and only through a key that is one of its columns unchanged" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
