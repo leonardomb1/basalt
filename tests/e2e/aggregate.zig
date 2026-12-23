@@ -896,7 +896,7 @@ test "aggregate: COUNT(DISTINCT) of a constant counts its one value, whole and g
     try std.testing.expectEqualStrings("one,x\n1,1\n", whole);
 }
 
-test "GROUP BY text that repeats, never does, or begins to only later gives the groups of boxed keys, on one lane or four, in memory or spilled" {
+test "GROUP BY text and numbers that repeat, hardly do, or begin to only later gives the groups of boxed keys, on one lane or four, in memory or spilled" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -912,7 +912,7 @@ test "GROUP BY text that repeats, never does, or begins to only later gives the 
         \\  CASE WHEN range % 2500 < 1200 THEN 'f' || CAST(range % 5 AS VARCHAR) ELSE 'x' || CAST(range AS VARCHAR) END AS mix,
         \\  CASE WHEN range % 3 > 0 THEN 'n' || CAST(floor(range / 2) AS INT) END AS n,
         \\  CASE WHEN range % 11 > 0 THEN date_add('day', range % 40, CAST('2025-01-01' AS DATE)) END AS d,
-        \\  range % 2 = 0 AS b, (range % 9 - 4) / 4.0e0 AS x
+        \\  range % 2 = 0 AS b, (range % 9 - 4) / 4.0e0 AS x, range * 7919 % 3001 AS h, CASE WHEN range % 17 > 0 THEN range % 1999 END AS e
         \\FROM RANGE(10000)
     ;
     for (0..4) |k| {
@@ -924,8 +924,8 @@ test "GROUP BY text that repeats, never does, or begins to only later gives the 
         var rdiag: Diag = .{};
         _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{s}/t.csv' AS {s};", .{ base, rows }), .{}, &rdiag);
     }
-    const keys = [_][]const u8{ "u", "m", "mix", "n", "u, d", "mix, b, x", "n, i % 7", "d, n, b" };
-    const aggs = [_][]const u8{ "count(*) AS c", "count(*) AS c, sum(i) AS s, min(u) AS lo, max(mix) AS hi, count(DISTINCT i % 5) AS cd, avg(x) AS ax" };
+    const keys = [_][]const u8{ "u", "m", "mix", "n", "u, d", "mix, b, x", "n, i % 7", "d, n, b", "h", "e", "h, b", "e, d, x" };
+    const aggs = [_][]const u8{ "count(*) AS c", "count(*) AS c, sum(i) AS s, min(u) AS lo, max(mix) AS hi, count(DISTINCT i % 5) AS cd, avg(x) AS ax", "count(e) AS c, sum(i) AS s, min(u) AS lo, max(d) AS md, avg(i) AS ai, bool_or(b) AS o" };
     for (keys) |k| for (aggs) |g| for ([_][]const u8{ "p/", "t.csv" }) |file| {
         const shape = "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, {s} FROM '{s}/{s}' GROUP BY {s}{s} ORDER BY {s};";
         const cols = if (std.mem.indexOf(u8, k, " % ")) |_| "n, i % 7 AS r" else k;
@@ -940,5 +940,10 @@ test "GROUP BY text that repeats, never does, or begins to only later gives the 
             defer mem.free(got);
             try std.testing.expect(want.len > 100 and std.mem.eql(u8, want, got));
         };
+    };
+    for ([_][]const u8{ "h", "u", "m" }) |k| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, sum(CAST(CASE WHEN i = 9876 THEN 'none' ELSE m END AS INT)) AS s FROM (SELECT * REPLACE ('1' AS m) FROM '{s}/p/') q GROUP BY {s};", .{ base, k, base, k });
+        var rdiag: Diag = .{};
+        try std.testing.expectError(error.CastFailed, exec(alloc, script, .{ .threads = threads }, &rdiag));
     };
 }

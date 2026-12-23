@@ -124,9 +124,11 @@ const Partial = struct {
     state: std.heap.ArenaAllocator,
     parts: LaneParts = undefined,
     sets: []op.Aggregate.GroupSet = &.{},
+    /// The rows it set aside, for each partition's merge to fold.
+    cold: op.Aggregate.Cold,
 
     fn bytes(self: *const Partial) usize {
-        var n = self.state.queryCapacity();
+        var n = self.state.queryCapacity() + self.cold.bytes();
         for (self.parts.arenas) |a| n += a.queryCapacity();
         return n;
     }
@@ -171,7 +173,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -187,6 +189,7 @@ const LaneAgg = struct {
             .past = past,
             .seen = seen,
             .first = first,
+            .cold = cold,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         const sets = try agg.drainParts();
@@ -445,6 +448,7 @@ const AggSink = struct {
         for (self.partials) |pt| if (pt) |ls| {
             for (ls.sets) |*st| st.freeTable();
             ls.parts.deinit();
+            ls.cold.deinit();
             ls.state.deinit();
             gpa.destroy(ls);
         };
@@ -468,7 +472,7 @@ const AggSink = struct {
         const mem: *LaneMem = @ptrCast(@alignCast(local));
         const gpa = self.env.gpa;
         const ls = try gpa.create(Partial);
-        ls.* = .{ .state = .init(gpa) };
+        ls.* = .{ .state = .init(gpa), .cold = .init(gpa) };
         ls.parts.init(gpa);
         self.partials[i] = ls;
         var probe = Probe{ .g = self, .ls = ls };
@@ -476,7 +480,7 @@ const AggSink = struct {
         var tap: ?agg_cut.Tap = if (self.cut) |c| try c.tap(mem.gpa.allocator(), at) else null;
         defer if (tap) |*t| t.deinit();
         const past = if (self.budget > 0 or self.cut != null) probe.past() else null;
-        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first) catch |e| {
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (self.setsAside()) &ls.cold else null) catch |e| {
             if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
             try tap.?.drain(chain, &mem.batch);
             try tap.?.finish();
@@ -539,6 +543,45 @@ const AggSink = struct {
 
     fn mergedParts(self: *const AggSink) usize {
         return if (self.la.by.len == 0 or self.firstOnly()) 1 else pq_parts;
+    }
+
+    /// Whether a lane may set rows aside: its one partial's groups are then merged
+    /// whole, in any order, with nothing else counted or cut from them.
+    fn setsAside(self: *const AggSink) bool {
+        if (!self.whole or self.la.by.len == 0 or self.cut != null or self.first != null) return false;
+        return for (self.la.aggs) |a| {
+            if (a.distinct) break false;
+        } else true;
+    }
+
+    /// Partition `p`'s rows set aside by every lane, folded into its merged groups.
+    fn foldAside(self: *AggSink, p: usize) !void {
+        const gpa = self.env.gpa;
+        const held = try gpa.alloc(*const op.Aggregate.Cold, self.partials.len);
+        defer gpa.free(held);
+        var n: usize = 0;
+        var like: ?*const op.Aggregate.GroupSet = null;
+        for (self.partials) |lp| if (lp) |ls| {
+            if (ls.sets.len > p) like = like orelse &ls.sets[p];
+            if (ls.cold.count(p) == 0) continue;
+            held[n] = &ls.cold;
+            n += 1;
+        };
+        if (n == 0) return;
+        const dst = &self.parts[p];
+        const a = dst.arena.allocator();
+        if (dst.merge == null) {
+            dst.merge = try op.Aggregate.GroupMerge.init(a, like.?, self.la.aggs);
+            dst.merge.?.own = true;
+        }
+        var rows = op.Aggregate.ColdRows{ .schema = self.la.in_schema, .lanes = held[0..n], .p = p };
+        var scan = op.Scan{ .src = rows.source() };
+        var agg = self.la.serial();
+        agg.child = .{ .scan = &scan };
+        agg.state = a;
+        agg.gpa = pagecache.process;
+        agg.onto = .{ .part = p, .merge = &dst.merge.? };
+        _ = try agg.drainSet();
     }
 
     /// Whether only partition 0 is finished and written (`first`).
@@ -649,6 +692,7 @@ const AggSink = struct {
         defer dst.mtx.unlock();
         try self.drain(p);
         if (self.la.by.len == 0) return;
+        try self.foldAside(p);
         if (dst.merge) |*m| {
             try m.settle();
             m.deinit();
@@ -710,7 +754,7 @@ const AggSink = struct {
         for (self.parts, 0..) |*pp, p| for (self.partials[pp.next..]) |lp| {
             const ls = lp orelse continue;
             if (ls.sets.len <= p) continue;
-            n += ls.sets[p].len;
+            n += ls.sets[p].len + ls.cold.count(p);
             for (ls.sets[p].pairs) |*pairs| n += pairs.count(p);
         };
         return n;

@@ -56,6 +56,10 @@ pub const Aggregate = struct {
     /// The lanes' folds of an aggregate whose groups a LIMIT takes from the first
     /// partition alone (`First`).
     first: ?*First = null,
+    /// Where a lane's fold sets rows aside once its groups hardly repeat, their
+    /// partitions then folded into its merge's groups by an aggregate with `onto`.
+    cold: ?*Cold = null,
+    onto: ?@import("aggregate/cold.zig").Onto = null,
     table_gpa: ?std.mem.Allocator = null,
     strs: ?*StrTable = null,
     str_cache: keytable.StrCache = .{},
@@ -80,6 +84,9 @@ pub const Aggregate = struct {
     pub const replayChild = @import("aggregate/spill.zig").replayChild;
     pub const release = @import("aggregate/spill.zig").release;
     pub const overBudget = @import("aggregate/spill.zig").overBudget;
+
+    pub const Cold = @import("aggregate/cold.zig").Cold;
+    pub const ColdRows = @import("aggregate/cold.zig").Rows;
 
     pub const Past = struct {
         ctx: *anyopaque,

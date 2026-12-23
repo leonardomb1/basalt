@@ -454,7 +454,7 @@ fn writeSeqRun(s: *const Sort, space: Space, paths: std.mem.Allocator, h: *Held,
 }
 
 /// One row of a `Held` input: its chunk and its row there.
-const Ref = struct { row: u32, chunk: u32 };
+pub const Ref = struct { row: u32, chunk: u32 };
 
 /// The input of a sort or window, pulled chunk by chunk into its own arena and kept
 /// as pulled: only the key columns are laid end to end to sort by. The sorted rows

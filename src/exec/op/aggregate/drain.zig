@@ -82,6 +82,13 @@ pub fn foldParts(self: *Aggregate, comptime Store: type, layout: *const Layout) 
             p.* = .{ .table = try GroupTable.initBounded(tg, lane_table, lane_table), .store = try newIn(a, Store.init(a, self.by.len, layout)), .alloc = a };
             made += 1;
         }
+    } else if (self.onto) |o| {
+        const st = @field(o.merge.set.store, if (Store == FixedStore) "fixed" else "boxed");
+        for (parts) |*p| {
+            p.* = .{ .table = try GroupTable.init(tg, 16), .store = st, .alloc = self.state };
+            made += 1;
+        }
+        std.mem.swap(GroupTable, &parts[o.part].table, &o.merge.table);
     } else {
         const a = self.state;
         const st = try newIn(a, Store.init(a, self.by.len, layout));
@@ -112,6 +119,10 @@ pub fn foldSets(self: *Aggregate, comptime tag: std.meta.Tag(GroupSet.Store), pa
         .pairs = if (own) self.pairs else &.{},
         .part = @intCast(pi),
     };
+    if (self.onto) |o| {
+        std.mem.swap(GroupTable, &parts[o.part].table, &o.merge.table);
+        o.merge.set.len = out[0].len;
+    }
     if (!own) for (parts) |*p| p.table.deinit();
     if (!own) try applyPairs(self, .{ .groups = &out[0] }, layoutOf(parts));
     return out;
@@ -292,10 +303,11 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     errdefer if (!moved) dropTables(parts);
     try initPairs(self, true);
     errdefer if (!moved) dropPairs(self.pairs);
-    var direct: ?Direct = if (Direct.serves(kinds)) try Direct.init(self.gpa, kinds.len) else null;
+    var direct: ?Direct = if (Direct.serves(kinds) and self.onto == null) try Direct.init(self.gpa, kinds.len) else null;
     defer if (direct) |d| d.deinit(self.gpa);
     const enc = try Encoder.init(self.state, self.by, kinds);
     var text = NewText.init(kinds);
+    const aside = if (text.on) null else self.cold;
 
     var left: ?Batch = null;
     while (left orelse try self.child.next(pull)) |got| {
@@ -303,6 +315,10 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
             if (self.seen) |sn| try sn.f(sn.ctx, got);
             if (self.past) |p| try p.check();
         }
+        if (aside) |c| if (try setAside(c, parts, pull, enc, got)) {
+            _ = scratch.reset(.retain_capacity);
+            continue;
+        };
         const head = if (left == null) text.firstOf(got) else 0;
         const b_in = if (head > 0) try got.slice(pull, 0, head) else got;
         left = if (head > 0) try got.slice(pull, head, got.len - head) else null;
@@ -337,7 +353,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
             live[m] = @intCast(r);
             m += 1;
         };
-        const by_part = groups >= few_groups;
+        const by_part = groups >= few_groups and self.onto == null;
         const pof = try pull.alloc(u8, m);
         for (pof, live[0..m]) |*p, r| p.* = if (by_part) @intCast(partOf(hashes[r])) else 0;
         const runs = try keytable.Runs(i64).init(pull, if (by_part) fold_parts else 1, e.nk, pof, live[0..m], hashes, e.keys, e.masks);
@@ -350,6 +366,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         noteFirst(self, parts);
         if (left == null) _ = scratch.reset(.retain_capacity);
     }
+    if (aside) |c| try c.close(pull, enc);
     return self.foldSets(.fixed, parts);
 }
 
@@ -416,6 +433,20 @@ fn partsByBytes(self: *Aggregate, parts: []const FoldPart(FixedStore)) ![]FoldPa
         o.* = .{ .table = p.table, .store = st, .alloc = p.alloc };
     }
     return out;
+}
+
+/// Whether the rows of `b` went to `c`.
+fn setAside(c: *Aggregate.Cold, parts: []const FoldPart(FixedStore), pull: std.mem.Allocator, enc: Encoder, b: Batch) !bool {
+    var made: usize = 0;
+    if (!c.on) for (parts) |*p| {
+        made += p.store.len;
+    };
+    if (c.takes(made)) {
+        try c.add(pull, enc, b);
+        return true;
+    }
+    c.seen += b.len;
+    return false;
 }
 
 /// The rest of `drainFixed` from batch `b0` on, the keys kept as bytes (`KeyBytes`)
