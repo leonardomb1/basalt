@@ -356,7 +356,7 @@ pub const Pipe = struct {
     /// The Parquet files the statement reads over a network (`connect/pqheld.zig`),
     /// the outermost pipeline's; null outside one.
     pq_files: ?*@import("connect/pqheld.zig").Files = null,
-    /// The answer a local Parquet file's footer gave the ungrouped aggregate `aggs`
+    /// The answer a Parquet file's footer gave the ungrouped aggregate `aggs`
     /// when the lanes asked whether it answers (`plan.footerAnswers`), taken by the
     /// serial plan that then answers from it (`plan.metaShortcut`), so the footer is
     /// opened and parsed once.

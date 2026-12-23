@@ -1408,6 +1408,37 @@ test "a file whose connection is lost part way fails the run, whatever its forma
     }
 }
 
+test "COUNT, MIN and MAX of a whole remote Parquet file are answered by its footer, on any number of lanes, a filter or another aggregate reading it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "count(*) AS n FROM {u}", "n\n350000\n", true },
+        .{ "count(id) AS n, count(*) AS m FROM {u}", "n,m\n350000,350000\n", true },
+        .{ "min(id) AS lo, max(id) AS hi, count(*) AS n FROM {u}", "lo,hi,n\n0,349999,350000\n", true },
+        .{ "n + 1 AS n FROM (SELECT count(*) AS n FROM {u}) q", "n\n350001\n", true },
+        .{ "sum(id) AS s FROM {u}", "s\n61249825000\n", false },
+        .{ "count(*) AS n FROM {u} WHERE id >= 7", "n\n349993\n", false },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        var srv: basalt.http_fake.RangeServer = undefined;
+        try srv.start(data, false);
+        defer srv.stop();
+        const query = try std.mem.replaceOwned(u8, a, c[0], "{u}", try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")}));
+        try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS SELECT {s};", .{query}), threads, &.{});
+        try harness.expectFile(&tmp, "got.csv", c[1]);
+        errdefer std.debug.print("{s} -j {d}\n", .{ c[0], threads });
+        try expectRequests(&srv, if (c[2]) .{ 0, 1, 0 } else .{ 0, 1 + 3, 0 });
+    };
+}
+
 test "a LIMIT the first row group of a remote Parquet file satisfies asks for no other" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

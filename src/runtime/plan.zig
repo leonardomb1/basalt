@@ -46,6 +46,8 @@ const pushdown = @import("pushdown.zig");
 const fold = @import("pushdown/fold.zig");
 const keypush = @import("plan/keypush.zig");
 const changes = @import("connect/changes.zig");
+const pqheld = @import("connect/pqheld.zig");
+const path_mod = @import("path.zig");
 const runtime_filters = @import("plan/runtime_filters.zig");
 const joinorder = @import("plan/joinorder.zig");
 const obs = @import("../exec/obs.zig");
@@ -805,11 +807,11 @@ fn boundValue(arena: std.mem.Allocator, e: *const ast.Expr) !?Value {
     };
 }
 
-/// The Parquet file, or the local folder or pattern, an ungrouped aggregate reads
-/// straight off, which its footers may answer (`metaShortcut`); null for any other
-/// pipeline.
+/// The Parquet file, local or remote, or the local folder or pattern, an ungrouped
+/// aggregate reads straight off, which its footers may answer (`metaShortcut`), what
+/// follows taking its one row; null for any other pipeline.
 fn footerPath(stages: []const ast.Stage) ?[]const u8 {
-    if (stages.len != 2) return null;
+    if (stages.len < 2 or !path_mod.takesRow(stages[2..])) return null;
     if (stages[0].node != .read or stages[1].node != .aggregate) return null;
     const rd = stages[0].node.read;
     if (!std.mem.eql(u8, rd.connector, "csv")) return null;
@@ -819,9 +821,10 @@ fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     };
     if (folder.isMany(path)) {
         if (std.mem.indexOf(u8, path, "://") != null) return null;
-    } else if (!pqdecode.Reader.isPath(path) or csv.CsvReader.isUrl(path)) return null;
+    } else if (!pqdecode.Reader.isPath(path)) return null;
     const ag = stages[1].node.aggregate;
     if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return null;
+    for (ag.aggs) |a| if (!path_mod.footerHolds(a)) return null;
     return path;
 }
 
@@ -842,8 +845,8 @@ fn footersOf(env: *Env, files: []const []const u8, project: ?[]const []const u8,
     var first: types.Schema = undefined;
     var folds: []FooterFold = &.{};
     for (files, 0..) |f, k| {
-        const rdr = pqdecode.Reader.openProjected(env.arena, f, project) catch return null;
-        defer rdr.close();
+        const rdr = pqheld.open(env, f, project) catch return null;
+        defer if (!pqheld.giveBack(env, rdr)) rdr.close();
         if (k == 0) {
             var ad = analyze.Diag{};
             r = analyze.resolve(env.arena, rdr.schema, agg, env.params_expr, &ad) catch return null;
@@ -900,6 +903,7 @@ fn readFooter(env: *Env, stages: []const ast.Stage, path: []const u8) !?FooterAn
 /// kept here (`Pipe.pq_footer`) rather than read the footers again.
 pub fn footerAnswers(env: *Env, stages: []const ast.Stage) !bool {
     const path = footerPath(stages) orelse return false;
+    if (env.pipe.pq_footer) |h| if (h.aggs.ptr == stages[1].node.aggregate.aggs.ptr and std.mem.eql(u8, h.path, path)) return true;
     const fa = (try readFooter(env, stages, path)) orelse return false;
     env.pipe.pq_footer = .{ .path = path, .aggs = stages[1].node.aggregate.aggs, .answer = fa };
     return true;
@@ -914,6 +918,7 @@ fn heldFooter(env: *Env, path: []const u8, agg: ast.Stage) ?FooterAnswer {
     return h.answer;
 }
 
+/// The one row of the ungrouped aggregate `stages` start with, when footers answer it.
 fn metaShortcut(env: *Env, stages: []const ast.Stage) anyerror!?PipeRes {
     const path = footerPath(stages) orelse return null;
     const fa = heldFooter(env, path, stages[1]) orelse (try readFooter(env, stages, path)) orelse return null;
@@ -1021,7 +1026,7 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
     const bound = analyze.bindLimits(env.arena, stages_in, env.params_expr, &ld) catch |e| return aErr(env, &ld, e);
     const stages = try projectSqlRead(env, bound);
     if (stages.len == 0) return planErr(env.diag, "empty pipeline");
-    if (try metaShortcut(env, stages)) |r| return r;
+    const answered = try metaShortcut(env, stages);
 
     var current: op.Op = undefined;
     var schema: types.Schema = undefined;
@@ -1030,7 +1035,10 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
     var own: OwnParquet = .{};
     var join_lefts = std.array_list.Managed(JoinLeft).init(env.arena);
 
-    switch (stages[0].node) {
+    if (answered) |r| {
+        current = r.op;
+        schema = r.schema;
+    } else switch (stages[0].node) {
         .read => |rd| {
             const raw = if (late_req) |lr| blk: {
                 const t = try openTaker(env, stages, lr.want);
@@ -1097,9 +1105,9 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
         },
         else => return planErr(env.diag, "a pipeline must start with `read`, `union`, or a binding reference"),
     }
-    current.stampNew(profile.keyOf(stages[0].pos));
+    if (answered == null) current.stampNew(profile.keyOf(stages[0].pos));
 
-    var si: usize = 1;
+    var si: usize = if (answered == null) 1 else 2;
     while (si < stages.len) : (si += 1) {
         const stage = stages[si];
         if (stage.node == .sort and si + 1 < stages.len and stages[si + 1].node == .limit and op.TopN.fits(stages[si + 1].node.limit)) {

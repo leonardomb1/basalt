@@ -54,6 +54,7 @@ const HeldTable = @import("../held.zig").HeldTable;
 const analyze = @import("../analyze.zig");
 const Bound = pqread.Bound;
 const filterBounds = @import("../plan.zig").filterBounds;
+const footerAnswers = @import("../plan.zig").footerAnswers;
 const hoistFilters = @import("../pushdown.zig").hoistFilters;
 const namedBindings = @import("output.zig").namedBindings;
 const pqheld = @import("../connect/pqheld.zig");
@@ -263,9 +264,17 @@ const ref_prefix = "\x00scan_cache";
 /// held rows: its head read, and the head reads of the bindings it reads or joins,
 /// those bindings changed in place with their old pipelines in `swapped` for the
 /// caller to restore. Each name the run gets is put in `held`, for the caller to drop.
+/// A read the cache does not hold and whose file's footer answers the statement is left
+/// alone, as it reads no row.
 pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype) anyerror![]const ast.Stage {
     if (env.scan_cache == null) return stages;
+    if (stages.len >= 3 and !try holdsHead(env, stages[0]) and try footerAnswers(env, stages[0 .. stages.len - 1])) return stages;
     return applyAt(env, opts, stages, lanes_used, batch_arena, held, swapped, .{ .stages = stages }, 0);
+}
+
+fn holdsHead(env: *Env, st: ast.Stage) !bool {
+    if (st.node != .read or st.node.read.form != .path) return false;
+    return env.scan_cache.?.holds((try keyOf(env.arena, st.node.read.form.path, st.hints)) orelse return false);
 }
 
 /// Where a read stands in its statement, for the filters that reach it: at the head

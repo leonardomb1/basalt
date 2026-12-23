@@ -129,36 +129,49 @@ pub fn foldsInInputOrder(stages: []const ast.Stage) bool {
 }
 
 /// An ungrouped aggregate of `COUNT(*)`, `MIN(col)` and `MAX(col)` alone straight off
-/// a local Parquet file, which the plan answers from its footer (`plan.metaShortcut`):
+/// a Parquet file, which the plan answers from its footer (`plan.metaShortcut`):
 /// `count` when it counts alone, which the footer always answers, so it runs serially
 /// (on lanes it decoded a column); `min_max` when it takes a MIN or MAX, answered only
 /// where every row group holds the column's statistics, which only the run learns
 /// from the footer: it then leaves the lanes it chose for the serial path. `files`
 /// for either off a local folder or pattern, which only the run learns is of plain
-/// Parquet files whose footers all answer, and leaves the lanes alike.
+/// Parquet files whose footers all answer, and leaves the lanes alike. What follows
+/// takes its one row (`takesRow`).
 pub const Footer = enum { none, count, min_max, files };
 
+/// Whether a footer may hold what `a` gives: a count, or a column's least or greatest.
+pub fn footerHolds(a: ast.AggItem) bool {
+    if (a.distinct) return false;
+    return switch (a.func) {
+        .count => a.arg == null or a.arg.?.* == .field,
+        .min, .max => a.arg != null and a.arg.?.* == .field,
+        else => false,
+    };
+}
+
 pub fn footerAggregate(head: []const ast.Stage) Footer {
-    if (head.len != 3 or head[0].node != .read or head[1].node != .aggregate) return .none;
+    if (head.len < 3 or head[0].node != .read or head[1].node != .aggregate or !takesRow(head[2 .. head.len - 1])) return .none;
     const rd = head[0].node.read;
     const many = connect.isFolderRead(rd) and folder.isMany(rd.form.path);
-    if (!(connect.isParquetFileRead(rd) or many) or std.mem.indexOf(u8, rd.form.path, "://") != null) return .none;
+    if (!(connect.isParquetFileRead(rd) or (many and std.mem.indexOf(u8, rd.form.path, "://") == null))) return .none;
     const ag = head[1].node.aggregate;
     if (ag.by_rest != null or ag.by.len != 0 or ag.aggs.len == 0) return .none;
     var out: Footer = .count;
     for (ag.aggs) |a| {
-        if (a.distinct) return .none;
-        switch (a.func) {
-            .count => if (a.arg != null) return .none,
-            .min, .max => {
-                const arg = a.arg orelse return .none;
-                if (arg.* != .field) return .none;
-                out = .min_max;
-            },
-            else => return .none,
-        }
+        if (!footerHolds(a) or (a.func == .count and a.arg != null)) return .none;
+        if (a.func != .count) out = .min_max;
     }
     return if (many) .files else out;
+}
+
+/// Whether `stages` only compute, filter, order or cut the rows they are given, so one
+/// row in is one at most out and nothing else is read.
+pub fn takesRow(stages: []const ast.Stage) bool {
+    for (stages) |st| switch (st.node) {
+        .select, .filter, .sort, .limit => {},
+        else => return false,
+    };
+    return true;
 }
 
 /// At one lane, a file aggregate over joins whose head is filtered: its first join
