@@ -440,6 +440,51 @@ pub fn hoistFilters(
     return if (changed) cur else null;
 }
 
+/// Each LEFT JOIN that marks the rows an EXISTS or an IN holds for (`markJoins`),
+/// made an inner one where a filter after it keeps the marked rows alone, as when the
+/// OR the subquery stood under folds away: the join then takes and gives keys as the
+/// semi join the subquery would have been by itself. The mark's side holds each key
+/// once, so no row is repeated, and what stands between the two is a join that keeps
+/// its left rows or a filter that cannot fail on the rows no longer met.
+pub fn matchedMarks(arena: std.mem.Allocator, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline)) ![]const ast.Stage {
+    var out: ?[]ast.Stage = null;
+    for (stages, 0..) |st, i| {
+        if (st.node != .filter) continue;
+        var terms = std.array_list.Managed(*const ast.Expr).init(arena);
+        try ast.splitAnd(*const ast.Expr, st.node.filter, &terms);
+        for (terms.items) |t| {
+            if (t.* != .is_null or !t.is_null.negated or t.is_null.e.* != .field) continue;
+            const mark = t.is_null.e.field.last();
+            if (!std.mem.startsWith(u8, mark, "__mk")) continue;
+            const at = (try markedBy(arena, stages[0..i], mark, bindings)) orelse continue;
+            const o = out orelse try arena.dupe(ast.Stage, stages);
+            o[at].node.join.kind = .inner;
+            out = o;
+        }
+    }
+    return out orelse stages;
+}
+
+/// The LEFT JOIN of `before` whose right side has the column `mark`.
+fn markedBy(arena: std.mem.Allocator, before: []const ast.Stage, mark: []const u8, bindings: *const std.StringHashMap(ast.Pipeline)) !?usize {
+    var k = before.len;
+    while (k > 0) {
+        k -= 1;
+        switch (before[k].node) {
+            .filter => |f| if (mayRaise(f)) return null,
+            .join => |j| {
+                if (j.kind == .left) if (try bindingNames(arena, bindings, j.binding, null)) |names| if (ast.nameIn(names, mark)) return k;
+                switch (j.kind) {
+                    .inner, .left, .cross, .semi, .anti => {},
+                    else => return null,
+                }
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 /// Each WHERE equality of two bare columns, `a_k = b_k` over `FROM a, b`, made a key
 /// of the CROSS JOIN that brings the later of their two relations in, as the parser
 /// makes one of an equality written with tables (`whereJoinKeys`): which relation

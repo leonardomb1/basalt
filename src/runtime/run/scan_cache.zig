@@ -303,7 +303,7 @@ fn through(env: *Env, at: Around, stages: []const ast.Stage) !Around {
 /// `stages` with its parameters' values in its filters, each at the read or the join
 /// side it holds for.
 fn lowered(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
-    const known = try analyze.substFilterParams(env.arena, stages, env.params_expr);
+    const known = try analyze.knownFilters(env.arena, stages, env.params_expr);
     return (try hoistFilters(env.arena, env.gpa, known, try namedBindings(env), env.tables)) orelse known;
 }
 

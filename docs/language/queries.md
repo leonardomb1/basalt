@@ -29,7 +29,7 @@ holds, tens of thousands of levels, fails with a message too.
 
 | clause | plan stage |
 |--------|-----------|
-| `WHERE <expr>` | filter; one that is FALSE or NULL whatever the row holds — reading no column, as `WHERE false`, `WHERE 1 = 0 AND id > 3` or `WHERE $full` with `full` false — is followed by a `LIMIT 0`, so the source is opened for its columns and never read, and a global aggregate past it still gives its one row |
+| `WHERE <expr>` | filter; one that is FALSE or NULL whatever the row holds — reading no column, as `WHERE false`, `WHERE 1 = 0 AND id > 3` or `WHERE $full` with `full` false — is followed by a `LIMIT 0`, so the source is opened for its columns and never read, and a global aggregate past it still gives its one row. [Parts known before a row is read](#conditions-settled-before-the-read) are settled first |
 | `SELECT a, expr AS x` | projection |
 | `SELECT * EXCLUDE (a, b)` / `EXCEPT` | all-but projection |
 | `SELECT * RENAME (a AS b)` | rename projection |
@@ -102,6 +102,33 @@ and in input order at every `-j`, and the disk it takes is bounded by
 A `GROUP BY` or `DISTINCT` whose keys outgrow `--op-memory` spills to disk the
 same way. The rows are the same — `DISTINCT ON` still keeps the first row per
 key — but their order without `ORDER BY` is not that of an in-memory run.
+
+## Conditions settled before the read
+
+A part of a `WHERE` whose value is known before a row is read, one of literals,
+PARAMs, LETs and `now()` alone, is worked out once a statement, and what it settles
+goes: with `$m` at 7, `$m = 0 OR city = $m` is `city = 7`, sent to a database and
+skipping row groups as if written so. With `$m` at 0 no filter is left at all.
+
+```sql
+PARAM m INT DEFAULT 7;
+LET role = 'clerk';
+CREATE FUNCTION sees(c) AS $role = 'admin' OR c = $m;
+CREATE VIEW seen AS SELECT * FROM (VALUES (1, 7), (2, 9)) AS t(id, city) WHERE sees(city);
+SELECT id FROM seen WHERE CASE WHEN $role = 'auditor' THEN false ELSE id < 10 END;
+```
+
+This holds for `AND`, `OR`, `NOT`, `CASE` and `IF`, in a view, a CTE and a function
+alike, and for a subquery under the `OR`: `$role = 'admin' OR city IN (SELECT …)` for
+anyone but an admin is the semi join it would be alone. The rows are those of the
+condition as written, NULL included. So are its failures: conditions run left to
+right and stop once settled, so a part goes unread only where it would have been, or
+where it cannot fail. The one exception is a top-level `AND` with a part known to be
+FALSE or NULL, which reads no row whatever stands before it. `EXPLAIN` shows the
+condition that is left.
+
+A view's or a CTE's own filter runs before what its reader asks of the rows, so a
+reader's `CAST` never meets, and never fails on, a row the view hides.
 
 ## Naming, `GROUP BY` and `ORDER BY`
 

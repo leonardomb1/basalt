@@ -81,7 +81,9 @@ folded once as a `WHERE` sent to a database is; one whose value changes from
 call to call (`random()`) skips nothing. An `IN` list, or an `OR` of equalities on
 one column, skips by its values one at a time: a row group is read only when one of
 them lies within its minimum and maximum, however far apart they are
-(`id IN (3, 90000)`). A `NOT IN`, or an `OR` with any other branch, skips nothing. A
+(`id IN (3, 90000)`). A `NOT IN`, or an `OR` with any other branch, skips nothing, but
+for a branch [known before the read](queries.md#conditions-settled-before-the-read)
+(`$id = 0 OR id = $id`). A
 text column's statistics skip row
 groups where the footer orders the column by its type, as basalt and
 Arrow-based writers record it, comparing as basalt compares text, byte by byte;

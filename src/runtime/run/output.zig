@@ -37,6 +37,7 @@ const hasAggregate = @import("../run.zig").hasAggregate;
 const hasFlagHint = @import("../env.zig").hasFlagHint;
 const hasSort = @import("../run.zig").hasSort;
 const inlineHeadBindings = @import("../plan.zig").inlineHeadBindings;
+const settle = @import("../plan.zig").settle;
 const stampedBinding = @import("../plan.zig").stampedBinding;
 const keysPreferSerial = @import("../plan.zig").keysPreferSerial;
 const footerAnswers = @import("../plan.zig").footerAnswers;
@@ -1317,7 +1318,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     const api = callsApi(env, stages_in, 0);
     if (api) opts.threads = 1;
     const arena = env.arena;
-    var stages = try analyze.limitFalseFilters(arena, stages_in, env.params_expr);
+    var stages = try settle(env, stages_in, try namedBindings(env));
     const outer_pipe = env.pipe;
     var pq_files: pqheld.Files = .{};
     defer pq_files.close();
@@ -1359,7 +1360,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     _ = try materializeBinding(env, opts, stages, lanes_used, batch_arena, &run_first);
     try sizeLeftSide(env, opts, stages, lanes_used, batch_arena, &run_first);
     try materializeJoinSides(env, opts, stages, lanes_used, batch_arena, &run_first);
-    stages = try inlineHeadBindings(env, stages);
+    stages = try settle(env, try inlineHeadBindings(env, stages), try namedBindings(env));
     stages = try scan_cache.apply(env, opts, stages, lanes_used, batch_arena, &run_first, &swapped);
     const wtk = try windowTopKLanes(env, opts, stages, lanes_used);
     defer if (wtk != null) {
@@ -1410,7 +1411,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
     if (!@import("../connect.zig").icebergKeyed(arena, last.write)) analyze.checkBareUpsert(stages, env.connections, &ddiag) catch |e| return aErr(env, &ddiag, e);
     env.sink_label_prefix = analyze.hintText(stages[stages.len - 1].hints, "label_prefix");
 
-    stages = try analyze.substFilterParams(arena, stages, env.params_expr);
+    stages = try analyze.knownFilters(arena, stages, env.params_expr);
 
     if (try pushdown.hoistFilters(arena, env.gpa, stages, try namedBindings(env), env.tables)) |hoisted| {
         env.log.log(.debug, "filter hoisted through a projection or join: {d} -> {d} stages", .{ stages.len, hoisted.len });

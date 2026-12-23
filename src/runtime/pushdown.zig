@@ -506,6 +506,7 @@ pub const renderTopN = @import("pushdown/topn.zig").renderTopN;
 pub const join = @import("pushdown/join.zig");
 pub const hoistThroughJoins = @import("pushdown/hoist.zig").hoistThroughJoins;
 pub const hoistFilters = @import("pushdown/hoist.zig").hoistFilters;
+pub const matchedMarks = @import("pushdown/hoist.zig").matchedMarks;
 pub const pushIntoJoinSides = @import("pushdown/hoist.zig").pushIntoJoinSides;
 pub const hoistThroughSelects = @import("pushdown/hoist.zig").hoistThroughSelects;
 pub const mayRaise = @import("pushdown/hoist.zig").mayRaise;

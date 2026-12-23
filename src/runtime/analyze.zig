@@ -160,6 +160,51 @@ pub fn substFilterParams(arena: std.mem.Allocator, stages: []const ast.Stage, pa
     return out orelse stages;
 }
 
+/// `substFilterParams`, each filter then rid of what its constants settle
+/// (`const_fold.condition`), so what is left is what pushdown translates and
+/// statistics prune by.
+pub fn knownFilters(arena: std.mem.Allocator, stages_in: []const ast.Stage, params: *const ParamMap) Error![]const ast.Stage {
+    const stages = try substFilterParams(arena, stages_in, params);
+    var out: ?[]ast.Stage = null;
+    for (stages, 0..) |st, i| {
+        if (st.node != .filter) continue;
+        const e = try const_fold.condition(arena, st.node.filter, .filter);
+        if (e == st.node.filter) continue;
+        const o = out orelse blk: {
+            const copy = try arena.dupe(ast.Stage, stages);
+            out = copy;
+            break :blk copy;
+        };
+        o[i].node = .{ .filter = @constCast(e) };
+    }
+    return out orelse stages;
+}
+
+/// `knownFilters` of a pipeline whose filters may go: one that is TRUE does, and one
+/// that is FALSE is followed by a `LIMIT 0` (`limitFalseFilters`). A `DELETE`'s or an
+/// `UPDATE`'s pipeline is left as written, for the reason given there.
+pub fn settleFilters(arena: std.mem.Allocator, stages_in: []const ast.Stage, params: *const ParamMap) Error![]const ast.Stage {
+    if (changesRows(stages_in)) return stages_in;
+    const stages = try knownFilters(arena, stages_in, params);
+    var out: ?std.array_list.Managed(ast.Stage) = null;
+    for (stages, 0..) |st, i| {
+        if (st.node == .filter and st.node.filter.* == .bool_lit and st.node.filter.bool_lit) {
+            if (out == null) {
+                out = std.array_list.Managed(ast.Stage).init(arena);
+                try out.?.appendSlice(stages[0..i]);
+            }
+        } else if (out) |*o| try o.append(st);
+    }
+    return limitFalseFilters(arena, if (out) |*o| try o.toOwnedSlice() else stages, params);
+}
+
+/// Whether `stages` end in a `DELETE` or an `UPDATE`.
+fn changesRows(stages: []const ast.Stage) bool {
+    if (stages.len == 0 or stages[stages.len - 1].node != .write) return false;
+    const w = stages[stages.len - 1].node.write;
+    return w.delete != null or w.update != null;
+}
+
 /// A LOAD target takes each column by its name, so two of one name (a file whose
 /// header repeats one, `*` beside a same-named item) are refused, naming it.
 pub fn uniqueColumns(schema: types.Schema, diag: *Diag) Error!void {
@@ -257,10 +302,7 @@ pub fn bindLimits(arena: std.mem.Allocator, stages: []const ast.Stage, params: *
 /// changes no row when its condition passes none, and its stages are a shape the
 /// write takes, which a LIMIT is not. Returns `stages` itself when no filter is such.
 pub fn limitFalseFilters(arena: std.mem.Allocator, stages: []const ast.Stage, params: *const ParamMap) Error![]const ast.Stage {
-    if (stages.len > 0 and stages[stages.len - 1].node == .write) {
-        const w = stages[stages.len - 1].node.write;
-        if (w.delete != null or w.update != null) return stages;
-    }
+    if (changesRows(stages)) return stages;
     var out: ?std.array_list.Managed(ast.Stage) = null;
     for (stages, 0..) |st, i| {
         if (out) |*o| try o.append(st);
@@ -281,7 +323,7 @@ fn passesNone(arena: std.mem.Allocator, e: *const ast.Expr) Error!bool {
     var terms = std.array_list.Managed(*const ast.Expr).init(arena);
     try ast.splitAnd(*const ast.Expr, e, &terms);
     for (terms.items) |t| {
-        if (readsFiles(t)) continue;
+        if (const_fold.readsFiles(t)) continue;
         const v = (try const_fold.value(arena, t)) orelse continue;
         if (v == .null or (v == .bool and !v.bool)) return true;
     }
@@ -522,19 +564,6 @@ pub const Scope = struct { names: []const []const u8, values: []const Value };
 
 pub const Folded = union(enum) { value: Value, failed: []const u8 };
 
-/// Whether `e` calls a function that reads a file (`read_bytes`, `file_size`), which
-/// `check` does not fold, as it reads nothing.
-fn readsFiles(e: *const ast.Expr) bool {
-    const S = struct {
-        fn hit(_: void, n: *const ast.Expr) ?bool {
-            if (n.* != .call) return null;
-            const b = eval.lookupBuiltin(n.call.name) orelse return null;
-            return if (b.io) true else null;
-        }
-    };
-    return ast.anyExpr(e, {}, S.hit);
-}
-
 /// A connection option the run binds to the script (`script.bindConnection`) that
 /// it could not: a `$name` no PARAM or LET declares, or a `${...}` that does not
 /// parse, in an option or a PAGINATE / WITH value.
@@ -556,7 +585,7 @@ fn connectionRefProblem(arena: std.mem.Allocator, c: ast.Connection, params: *co
 
 /// What an expression folds to over `sc`, or the label of why it does not.
 pub fn fold(arena: std.mem.Allocator, e: *const ast.Expr, sc: Scope) Error!Folded {
-    if (readsFiles(e)) return .{ .failed = "reads a file, which only a run does" };
+    if (const_fold.readsFiles(e)) return .{ .failed = "reads a file, which only a run does" };
     const v = eval.constEval(arena, e, sc.names, sc.values) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const why = eval.takeFailure(err) orelse return .{ .failed = env_mod.errLabel(err) };
@@ -1153,7 +1182,7 @@ fn analyzeInner(arena: std.mem.Allocator, raw_program: ast.Program, opts: Option
             const all_known = for (refs) |q| {
                 if (!ast.nameIn(known_names.items, q.parts[0])) break false;
             } else true;
-            if (all_known and !readsFiles(le)) {
+            if (all_known and !const_fold.readsFiles(le)) {
                 const v = eval.constEval(arena, le, known_names.items, known_values.items) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     return failPos(diag, l.pos, "LET `{s}`: {s}", .{ l.name, eval.takeFailure(err) orelse env_mod.errLabel(err) });
@@ -1458,7 +1487,7 @@ pub fn analyzeOne(
     lanes: usize,
     held: []const KnownTable,
 ) Error!Plan {
-    var ctx = Ctx{ .arena = arena, .bindings = bindings, .connections = connections, .params = params, .diag = diag, .tables = tables, .lanes = lanes };
+    var ctx = Ctx{ .arena = arena, .bindings = bindings, .connections = connections, .params = params, .known_params = params, .runs = true, .diag = diag, .tables = tables, .lanes = lanes };
     try ctx.table_lets.appendSlice(arena, held);
     const outs = try arena.alloc(Output, 1);
     outs[0] = try ctx.analyzeOutput(pipe);
@@ -1494,6 +1523,9 @@ const Ctx = struct {
     /// defaulted PARAM, a constant LET); a query LET's or loop variable's stand-in
     /// is not among them.
     known_params: ?*const ParamMap = null,
+    /// The statement is about to run, checked already and its values known, so its
+    /// filters are shown as the run settles them (`settleFilters`).
+    runs: bool = false,
     diag: *Diag,
     known: []const KnownTable = &.{},
     issues: ?*std.array_list.Managed(Issue) = null,
@@ -1748,7 +1780,7 @@ const Ctx = struct {
     /// the script's PARAMs and LETs, so a comparison the run would refuse on every row
     /// fails `check` too; one reading anything else is left to the run.
     fn checkBodyExpr(self: *Ctx, e: *const ast.Expr, what: []const u8, pos: ast.Pos) Error!void {
-        if (self.body_vars.len == 0 or readsFiles(e)) return;
+        if (self.body_vars.len == 0 or const_fold.readsFiles(e)) return;
         var fields = std.array_list.Managed(types.Schema.Field).init(self.arena);
         for (self.body_vars) |v| try fields.append(.{ .name = v.name, .ty = v.ty });
         for ([_]?*const ParamMap{ self.params, self.lets }) |maybe| {
@@ -1847,7 +1879,8 @@ const Ctx = struct {
     fn analyzeOutputIn(self: *Ctx, pipe: ast.Pipeline) !Output {
         const none = ParamMap.init(self.arena);
         const raw = try limitFalseFilters(self.arena, try bindLimits(self.arena, pipe.stages, self.params, self.diag), self.known_params orelse &none);
-        const head = try self.inlineHead(raw);
+        var head = try self.inlineHead(raw);
+        if (self.runs) head.stages = try pushdown.matchedMarks(self.arena, try settleFilters(self.arena, head.stages, self.params), self.bindings);
         const via = head.via;
         const stages_seen = (pushdown.hoistFilters(self.arena, self.arena, head.stages, self.bindings, self.tables) catch null) orelse head.stages;
         if (stages_seen[stages_seen.len - 1].node != .write)
@@ -2448,7 +2481,8 @@ const Ctx = struct {
     }
 
     /// The WHERE the leading SQL read would be sent (its own WHERE AND the contiguous
-    /// filters), params in; text comparisons are left to the run, which knows collation.
+    /// filters), params in and what the known ones settle gone, as the run has it; text
+    /// comparisons are left to the run, which knows collation.
     fn previewPushdown(self: *Ctx, stages: []const ast.Stage) !?struct { where: []const u8, dialect: Dialect, bound: []const ast.Stage } {
         if (stages[0].node != .read) return null;
         const rd = stages[0].node.read;
@@ -2456,7 +2490,8 @@ const Ctx = struct {
         const conn = self.connections.get(rd.connector) orelse return null;
         const d = dialectOf(conn.connector) orelse return null;
         const raw: []const u8 = rd.where;
-        const bound = try substFilterParams(self.arena, stages, self.params);
+        const none = ParamMap.init(self.arena);
+        const bound = try substFilterParams(self.arena, try knownFilters(self.arena, stages, self.known_params orelse &none), self.params);
         var wants = false;
         const implicit = pushdown.serialWhereWith(self.arena, d, bound, null, &wants) catch null;
         var where = try composePushdown(self.arena, raw, implicit);

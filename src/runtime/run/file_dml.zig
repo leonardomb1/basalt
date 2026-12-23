@@ -71,7 +71,7 @@ pub fn run(env: *Env, w: ast.Write, read: ast.Stage, between_in: []const ast.Sta
     const want = analyze.formatFromHints(read.hints, &fdiag) catch |e| return env_mod.aErr(env, &fdiag, e);
     const format = analyze.readFormat(path, want);
     if (try localProblem(a, path)) |why| return planErr(env.diag, try msgfmt.allocPrint(a, "{s}: {s}", .{ what, why }));
-    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    const between = try analyze.knownFilters(a, between_in, env.params_expr);
     const t0 = std.time.milliTimestamp();
     const guard = try Guard.take(a, path);
 

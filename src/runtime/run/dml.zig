@@ -271,7 +271,7 @@ fn checkFromKeys(env: *Env, info: connect.SqlConnInfo, conn: ast.Connection, wha
 /// counted.
 fn runDeleteDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
     const a = env.arena;
-    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    const between = try analyze.knownFilters(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
     var texts = std.array_list.Managed([]const u8).init(a);
     var subqueries = false;
@@ -323,7 +323,7 @@ fn runDeleteDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: 
 fn runUpdateDelta(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
     const a = env.arena;
     const u = w.update.?;
-    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    const between = try analyze.knownFilters(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
     var texts = std.array_list.Managed([]const u8).init(a);
     var joined = false;
@@ -418,7 +418,7 @@ fn dmlConds(env: *Env, w: ast.Write, between: []const ast.Stage, conds: *std.arr
 fn runDeleteIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts: RunOptions, stats: *Stats) !void {
     const a = env.arena;
     const shown = try @import("../../format/lake/iceberg_catalog.zig").shown(a, w.target);
-    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    const between = try analyze.knownFilters(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
     var texts = std.array_list.Managed([]const u8).init(a);
     try dmlConds(env, w, between, &conds, &texts, false);
@@ -454,7 +454,7 @@ fn runUpdateIceberg(env: *Env, w: ast.Write, between_in: []const ast.Stage, opts
     const a = env.arena;
     const shown = try @import("../../format/lake/iceberg_catalog.zig").shown(a, w.target);
     const u = w.update.?;
-    const between = try analyze.substFilterParams(a, between_in, env.params_expr);
+    const between = try analyze.knownFilters(a, between_in, env.params_expr);
     var conds = std.array_list.Managed(*const ast.Expr).init(a);
     var texts = std.array_list.Managed([]const u8).init(a);
     try dmlConds(env, w, between, &conds, &texts, true);

@@ -398,12 +398,19 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
         o[i].node = .{ .select = try keep.toOwnedSlice() };
         out = o;
     }
-    const o = if (gone.items.len == 0) out orelse return stages_in else try without(arena, out.?, gone.items);
-    if (o.len < 2) return o;
+    return keepOwn(arena, if (gone.items.len == 0) out orelse return stages_in else try without(arena, out.?, gone.items));
+}
+
+/// `stages`, each join's own columns only those the read before it still takes.
+fn keepOwn(arena: std.mem.Allocator, stages: []const ast.Stage) ![]const ast.Stage {
+    for (stages) |st| {
+        if (st.node == .join and st.node.join.own_cols.len > 0) break;
+    } else return stages;
     var w = Needs.init(arena, null);
-    const left = (try w.walk(o[1..])) orelse return o;
+    const left = (try w.walk(stages[1..])) orelse return stages;
     var reads = std.StringHashMap(void).init(arena);
     for (left) |n| try reads.put(n, {});
+    const o = try arena.dupe(ast.Stage, stages);
     for (o) |*st| {
         if (st.node != .join or st.node.join.own_cols.len == 0) continue;
         var own = std.array_list.Managed(ast.QualName).init(arena);
@@ -411,6 +418,16 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
         st.node.join.own_cols = try own.toOwnedSlice();
     }
     return o;
+}
+
+/// `stages` as the statement's values leave them: its filters settled
+/// (`analyze.settleFilters`), a subquery's mark they still need made an inner join
+/// (`matchedMarks`), and no join asking its left side for a column only a condition
+/// now gone read.
+pub fn settle(env: *Env, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline)) ![]const ast.Stage {
+    const known = try analyze.settleFilters(env.arena, stages, env.params_expr);
+    const out = try pushdown.matchedMarks(env.arena, known, bindings);
+    return if (known.ptr == stages.ptr) out else keepOwn(env.arena, out);
 }
 
 /// `stages` but those at `gone`, given from the last to the first.
@@ -1430,8 +1447,7 @@ pub fn prepareJoinSide(env: *Env, stages_in: []const ast.Stage) ![]const ast.Sta
 /// output) leaves unused dropped before the read is narrowed to what remains.
 fn prepareSide(env: *Env, stages_in: []const ast.Stage, after: []const ast.Stage) ![]const ast.Stage {
     if (stages_in.len == 0) return stages_in;
-    var stages = try inlineHeadBindings(env, stages_in);
-    stages = try analyze.substFilterParams(env.arena, stages, env.params_expr);
+    var stages = try settle(env, try inlineHeadBindings(env, stages_in), env.bindings);
     if (try pushdown.hoistFilters(env.arena, env.gpa, stages, env.bindings, env.tables)) |h| stages = h;
     if (pushdown.sourcesKnown(env.arena, env.bindings, stages, env.tables)) stages = try pruneFor(env.arena, stages, after);
     stages = try projectSqlRead(env, stages);

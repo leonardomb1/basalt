@@ -297,6 +297,135 @@ test "a lane join gives back what the side it held had grouped or sorted, whiche
     };
 }
 
+test "a condition whose known parts settle it skips row groups as what is left of it does, in a WHERE, a view and a function; one never true reads none, one always true answers from the footer" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const T = basalt.types.Type;
+    const schema = basalt.types.Schema{ .fields = &.{ .{ .name = "id", .ty = T.init(.int).asNullable() }, .{ .name = "uf", .ty = T.init(.string).asNullable() } } };
+    var w = try basalt.pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "f.parquet" }), schema, .snappy, .truncate);
+    w.group_rows = 100;
+    var ids = basalt.column.Builder.init(a, schema.fields[0].ty);
+    var ufs = basalt.column.Builder.init(a, schema.fields[1].ty);
+    for (0..1000) |i| {
+        try ids.append(.{ .int = @intCast(i) });
+        try ufs.append(.{ .string = try std.fmt.allocPrint(a, "U{d}", .{i / 100}) });
+    }
+    var cols = [_]basalt.column.Column{ try ids.finish(), try ufs.finish() };
+    try w.writeBatch(a, .{ .schema = &schema, .columns = &cols, .len = 1000 });
+    try w.close();
+
+    const Case = struct { where: []const u8, n: usize = 100, read: u64 = 1, projected: ?u64 = null };
+    const cases = [_]Case{
+        .{ .where = "uf = 'U3'" },
+        .{ .where = "'x' = 'admin' OR uf = 'U3'" },
+        .{ .where = "$role = 'admin' OR uf = $st" },
+        .{ .where = "uf = $st OR $role = 'admin'" },
+        .{ .where = "NULL OR uf = $st" },
+        .{ .where = "CASE WHEN $role = 'admin' THEN true ELSE uf = $st END" },
+        .{ .where = "CASE $role WHEN 'admin' THEN true WHEN 'clerk' THEN uf = $st END" },
+        .{ .where = "IF($role = 'admin', true, uf = $st)" },
+        .{ .where = "NOT ($role = 'admin') AND uf = $st" },
+        .{ .where = "sees(uf)" },
+        .{ .where = "sees(uf) AND CAST(id AS STRING) <> ''" },
+        .{ .where = "$role = 'admin' OR uf IN (SELECT uf FROM grants)" },
+        .{ .where = "$role = 'clerk' AND uf IN (SELECT uf FROM grants)" },
+        .{ .where = "$role = 'admin'", .n = 0, .read = 0 },
+        .{ .where = "$role = 'admin' AND uf = $st", .n = 0, .read = 0 },
+        .{ .where = "CAST(uf AS INT) > 0 AND CASE WHEN uf = 'U1' THEN false ELSE $role = 'admin' END AND ($role = 'clerk' OR CAST(uf AS INT) > 0)", .n = 0, .read = 0 },
+        .{ .where = "$role = 'clerk' OR uf = $st", .n = 1000, .read = 0, .projected = 10 },
+        .{ .where = "$role = 'admin' OR upper(uf) = $st", .read = 10 },
+    };
+    for (cases) |c| for ([_][]const u8{
+        "SELECT COUNT(*) AS n FROM '$B/f.parquet' WHERE {w}",
+        "SELECT COUNT(*) AS n FROM seen",
+        "WITH c AS (SELECT id FROM seen) SELECT COUNT(*) AS n FROM c",
+    }) |query| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(a,
+            \\LET role = 'clerk';
+            \\LET st = 'U3';
+            \\LET grants = TABLE (SELECT * FROM (VALUES ('U3')) AS g(uf));
+            \\CREATE FUNCTION sees(u) AS $role = 'admin' OR u = $st;
+            \\CREATE VIEW seen AS SELECT * FROM '$B/f.parquet' WHERE {{w}};
+            \\LOAD INTO '$B/out.csv' AS {s};
+        , .{query});
+        const text = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, script, "{w}", c.where), "$B", base);
+        var diag: Diag = .{};
+        var summary: basalt.obs.Summary = .{ .run_id = 0 };
+        _ = try exec(alloc, text, .{ .threads = threads, .log = .{ .quiet = true }, .summary_out = &summary }, &diag);
+        const out = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+        const p = summary.pushdown;
+        const wrong = !std.mem.eql(u8, out, try std.fmt.allocPrint(a, "n\n{d}\n", .{c.n})) or p.row_groups - p.row_groups_skipped != (if (query[0] == 'W') c.projected orelse c.read else c.read);
+        if (wrong) {
+            std.debug.print("{s}\n{s} at -j {d}: {s}{d} of {d} row groups read\n", .{ c.where, query, threads, out, p.row_groups - p.row_groups_skipped, p.row_groups });
+            return error.TestUnexpectedResult;
+        }
+    };
+}
+
+test "a view's filter runs before what its reader asks of the rows: a CAST that fails on a hidden row never meets it, wherever it stands, over Parquet and CSV" {
+    const alloc = std.testing.allocator;
+    const harness = @import("harness.zig");
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "parquet", "csv" }) |ext| {
+        const make = try std.fmt.allocPrint(a,
+            \\LOAD INTO '$B/all.{0s}' AS SELECT range AS id, CASE WHEN range % 3 = 0 THEN 'SP' ELSE 'RJ' END AS uf, CASE WHEN range % 3 = 0 THEN CAST(range % 50 AS STRING) ELSE 'hidden' END AS txt FROM RANGE(3000);
+            \\LOAD INTO '$B/seen.{0s}' AS SELECT * FROM '$B/all.{0s}' WHERE uf = 'SP';
+            \\LOAD INTO '$B/dim.{0s}' AS SELECT range AS k FROM RANGE(10);
+        , .{ext});
+        try harness.checkAndRun(alloc, &tmp, make, 1, &.{});
+        for ([_][]const u8{
+            "uf = 'SP'",
+            "$role = 'admin' OR uf = $st",
+            "CASE WHEN $role = 'admin' THEN true ELSE uf = $st END",
+            "uf IN (SELECT uf FROM grants)",
+            "$role = 'admin' OR uf IN (SELECT uf FROM grants)",
+        }) |policy| for ([_][]const u8{
+            "SELECT id FROM {v} WHERE CAST(txt AS INT) > 40 ORDER BY id",
+            "SELECT id FROM {v} WHERE CAST(txt AS INT) > 40 AND id < 900 ORDER BY id",
+            "SELECT count(*) AS n FROM {v} WHERE $role = 'admin' OR CAST(txt AS INT) > 40",
+            "SELECT v.id, d.k FROM {v} v JOIN '$B/dim.{e}' d ON CAST(v.txt AS INT) = d.k ORDER BY v.id",
+            "SELECT v.id, d.k FROM '$B/dim.{e}' d JOIN {v} v ON d.k = CAST(v.txt AS INT) ORDER BY v.id",
+            "SELECT count(*) AS n FROM '$B/dim.{e}' d JOIN {v} v ON d.k = v.id WHERE CAST(v.txt AS INT) >= 0",
+            "SELECT count(*) AS n FROM '$B/dim.{e}' d LEFT JOIN {v} v ON d.k = v.id AND CAST(v.txt AS INT) >= 0",
+            "SELECT sum(CAST(txt AS INT)) AS s, max(CAST(txt AS INT)) AS m FROM {v}",
+            "SELECT CAST(txt AS INT) AS t, count(*) AS n FROM {v} GROUP BY CAST(txt AS INT) HAVING sum(CAST(txt AS INT)) > 100 ORDER BY t",
+            "SELECT id FROM {v} ORDER BY CAST(txt AS INT) DESC, id LIMIT 7",
+            "SELECT id, row_number() OVER (ORDER BY CAST(txt AS INT), id) AS r FROM {v} ORDER BY id LIMIT 20",
+            "SELECT DISTINCT CAST(txt AS INT) AS t FROM {v} ORDER BY t",
+        }) |query| for ([_]usize{ 1, 4 }) |threads| {
+            var got: [2][]const u8 = undefined;
+            for ([_][]const u8{ "seen_only", try std.fmt.allocPrint(a, "'$B/seen.{s}'", .{ext}) }, &got) |from, *o| {
+                const load = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, query, "{v}", from), "{e}", ext);
+                const script = try std.fmt.allocPrint(a,
+                    \\LET role = 'clerk';
+                    \\LET st = 'SP';
+                    \\LET grants = TABLE (SELECT * FROM (VALUES ('SP')) AS g(uf));
+                    \\CREATE VIEW seen_only AS SELECT * FROM '$B/all.{s}' WHERE {s};
+                    \\LOAD INTO '$B/out.csv' AS {s};
+                , .{ ext, policy, load });
+                harness.checkAndRun(alloc, &tmp, script, threads, &.{}) catch |e| {
+                    std.debug.print("{s}: {s} over {s} at -j {d}\n", .{ ext, load, policy, threads });
+                    return e;
+                };
+                o.* = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20);
+            }
+            std.testing.expectEqualStrings(got[1], got[0]) catch |e| {
+                std.debug.print("{s}: {s} over {s} at -j {d}\n", .{ ext, query, policy, threads });
+                return e;
+            };
+        };
+    }
+}
+
 test "a top-N hands its running bound only to its own Parquet read, and only through a key that is one of its columns unchanged" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);

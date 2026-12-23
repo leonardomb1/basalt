@@ -117,11 +117,7 @@ fn folded(arena: std.mem.Allocator, e: *const ast.Expr) error{OutOfMemory}!*cons
         .binary => |b| {
             const l = try folded(arena, b.l);
             const r = try folded(arena, b.r);
-            if (b.op == .@"and" or b.op == .@"or") {
-                const keep = b.op == .@"and";
-                if (l.* == .bool_lit) return if (l.bool_lit == keep) r else l;
-                if (r.* == .bool_lit) return if (r.bool_lit == keep) l else r;
-            }
+            if (fold.settled(b.op, .value, l, r)) |x| return x;
             if (l == b.l and r == b.r) return e;
             const n = try ast.mk(arena, .{ .binary = .{ .op = b.op, .l = @constCast(l), .r = @constCast(r) } });
             return n;
