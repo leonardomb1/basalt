@@ -145,10 +145,22 @@ pub const Direct = struct {
     /// The record and partition of each row whose key the array holds.
     pub fn hits(self: *Direct, e: Encoded, tails: []?[*]u8, pidx: []u8) void {
         self.prime(e);
+        switch (self.nk) {
+            inline 1...max_keys => |nk| self.hitsOf(nk, e, tails, pidx),
+            else => unreachable,
+        }
+    }
+
+    /// `hits` for `nk` keys, over a copy of the array's description: what it writes may
+    /// lie anywhere, so read in place that would be read again for every row.
+    fn hitsOf(self: *const Direct, comptime nk: usize, e: Encoded, tails: []?[*]u8, pidx: []u8) void {
+        var d = self.*;
+        d.nk = nk;
+        d.bits = 14 / nk;
         for (tails, pidx, 0..) |*t, *pi, r| {
-            const i = self.slot(e.keys[r * self.nk ..][0..self.nk], e.mask(r)) orelse continue;
-            t.* = self.recs[i] orelse continue;
-            pi.* = self.parts[i];
+            const i = d.slot(e.keys[r * nk ..][0..nk], e.mask(r)) orelse continue;
+            t.* = d.recs[i] orelse continue;
+            pi.* = d.parts[i];
         }
     }
 
