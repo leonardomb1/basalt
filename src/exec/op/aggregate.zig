@@ -140,6 +140,7 @@ pub const Aggregate = struct {
     pub const FixedKey = keytable.FixedKey;
     pub const GroupTable = keytable.GroupTable;
     pub const GroupStore = keytable.GroupStore(Layout);
+    pub const BytesStore = keytable.BytesStore(Layout);
     pub const argCast = @import("aggregate/accumulate.zig").argCast;
     pub const argColumn = @import("aggregate/accumulate.zig").argColumn;
     pub const takesAsIs = @import("aggregate/accumulate.zig").takesAsIs;

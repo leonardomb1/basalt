@@ -12,6 +12,7 @@ const Decimal = @import("value.zig").Decimal;
 const Value = @import("value.zig").Value;
 const decimal = @import("../base/decimal.zig");
 const column = @import("column.zig");
+const pagecache = @import("pagecache.zig");
 const keyhash = @import("keyhash.zig");
 const driver = @import("driver.zig");
 const textconv = @import("textconv.zig");
@@ -953,6 +954,68 @@ pub const KeyBytes = struct {
         @memcpy(out[0..@sizeOf(T)], std.mem.asBytes(&x));
         return @sizeOf(T);
     }
+
+    /// Appends to `out` what `encode` writes for the row whose keys, of columns of
+    /// `kinds`, are the words `key`, its strings interned by `strs`, by which other
+    /// lanes may be interning theirs.
+    pub fn putWords(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, kinds: []const types.TypeKind, key: FixedKey, strs: ?*const StrTable) !void {
+        for (kinds, key.vals, 0..) |kind, w, j| {
+            const held = key.mask & (@as(u64, 1) << @intCast(j)) == 0;
+            const text: []const u8 = if (held and column.storageOf(kind) == .bytes) @constCast(strs.?).atShared(@intCast(w)) else "";
+            const width: usize = switch (column.storageOf(kind)) {
+                .i64, .f64 => 8,
+                .i32, .bytes => 4,
+                .b => 1,
+                else => unreachable,
+            };
+            const cell = try out.addManyAsSlice(a, 1 + width + text.len);
+            @memset(cell, 0);
+            if (!held) continue;
+            cell[0] = 1;
+            _ = switch (column.storageOf(kind)) {
+                .i64, .f64 => put(cell[1..], w),
+                .i32 => put(cell[1..], @as(i32, @intCast(w))),
+                .b => put(cell[1..], @as(u8, @intFromBool(w != 0))),
+                .bytes => put(cell[1..], @as(u32, @intCast(text.len))),
+                else => unreachable,
+            };
+            @memcpy(cell[1 + width ..], text);
+        }
+    }
+
+    /// The cells of one row's bytes, in key order.
+    pub const Cells = struct {
+        rest: []const u8,
+
+        pub const Cell = union(enum) { null, word: i64, text: []const u8 };
+
+        /// The next cell, of a column of `kind`: its word, as `Encoder` writes one, or
+        /// its text.
+        pub inline fn next(self: *Cells, kind: column.Tag) Cell {
+            const r = self.rest;
+            const width: usize = switch (kind) {
+                .i64, .f64 => 8,
+                .i32, .bytes => 4,
+                .b => 1,
+                else => unreachable,
+            };
+            if (r[0] == 0) {
+                self.rest = r[1 + width ..];
+                return .null;
+            }
+            if (kind == .bytes) {
+                const n = std.mem.readInt(u32, r[1..5], .little);
+                self.rest = r[5 + n ..];
+                return .{ .text = r[5..][0..n] };
+            }
+            self.rest = r[1 + width ..];
+            return .{ .word = switch (kind) {
+                .i64, .f64 => std.mem.readInt(i64, r[1..9], .little),
+                .i32 => std.mem.readInt(i32, r[1..5], .little),
+                else => r[1],
+            } };
+        }
+    };
 };
 
 /// `KeyBytes` read for `probe`: item `d` is row `rows[d]` (row `d` when `rows` is
@@ -1020,6 +1083,24 @@ pub fn BytesStore(comptime P: type) type {
     };
 }
 
+/// The records of `st`, whose keys are of columns of `kinds`, keyed by their bytes in
+/// a store of `a`, each in the place it had, so a table over `st` serves the new store.
+pub fn byBytes(comptime P: type, a: std.mem.Allocator, st: *const FixedStore(P), kinds: []const types.TypeKind, strs: ?*const StrTable) !*BytesStore(P) {
+    const out = try a.create(BytesStore(P));
+    out.* = BytesStore(P).init(a, st.payload);
+    var key: std.ArrayListUnmanaged(u8) = .empty;
+    defer key.deinit(pagecache.process);
+    for (0..st.len) |i| {
+        const rec = st.at(i);
+        key.clearRetainingCapacity();
+        try KeyBytes.putWords(&key, pagecache.process, kinds, .{ .vals = rec.keys, .mask = rec.mask.* }, strs);
+        const nr = try out.push(st.hashAt(i));
+        nr.key.* = try a.dupe(u8, key.items);
+        @memcpy(nr.tail[0..st.payload.size], rec.tail[0..st.payload.size]);
+    }
+    return out;
+}
+
 /// The payload of a table that only holds keys.
 pub const NoPayload = struct {
     size: usize = 0,
@@ -1036,6 +1117,8 @@ pub const StrId = struct { id: u32, h: u64 };
 /// meeting many distinct strings (a GROUP BY on customer names) waited on each other.
 pub const StrTable = struct {
     parts: [shard_count]Shard,
+    /// Set once a fold finds that the text it interns here is mostly new.
+    hardly_repeats: std.atomic.Value(bool) = .init(false),
 
     pub const shard_count = 64;
     const shard_bits = 6;
@@ -1048,7 +1131,7 @@ pub const StrTable = struct {
     };
 
     pub fn init(child: std.mem.Allocator) StrTable {
-        var t: StrTable = undefined;
+        var t: StrTable = .{ .parts = undefined };
         for (&t.parts) |*sh| sh.* = .{ .arena = std.heap.ArenaAllocator.init(child) };
         return t;
     }
@@ -1085,8 +1168,18 @@ pub const StrTable = struct {
         return (v << shard_bits) | part;
     }
 
+    /// The string of `id`, once no lane interns any more.
     pub fn at(self: *const StrTable, id: u32) []const u8 {
         return self.parts[id & (shard_count - 1)].strs.items[id >> shard_bits];
+    }
+
+    /// `at` while lanes may still intern: the string stays where it is, but the list it
+    /// is found by may be moving.
+    pub fn atShared(self: *StrTable, id: u32) []const u8 {
+        const sh = &self.parts[id & (shard_count - 1)];
+        sh.mtx.lock();
+        defer sh.mtx.unlock();
+        return sh.strs.items[id >> shard_bits];
     }
 };
 
@@ -1391,6 +1484,57 @@ pub const Encoder = struct {
         if (x.id == absent_id and e.absent.len > 0) e.absent[r] = true;
     }
 };
+
+test "a row's keys are the same bytes written from its columns or from its words, hash alike, and read back as its values" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0xb17e5);
+    const rnd = prng.random();
+    const kinds = [_]types.TypeKind{ .string, .int, .date, .bool, .float, .timestamp };
+    const n = 500;
+    var cols: [kinds.len]column.Column = undefined;
+    var kks: [kinds.len]keyhash.KeyKind = undefined;
+    for (kinds, &cols, &kks) |kind, *c, *kk| {
+        kk.* = keyhash.keyKindOf(kind).?;
+        var b = column.Builder.init(a, types.Type.init(kind).asNullable());
+        for (0..n) |_| try b.append(if (rnd.uintLessThan(u8, 5) == 0) .null else switch (kind) {
+            .string => blk: {
+                const t = try a.alloc(u8, rnd.uintLessThan(usize, 40));
+                rnd.bytes(t);
+                break :blk .{ .string = t };
+            },
+            .int => .{ .int = @bitCast(rnd.int(u64)) },
+            .timestamp => .{ .timestamp = rnd.intRangeAtMost(i64, -1 << 50, 1 << 50) },
+            .date => .{ .date = rnd.intRangeAtMost(i32, -100_000, 100_000) },
+            .bool => .{ .bool = rnd.boolean() },
+            else => .{ .float = ([_]f64{ 0.0, -0.0, std.math.nan(f64), -1.5, 1e300 })[rnd.uintLessThan(usize, 5)] },
+        });
+        c.* = try b.finish();
+    }
+    const idx = [_]usize{ 0, 1, 2, 3, 4, 5 };
+    var strs: ?*StrTable = null;
+    var cache = StrCache{};
+    const enc = try Encoder.init(a, &idx, &kks);
+    const e = try enc.encode(a, &cols, n, .{ .table = &strs, .cache = &cache, .alloc = a }, false);
+    const hs = try a.alloc(u64, n);
+    try enc.hashes(a, &cols, n, hs);
+    const want = try KeyBytes.encode(a, &cols, &idx, &.{}, n);
+    var got: std.ArrayListUnmanaged(u8) = .empty;
+    for (0..n) |r| {
+        got.clearRetainingCapacity();
+        try KeyBytes.putWords(&got, a, &kinds, e.key(r), strs);
+        try std.testing.expectEqualSlices(u8, want.at(r), got.items);
+        try std.testing.expectEqual(e.hash(r), hs[r]);
+        var cells = KeyBytes.Cells{ .rest = want.at(r) };
+        for (kinds, cols, 0..) |kind, c, j| switch (cells.next(column.storageOf(kind))) {
+            .null => try std.testing.expect(!c.validity.get(r)),
+            .text => |t| try std.testing.expectEqualStrings(c.data.bytes.at(r), t),
+            .word => |w| try std.testing.expectEqual(e.key(r).vals[j], w),
+        };
+        try std.testing.expectEqual(@as(usize, 0), cells.rest.len);
+    }
+}
 
 test "a bounded table clears when full, then skips probing while its cycles barely reduce" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);

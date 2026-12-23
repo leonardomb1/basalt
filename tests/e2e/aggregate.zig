@@ -895,3 +895,50 @@ test "aggregate: COUNT(DISTINCT) of a constant counts its one value, whole and g
     defer alloc.free(whole);
     try std.testing.expectEqualStrings("one,x\n1,1\n", whole);
 }
+
+test "GROUP BY text that repeats, never does, or begins to only later gives the groups of boxed keys, on one lane or four, in memory or spilled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const spill_dir = try std.fs.path.join(a, &.{ base, "spill" });
+    try tmp.dir.makeDir("spill");
+    try tmp.dir.makeDir("p");
+    const rows =
+        \\SELECT range AS i, 'user-' || CAST(range * 7919 % 1000003 AS VARCHAR) AS u, 'm' || CAST(range % 700 AS VARCHAR) AS m,
+        \\  CASE WHEN range % 2500 < 1200 THEN 'f' || CAST(range % 5 AS VARCHAR) ELSE 'x' || CAST(range AS VARCHAR) END AS mix,
+        \\  CASE WHEN range % 3 > 0 THEN 'n' || CAST(floor(range / 2) AS INT) END AS n,
+        \\  CASE WHEN range % 11 > 0 THEN date_add('day', range % 40, CAST('2025-01-01' AS DATE)) END AS d,
+        \\  range % 2 = 0 AS b, (range % 9 - 4) / 4.0e0 AS x
+        \\FROM RANGE(10000)
+    ;
+    for (0..4) |k| {
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/p/f{d}.parquet' AS SELECT * FROM ({s}) q WHERE i % 10000 >= {d} AND i < {d};", .{ base, k, rows, k * 2500, (k + 1) * 2500 });
+        var rdiag: Diag = .{};
+        _ = try exec(alloc, script, .{}, &rdiag);
+    }
+    {
+        var rdiag: Diag = .{};
+        _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{s}/t.csv' AS {s};", .{ base, rows }), .{}, &rdiag);
+    }
+    const keys = [_][]const u8{ "u", "m", "mix", "n", "u, d", "mix, b, x", "n, i % 7", "d, n, b" };
+    const aggs = [_][]const u8{ "count(*) AS c", "count(*) AS c, sum(i) AS s, min(u) AS lo, max(mix) AS hi, count(DISTINCT i % 5) AS cd, avg(x) AS ax" };
+    for (keys) |k| for (aggs) |g| for ([_][]const u8{ "p/", "t.csv" }) |file| {
+        const shape = "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, {s} FROM '{s}/{s}' GROUP BY {s}{s} ORDER BY {s};";
+        const cols = if (std.mem.indexOf(u8, k, " % ")) |_| "n, i % 7 AS r" else k;
+        const order = if (std.mem.indexOf(u8, k, " % ")) |_| "n, r" else k;
+        const want = try runScriptOpts(alloc, &tmp, try std.fmt.allocPrint(a, shape, .{ base, cols, g, base, file, k, ", CAST(1.5 AS DECIMAL(3, 1))", order }), .{});
+        defer alloc.free(want);
+        for ([_]usize{ 1, 4 }) |threads| for ([_]bool{ false, true }) |spill| {
+            const script = try std.fmt.allocPrint(a, shape, .{ base, cols, g, base, file, k, "", order });
+            errdefer std.debug.print("{s}\n-j {d}, spill {}\n", .{ script, threads, spill });
+            const mem = if (spill) std.heap.smp_allocator else alloc;
+            const got = try runScriptOpts(mem, &tmp, script, if (spill) .{ .threads = threads, .op_memory = 1 << 18, .spill_dir = spill_dir, .morsel_bytes = 1 << 15 } else .{ .threads = threads, .morsel_bytes = 1 << 15 });
+            defer mem.free(got);
+            try std.testing.expect(want.len > 100 and std.mem.eql(u8, want, got));
+        };
+    };
+}

@@ -4,6 +4,7 @@
 
 const Aggregate = @import("../aggregate.zig").Aggregate;
 const Agg = Aggregate.Agg;
+const BytesStore = Aggregate.BytesStore;
 const FixedKey = Aggregate.FixedKey;
 const FixedStore = Aggregate.FixedStore;
 const GroupStore = Aggregate.GroupStore;
@@ -11,6 +12,7 @@ const GroupTable = Aggregate.GroupTable;
 const Layout = Aggregate.Layout;
 const Pairs = @import("pairs.zig").Pairs;
 const Value = @import("../../value.zig").Value;
+const column = @import("../../column.zig");
 const keyhash = @import("../../keyhash.zig");
 const keytable = @import("../../keytable.zig");
 const par = @import("../../par.zig");
@@ -36,8 +38,10 @@ pub const GroupSet = struct {
         }
     }
 
+    /// Keys as words, a string's its interned id, or as bytes, or boxed ones.
     pub const Store = union(enum) {
         fixed: *FixedStore,
+        bytes: *BytesStore,
         boxed: *GroupStore,
         single: *Single,
     };
@@ -46,18 +50,24 @@ pub const GroupSet = struct {
 
     pub fn layoutOf(self: *const GroupSet) *const Layout {
         return switch (self.store) {
-            .fixed => |st| st.payload,
-            .boxed => |st| st.payload,
             .single => |st| st.layout,
+            inline else => |st| st.payload,
+        };
+    }
+
+    /// Group `i`'s key hash, 0 for a global aggregate's one group.
+    pub fn hashAt(self: *const GroupSet, i: usize) u64 {
+        return switch (self.store) {
+            .single => 0,
+            inline else => |st| st.hashAt(i),
         };
     }
 
     /// Group `i`'s state record.
     pub fn tail(self: *const GroupSet, i: usize) [*]u8 {
         return switch (self.store) {
-            .fixed => |st| st.at(i).tail,
-            .boxed => |st| st.at(i).tail,
             .single => |st| st.tail,
+            inline else => |st| st.at(i).tail,
         };
     }
 
@@ -65,6 +75,15 @@ pub const GroupSet = struct {
         switch (self.store) {
             .boxed => |st| return st.at(i).keys[j],
             .single => unreachable,
+            .bytes => |st| {
+                var cells = keytable.KeyBytes.Cells{ .rest = st.at(i).key.* };
+                for (self.key_kinds[0..j]) |k| _ = cells.next(column.storageOf(k));
+                return switch (cells.next(column.storageOf(self.key_kinds[j]))) {
+                    .null => .null,
+                    .text => |t| .{ .string = t },
+                    .word => |w| keytable.wordValue(self.key_kinds[j], w, null),
+                };
+            },
             .fixed => |st| {
                 const rec = st.at(i);
                 if (rec.mask.* & (@as(u64, 1) << @intCast(j)) != 0) return .null;
@@ -86,6 +105,8 @@ pub const GroupMerge = struct {
     remap: std.ArrayListUnmanaged(u32) = .empty,
     settled: bool = false,
     shards: []std.heap.ArenaAllocator = &.{},
+    /// A key of words as bytes, while it is looked up among keys held as bytes.
+    key: std.ArrayListUnmanaged(u8) = .empty,
 
     /// Free the indexes and lists; safe to repeat, as a lane partition's merge is
     /// freed once merged and again with the partitions.
@@ -96,6 +117,8 @@ pub const GroupMerge = struct {
         self.globals = .empty;
         self.remap.deinit(pagecache.process);
         self.remap = .empty;
+        self.key.deinit(pagecache.process);
+        self.key = .empty;
         for (self.shards) |*a| a.deinit();
         self.shards = &.{};
     }
@@ -121,6 +144,11 @@ pub const GroupMerge = struct {
                 const n = try alloc.create(FixedStore);
                 n.* = FixedStore.init(alloc, st.nkeys, st.payload);
                 break :blk .{ .fixed = n };
+            },
+            .bytes => |st| blk: {
+                const n = try alloc.create(BytesStore);
+                n.* = BytesStore.init(alloc, st.payload);
+                break :blk .{ .bytes = n };
             },
             .boxed => |st| blk: {
                 const n = try alloc.create(GroupStore);
@@ -170,12 +198,9 @@ pub const GroupMerge = struct {
             if (src.pairs.len > 0) try self.globals.append(pagecache.process, src);
             return;
         }
-        if (src.pairs.len == 0) {
-            for (0..src.len) |i| _ = try self.add(src, i);
-            return;
-        }
-        try self.remap.resize(pagecache.process, src.len);
-        for (self.remap.items, 0..) |*r, i| r.* = try self.add(src, i);
+        try self.remap.resize(pagecache.process, if (src.pairs.len == 0) 0 else src.len);
+        try self.addAll(src, self.remap.items);
+        if (src.pairs.len == 0) return;
         for (self.pairs, src.pairs) |*d, *s| try d.absorb(0, s, src.part, self.remap.items);
     }
 
@@ -196,13 +221,35 @@ pub const GroupMerge = struct {
         const remaps = try a.alloc([]const u32, srcs.len);
         for (srcs, remaps) |src, *rm| {
             const r = try a.alloc(u32, src.len);
-            for (r, 0..) |*x, i| x.* = try self.add(src, i);
+            try self.addAll(src, r);
             rm.* = r;
         }
         const of = try a.alloc(*const Pairs, srcs.len);
         for (self.pairs, 0..) |*d, k| {
             for (srcs, of) |src, *o| o.* = &src.pairs[k];
             try d.absorbOn(of, srcs[0].part, remaps, self.threads);
+        }
+    }
+
+    /// Adds every group of `src`, its ordinals here in `ords` when that has room for
+    /// them. The slots of the groups a little further on are fetched ahead, then the
+    /// records those point to, as both lie anywhere in tables past the cache.
+    fn addAll(self: *GroupMerge, src: *const GroupSet, ords: []u32) !void {
+        if (src.store == .bytes and self.set.store == .fixed) {
+            const held = try keytable.byBytes(Layout, self.alloc, self.set.store.fixed, self.set.key_kinds, self.set.strs);
+            self.set.store = .{ .bytes = held };
+        }
+        const ahead = 2 * keytable.prefetch_ahead;
+        for (0..src.len) |i| {
+            if (i + ahead < src.len) {
+                self.table.prefetch(src.hashAt(i + ahead));
+                switch (self.set.store) {
+                    .single => {},
+                    inline else => |st| self.table.prefetchRecord(src.hashAt(i + keytable.prefetch_ahead), st),
+                }
+            }
+            const ord = try self.add(src, i);
+            if (ords.len > 0) ords[i] = ord;
         }
     }
 
@@ -225,6 +272,28 @@ pub const GroupMerge = struct {
                 @memcpy(nr.keys, sr.keys);
                 nr.mask.* = sr.mask.*;
                 try self.adoptTail(dst.payload, nr.tail, sr.tail, f.slot);
+                return f.slot;
+            },
+            .bytes => |dst| {
+                const h = src.hashAt(i);
+                const key = switch (src.store) {
+                    .bytes => |st| st.at(i).key.*,
+                    .fixed => |st| blk: {
+                        const sr = st.at(i);
+                        self.key.clearRetainingCapacity();
+                        try keytable.KeyBytes.putWords(&self.key, pagecache.process, src.key_kinds, .{ .vals = sr.keys, .mask = sr.mask.* }, src.strs);
+                        break :blk self.key.items;
+                    },
+                    else => unreachable,
+                };
+                const f = try self.find(dst, h, key);
+                if (f.found) {
+                    for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, src.tail(i), j);
+                    return f.slot;
+                }
+                const nr = try dst.push(h);
+                nr.key.* = if (self.own or src.store == .fixed) try self.alloc.dupe(u8, key) else key;
+                try self.adoptTail(dst.payload, nr.tail, src.tail(i), f.slot);
                 return f.slot;
             },
             .boxed => |dst| {

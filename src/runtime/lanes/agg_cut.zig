@@ -545,19 +545,11 @@ fn mergeParts(arena: std.mem.Allocator, parts: []const ?*CandSink.Part, aggs: []
     return if (merge) |*m| try m.result() else null;
 }
 
-fn hashOf(set: *const op.Aggregate.GroupSet, g: usize) u64 {
-    return switch (set.store) {
-        .fixed => |st| st.hashAt(g),
-        .boxed => |st| st.hashAt(g),
-        .single => 0,
-    };
-}
-
 const PartOrder = struct {
     set: *const op.Aggregate.GroupSet,
 
     fn less(self: PartOrder, a: u32, b: u32) bool {
-        return op.Aggregate.partOf(hashOf(self.set, a)) < op.Aggregate.partOf(hashOf(self.set, b));
+        return op.Aggregate.partOf(self.set.hashAt(a)) < op.Aggregate.partOf(self.set.hashAt(b));
     }
 };
 

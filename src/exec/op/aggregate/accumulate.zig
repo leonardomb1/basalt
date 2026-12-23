@@ -98,12 +98,11 @@ pub fn emitSets(self: *Aggregate, arena: std.mem.Allocator, sets: []const GroupS
         return Batch{ .schema = self.out_schema, .columns = cols, .len = 1 };
     }
 
-    var fixed = sets.len > 0 and sets[0].store == .fixed;
+    var fixed = sets.len > 0 and (sets[0].store == .fixed or sets[0].store == .bytes);
     if (fixed) for (self.out_schema.fields[0..nk], sets[0].key_kinds) |f, kk| {
         if (column.storageOf(f.ty.kind) != column.storageOf(kk)) fixed = false;
     };
     var outs = try Outs.init(self, arena, n, fixed);
-    if (fixed) outs.strs = sets[0].strs;
     const layout = if (n > 0) sets[0].layoutOf().* else undefined;
     var tails: [emit_chunk][*]const u8 = undefined;
     var keys: [emit_chunk][*]const i64 = undefined;
@@ -112,9 +111,14 @@ pub fn emitSets(self: *Aggregate, arena: std.mem.Allocator, sets: []const GroupS
     for (sets, 0..) |*st, si| {
         const rows: ?[]const u32 = if (sel) |sl| sl[si] else null;
         const cnt = if (rows) |r| r.len else st.len;
+        if (fixed) outs.strs = st.strs;
         for (0..cnt) |x| {
             const gi = if (rows) |r| r[x] else x;
-            if (fixed) {
+            if (fixed and st.store == .bytes) {
+                const rec = st.store.bytes.at(gi);
+                tails[c] = rec.tail;
+                try outs.keyBytes(c, rec.key.*);
+            } else if (fixed) {
                 const rec = st.store.fixed.at(gi);
                 tails[c] = rec.tail;
                 keys[c] = rec.keys.ptr;
@@ -124,13 +128,14 @@ pub fn emitSets(self: *Aggregate, arena: std.mem.Allocator, sets: []const GroupS
                 for (outs.boxed, 0..) |*b, j| try b.append(st.keyValue(gi, j));
             }
             c += 1;
-            if (c == emit_chunk) {
-                try outs.chunk(self, arena, layout, tails[0..c], keys[0..c], masks[0..c]);
+            if (c == emit_chunk or (fixed and x + 1 == cnt)) {
+                const nw = if (st.store == .bytes) 0 else c;
+                try outs.chunk(self, arena, layout, tails[0..c], keys[0..nw], masks[0..nw]);
                 c = 0;
             }
         }
     }
-    if (c > 0) try outs.chunk(self, arena, layout, tails[0..c], keys[0..c], masks[0..c]);
+    if (c > 0) try outs.chunk(self, arena, layout, tails[0..c], &.{}, &.{});
     try outs.finish(cols);
     return Batch{ .schema = self.out_schema, .columns = cols, .len = n };
 }
@@ -204,6 +209,43 @@ const Outs = struct {
         return o;
     }
 
+    /// The keys of row `c` of the chunk to come, from their bytes; `chunk` then has no
+    /// words to write.
+    fn keyBytes(o: *Outs, c: usize, key: []const u8) !void {
+        var cells = keytable.KeyBytes.Cells{ .rest = key };
+        const r = o.at + c;
+        for (o.data, o.bms, o.strs_out) |*d, *bm, *sa| switch (cells.next(d.*)) {
+            .null => {
+                bm.setValid(r, false);
+                switch (d.*) {
+                    .bytes => try sa.pushNull(),
+                    .nested => unreachable,
+                    inline else => |_, tag| column.fixedOf(tag, d.*)[r] = zeroOf(column.Elem(tag)),
+                }
+            },
+            .text => |t| try sa.push(t),
+            .word => |w| switch (d.*) {
+                .bytes, .nested => unreachable,
+                inline else => |_, tag| column.fixedOf(tag, d.*)[r] = ofWord(column.Elem(tag), w),
+            },
+        };
+    }
+
+    fn zeroOf(comptime T: type) T {
+        return if (T == Decimal) .{ .unscaled = 0, .scale = 0 } else std.mem.zeroes(T);
+    }
+
+    /// The value a key's word stands for in a column of `T`.
+    inline fn ofWord(comptime T: type, w: i64) T {
+        return switch (T) {
+            i64 => w,
+            i32 => @intCast(w),
+            bool => w != 0,
+            f64 => @bitCast(w),
+            else => unreachable,
+        };
+    }
+
     fn chunk(o: *Outs, self: *Aggregate, arena: std.mem.Allocator, layout: Layout, tails: []const [*]const u8, keys: []const [*]const i64, masks: []const u64) !void {
         for (o.data, o.bms, o.strs_out, 0..) |*d, *bm, *sa, j| {
             const bit = @as(u64, 1) << @intCast(j);
@@ -221,17 +263,10 @@ const Outs = struct {
                     for (keys, masks, arr[o.at..][0..keys.len], o.at..) |k, m, *x, r| {
                         if (m & bit != 0) {
                             bm.setValid(r, false);
-                            x.* = if (T == Decimal) .{ .unscaled = 0, .scale = 0 } else std.mem.zeroes(T);
+                            x.* = zeroOf(T);
                             continue;
                         }
-                        const w = k[j];
-                        x.* = switch (T) {
-                            i64 => w,
-                            i32 => @intCast(w),
-                            bool => w != 0,
-                            f64 => @bitCast(w),
-                            else => unreachable,
-                        };
+                        x.* = ofWord(T, k[j]);
                     }
                 },
             }
