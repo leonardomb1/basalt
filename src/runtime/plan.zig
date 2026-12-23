@@ -140,8 +140,9 @@ pub fn chainOps(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, recs: []const analyz
 /// value of its `=` uses, so the placement sees the same columns. A select of `*`
 /// plus computed columns (a computed join key's) passes every column through and
 /// asks only for what its expressions read; a lone `* EXCEPT` (the drop of those
-/// keys after the join) passes the rest through. A `search` of a star reads whole
-/// rows, so it proves nothing.
+/// keys after the join) passes the rest through. A `* REPLACE` takes the columns it
+/// replaces too, as it puts each value where one stood and fails where none did. A
+/// `search` of a star reads whole rows, so it proves nothing.
 pub fn projectedColumns(env: *Env, stages: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env.arena, null);
     return w.walk(stages);
@@ -237,7 +238,10 @@ const Needs = struct {
                         continue;
                     }
                     if (items.len == 1 and items[0] == .star_replace) {
-                        for (items[0].star_replace) |r| try self.made.put(r.to, {});
+                        for (items[0].star_replace) |r| {
+                            try self.name(r.to);
+                            try self.made.put(r.to, {});
+                        }
                         continue;
                     }
                     for (items) |it| switch (it) {

@@ -2872,6 +2872,10 @@ test "join: under USING `t.k` and `t.*` are that side's own, the key in its plac
 test "SELECT * REPLACE puts each value in its column's place under its name, past EXCEPT, a window, DISTINCT, ORDER BY and an outer WHERE" {
     try runQualCases(&.{
         .{ .q = "SELECT * REPLACE (upper(name) AS name) FROM '$B/t.csv' ORDER BY id", .want = "id,name,amt\n1,ANA,10.5\n2,BOB,20.25\n3,CID,\n" },
+        .{ .q = "SELECT id, name FROM (SELECT * REPLACE ('x' AS name) FROM '$B/t.csv') v WHERE id = 2", .want = "id,name\n2,x\n" },
+        .{ .q = "SELECT name FROM (SELECT * REPLACE (id AS name) FROM '$B/t.csv') v ORDER BY 1", .want = "name\n1\n2\n3\n" },
+        .{ .q = "SELECT count(*) AS n FROM (SELECT * REPLACE ('x' AS name) FROM (SELECT * FROM '$B/t.csv') s) v", .want = "n\n3\n" },
+        .{ .q = "WITH v AS (SELECT * REPLACE (upper(name) AS name, 0 AS amt) FROM '$B/t.csv') SELECT amt FROM v WHERE name = 'BOB'", .want = "amt\n0\n" },
         .{ .q = "SELECT * EXCEPT (id) REPLACE (amt * 2 AS amt, name || '!' AS name) FROM '$B/t.csv' ORDER BY amt DESC NULLS LAST", .want = "name,amt\nbob!,40.5\nana!,21\ncid!,\n" },
         .{ .q = "SELECT * REPLACE (row_number() OVER (ORDER BY amt DESC NULLS LAST) AS id) FROM '$B/t.csv' ORDER BY id", .want = "id,name,amt\n1,bob,20.25\n2,ana,10.5\n3,cid,\n" },
         .{ .q = "SELECT DISTINCT * EXCEPT (item, q) REPLACE (upper(name) AS name) FROM '$B/items.csv' ORDER BY name", .want = "name\nANA\nBOB\nEVE\n" },
