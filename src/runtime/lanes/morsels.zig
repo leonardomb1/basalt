@@ -365,7 +365,7 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator) !op.Op {
         counted = cs.source();
     }
     const scan = try wa.create(op.Scan);
-    scan.* = .{ .src = counted };
+    scan.* = .{ .src = counted, .as = p.m.schema() };
     scan.stats.at = p.read_at;
     var read: op.Op = .{ .scan = scan };
     if (p.slots.len > 0) {

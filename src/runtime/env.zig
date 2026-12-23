@@ -603,6 +603,9 @@ pub const MemSink = struct {
     space: ?Space = null,
     bytes: u64 = 0,
     spilled: ?spill.Writer = null,
+    /// `schema` in `arena`, which every batch kept names: the one it came with may go
+    /// with its reader.
+    named: ?*types.Schema = null,
 
     pub fn sink(self: *MemSink) driver.Sink {
         return .{ .ptr = self, .vtable = &vtable };
@@ -626,7 +629,15 @@ pub const MemSink = struct {
                     }
                     self.bytes += n;
                 };
-                try self.batches.append(try b.deepCopy(self.arena));
+                const named = self.named orelse blk: {
+                    const s = try self.arena.create(types.Schema);
+                    s.* = self.schema;
+                    self.named = s;
+                    break :blk s;
+                };
+                var kept = try b.deepCopy(self.arena);
+                kept.schema = named;
+                try self.batches.append(kept);
             }
         }.f,
         .close = struct {
@@ -1111,4 +1122,25 @@ test "Diag.byThrow: only while the message still reads as the THROW left it" {
     try std.testing.expect(!d.byThrow());
     setMsg(&d, "");
     try std.testing.expect(!d.byThrow());
+}
+
+test "MemSink: the rows it holds name a schema of its own, not the one of the reader they came from, which may be gone" {
+    const column = @import("../exec/column.zig");
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const fields = [_]types.Schema.Field{.{ .name = "id", .ty = types.Type.init(.int) }};
+    const readers = try std.testing.allocator.create(types.Schema);
+    readers.* = .{ .fields = &fields };
+    var b = column.Builder.init(a, fields[0].ty);
+    try b.append(.{ .int = 7 });
+    var cols = [_]column.Column{try b.finish()};
+    var ms = MemSink{ .arena = a, .batches = std.array_list.Managed(Batch).init(a), .schema = .{ .fields = &fields } };
+    for (0..2) |_| try ms.sink().writeBatch(a, .{ .schema = readers, .columns = &cols, .len = 1 });
+    std.testing.allocator.destroy(readers);
+    try std.testing.expectEqual(ms.batches.items[0].schema, ms.batches.items[1].schema);
+    for (ms.batches.items) |held| {
+        try std.testing.expect(held.schema != readers);
+        try std.testing.expectEqualStrings("id", held.schema.fields[0].name);
+    }
 }

@@ -554,14 +554,25 @@ pub const Request = struct {
     };
 };
 
+/// `as` is the schema its batches go on under, for a source that ends before what
+/// keeps them: a lane's file reader closes with the lane, and a batch names its
+/// schema by pointer. Columns past it (the split key a key range's query brings back)
+/// end here.
 pub const Scan = struct {
     stats: Stats = .{},
     src: driver.Source,
+    as: ?*const types.Schema = null,
     request: ?*Request = null,
     label: []const u8 = "",
 
     pub fn next(self: *Scan, arena: std.mem.Allocator) anyerror!?Batch {
-        return self.src.next(arena);
+        var b = (try self.src.next(arena)) orelse return null;
+        if (self.as) |s| {
+            std.debug.assert(s.fields.len <= b.columns.len);
+            b.columns = b.columns[0..s.fields.len];
+            b.schema = s;
+        }
+        return b;
     }
 };
 
