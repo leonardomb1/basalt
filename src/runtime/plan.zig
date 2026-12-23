@@ -44,6 +44,7 @@ const folder = @import("../store/folder.zig");
 const analyze = @import("analyze.zig");
 const pushdown = @import("pushdown.zig");
 const fold = @import("pushdown/fold.zig");
+const reused = @import("pushdown/reused.zig");
 const keypush = @import("plan/keypush.zig");
 const changes = @import("connect/changes.zig");
 const pqheld = @import("connect/pqheld.zig");
@@ -426,14 +427,33 @@ fn keepOwn(arena: std.mem.Allocator, stages: []const ast.Stage) ![]const ast.Sta
     return o;
 }
 
-/// `stages` as the statement's values leave them: its filters settled
+/// `stages` as the statement's columns and values leave them: the aliases its items and
+/// filters reuse settled where the columns can be asked for (`pushdown/reused.zig`), its
+/// filters settled
 /// (`analyze.settleFilters`), a subquery's mark they still need made an inner join
 /// (`matchedMarks`), and no join asking its left side for a column only a condition
 /// now gone read.
 pub fn settle(env: *Env, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline)) ![]const ast.Stage {
-    const known = try analyze.settleFilters(env.arena, stages, env.params_expr);
+    const named = try reused.settle(env.arena, stages, bindings, env.tables, .{ .ctx = env, .f = columnsOf });
+    const known = try analyze.settleFilters(env.arena, named, env.params_expr);
     const out = try pushdown.matchedMarks(env.arena, known, bindings);
     return if (known.ptr == stages.ptr) out else keepOwn(env.arena, out);
+}
+
+/// The columns of a database table, asked for once a statement, or of a remote Parquet
+/// file, whose footer its read goes on from; null for any other read.
+fn columnsOf(ctx: *anyopaque, rd: ast.Read, hints: []const ast.Hint) ?types.Schema {
+    const env: *Env = @ptrCast(@alignCast(ctx));
+    if (std.mem.eql(u8, rd.connector, "csv")) {
+        if (rd.form != .path or folder.isMany(rd.form.path) or !pqdecode.Reader.isPath(rd.form.path)) return null;
+        const r = pqheld.open(env, rd.form.path, null) catch return null;
+        defer if (!pqheld.giveBack(env, r)) r.close();
+        return r.schema;
+    }
+    if (keypush.sqlDialect(env, &.{.{ .node = .{ .read = rd }, .hints = hints, .pos = .{ .line = 0, .col = 0 } }}) == null) return null;
+    var probe = rd;
+    if (probe.form == .table and probe.where.len == 0) probe.where = "1 = 0";
+    return sql_read.probedSchema(env, probe, hints) catch null;
 }
 
 /// `stages` but those at `gone`, given from the last to the first.

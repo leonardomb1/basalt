@@ -1880,7 +1880,10 @@ const Ctx = struct {
         const none = ParamMap.init(self.arena);
         const raw = try limitFalseFilters(self.arena, try bindLimits(self.arena, pipe.stages, self.params, self.diag), self.known_params orelse &none);
         var head = try self.inlineHead(raw);
-        if (self.runs) head.stages = try pushdown.matchedMarks(self.arena, try settleFilters(self.arena, head.stages, self.params), self.bindings);
+        if (self.runs) {
+            const named = try @import("pushdown/reused.zig").settle(self.arena, head.stages, self.bindings, self.tables, null);
+            head.stages = try pushdown.matchedMarks(self.arena, try settleFilters(self.arena, named, self.params), self.bindings);
+        }
         const via = head.via;
         const stages_seen = (pushdown.hoistFilters(self.arena, self.arena, head.stages, self.bindings, self.tables) catch null) orelse head.stages;
         if (stages_seen[stages_seen.len - 1].node != .write)

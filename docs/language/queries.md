@@ -164,6 +164,22 @@ not read a column of its own name (`SELECT g AS v ... GROUP BY v`) is taken as t
 alias even when the input has a column `v`, where SQL would group by that column —
 give such an alias another name.
 
+A `SELECT` item may read the alias of an item before it, and `WHERE` that of any item
+that is no aggregate or window, so an expression is written once:
+
+```sql
+SELECT id, amount * 0.1 AS tax, amount + tax AS total
+FROM 'orders.parquet'
+WHERE total > 100;
+```
+
+A column of the input comes first, as DuckDB has it: over a file with a column `tax`,
+`amount + tax` reads that column. The alias stands for its expression, so a filter on
+it still skips row groups and is sent to a database as if it were written out, and
+one that gives another value each time it is read (`random()`) is refused: compute it
+in a derived table or CTE. Under `GROUP BY` an item reads the aliases of keys and
+aggregates (`SUM(x) AS s, s * 2 AS twice`).
+
 `GROUP BY`, `ORDER BY` and `HAVING` may repeat an expression instead of its alias:
 it binds to the one column the projection already produced when it is the same
 expression — same columns, same literals to the letter, spacing and keyword case

@@ -318,6 +318,68 @@ const Clock = struct {
     }
 };
 
+/// The call a SELECT item's alias is read through where another item, or WHERE, names
+/// it. Its two arguments are the column of that name and the item's own expression: it
+/// is the first where the rows read have such a column, else the second. A query that
+/// named a column before items could be reused so still means that column.
+pub const reused_call = "\x00reused";
+
+fn isReused(e: *const Expr) bool {
+    return e.* == .call and std.mem.eql(u8, e.call.name, reused_call);
+}
+
+/// Whether `st`, a SELECT or a filter, reads an alias through `reused_call`; the parser
+/// writes one nowhere else.
+pub fn reusesAlias(st: Stage) bool {
+    const S = struct {
+        fn hit(_: void, n: *const Expr) ?bool {
+            return if (isReused(n)) true else null;
+        }
+    };
+    return switch (st.node) {
+        .filter => |e| anyExpr(e, {}, S.hit),
+        .select => |items| for (items) |it| {
+            if (it == .computed and anyExpr(it.computed.expr, {}, S.hit)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// What settles an alias read through `reused_call`, given its two arguments: true for
+/// the column, false for the expression, null to leave it.
+pub const Settler = struct {
+    ctx: *anyopaque,
+    f: *const fn (*anyopaque, QualName, *const Expr) ?bool,
+};
+
+/// `st` with each alias it reads settled by `by`.
+pub fn settleReused(arena: std.mem.Allocator, st: Stage, by: Settler) error{OutOfMemory}!Stage {
+    const Cx = struct {
+        arena: std.mem.Allocator,
+        by: Settler,
+
+        fn recur(cx: @This(), e: *const Expr) error{OutOfMemory}!*Expr {
+            if (isReused(e)) if (cx.by.f(cx.by.ctx, e.call.args[0].field, e.call.args[1])) |own|
+                return if (own) e.call.args[0] else recur(cx, e.call.args[1]);
+            return rebuildExpr(cx.arena, e, cx, recur);
+        }
+    };
+    const cx = Cx{ .arena = arena, .by = by };
+    var out = st;
+    switch (st.node) {
+        .filter => |e| out.node = .{ .filter = try Cx.recur(cx, e) },
+        .select => |items| {
+            const o = try arena.dupe(SelectItem, items);
+            for (o) |*it| if (it.* == .computed) {
+                it.computed.expr = try Cx.recur(cx, it.computed.expr);
+            };
+            out.node = .{ .select = o };
+        },
+        else => {},
+    }
+    return out;
+}
+
 pub const Hint = struct { key: []const u8, value: HintVal, pos: Pos };
 
 pub const HintVal = union(enum) {
@@ -484,12 +546,13 @@ pub fn nameIn(names: []const []const u8, n: []const u8) bool {
     for (names) |x| if (std.mem.eql(u8, x, n)) return true;
     return false;
 }
-/// Whether `e` calls `search`, which reads whole rows: no column list proves what
-/// it needs, so a filter holding one is never moved across a select or a join.
+/// Whether `e` calls `search`, which reads whole rows, or an alias not settled yet
+/// (`reused_call`): no column list proves what it needs, so a filter holding one is
+/// never moved across a select or a join.
 pub fn hasSearch(e: *const Expr) bool {
     const S = struct {
         fn hit(_: void, n: *const Expr) ?bool {
-            return if (n.* == .call and std.mem.eql(u8, n.call.name, "search")) true else null;
+            return if (n.* == .call and (std.mem.eql(u8, n.call.name, "search") or isReused(n))) true else null;
         }
     };
     return anyExpr(e, {}, S.hit);
@@ -497,10 +560,12 @@ pub fn hasSearch(e: *const Expr) bool {
 
 /// Whether a `search` in `e` reads whole rows: it searches a star (`*`, `t.*`,
 /// `* EXCEPT`), which no column list proves. One searching `(a, b)` reads those
-/// columns alone, which `searchFields` gives.
+/// columns alone, which `searchFields` gives. So, for all a column list tells, does an
+/// alias not settled yet (`reused_call`).
 pub fn searchesRows(e: *const Expr) bool {
     const S = struct {
         fn hit(_: void, n: *const Expr) ?bool {
+            if (isReused(n)) return true;
             if (n.* != .call or !std.mem.eql(u8, n.call.name, "search")) return null;
             const items = searchList(n.call) orelse return true;
             for (items) |it| if (!std.mem.startsWith(u8, it.str_lit, "=")) return true;

@@ -3537,3 +3537,52 @@ test "GROUP BY ALL over a * groups by its columns wherever the * stands, aggrega
         };
     }
 }
+
+test "an item reads the aliases of the items before it, and WHERE any of them, unless what it reads has a column of that name" {
+    const alloc = std.testing.allocator;
+    const harness = @import("harness.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,x,y,g\n1,10,1,a\n2,20,2,a\n3,30,3,b\n4,,4,b\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "u.csv", .data = "id,z\n1,100\n2,200\n3,300\n" });
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT * FROM '$B/t.csv';", 1, &.{});
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT x * 2 AS calc, calc * 5 AS result FROM $T ORDER BY id", .want = "calc,result\n20,100\n40,200\n60,300\n,\n" },
+        .{ .q = "SELECT x * 2 AS a, a + 1 AS b, b * a AS c FROM $T WHERE c > 500 ORDER BY id", .want = "a,b,c\n40,41,1640\n60,61,3660\n" },
+        .{ .q = "SELECT x * 2 AS x, x * 5 AS r FROM $T WHERE x > 20", .want = "x,r\n60,150\n" },
+        .{ .q = "SELECT CAST(x AS VARCHAR) AS x, x * 2 AS r FROM $T WHERE id = 1", .want = "x,r\n10,20\n" },
+        .{ .q = "SELECT * EXCEPT (g), x * y AS p, p + 1 AS q FROM $T WHERE p > 20 ORDER BY id", .want = "id,x,y,p,q\n2,20,2,40,41\n3,30,3,90,91\n" },
+        .{ .q = "SELECT x % 20 AS k, count(*) AS n FROM $T WHERE k = 10 GROUP BY k", .want = "k,n\n10,2\n" },
+        .{ .q = "SELECT x % 20 AS k, k * 10 AS q, count(*) AS n, sum(k) AS s FROM $T WHERE x > 0 GROUP BY ALL ORDER BY k", .want = "k,q,n,s\n0,0,1,0\n10,100,2,20\n" },
+        .{ .q = "SELECT x % 20 AS k, k * 10 AS q, q + 1 AS r, count(*) AS n FROM $T WHERE x > 0 GROUP BY k, 3 ORDER BY k", .want = "k,q,r,n\n0,0,1,1\n10,100,101,2\n" },
+        .{ .q = "SELECT x % 20 AS x, x * 10 AS q, count(*) AS n FROM $T WHERE id < 3 GROUP BY ALL ORDER BY q", .want = "x,q,n\n10,100,1\n0,200,1\n" },
+        .{ .q = "SELECT a.x * b.z AS m, m + 1 AS n FROM $T a JOIN '$B/u.csv' b ON a.id = b.id WHERE m > 1000 ORDER BY m", .want = "m,n\n4000,4001\n9000,9001\n" },
+        .{ .q = "SELECT x * 2 AS z, z + 1 AS n FROM $T a JOIN '$B/u.csv' b ON a.id = b.id WHERE z > 100 ORDER BY a.id", .want = "z,n\n40,201\n60,301\n" },
+        .{ .q = "SELECT id, x - y AS d, sum(d) OVER (ORDER BY d DESC) AS s FROM $T WHERE d IS NOT NULL ORDER BY id", .want = "id,d,s\n1,9,54\n2,18,45\n3,27,27\n" },
+        .{ .q = "SELECT x AS y, sum(y) OVER () AS s FROM $T WHERE id < 3 ORDER BY id", .want = "y,s\n10,30\n20,30\n" },
+        .{ .q = "SELECT x * 2 AS a, a + 1 AS b, sum(b) OVER () AS s FROM $T WHERE id < 3 ORDER BY id", .want = "a,b,s\n20,21,62\n40,41,62\n" },
+        .{ .q = "WITH c AS (SELECT x * 2 AS a, a * 2 AS b FROM $T) SELECT b, b + a AS s, s * 2 AS t FROM c WHERE t > 130 ORDER BY b", .want = "b,s,t\n80,120,240\n120,180,360\n" },
+        .{ .q = "SELECT id, (SELECT max(z) FROM '$B/u.csv') AS mz, mz - x AS dif FROM $T WHERE dif < 285 ORDER BY id", .want = "id,mz,dif\n2,300,280\n3,300,270\n" },
+    };
+    for (cases) |c| for ([_][]const u8{ "'$B/t.csv'", "'$B/t.parquet'" }) |file| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.mem.replaceOwned(u8, alloc, c.q, "$T", file);
+        defer alloc.free(script);
+        const load = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{script});
+        defer alloc.free(load);
+        errdefer std.debug.print("{s} -j {d}\n", .{ script, threads });
+        try harness.checkAndRun(alloc, &tmp, load, threads, &.{});
+        try harness.expectFile(&tmp, "out.csv", c.want);
+    };
+    const refused = [_][2][]const u8{
+        .{ "SELECT random() AS r, r * 2 AS t FROM '$B/t.csv'", "`r` gives another value each time it is read" },
+        .{ "SELECT calc * 5 AS r, x * 2 AS calc FROM '$B/t.csv'", "unknown field `calc`" },
+        .{ "SELECT x AS a, a + a AS b, b + b AS c, c + c AS d, d + d AS e, e + e AS f, f + f AS h, h + h AS i, i + i AS j, j + j AS k, k + k AS l, l + l AS m, m + m AS n, n + n AS o FROM '$B/t.csv'", "is too long an expression" },
+    };
+    for (refused) |c| {
+        const load = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(load);
+        if (std.mem.indexOf(u8, c[1], "too long") != null) {
+            try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, load, 1, &.{}));
+        } else try harness.expectRefusedAlike(alloc, &tmp, load, c[1]);
+    }
+}

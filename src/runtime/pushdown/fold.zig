@@ -28,6 +28,16 @@ pub fn readsColumn(e: *const ast.Expr) bool {
     return ast.anyExpr(e, {}, S.hit);
 }
 
+/// Whether `e` calls what gives another value each time it is evaluated.
+pub fn isVolatile(e: *const ast.Expr) bool {
+    const S = struct {
+        fn hit(_: void, n: *const ast.Expr) ?bool {
+            return if (n.* == .call and volatile_fns.has(n.call.name)) true else null;
+        }
+    };
+    return ast.anyExpr(e, {}, S.hit);
+}
+
 /// Whether `e` calls a function that reads a file (`read_bytes`, `file_size`), which
 /// is not folded: `check` reads nothing, and a run reads it once a row asks.
 pub fn readsFiles(e: *const ast.Expr) bool {

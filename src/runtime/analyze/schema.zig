@@ -8,6 +8,7 @@ const Value = @import("../../exec/value.zig").Value;
 const Error = @import("../analyze.zig").Error;
 const ParamMap = std.StringHashMap(*const ast.Expr);
 const aggregates = @import("../../lang/aggregates.zig");
+const isVolatile = @import("../pushdown/fold.zig").isVolatile;
 const ast = @import("../../lang/ast.zig");
 const civil = @import("../../base/civil.zig");
 const column = @import("../../exec/column.zig");
@@ -917,9 +918,30 @@ fn schemaRef(arena: std.mem.Allocator, s: types.Schema) Error!*const types.Schem
     return p;
 }
 
+/// What an alias read by another item is settled by once the columns are known.
+const Columns = struct {
+    in: types.Schema,
+    /// An alias read that no column has and whose expression no two readings agree on.
+    volatile_alias: ?ast.QualName = null,
+
+    fn column(ctx: *anyopaque, q: ast.QualName, e: *const ast.Expr) ?bool {
+        const self: *Columns = @ptrCast(@alignCast(ctx));
+        if (self.in.indexOf(q.last()) != null or self.in.clashes(q.last(), q.sides)) return true;
+        if (isVolatile(e)) self.volatile_alias = q;
+        return false;
+    }
+};
+
 /// `st`, any stage but a join, typed over `in`. A window's literal LAG/LEAD default
 /// and offset are checked here; one over `$params` is left to the run.
-pub fn resolve(arena: std.mem.Allocator, in: types.Schema, st: ast.Stage, params: *const ParamMap, diag: *Diag) Error!Resolved {
+pub fn resolve(arena: std.mem.Allocator, in: types.Schema, st_in: ast.Stage, params: *const ParamMap, diag: *Diag) Error!Resolved {
+    const st = if (ast.reusesAlias(st_in)) blk: {
+        var cols = Columns{ .in = in };
+        const settled = try ast.settleReused(arena, st_in, .{ .ctx = &cols, .f = Columns.column });
+        if (cols.volatile_alias) |q|
+            return failAt(diag, q.span, "`{s}` gives another value each time it is read — compute it in a derived table or CTE, and read it from there", .{q.last()});
+        break :blk settled;
+    } else st_in;
     const in_ref = try schemaRef(arena, in);
     var out = in_ref;
     const plan: Resolved.Plan = switch (st.node) {

@@ -12,6 +12,7 @@ const perRowHint = @import("tablefn.zig").perRowHint;
 const Pos = @import("../sql_parser.zig").Pos;
 const Token = @import("../sql_parser.zig").Token;
 const SetOpTok = Parser.SetOpTok;
+const Reuse = @import("reuse.zig").Reuse;
 const Window = @import("window.zig");
 const Correlate = @import("correlate.zig");
 const aggregates = @import("../aggregates.zig");
@@ -1994,9 +1995,16 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             fpos = self.curPos();
             self.in_where = true;
             self.corr = &scope;
-            const raw = try self.parseExpr();
+            const written = try self.parseExpr();
             self.in_where = false;
             self.corr = null;
+            var reuse = Reuse{ .p = self };
+            for (raw_items.items) |ri| if (ri == .item and ri.item == .computed) {
+                const c = ri.item.computed;
+                if (containsAgg(c.expr) or Window.refsWindow(c.expr, win_calls.items) or readsScalar(c.expr, scope.scalars.items)) continue;
+                try reuse.note(c.name, try reuse.in(c.expr));
+            };
+            const raw = try reuse.in(written);
             remaining = if (self.pending_semijoins.items.len > sj_base)
                 try self.liftSemiJoins(raw, fpos)
             else
@@ -2169,6 +2177,14 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             for (expr_aliases.items) |m| if (!ast.nameIn(input_named.items, m.out)) try kept_aliases.append(m);
             expr_aliases = kept_aliases;
         }
+        var before = Reuse{ .p = self };
+        for (raw_items.items) |*ri| if (ri.* == .item and ri.item == .computed) {
+            const c = &ri.item.computed;
+            if (containsAgg(c.expr) or Window.refsWindow(c.expr, win_calls.items)) continue;
+            const own = try before.in(c.expr);
+            if (isGroupKey(group, try self.singleName(c.name)) and !ast.nameIn(input_named.items, c.name)) c.expr = own;
+            try before.note(c.name, own);
+        };
     }
 
     var having: ?*ast.Expr = null;
@@ -2204,11 +2220,29 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     const outer_end = self.core_end;
     self.core_end = self.i;
     defer self.core_end = outer_end;
+    var reuse = Reuse{ .p = self };
+    const aggregated = group.len > 0 or star_groups or having != null or for (raw_items.items) |ri| {
+        if (ri == .item and ri.item == .computed and containsAgg(ri.item.computed.expr)) break true;
+    } else false;
+    if (!aggregated) for (raw_items.items) |*ri| if (ri.* == .item and ri.item == .computed) {
+        const c = &ri.item.computed;
+        c.expr = try reuse.in(c.expr);
+        if (!Window.refsWindow(c.expr, win_calls.items)) try reuse.note(c.name, c.expr);
+    };
     const specs = try self.arena.alloc(Window.Spec, win_calls.items.len);
     var win_own = std.array_list.Managed([]const u8).init(self.arena);
     for (win_calls.items, specs) |*c, *sp| {
-        const r = try self.resolveSpec(c.spec, named.items, 0);
+        var r = try self.resolveSpec(c.spec, named.items, 0);
         try self.checkCall(c.*, r);
+        if (reuse.items.items.len > 0) {
+            if (c.arg) |a| c.arg = try reuse.inWindow(a);
+            const by = try self.arena.dupe(*ast.Expr, r.partition);
+            for (by) |*e| e.* = try reuse.inWindow(e.*);
+            const along = try self.arena.dupe(Window.OrderExpr, r.order);
+            for (along) |*k| k.e = try reuse.inWindow(k.e);
+            r.partition = by;
+            r.order = along;
+        }
         if (c.arg) |a| try ownReads(self, a, &aliases, &win_own);
         for (r.partition) |e| try ownReads(self, e, &aliases, &win_own);
         for (r.order) |k| try ownReads(self, k.e, &aliases, &win_own);
@@ -2622,6 +2656,19 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         .final_names = final_names,
         .where_end = where_end,
     };
+}
+
+/// Whether `e` reads the value of a correlated subquery among `scalars`, which a join
+/// placed after WHERE brings.
+fn readsScalar(e: *const ast.Expr, scalars: []const Parser.CorrScalar) bool {
+    const S = struct {
+        fn hit(all: []const Parser.CorrScalar, n: *const ast.Expr) ?bool {
+            if (n.* != .field) return null;
+            for (all) |s| if (ast.nameIn(s.hidden, n.field.last())) return true;
+            return null;
+        }
+    };
+    return ast.anyExpr(e, scalars, S.hit);
 }
 
 fn isStar(it: ast.SelectItem) bool {

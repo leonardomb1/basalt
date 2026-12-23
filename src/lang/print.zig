@@ -106,6 +106,7 @@ pub fn Printer(comptime Ctx: type, comptime mode: Mode(Ctx)) type {
                     try self.operand(b.r);
                 },
                 .call => |c| {
+                    if (std.mem.eql(u8, c.name, ast.reused_call)) return self.walk(c.args[0]);
                     if (mode.layout == .key) {
                         for (c.name) |ch| try w.writeByte(std.ascii.toLower(ch));
                     } else try w.writeAll(c.name);
