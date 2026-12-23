@@ -89,8 +89,8 @@ groups where the footer orders the column by its type, as basalt and
 Arrow-based writers record it, comparing as basalt compares text, byte by byte;
 in a file with no such order, or only the older `min`/`max` statistics, a text
 comparison reads every row group. An ungrouped `COUNT(*)`, `COUNT(col)`,
-`MIN(col)` and `MAX(col)` alone, straight off a local file, are answered from its
-footer at any `-j`, reading no row, wherever every row group holds the column's
+`MIN(col)` and `MAX(col)` alone, straight off a file, local or remote, are answered
+from its footer at any `-j`, reading no row, wherever every row group holds the column's
 statistics (a null count for `COUNT(col)`); a text or float column, or a row group
 without them, is read. So are they off a local folder or
 [pattern](sources.md#folders) of plain Parquet files, summed and folded over every
@@ -110,7 +110,7 @@ always the whole footer, or all of a smaller file, then read with no other. The
 chunks a row group needs are fetched together, nearby ones in one request, and
 under `-j` a file with several row groups is read on lanes, each over its own
 connection, as a local file is. From the second row group read on, those after it
-are asked for while the lanes decode, up to 8 of them or 64 MB. A connection is
+are asked for while the lanes decode, up to 64 of them or 64 MB. A connection is
 kept for the next file read from the same host. Azure, and a server that does not
 read a range counted from the end, are asked for the length first; one that
 ignores `Range` sends the whole file once, which the lanes then share. Every

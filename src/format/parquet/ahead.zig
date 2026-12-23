@@ -15,8 +15,16 @@ const platform = @import("../../base/platform.zig");
 const driver = @import("../../exec/driver.zig");
 const Reader = @import("read.zig").Reader;
 
-/// The most row groups asked for or waiting ahead of the readers.
-const max_requests = 8;
+/// The most row groups asked for or waiting ahead of the readers: an object store
+/// takes about as long to begin any answer, however short, so a scan of a few columns
+/// is as fast as the requests it has under way.
+const max_requests = 64;
+
+/// The most requests under way ahead of every reader of the process, each a thread and
+/// a connection of its own: a file past them is read at its readers' pace.
+const max_threads = 256;
+
+var threads_running: std.atomic.Value(usize) = .init(0);
 
 /// The most bytes of them, past the first, whatever its size.
 const max_bytes: u64 = 64 << 20;
@@ -90,13 +98,21 @@ pub const Ahead = struct {
         return @min(self.taken -| 1, max_requests);
     }
 
-    /// Starts the threads the window has room for; one that cannot start is done without.
+    /// Starts the threads the window and the process have room for; one that cannot
+    /// start is done without.
     fn start(self: *Ahead) void {
-        while (self.started < self.window() and !self.stop) : (self.started += 1)
-            self.threads[self.started] = platform.spawn(.{}, run, .{self}) catch return;
+        while (self.started < self.window() and !self.stop) : (self.started += 1) {
+            if (threads_running.fetchAdd(1, .monotonic) >= max_threads) return leave();
+            self.threads[self.started] = platform.spawn(.{}, run, .{self}) catch return leave();
+        }
+    }
+
+    fn leave() void {
+        _ = threads_running.fetchSub(1, .monotonic);
     }
 
     fn run(self: *Ahead) void {
+        defer leave();
         var own = std.heap.ArenaAllocator.init(platform.gpa);
         defer own.deinit();
         self.mutex.lock();
@@ -219,6 +235,25 @@ test "a row group that cannot be fetched ahead is left to its reader, and no oth
     }
     for (2..30) |gi| try testing.expect(try ahead.take(&r, gi, a) == null);
     try testing.expect(ahead.stop and ahead.started == 1 and ahead.waiting == 0 and ahead.bytes == 0);
+}
+
+test "no thread starts past those the process may have, the row groups left to their readers, and each gives its place back" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const data = try a.alloc(u8, 12 * 100);
+    @memset(data, 3);
+    const r = try readerOf(a, data, 12, 100);
+    const before = threads_running.load(.seq_cst);
+    for ([_]usize{ max_threads, max_threads - 2, 0 }, [_]usize{ 0, 2, 9 }) |busy, want| {
+        threads_running.store(busy, .seq_cst);
+        var ahead = Ahead{};
+        for (0..10) |gi| _ = try ahead.take(&r, gi, a);
+        try testing.expectEqual(want, ahead.started);
+        ahead.close();
+        try testing.expectEqual(busy, threads_running.load(.seq_cst));
+    }
+    threads_running.store(before, .seq_cst);
 }
 
 test "readers on several threads get each row group once between them, those left unread freed" {
