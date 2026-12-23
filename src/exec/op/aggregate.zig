@@ -182,6 +182,7 @@ test {
     _ = @import("aggregate/kernel.zig");
     _ = @import("aggregate/pairs.zig");
     _ = @import("aggregate/bits.zig");
+    _ = @import("aggregate/linear.zig");
     _ = @import("spill_parts.zig");
 }
 

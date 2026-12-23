@@ -13,13 +13,16 @@ const column = @import("../../column.zig");
 const eval = @import("../../eval.zig");
 const failLabel = @import("../../op.zig").failLabel;
 const keytable = @import("../../keytable.zig");
+const linear = @import("linear.zig");
 const read = @import("read.zig");
 const std = @import("std");
 const types = @import("../../../lang/types.zig");
 
 /// One batch into the global aggregate's single record, each argument evaluated
-/// once as a column, or straight from its operands where the kernel has `foldExpr`.
+/// once as a column, or straight from its operands where the kernel has `foldExpr`, or
+/// from its column's own sum (`linear.zig`).
 pub fn foldSingle(self: *Aggregate, arena: std.mem.Allocator, b: Batch, layout: *const Layout, tail: [*]u8) anyerror!void {
+    var sums = linear.Sums{};
     for (self.aggs, 0..) |agg, j| {
         const p = tail + layout.offs[j];
         var cx = layout.ctx(j, self.state);
@@ -32,6 +35,7 @@ pub fn foldSingle(self: *Aggregate, arena: std.mem.Allocator, b: Batch, layout: 
             try self.pairsOf(j).add(arena, try self.argColumn(arena, agg, e, b), b.len, null, self.interner());
             continue;
         }
+        if (agg.func == .sum and agg.ty.kind == .int and sums.fold(@ptrCast(@alignCast(p)), e, b)) continue;
         if (layout.kernels[j].foldExpr) |fx| if (fx(p, e, b, cx) catch |err| return inAggregate(self, err)) continue;
         try layout.kernels[j].fold(p, try self.argColumn(arena, agg, e, b), b.len, cx);
     }
