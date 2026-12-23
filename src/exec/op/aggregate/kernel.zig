@@ -286,6 +286,9 @@ fn percentileOf(arg: ?*const ast.Expr) ?struct { frac: f64, desc: bool } {
     return .{ .frac = frac, .desc = e.call.args[2].* == .bool_lit and e.call.args[2].bool_lit };
 }
 
+/// What a group's record holds and how each aggregate reads it. The merged groups of
+/// every partition may share one, on as many lanes, so it lends no memory: `ctx`
+/// gives an aggregate its caller's.
 pub const Layout = struct {
     kernels: []const *const Kernel,
     ctxs: []const Ctx,
@@ -303,7 +306,7 @@ pub const Layout = struct {
         for (aggs, kernels, ctxs, offs) |agg, *k, *cx, *o| {
             const kf = kernelFor(agg);
             k.* = kf.k;
-            cx.* = .{ .out = agg.ty, .ty = kf.ty, .alloc = a, .scratch = a, .want = if (agg.func == .max) .gt else .lt };
+            cx.* = .{ .out = agg.ty, .ty = kf.ty, .alloc = undefined, .scratch = undefined, .want = if (agg.func == .max) .gt else .lt };
             if (percentileOf(agg.arg)) |pc| {
                 cx.frac = pc.frac;
                 cx.desc = pc.desc;
@@ -326,10 +329,12 @@ pub const Layout = struct {
         for (self.kernels, self.offs) |k, o| k.init(tail + o);
     }
 
-    /// The context of aggregate `j` with `alloc` as its group allocator.
+    /// The context of aggregate `j`, `alloc` holding what its groups keep and its
+    /// working memory, until the caller gives that an arena of its own.
     pub fn ctx(self: Layout, j: usize, alloc: std.mem.Allocator) Ctx {
         var cx = self.ctxs[j];
         cx.alloc = alloc;
+        cx.scratch = alloc;
         return cx;
     }
 
@@ -337,12 +342,24 @@ pub const Layout = struct {
         try self.kernels[j].merge(dst + self.offs[j], src + self.offs[j], self.ctx(j, alloc));
     }
 
-    pub fn finish(self: Layout, tail: [*]const u8, j: usize) !Value {
-        return self.kernels[j].finish(tail + self.offs[j], self.ctxs[j]);
+    /// Aggregate `j`'s results a record at a time, each of which `scratch` may hold.
+    pub fn results(self: Layout, scratch: std.mem.Allocator, j: usize) Results {
+        return .{ .k = self.kernels[j], .off = self.offs[j], .cx = self.ctx(j, scratch) };
     }
 
-    /// Aggregate `j`'s result for every record of `tails`, in order, into `out`.
-    pub fn finishAll(self: Layout, tails: []const [*]const u8, j: usize, out: *column.Builder) !void {
-        return self.kernels[j].finishAll(tails, self.offs[j], self.ctxs[j], out);
+    pub const Results = struct {
+        k: *const Kernel,
+        off: usize,
+        cx: Ctx,
+
+        pub inline fn of(self: *const Results, tail: [*]const u8) !Value {
+            return self.k.finish(tail + self.off, self.cx);
+        }
+    };
+
+    /// Aggregate `j`'s result for every record of `tails`, in order, into `out`;
+    /// `scratch` lives as long as what `out` builds.
+    pub fn finishAll(self: Layout, scratch: std.mem.Allocator, tails: []const [*]const u8, j: usize, out: *column.Builder) !void {
+        return self.kernels[j].finishAll(tails, self.offs[j], self.ctx(j, scratch), out);
     }
 };

@@ -95,8 +95,9 @@ const LaneParts = struct {
     /// unconditional; the bytes it held.
     fn free(self: *LaneParts, p: usize) usize {
         const n = self.arenas[p].queryCapacity();
+        const child = self.arenas[p].child_allocator;
         self.arenas[p].deinit();
-        self.arenas[p] = std.heap.ArenaAllocator.init(self.backing());
+        self.arenas[p] = std.heap.ArenaAllocator.init(child);
         return n;
     }
 
@@ -736,7 +737,8 @@ const AggSink = struct {
         }
         var tctx = PqTopNCtx{
             .parts = self.parts,
-            .order = .{ .keys = keys.items, .by_len = self.la.by.len, .aggs = self.la.aggs },
+            .keys = keys.items,
+            .by_len = self.la.by.len,
             .n = tn.n,
             .queue = .{ .nitems = pq_parts },
             .sel = try arena.alloc([]const u32, pq_parts),

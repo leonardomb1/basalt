@@ -46,24 +46,31 @@ pub fn topNTail(tail: []const ast.Stage) ?TopNTail {
     return .{ .keys = keys, .n = n orelse return null };
 }
 
-/// The output value a sort key refers to: group keys first, then the aggregates. A sum
-/// out of range only orders here; it fails the query when emitted.
-fn groupSortValue(set: *const op.Aggregate.GroupSet, gi: usize, col: usize, by_len: usize) Value {
-    if (col < by_len) return set.keyValue(gi, col);
-    return set.finish(gi, col - by_len) catch .null;
-}
-
+/// The order of a partition's groups by the sort `keys`: a group key, or what an
+/// aggregate results in (`results`, by key), a sum out of range ordering as NULL
+/// here as it fails the query when emitted. `scratch`, the partition's own, holds
+/// what one comparison's results take.
 const GroupOrder = struct {
     keys: []const op.Sort.Key,
-    by_len: usize,
-    aggs: []const op.Aggregate.Agg,
-    set: *const op.Aggregate.GroupSet = undefined,
+    results: []const ?op.Aggregate.Layout.Results,
+    set: *const op.Aggregate.GroupSet,
+    scratch: *std.heap.ArenaAllocator,
 
-    fn less(self: GroupOrder, a: u32, b: u32) bool {
-        for (self.keys) |k| {
-            const av = groupSortValue(self.set, a, k.idx, self.by_len);
-            const bv = groupSortValue(self.set, b, k.idx, self.by_len);
-            const o = op.keyOrder(av, bv, k.desc, k.nulls_first);
+    fn init(a: std.mem.Allocator, keys: []const op.Sort.Key, by_len: usize, set: *const op.Aggregate.GroupSet, scratch: *std.heap.ArenaAllocator) !GroupOrder {
+        const results = try a.alloc(?op.Aggregate.Layout.Results, keys.len);
+        for (keys, results) |k, *r| r.* = if (k.idx < by_len) null else set.layoutOf().results(scratch.allocator(), k.idx - by_len);
+        return .{ .keys = keys, .results = results, .set = set, .scratch = scratch };
+    }
+
+    inline fn value(self: *const GroupOrder, gi: u32, i: usize) Value {
+        const r = if (self.results[i]) |*x| x else return self.set.keyValue(gi, self.keys[i].idx);
+        return r.of(self.set.tail(gi)) catch .null;
+    }
+
+    fn less(self: *const GroupOrder, a: u32, b: u32) bool {
+        if (self.scratch.state.buffer_list.first != null) _ = self.scratch.reset(.retain_capacity);
+        for (self.keys, 0..) |k, i| {
+            const o = op.keyOrder(self.value(a, i), self.value(b, i), k.desc, k.nulls_first);
             if (o != .eq) return o == .lt;
         }
         return false;
@@ -72,7 +79,8 @@ const GroupOrder = struct {
 
 pub const PqTopNCtx = struct {
     parts: []PqPart,
-    order: GroupOrder,
+    keys: []const op.Sort.Key,
+    by_len: usize,
     n: usize,
     queue: WorkQueue,
     sel: [][]const u32,
@@ -90,11 +98,10 @@ fn pqTopNOne(ctx: *PqTopNCtx, p: usize) !void {
     const idx = try pp.arena.allocator().alloc(u32, set.len);
     for (idx, 0..) |*x, i| x.* = @intCast(i);
     if (set.len > ctx.n) {
-        const set_ptr = try pp.arena.allocator().create(op.Aggregate.GroupSet);
-        set_ptr.* = set;
-        var order = ctx.order;
-        order.set = set_ptr;
-        std.sort.pdq(u32, idx, order, GroupOrder.less);
+        var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+        defer scratch.deinit();
+        const order = try GroupOrder.init(pp.arena.allocator(), ctx.keys, ctx.by_len, &set, &scratch);
+        std.sort.pdq(u32, idx, &order, GroupOrder.less);
     }
     ctx.sel[p] = idx[0..@min(idx.len, ctx.n)];
 }

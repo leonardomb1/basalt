@@ -72,11 +72,6 @@ pub const GroupSet = struct {
             },
         }
     }
-
-    /// Aggregate `j`'s result for group `i`.
-    pub fn finish(self: *const GroupSet, i: usize, j: usize) !Value {
-        return self.layoutOf().finish(self.tail(i), j);
-    }
 };
 
 pub const GroupMerge = struct {

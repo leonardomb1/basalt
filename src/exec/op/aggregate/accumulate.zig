@@ -93,7 +93,7 @@ pub fn emitSets(self: *Aggregate, arena: std.mem.Allocator, sets: []const GroupS
         const tail = try arena.alignedAlloc(u8, .of(Value), @max(layout.size, 1));
         layout.clear(tail.ptr);
         var outs = try Outs.init(self, arena, 1, false);
-        try outs.chunk(self, layout, &.{tail.ptr}, &.{}, &.{});
+        try outs.chunk(self, arena, layout, &.{tail.ptr}, &.{}, &.{});
         try outs.finish(cols);
         return Batch{ .schema = self.out_schema, .columns = cols, .len = 1 };
     }
@@ -125,12 +125,12 @@ pub fn emitSets(self: *Aggregate, arena: std.mem.Allocator, sets: []const GroupS
             }
             c += 1;
             if (c == emit_chunk) {
-                try outs.chunk(self, layout, tails[0..c], keys[0..c], masks[0..c]);
+                try outs.chunk(self, arena, layout, tails[0..c], keys[0..c], masks[0..c]);
                 c = 0;
             }
         }
     }
-    if (c > 0) try outs.chunk(self, layout, tails[0..c], keys[0..c], masks[0..c]);
+    if (c > 0) try outs.chunk(self, arena, layout, tails[0..c], keys[0..c], masks[0..c]);
     try outs.finish(cols);
     return Batch{ .schema = self.out_schema, .columns = cols, .len = n };
 }
@@ -153,7 +153,7 @@ pub fn emitTotals(self: *Aggregate, arena: std.mem.Allocator) anyerror!?Batch {
             try b.append(if (last) .{ .string = id } else if (std.mem.startsWith(u8, f.name, "__gb_")) .{ .int = 1 } else .null);
         }
     }
-    try outs.chunk(self, layout, tails, &.{}, &.{});
+    try outs.chunk(self, arena, layout, tails, &.{}, &.{});
     try outs.finish(cols);
     return Batch{ .schema = self.out_schema, .columns = cols, .len = n };
 }
@@ -204,7 +204,7 @@ const Outs = struct {
         return o;
     }
 
-    fn chunk(o: *Outs, self: *Aggregate, layout: Layout, tails: []const [*]const u8, keys: []const [*]const i64, masks: []const u64) !void {
+    fn chunk(o: *Outs, self: *Aggregate, arena: std.mem.Allocator, layout: Layout, tails: []const [*]const u8, keys: []const [*]const i64, masks: []const u64) !void {
         for (o.data, o.bms, o.strs_out, 0..) |*d, *bm, *sa, j| {
             const bit = @as(u64, 1) << @intCast(j);
             switch (d.*) {
@@ -236,7 +236,7 @@ const Outs = struct {
                 },
             }
         }
-        for (o.aggs, 0..) |*b, j| layout.finishAll(tails, j, b) catch |err| return inAggregate(self, err);
+        for (o.aggs, 0..) |*b, j| layout.finishAll(arena, tails, j, b) catch |err| return inAggregate(self, err);
         o.at += tails.len;
     }
 

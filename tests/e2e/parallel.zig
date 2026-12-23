@@ -774,6 +774,44 @@ test "parallel CSV aggregate: high-cardinality combine is partitioned and exact"
     try std.testing.expectEqual(ngroups, seen);
 }
 
+test "parallel parquet aggregate: what an aggregate works out from a group's values at the end, a percentile, a mode or a list, is the serial run's for many groups, written or ordered by" {
+    const alloc = std.testing.allocator;
+    const harness = @import("harness.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/in.parquet' AS SELECT range % 20000 AS g, (range * 7919) % 1000003 AS x FROM RANGE(200000);", 1, &.{});
+    const aggs = [_][]const u8{
+        "median(x)",
+        "percentile_cont(0.3) WITHIN GROUP (ORDER BY x)",
+        "percentile_disc(0.3) WITHIN GROUP (ORDER BY x)",
+        "mode(x)",
+        "string_agg(CAST(x AS STRING), '+' ORDER BY x)",
+        "entropy(x)",
+    };
+    for (aggs, 0..) |agg, i| for ([_][]const u8{ "", " ORDER BY m DESC, g LIMIT 100" }) |tail| {
+        if (tail.len > 0 and i % 2 == 0) continue;
+        var serial: ?[]u8 = null;
+        defer if (serial) |f| alloc.free(f);
+        for ([_]usize{ 1, 8 }) |threads| {
+            const query = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS SELECT g, {s} AS m FROM '$B/in.parquet' GROUP BY g{s};", .{ agg, tail });
+            defer alloc.free(query);
+            try harness.checkAndRun(alloc, &tmp, query, threads, &.{});
+            const out = try tmp.dir.readFileAlloc(alloc, "out.csv", 1 << 26);
+            defer alloc.free(out);
+            const lines = try harness.sortedLines(alloc, out);
+            defer alloc.free(lines);
+            const text = try std.mem.join(alloc, "\n", lines);
+            if (serial) |want| {
+                defer alloc.free(text);
+                if (!std.mem.eql(u8, want, text)) {
+                    std.debug.print("{s}{s}: -j {d} is not the serial answer\n", .{ agg, tail, threads });
+                    return error.TestUnexpectedResult;
+                }
+            } else serial = text;
+        }
+    };
+}
+
 test "parallel CSV aggregate: the partitioned combine is reproducible" {
     const alloc = std.testing.allocator;
     const ngroups = (agg_combine_parallel_min * 3) / 2;
