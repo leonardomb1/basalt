@@ -295,6 +295,8 @@ pub const Layout = struct {
     offs: []const usize,
     size: usize,
     ord: bool,
+    /// A record no row has been folded into, in the words `clear` copies.
+    empty: []const u64,
 
     pub fn init(a: std.mem.Allocator, aggs: []const Agg) !Layout {
         const kernels = try a.alloc(*const Kernel, aggs.len);
@@ -314,7 +316,10 @@ pub const Layout = struct {
             o.* = at;
             at += kf.k.size;
         }
-        return .{ .kernels = kernels, .ctxs = ctxs, .offs = offs, .size = at, .ord = ord };
+        const empty = try a.alloc(u64, std.math.divExact(usize, at, @sizeOf(u64)) catch unreachable);
+        @memset(empty, 0);
+        for (kernels, offs) |k, o| k.init(@as([*]u8, @ptrCast(empty.ptr)) + o);
+        return .{ .kernels = kernels, .ctxs = ctxs, .offs = offs, .size = at, .ord = ord, .empty = empty };
     }
 
     pub fn setOrd(self: Layout, tail: [*]u8, i: usize) void {
@@ -326,7 +331,7 @@ pub const Layout = struct {
     }
 
     pub fn clear(self: Layout, tail: [*]u8) void {
-        for (self.kernels, self.offs) |k, o| k.init(tail + o);
+        for (self.empty, @as([*]u64, @ptrCast(@alignCast(tail)))) |w, *o| o.* = w;
     }
 
     /// The context of aggregate `j`, `alloc` holding what its groups keep and its

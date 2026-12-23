@@ -562,11 +562,17 @@ pub fn FixedStore(comptime P: type) type {
         }
 
         pub fn push(self: *@This(), h: u64) !Rec {
+            const rec = try self.place(h);
+            self.payload.clear(rec.tail);
+            return rec;
+        }
+
+        /// `push`, the payload left for the caller to write.
+        pub fn place(self: *@This(), h: u64) !Rec {
             try self.recs.reserve(self.len);
             @as(*u64, @ptrCast(@alignCast(self.recs.base(self.len)))).* = h;
             const rec = self.at(self.len);
             self.len += 1;
-            self.payload.clear(rec.tail);
             return rec;
         }
 
@@ -847,11 +853,17 @@ pub fn GroupStore(comptime P: type) type {
         }
 
         pub fn push(self: *@This(), h: u64) !Rec {
+            const rec = try self.place(h);
+            self.payload.clear(rec.tail);
+            return rec;
+        }
+
+        /// `push`, the payload left for the caller to write.
+        pub fn place(self: *@This(), h: u64) !Rec {
             try self.recs.reserve(self.len);
             @as(*u64, @ptrCast(@alignCast(self.recs.base(self.len)))).* = h;
             const rec = self.at(self.len);
             self.len += 1;
-            self.payload.clear(rec.tail);
             return rec;
         }
 
@@ -1067,11 +1079,17 @@ pub fn BytesStore(comptime P: type) type {
         }
 
         pub fn push(self: *@This(), h: u64) !Rec {
+            const rec = try self.place(h);
+            self.payload.clear(rec.tail);
+            return rec;
+        }
+
+        /// `push`, the payload left for the caller to write.
+        pub fn place(self: *@This(), h: u64) !Rec {
             try self.recs.reserve(self.len);
             @as(*u64, @ptrCast(@alignCast(self.recs.base(self.len)))).* = h;
             const rec = self.at(self.len);
             self.len += 1;
-            self.payload.clear(rec.tail);
             return rec;
         }
 
@@ -1094,7 +1112,7 @@ pub fn byBytes(comptime P: type, a: std.mem.Allocator, st: *const FixedStore(P),
         const rec = st.at(i);
         key.clearRetainingCapacity();
         try KeyBytes.putWords(&key, pagecache.process, kinds, .{ .vals = rec.keys, .mask = rec.mask.* }, strs);
-        const nr = try out.push(st.hashAt(i));
+        const nr = try out.place(st.hashAt(i));
         nr.key.* = try a.dupe(u8, key.items);
         @memcpy(nr.tail[0..st.payload.size], rec.tail[0..st.payload.size]);
     }

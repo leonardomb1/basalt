@@ -268,8 +268,8 @@ pub const GroupMerge = struct {
                     for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, sr.tail, j);
                     return f.slot;
                 }
-                const nr = try dst.push(h);
-                @memcpy(nr.keys, sr.keys);
+                const nr = try dst.place(h);
+                for (nr.keys, sr.keys) |*o, w| o.* = w;
                 nr.mask.* = sr.mask.*;
                 try self.adoptTail(dst.payload, nr.tail, sr.tail, f.slot);
                 return f.slot;
@@ -291,7 +291,7 @@ pub const GroupMerge = struct {
                     for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, src.tail(i), j);
                     return f.slot;
                 }
-                const nr = try dst.push(h);
+                const nr = try dst.place(h);
                 nr.key.* = if (self.own or src.store == .fixed) try self.alloc.dupe(u8, key) else key;
                 try self.adoptTail(dst.payload, nr.tail, src.tail(i), f.slot);
                 return f.slot;
@@ -304,7 +304,7 @@ pub const GroupMerge = struct {
                     for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, sr.tail, j);
                     return f.slot;
                 }
-                const nr = try dst.push(h);
+                const nr = try dst.place(h);
                 if (self.own) {
                     for (nr.keys, sr.keys) |*o, v| o.* = try v.own(self.alloc);
                 } else @memcpy(nr.keys, sr.keys);
@@ -324,7 +324,8 @@ pub const GroupMerge = struct {
     /// A new group's aggregate state, copied, with `own` rebuilt in this merge's
     /// allocator so the source set can be freed once merged.
     fn adoptTail(self: *GroupMerge, layout: *const Layout, dst: [*]u8, src: [*]u8, ord: u32) !void {
-        @memcpy(dst[0..layout.size], src[0..layout.size]);
+        const words = layout.empty.len;
+        for (@as([*]u64, @ptrCast(@alignCast(dst)))[0..words], @as([*]const u64, @ptrCast(@alignCast(src)))) |*o, w| o.* = w;
         layout.setOrd(dst, ord);
         if (!self.own) return;
         for (layout.kernels, layout.offs, 0..) |k, off, j| {
