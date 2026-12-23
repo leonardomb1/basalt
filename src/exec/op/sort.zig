@@ -1136,64 +1136,81 @@ pub const Marks = struct { np: usize, part: []bool, peer: []bool, ok: bool = fal
 /// `sortIdxThreads`, with `marks` filled where the keys' words tell them.
 pub fn sortIdxMarked(out_arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr, threads: usize, marks: ?*Marks) !void {
     _ = out_arena;
-    const n = idx.len;
-    if (n == 0 or arrs.len == 0) return;
-    var scratch = std.heap.ArenaAllocator.init(pagecache.process);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const plans = try arena.alloc(KeyPlan, arrs.len);
-    var exact = true;
-    for (arrs, plans) |k, *p| {
-        p.* = KeyPlan.of(k, n) orelse {
-            std.mem.sortUnstable(usize, idx, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
-            return;
-        };
-        if (!p.exact) exact = false;
-    }
-    if (n > std.math.maxInt(u32)) {
-        std.mem.sortUnstable(usize, idx, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
-        return;
-    }
-    const m: ?*Marks = if (exact) marks else null;
-    if (try sortIdxParallel(arena, idx, arrs, plans, exact, threads, m)) return;
-    try sortRows(arena, idx, arrs, plans, exact, m, 0);
-    if (m) |mk| {
+    if (idx.len == 0 or arrs.len == 0) return;
+    const boxed = for (arrs) |k| {
+        if (k.data == .boxed) break true;
+    } else false;
+    if (boxed or idx.len > std.math.maxInt(u32)) return std.mem.sortUnstable(usize, idx, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
+    const exact = try orderRows(idx, arrs, 0, threads, marks, 0, 0);
+    if (marks) |mk| if (exact) {
         mk.part[0] = true;
         mk.peer[0] = true;
         mk.ok = true;
+    };
+}
+
+const OrderError = error{ OutOfMemory, Aborted };
+
+/// How many times rows alike so far are ordered by what follows before they are left
+/// to the comparator: each time takes at least a word more of a key, so only keys made
+/// to share ever longer prefixes come near it.
+const max_depth = 64;
+
+/// Orders `idx`, in input order where the keys tie, by `arrs`, of whose first key,
+/// when text, every row shares `from` bytes: split over `threads` when there are rows
+/// enough. The marks of rows 1.. go in `marks` from `at` on. Whether every key's words
+/// were the whole key, and so whether they were.
+fn orderRows(idx: []usize, arrs: []const KeyArr, from: usize, threads: usize, marks: ?*Marks, at: usize, depth: u8) OrderError!bool {
+    var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+    defer scratch.deinit();
+    const plans = try scratch.allocator().alloc(KeyPlan, arrs.len);
+    var exact = true;
+    for (arrs, plans, 0..) |k, *p, i| {
+        p.* = try KeyPlan.of(k, idx, if (i == 0) from else 0, threads);
+        exact = exact and p.exact;
     }
+    const m = if (exact) marks else null;
+    if (!try @call(.never_inline, orderSplit, .{ idx, arrs, plans, exact, threads, m, at, depth }))
+        try sortRows(idx, arrs, plans, exact, m, at, depth);
+    return exact;
 }
 
 /// Sorts `idx` stably: every row's key words (a null flag word first for a key
 /// with nulls) and its row number are packed once, in `idx` order, into records
-/// that an MSD byte radix then orders without reading a column again.
-fn sortRows(arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact: bool, marks: ?*Marks, at: usize) !void {
-    const n = idx.len;
-    var stride: usize = 1;
-    for (plans) |p| stride += p.words + @intFromBool(p.nulls);
-    const recs = try arena.alloc(u64, n * stride);
-    const tmp = try arena.alloc(u64, n * stride);
-    var sl = driver.slices(0, n);
-    while (try sl.next()) |s| for (idx[s[0]..s[1]], s[0]..) |row, r| {
-        const rec = recs[r * stride ..][0..stride];
-        var o: usize = 0;
-        for (arrs, plans) |k, p| {
-            if (p.nulls) {
-                rec[o] = @intFromBool(k.valid.get(row) == k.nulls_first);
-                o += 1;
+/// that an MSD byte radix then orders without reading a column again. Rows a long
+/// text key's words leave alike are then ordered by what follows (`orderTies`).
+fn sortRows(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact: bool, marks: ?*Marks, at: usize, depth: u8) OrderError!void {
+    {
+        var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const n = idx.len;
+        var stride: usize = 1;
+        for (plans) |p| stride += p.words + @intFromBool(p.nulls);
+        const recs = try arena.alloc(u64, n * stride);
+        const tmp = try arena.alloc(u64, n * stride);
+        var sl = driver.slices(0, n);
+        while (try sl.next()) |s| for (idx[s[0]..s[1]], s[0]..) |row, r| {
+            const rec = recs[r * stride ..][0..stride];
+            var o: usize = 0;
+            for (arrs, plans) |k, p| {
+                if (p.nulls) {
+                    rec[o] = @intFromBool(k.valid.get(row) == k.nulls_first);
+                    o += 1;
+                }
+                for (0..p.words) |w| rec[o + w] = encWord(k, p, w, row);
+                o += p.words;
             }
-            for (0..p.words) |w| rec[o + w] = encWord(k, p, w, row);
-            o += p.words;
-        }
-        rec[o] = row;
-    };
-    try msdSort(recs, tmp, stride, 0);
-    sl = driver.slices(0, n);
-    while (try sl.next()) |s| for (idx[s[0]..s[1]], s[0]..) |*x, r| {
-        x.* = @intCast(recs[r * stride + stride - 1]);
-    };
-    if (!exact) fixTies(idx, arrs, plans);
-    if (marks) |mk| markGroups(recs, stride, plans, mk, at);
+            rec[o] = row;
+        };
+        try msdSort(recs, tmp, stride, 0);
+        sl = driver.slices(0, n);
+        while (try sl.next()) |s| for (idx[s[0]..s[1]], s[0]..) |*x, r| {
+            x.* = @intCast(recs[r * stride + stride - 1]);
+        };
+        if (marks) |mk| markGroups(recs, stride, plans, mk, at);
+    }
+    if (!exact) try orderTies(idx, arrs, plans, depth);
 }
 
 /// `mk`'s marks for rows 1.. of `recs` (sorted, `stride` words each, the row number
@@ -1284,18 +1301,24 @@ fn recLess(a: []const u64, b: []const u64, from: usize) bool {
 }
 
 /// The passes that deal rows to the sort's ranges, each run on chunks of the rows:
-/// `scan` encodes the first key's leading word once and finds its bounds,
-/// `histogram` counts its leading 11 bits, `count` sizes each chunk's share of every
-/// range and `scatter` writes the rows there, chunk after chunk, so a range keeps
-/// input order. `sortRange` then sorts one range.
+/// `scan` encodes one word of a key once and finds its bounds, `histogram` counts its
+/// leading 11 bits, `count` sizes each chunk's share of every range and `scatter`
+/// writes the rows there, chunk after chunk, so a range keeps input order.
+/// `sortRange` then sorts one range.
 const Deal = struct {
-    k: KeyArr,
-    p: KeyPlan,
-    w0: []u64,
+    k: KeyArr = undefined,
+    p: KeyPlan = undefined,
+    /// The word of the key dealt by.
+    w: usize = 0,
+    /// Each row's word, by its place in the input.
+    words: []u64,
+    /// The rows in input order, null when row i is the i-th.
+    src: ?[]const usize,
     idx: []usize,
     nc: usize,
     lo: []u64,
     hi: []u64,
+    nulls: []bool,
     hist: [][1 << 11]u32,
     pos: [][max_ranges]usize,
     lo_all: u64 = 0,
@@ -1306,8 +1329,12 @@ const Deal = struct {
     plans: []const KeyPlan,
     exact: bool,
     marks: ?*Marks = null,
+    at: usize,
+    depth: u8,
     start: [max_ranges + 1]usize = undefined,
-    errs: [max_ranges]?anyerror = @splat(null),
+    errs: [max_ranges]?OrderError = @splat(null),
+    /// The rows past which a range is left for all the threads to split again.
+    most: usize,
 
     const max_ranges = 255;
 
@@ -1315,27 +1342,40 @@ const Deal = struct {
     /// a cancelled run stops between (`par.each`), however many rows or threads.
     const range_rows = 1 << 20;
 
+    /// The rows from which a sort is worth splitting over threads, fewer in a test so
+    /// that it meets every way of splitting.
+    const min_rows = if (@import("builtin").is_test) 1 << 10 else 1 << 17;
+
     fn rows(d: *const Deal, c: usize) [2]usize {
         return par.bounds(d.idx.len, d.nc, c);
+    }
+
+    fn rowAt(d: *const Deal, i: usize) usize {
+        return if (d.src) |s| s[i] else i;
     }
 
     fn isNull(d: *const Deal, row: usize) bool {
         return d.p.nulls and !d.k.valid.get(row);
     }
 
-    fn rangeOf(d: *const Deal, row: usize) u8 {
-        if (d.isNull(row)) return d.null_range;
-        return d.of_digit[@intCast((d.w0[row] - d.lo_all) >> d.shift)];
+    fn rangeOf(d: *const Deal, i: usize) u8 {
+        if (d.isNull(d.rowAt(i))) return d.null_range;
+        return d.of_digit[@intCast((d.words[i] - d.lo_all) >> d.shift)];
     }
 
     fn scan(d: *Deal, c: usize) void {
         const r = d.rows(c);
         var mn: u64 = std.math.maxInt(u64);
         var mx: u64 = 0;
-        for (r[0]..r[1]) |row| {
-            if (d.isNull(row)) continue;
-            const w = encWord(d.k, d.p, 0, row);
-            d.w0[row] = w;
+        d.nulls[c] = false;
+        for (r[0]..r[1]) |i| {
+            const row = d.rowAt(i);
+            if (d.isNull(row)) {
+                d.nulls[c] = true;
+                continue;
+            }
+            const w = encWord(d.k, d.p, d.w, row);
+            d.words[i] = w;
             mn = @min(mn, w);
             mx = @max(mx, w);
         }
@@ -1343,13 +1383,38 @@ const Deal = struct {
         d.hi[c] = mx;
     }
 
+    /// Takes the first word of the keys that the rows differ in, or a key that only
+    /// some of them hold, as the one to deal by, and returns its key; null when every
+    /// word is the same or an earlier key's words are not all of it.
+    fn pick(d: *Deal, threads: usize) error{Aborted}!?usize {
+        for (d.arrs, d.plans, 0..) |k, p, i| {
+            d.k = k;
+            d.p = p;
+            for (0..p.words) |w| {
+                d.w = w;
+                try par.each(threads, d.nc, d, scan);
+                const lo = std.mem.min(u64, d.lo);
+                const hi = std.mem.max(u64, d.hi);
+                if (lo < hi or (lo == hi and std.mem.indexOfScalar(bool, d.nulls, true) != null)) {
+                    const bits: u32 = 64 - @clz(hi - lo);
+                    d.lo_all = lo;
+                    d.shift = @intCast(if (bits > 11) bits - 11 else 0);
+                    return i;
+                }
+                if (lo > hi) break;
+            }
+            if (!p.exact) return null;
+        }
+        return null;
+    }
+
     fn histogram(d: *Deal, c: usize) void {
         const r = d.rows(c);
         const h = &d.hist[c];
         @memset(h, 0);
-        for (r[0]..r[1]) |row| {
-            if (d.isNull(row)) continue;
-            h[@intCast((d.w0[row] - d.lo_all) >> d.shift)] += 1;
+        for (r[0]..r[1]) |i| {
+            if (d.isNull(d.rowAt(i))) continue;
+            h[@intCast((d.words[i] - d.lo_all) >> d.shift)] += 1;
         }
     }
 
@@ -1357,65 +1422,66 @@ const Deal = struct {
         const r = d.rows(c);
         const at = &d.pos[c];
         @memset(at, 0);
-        for (r[0]..r[1]) |row| at[d.rangeOf(row)] += 1;
+        for (r[0]..r[1]) |i| at[d.rangeOf(i)] += 1;
     }
 
     fn scatter(d: *Deal, c: usize) void {
         const r = d.rows(c);
         const at = &d.pos[c];
-        for (r[0]..r[1]) |row| {
-            const g = d.rangeOf(row);
-            d.idx[at[g]] = row;
+        for (r[0]..r[1]) |i| {
+            const g = d.rangeOf(i);
+            d.idx[at[g]] = d.rowAt(i);
             at[g] += 1;
         }
     }
 
+    fn range(d: *const Deal, g: usize) []usize {
+        return d.idx[d.start[g]..d.start[g + 1]];
+    }
+
     fn sortRange(d: *Deal, g: usize) void {
-        const part = d.idx[d.start[g]..d.start[g + 1]];
-        if (part.len < 2) return;
-        var ar = std.heap.ArenaAllocator.init(pagecache.process);
-        defer ar.deinit();
-        sortRows(ar.allocator(), part, d.arrs, d.plans, d.exact, d.marks, d.start[g]) catch |e| {
+        const part = d.range(g);
+        if (part.len < 2 or part.len > d.most) return;
+        sortRows(part, d.arrs, d.plans, d.exact, d.marks, d.at + d.start[g], d.depth) catch |e| {
             d.errs[g] = e;
         };
     }
 };
 
-/// Deal rows, in input order, into ranges of the first key split where a histogram
-/// puts about an even share in each, a few per thread so a slow core takes fewer,
-/// and no more than about `range_rows` in each where the key's leading bits spread
-/// them (nulls in a range of their own, first or last as the key places them), and
-/// sort each range. False when not worth it or the first key cannot split.
-fn sortIdxParallel(arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact: bool, threads: usize, marks: ?*Marks) !bool {
+/// Deal rows, in input order, into ranges of the first key word they differ in, split
+/// where a histogram puts about an even share in each, a few per thread so a slow core
+/// takes fewer, and no more than about `range_rows` in each where the word's leading
+/// bits spread them (nulls in a range of their own, first or last as the key places
+/// them, and so one value of those bits that many rows share), and sort each range. One
+/// holding more than a thread's share of the rows, as a common value or a far outlier
+/// leaves, is split again over all the threads by what its rows still differ in. False
+/// when not worth it or no word can split them.
+fn orderSplit(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact: bool, threads: usize, marks: ?*Marks, at: usize, depth: u8) OrderError!bool {
     const n = idx.len;
-    if (threads < 2 or n < 1 << 17) return false;
+    if (threads < 2 or n < Deal.min_rows or depth >= max_depth) return false;
     const nc = par.chunks(n, 1 << 16);
+    var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
     var d = Deal{
-        .k = arrs[0],
-        .p = plans[0],
-        .w0 = try arena.alloc(u64, n),
+        .words = try arena.alloc(u64, n),
+        .src = if (depth == 0) null else try arena.dupe(usize, idx),
         .idx = idx,
         .nc = nc,
         .lo = try arena.alloc(u64, nc),
         .hi = try arena.alloc(u64, nc),
+        .nulls = try arena.alloc(bool, nc),
         .hist = try arena.alloc([1 << 11]u32, nc),
         .pos = try arena.alloc([Deal.max_ranges]usize, nc),
         .arrs = arrs,
         .plans = plans,
         .exact = exact,
         .marks = marks,
+        .at = at,
+        .depth = depth,
+        .most = @max(n / threads, Deal.min_rows * 2),
     };
-    try par.each(threads, nc, &d, Deal.scan);
-    var lo: u64 = std.math.maxInt(u64);
-    var hi: u64 = 0;
-    for (d.lo, d.hi) |l, h| {
-        lo = @min(lo, l);
-        hi = @max(hi, h);
-    }
-    if (lo >= hi) return false;
-    const bits: u32 = 64 - @clz(hi - lo);
-    d.lo_all = lo;
-    d.shift = @intCast(if (bits > 11) bits - 11 else 0);
+    const key = try d.pick(threads) orelse return false;
     try par.each(threads, nc, &d, Deal.histogram);
     var hist = [_]u32{0} ** (1 << 11);
     var nonnull: usize = 0;
@@ -1426,10 +1492,19 @@ fn sortIdxParallel(arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr,
     const want = @min(@max(threads * 4, (n + Deal.range_rows - 1) / Deal.range_rows), Deal.max_ranges - 1);
     var cur: usize = 0;
     var acc: usize = 0;
+    var held: usize = 0;
     for (hist, &d.of_digit) |h, *dg| {
+        if (held > 0 and h * want >= nonnull and cur + 1 < want) {
+            cur += 1;
+            held = 0;
+        }
         dg.* = @intCast(cur);
         acc += h;
-        if (cur + 1 < want and acc * want >= nonnull * (cur + 1)) cur += 1;
+        held += h;
+        if (cur + 1 < want and acc * want >= nonnull * (cur + 1)) {
+            cur += 1;
+            held = 0;
+        }
     }
     const nranges = cur + 2;
     d.null_range = if (d.k.nulls_first) 0 else @intCast(cur + 1);
@@ -1441,52 +1516,110 @@ fn sortIdxParallel(arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr,
     for (d.pos) |pp| for (size[0..nranges], pp[0..nranges]) |*t, x| {
         t.* += x;
     };
+    if (std.mem.max(usize, size[0..nranges]) == n) return false;
     d.start[0] = 0;
     for (0..nranges) |g| d.start[g + 1] = d.start[g] + size[g];
-    var at: [Deal.max_ranges]usize = undefined;
-    @memcpy(at[0..nranges], d.start[0..nranges]);
-    for (d.pos) |*pp| for (pp[0..nranges], at[0..nranges]) |*x, *t| {
+    var next: [Deal.max_ranges]usize = undefined;
+    @memcpy(next[0..nranges], d.start[0..nranges]);
+    for (d.pos) |*pp| for (pp[0..nranges], next[0..nranges]) |*x, *t| {
         const c = x.*;
         x.* = t.*;
         t.* += c;
     };
     try par.each(threads, nc, &d, Deal.scatter);
+    _ = scratch.reset(.free_all);
     try par.each(threads, nranges, &d, Deal.sortRange);
     for (d.errs[0..nranges]) |e| if (e) |err| return err;
-    if (marks) |mk| {
-        for (0..nranges) |g| if (d.start[g] < d.start[g + 1]) {
-            mk.part[d.start[g]] = d.start[g] == 0 or mk.np > 0;
-            mk.peer[d.start[g]] = true;
-        };
-        mk.ok = true;
-    }
+    var left: ?Marks = if (marks) |mk| .{ .np = mk.np -| key, .part = mk.part, .peer = mk.peer } else null;
+    for (0..nranges) |g| if (d.range(g).len > d.most) {
+        const whole = try orderRows(d.range(g), arrs[key..], plans[key].skip, threads, if (left) |*l| l else null, at + d.start[g], depth + 1);
+        std.debug.assert(whole or !exact);
+    };
+    if (marks) |mk| for (1..nranges) |g| if (d.start[g] > 0 and d.start[g] < d.start[g + 1]) {
+        mk.part[at + d.start[g]] = key < mk.np;
+        mk.peer[at + d.start[g]] = true;
+    };
     return true;
 }
 
+/// How a key's words are read off a row: `words` of them, `exact` when they are the
+/// whole key, after a word that flags a null when some row holds one. A text key's
+/// start past the `skip` bytes that every row's shares, so keys of one long prefix
+/// (URLs, paths, timestamps kept as text) are told apart by their first words too.
 const KeyPlan = struct {
     words: u8,
     exact: bool,
     nulls: bool,
+    skip: usize = 0,
 
     const max_exact_str = 31;
     const prefix_words = 3;
 
-    fn of(k: KeyArr, n: usize) ?KeyPlan {
-        const nulls = !k.valid.allSet(n);
+    /// The plan of `k`, no boxed key, over the rows `idx`, which when it is text share
+    /// its first `from` bytes.
+    fn of(k: KeyArr, idx: []const usize, from: usize, threads: usize) error{ OutOfMemory, Aborted }!KeyPlan {
+        const nulls = if (k.valid.allSet(k.col.len)) false else for (idx) |row| {
+            if (!k.valid.get(row)) break true;
+        } else false;
         return switch (k.data) {
             .ints, .floats, .d64 => .{ .words = 1, .exact = true, .nulls = nulls },
             .decs => .{ .words = 2, .exact = true, .nulls = nulls },
             .strs => |v| blk: {
-                var longest: usize = 0;
-                for (v[0..n], 0..) |x, i| {
-                    if (k.valid.get(i)) longest = @max(longest, x.len);
-                }
-                if (longest > max_exact_str) break :blk .{ .words = prefix_words, .exact = false, .nulls = nulls };
-                break :blk .{ .words = @intCast(longest / 8 + 1), .exact = true, .nulls = nulls };
+                const t = try Text.of(v, if (nulls) k.valid else null, idx, from, threads);
+                const words = (t.longest - t.skip) / 8 + 1;
+                const exact = t.longest - t.skip <= max_exact_str and (t.longest <= max_exact_str or words <= prefix_words);
+                break :blk .{ .words = if (exact) @intCast(words) else prefix_words, .exact = exact, .nulls = nulls, .skip = t.skip };
             },
-            .boxed => null,
+            .boxed => unreachable,
         };
     }
+
+    /// The longest of the texts at `idx`, and the bytes they all start with.
+    const Text = struct {
+        longest: usize = 0,
+        skip: usize = 0,
+
+        const Look = struct {
+            v: []const []const u8,
+            valid: ?column.Bitmap,
+            idx: []const usize,
+            from: usize,
+            first: []const u8,
+            nc: usize,
+            longest: []usize,
+            skip: []usize,
+
+            fn f(x: *const Look, c: usize) void {
+                const r = par.bounds(x.idx.len, x.nc, c);
+                var longest: usize = 0;
+                var same = x.first.len;
+                for (x.idx[r[0]..r[1]]) |row| {
+                    if (x.valid) |b| if (!b.get(row)) continue;
+                    const s = x.v[row];
+                    longest = @max(longest, s.len);
+                    if (same == x.from) continue;
+                    const n = @min(same, s.len);
+                    same = if (std.mem.indexOfDiff(u8, x.first[x.from..n], s[x.from..n])) |d| x.from + d else n;
+                }
+                x.longest[c] = longest;
+                x.skip[c] = same;
+            }
+        };
+
+        fn of(v: []const []const u8, valid: ?column.Bitmap, idx: []const usize, from: usize, threads: usize) error{ OutOfMemory, Aborted }!Text {
+            const first = for (idx) |row| {
+                if (valid) |b| if (!b.get(row)) continue;
+                break v[row];
+            } else return .{};
+            const nc = @min(par.chunks(idx.len, 1 << 16), max_chunks);
+            var longest: [max_chunks]usize = undefined;
+            var skip: [max_chunks]usize = undefined;
+            try par.each(threads, nc, &Look{ .v = v, .valid = valid, .idx = idx, .from = from, .first = first, .nc = nc, .longest = &longest, .skip = &skip }, Look.f);
+            return .{ .longest = std.mem.max(usize, longest[0..nc]), .skip = std.mem.min(usize, skip[0..nc]) };
+        }
+
+        const max_chunks = 64;
+    };
 };
 
 /// Word `w` (0 most significant) of row `i`'s key. A null row's words are 0: the
@@ -1502,12 +1635,12 @@ fn encWord(k: KeyArr, p: KeyPlan, w: usize, i: usize) u64 {
         .strs => |v| blk: {
             const str = v[i];
             var b: [8]u8 = @splat(0);
-            const lo = w * 8;
+            const lo = p.skip + w * 8;
             if (lo < str.len) {
                 const take = @min(8, str.len - lo);
                 @memcpy(b[0..take], str[lo..][0..take]);
             }
-            if (p.exact and w + 1 == p.words) b[7] = @intCast(str.len);
+            if (p.exact and w + 1 == p.words) b[7] = @intCast(str.len - p.skip);
             break :blk std.mem.readInt(u64, &b, .big);
         },
         .boxed => unreachable,
@@ -1515,18 +1648,32 @@ fn encWord(k: KeyArr, p: KeyPlan, w: usize, i: usize) u64 {
     return if (k.desc) ~word else word;
 }
 
-/// Re-sort, with the comparator, each run the string prefixes could not order. A
-/// run is equal on every key's words up to the first inexact key only, so a later
-/// key cannot decide between rows that still differ in it.
-fn fixTies(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan) void {
+/// The rows alike on a key's words past which they are ordered by the words that
+/// follow, and not one against another in full.
+const tie_rows = 128;
+
+/// Orders each run of rows that the words of a long text key left alike: by the bytes
+/// after those words, and the keys after it, as `orderRows` does. A run is equal on
+/// every key's words up to the first inexact key only, so a later key cannot decide
+/// between rows that still differ in it. A few rows, nulls, and texts told apart only
+/// by where they end (one followed by zero bytes) go to the comparator.
+fn orderTies(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, depth: u8) OrderError!void {
     var m: usize = 0;
     while (plans[m].exact) m += 1;
+    const from = plans[m].skip + plans[m].words * 8;
     var start: usize = 0;
     while (start < idx.len) {
         var end = start + 1;
         while (end < idx.len and sameWords(arrs[0 .. m + 1], plans[0 .. m + 1], idx[start], idx[end])) end += 1;
-        if (end - start > 1) std.mem.sortUnstable(usize, idx[start..end], SortCtx{ .arrs = arrs }, SortCtx.lessThan);
+        const run = idx[start..end];
         start = end;
+        if (run.len < 2) continue;
+        const deeper = run.len > tie_rows and depth < max_depth and arrs[m].valid.get(run[0]) and for (run) |row| {
+            if (arrs[m].data.strs[row].len < from) break false;
+        } else true;
+        if (deeper) {
+            _ = try orderRows(run, arrs[m..], from, 1, null, 0, depth + 1);
+        } else std.mem.sortUnstable(usize, run, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
     }
 }
 
@@ -1709,7 +1856,7 @@ test "sortIdxMarked: the marks read off the key words start a group exactly wher
                         const len = rnd.uintLessThan(usize, 3);
                         const tail = try a.alloc(u8, len);
                         for (tail) |*c| c.* = "ab"[rnd.uintLessThan(usize, 2)];
-                        break :blk if (long) try std.mem.concat(a, u8, &.{ "a-key-longer-than-thirty-one-bytes-", tail }) else tail;
+                        break :blk if (long) try std.mem.concat(a, u8, &.{ if (rnd.boolean()) "a" else "b", "-key-longer-than-thirty-one-bytes-", tail }) else tail;
                     } },
                 });
             }
@@ -1720,7 +1867,7 @@ test "sortIdxMarked: the marks read off the key words start a group exactly wher
         var mk = Marks{ .np = rnd.uintLessThan(usize, nkeys + 1), .part = try a.alloc(bool, n), .peer = try a.alloc(bool, n) };
         try sortIdxMarked(a, idx, arrs, if (round % 8 == 7 or round % 2 == 0) 4 else 1, &mk);
         var has_long = false;
-        for (arrs) |k| has_long = has_long or (k.data == .strs and (KeyPlan.of(k, n) orelse continue).exact == false);
+        for (arrs) |k| has_long = has_long or !(try KeyPlan.of(k, idx, 0, 1)).exact;
         try testing.expectEqual(!has_long, mk.ok);
         if (!mk.ok) continue;
         try testing.expect(mk.part[0] and mk.peer[0]);
@@ -1871,6 +2018,103 @@ test "sortIdx: the radix words order rows exactly as the comparator does, on one
             std.debug.print("sortIdx mismatch in round {d}\n", .{round});
             return e;
         };
+    }
+}
+
+/// A text key of one of the shapes that a sort by leading words finds hard, `shape`
+/// from 0 to 7: one long prefix; the same but for a row in 5000; two prefixes that part
+/// late; a prefix every text continues by its own length; texts told apart by zero
+/// bytes at their end; one common value; many prefixes; short texts.
+fn hardText(a: std.mem.Allocator, rnd: std.Random, shape: usize, many: usize) ![]const u8 {
+    const url = "https://www.example.com/products/";
+    const n = rnd.uintLessThan(usize, many);
+    return switch (shape) {
+        0 => std.fmt.allocPrint(a, url ++ "{d}", .{n}),
+        1 => if (rnd.uintLessThan(usize, 5000) == 0) std.fmt.allocPrint(a, "ftp://{d}", .{n}) else std.fmt.allocPrint(a, url ++ "{d}", .{n}),
+        2 => std.fmt.allocPrint(a, url ++ "a-rather-long-category-name/{s}/{d}", .{ if (rnd.boolean()) "left" else "right", n }),
+        3 => blk: {
+            const t = try a.alloc(u8, 20 + rnd.uintLessThan(usize, 300));
+            @memset(t, 'x');
+            if (rnd.boolean()) t[t.len - 1] = 'y';
+            break :blk t;
+        },
+        4 => blk: {
+            const t = try a.alloc(u8, rnd.uintLessThan(usize, 60));
+            @memset(t, 0);
+            break :blk std.mem.concat(a, u8, &.{ "ab", t });
+        },
+        5 => if (rnd.uintLessThan(usize, 10) > 0) url ++ "the-one-everybody-looks-at" else std.fmt.allocPrint(a, "{d}", .{n}),
+        6 => std.fmt.allocPrint(a, "https://host-{d}.example.com/a/b/c/d/e/f/g/{d}", .{ n % 7, n / 7 }),
+        else => std.fmt.allocPrint(a, "{d}", .{n}),
+    };
+}
+
+/// A number key of one of the shapes that leave one range of the sort with most rows,
+/// `shape` from 0 to 4: a far outlier; one common value; outliers at every scale; one
+/// value; a spread.
+fn hardInt(rnd: std.Random, shape: usize) i64 {
+    const near = rnd.intRangeLessThan(i64, 0, 1000);
+    return switch (shape) {
+        0 => if (rnd.uintLessThan(usize, 2000) == 0) std.math.maxInt(i64) else near,
+        1 => if (rnd.uintLessThan(usize, 10) > 0) 7 else near,
+        2 => if (rnd.uintLessThan(usize, 20) == 0) std.math.shl(i64, 1, rnd.uintLessThan(u6, 63)) else near,
+        3 => 42,
+        else => @bitCast(rnd.int(u64)),
+    };
+}
+
+test "fuzz: rows of shared prefixes, common values, far outliers and mostly nulls are ordered as the comparator orders them, their groups marked, on one thread or several" {
+    var run = @import("../../testing/fuzzutil.zig").Run.start(160);
+    var prng = std.Random.DefaultPrng.init(0x50f7_0e57);
+    const rnd = prng.random();
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    while (run.next()) |round| {
+        _ = ar.reset(.retain_capacity);
+        const n = if (round % 40 == 39) (1 << 17) + rnd.uintLessThan(usize, 90_000) else 1 + rnd.uintLessThan(usize, 12_000);
+        const arrs = try a.alloc(KeyArr, 1 + rnd.uintLessThan(usize, 3));
+        for (arrs) |*k| {
+            const shape = rnd.uintLessThan(usize, 13);
+            const nulls: usize = switch (rnd.uintLessThan(u8, 4)) {
+                0 => 0,
+                1 => 90,
+                2 => 100,
+                else => 5,
+            };
+            const held = if (nulls == 100 and rnd.uintLessThan(u8, 4) > 0) 0 else nulls;
+            var b = column.Builder.init(a, types.Type.init(if (shape < 8) .string else .int).asNullable());
+            const many = ([_]usize{ 3, 400, 1 << 30 })[rnd.uintLessThan(usize, 3)];
+            for (0..n) |_| {
+                if (rnd.uintLessThan(usize, 100) < held) {
+                    try b.append(.null);
+                } else if (shape < 8) {
+                    try b.append(.{ .string = try hardText(a, rnd, shape, many) });
+                } else try b.append(.{ .int = hardInt(rnd, shape - 8) });
+            }
+            k.* = try KeyArr.prepare(a, try b.finish(), .{ .idx = 0, .desc = rnd.boolean(), .nulls_first = rnd.boolean() });
+        }
+        const want = try a.alloc(usize, n);
+        for (want, 0..) |*x, i| x.* = i;
+        std.mem.sort(usize, want, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
+        for ([_]usize{ 1, 4 }) |threads| {
+            const got = try a.alloc(usize, n);
+            for (got, 0..) |*x, i| x.* = i;
+            var mk = Marks{ .np = rnd.uintLessThan(usize, arrs.len + 1), .part = try a.alloc(bool, n), .peer = try a.alloc(bool, n) };
+            try sortIdxMarked(a, got, arrs, threads, &mk);
+            errdefer std.debug.print("round {d}, {d} rows, {d} keys, {d} threads\n", .{ round, n, arrs.len, threads });
+            try testing.expect(std.mem.eql(usize, want, got));
+            if (!mk.ok) continue;
+            for (1..n) |r| {
+                const part = for (arrs[0..mk.np]) |k| {
+                    if (k.order(got[r - 1], got[r]) != .eq) break true;
+                } else false;
+                const peer = part or for (arrs[mk.np..]) |k| {
+                    if (k.order(got[r - 1], got[r]) != .eq) break true;
+                } else false;
+                try testing.expect(part == mk.part[r] and peer == mk.peer[r]);
+            }
+        }
     }
 }
 
