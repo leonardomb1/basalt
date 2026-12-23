@@ -189,8 +189,10 @@ GROUP BY DATE_TRUNC('minute', EventTime);          -- binds to m
   be an aggregate.
 - `GROUP BY ALL` groups by every `SELECT` item that is not an aggregate, a window
   function or a plan-time constant, as their positions would (DuckDB, Snowflake and
-  PostgreSQL 19 read it alike). With no such item it is one group over all rows; a
-  `*` in the list is refused, as under any `GROUP BY` it is not a key of.
+  PostgreSQL 19 read it alike). With no such item it is one group over all rows. A
+  `*` groups by each of its columns, those `EXCEPT` leaves out aside, which an
+  aggregate beside it may still read: `SELECT * EXCEPT (amount), SUM(amount) AS total`.
+  Under any other `GROUP BY` a `*` is refused.
 - `GROUP BY <expr>` accepts a computed key (`GROUP BY ClientIP - 1`). A key the
   `SELECT` list does not name groups the rows but is not written out:
   `SELECT COUNT(*) AS c ... GROUP BY k` has the one column `c`.

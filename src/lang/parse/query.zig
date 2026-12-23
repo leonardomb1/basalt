@@ -2070,6 +2070,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     var group_hidden = std.array_list.Managed(ast.SelectItem).init(self.arena);
     var input_named = std.array_list.Managed([]const u8).init(self.arena);
     var grouping_sets: ?KeySets = null;
+    var star_groups = false;
     const group_pos = self.curPos();
     if (self.eatKw("group")) {
         try self.expectKw("by");
@@ -2142,6 +2143,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var factors = std.array_list.Managed(KeySets).init(self.arena);
         if (self.eatKw("all")) {
             for (raw_items.items, 1..) |ri, n| {
+                if (ri == .qstar or (ri == .item and isStar(ri.item))) star_groups = true;
                 if (ri != .item) continue;
                 switch (ri.item) {
                     .field => {},
@@ -2323,7 +2325,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     if (containsAgg(stripped)) {
                         const keyed = if (group.len > 0) try self.stripExpr(try self.groupKeyRefs(c.expr, group, expr_aliases.items), &aliases) else stripped;
                         const outer = try self.liftAggs(keyed, &aggs, expr_aliases.items, pos);
-                        try self.groupedOnly(outer, group, aggs.items, &.{}, pos);
+                        if (!star_groups) try self.groupedOnly(outer, group, aggs.items, &.{}, pos);
                         try post.append(.{ .computed = .{ .name = c.name, .expr = outer } });
                         lifted = true;
                         continue;
@@ -2360,7 +2362,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     }
     for (aggs.items) |a| if (a.arg) |arg| if (Window.refsWindow(arg, win_calls.items))
         return self.fail(pos, "an aggregate cannot take a window function's result — compute the window in a derived table or CTE first", .{});
-    var agg_mode = aggs.items.len > 0 or group.len > 0;
+    if (star_groups and win_calls.items.len > 0)
+        return self.fail(group_pos, "GROUP BY ALL over `*` takes no window function beside it — compute the window over a derived table of the groups", .{});
+    var agg_mode = aggs.items.len > 0 or group.len > 0 or star_groups;
     if (!agg_mode) {
         for (win_post.items) |at| {
             if (containsAgg(post.items[at].computed.expr)) agg_mode = true;
@@ -2417,7 +2421,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     }
 
     var having_filter: ?*ast.Expr = null;
-    if (agg_mode) {
+    if (agg_mode) planned: {
         if (having) |h| {
             const before = aggs.items.len;
             const keyed = if (group.len > 0) try self.groupKeyRefs(h, group, expr_aliases.items) else h;
@@ -2425,10 +2429,14 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (aggs.items.len > before) lifted = true;
         }
         if (aggs.items.len == 0 and win_calls.items.len == 0)
-            return self.fail(pos, "GROUP BY without aggregate functions in SELECT or HAVING", .{});
+            return self.fail(pos, "GROUP BY without aggregate functions in SELECT or HAVING{s}", .{if (star_groups) " — SELECT DISTINCT * gives each different row once" else ""});
         for (aggs.items) |a| {
             if (a.distinct and a.func != .count and a.func != .array_agg and a.func != .string_agg)
                 return self.fail(pos, "DISTINCT is only supported inside COUNT, ARRAY_AGG and STRING_AGG", .{});
+        }
+        if (star_groups) {
+            try starGroups(self, &stages, .{ .items = items.items, .aggs = aggs.items, .replaces = replaces.items, .having = having_filter, .post = post.items, .lifted = lifted, .pos = pos });
+            break :planned;
         }
 
         try items.appendSlice(group_hidden.items);
@@ -2614,6 +2622,99 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         .final_names = final_names,
         .where_end = where_end,
     };
+}
+
+fn isStar(it: ast.SelectItem) bool {
+    return switch (it) {
+        .star, .star_except, .star_rename, .star_replace, .star_of => true,
+        .field, .computed => false,
+    };
+}
+
+/// A SELECT list whose `*` is a grouping key: `items` its columns, `aggs` its
+/// aggregates, `post` the list as written.
+const StarGroups = struct {
+    items: []const ast.SelectItem,
+    aggs: []const ast.AggItem,
+    replaces: []const ast.SelectItem.Rename,
+    having: ?*ast.Expr,
+    post: []const ast.SelectItem,
+    lifted: bool,
+    pos: Pos,
+};
+
+/// The stages of `GROUP BY ALL` over a `*`, whose columns only the plan knows: the
+/// list's columns, `*` among them, then grouped on every one of them (`by_rest`),
+/// HAVING, and the list put in its order. What the aggregates read goes with them in
+/// columns of its own, which are no keys, as `* EXCEPT (x)` drops the `x` that
+/// `SUM(x)` beside it reads, and `* REPLACE` changes it.
+fn starGroups(self: *Parser, stages: *std.array_list.Managed(ast.Stage), g: StarGroups) Error!void {
+    const Read = struct { q: ast.QualName, name: []const u8 };
+    var reads = std.array_list.Managed(Read).init(self.arena);
+    const bare = g.items.len == 1 and g.items[0] == .star and g.replaces.len == 0;
+    const aggs = try self.arena.dupe(ast.AggItem, g.aggs);
+    if (!bare) {
+        var fields = std.array_list.Managed(ast.QualName).init(self.arena);
+        for (aggs) |a| if (a.arg) |arg| try ast.fieldsOf(arg, &fields);
+        for (fields.items) |q| {
+            const known = q.dollar or for (reads.items) |r| {
+                if (qualEql(r.q, q)) break true;
+            } else false;
+            if (!known) try reads.append(.{ .q = q, .name = try std.fmt.allocPrint(self.arena, "__ga{d}", .{reads.items.len}) });
+        }
+        var pre = std.array_list.Managed(ast.SelectItem).init(self.arena);
+        try pre.appendSlice(g.items);
+        for (reads.items) |r| try pre.append(.{ .computed = .{ .name = r.name, .expr = try self.mk(.{ .field = r.q }) } });
+        try stages.append(.{ .node = .{ .select = try pre.toOwnedSlice() }, .pos = g.pos });
+        if (g.replaces.len > 0)
+            try stages.append(.{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_replace = g.replaces }}) }, .pos = g.pos });
+        const Swap = struct {
+            p: *Parser,
+            reads: []const Read,
+
+            fn recur(cx: @This(), e: *const ast.Expr) Error!*ast.Expr {
+                if (e.* == .field and !e.field.dollar) for (cx.reads) |r| {
+                    if (qualEql(r.q, e.field)) return cx.p.mk(.{ .field = try cx.p.singleName(r.name) });
+                };
+                return ast.rebuildExpr(cx.p.arena, e, cx, recur);
+            }
+        };
+        for (aggs) |*a| if (a.arg) |arg| {
+            a.arg = try Swap.recur(.{ .p = self, .reads = reads.items }, arg);
+        };
+    }
+    const hidden = try self.arena.alloc([]const u8, reads.items.len);
+    for (hidden, reads.items) |*h, r| h.* = r.name;
+    try stages.append(.{ .node = .{ .aggregate = .{ .aggs = aggs, .by = &.{}, .by_rest = hidden } }, .pos = g.pos });
+    if (g.having) |h| try stages.append(.{ .node = .{ .filter = h }, .pos = g.pos });
+
+    var in_order = !g.lifted;
+    var nagg: usize = 0;
+    for (g.post) |it| {
+        const is_agg = it == .field and for (aggs) |a| {
+            if (std.mem.eql(u8, a.name, it.field.last())) break true;
+        } else false;
+        if (is_agg) {
+            in_order = in_order and nagg < aggs.len and std.mem.eql(u8, aggs[nagg].name, it.field.last());
+            nagg += 1;
+        } else in_order = in_order and nagg == 0;
+    }
+    if (in_order and nagg == aggs.len) return;
+    var others = std.array_list.Managed([]const u8).init(self.arena);
+    for (g.items) |it| if (!isStar(it)) try others.append(itemLabel(it));
+    for (aggs) |a| try others.append(a.name);
+    var out = std.array_list.Managed(ast.SelectItem).init(self.arena);
+    var starred = false;
+    for (g.post, 0..) |it, i| {
+        if (!isStar(it)) {
+            try out.append(it);
+        } else if (!starred) {
+            try out.append(.{ .star_except = others.items });
+            starred = true;
+        } else if (!isStar(g.post[i - 1]))
+            return self.fail(g.pos, "GROUP BY ALL takes the `*`s of a list side by side — name the columns of one of them", .{});
+    }
+    try stages.append(.{ .node = .{ .select = try out.toOwnedSlice() }, .pos = g.pos });
 }
 
 /// `ORDER BY k LIMIT n WITH TIES`: the rows ranked by the sort's keys and those of

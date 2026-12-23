@@ -3512,3 +3512,28 @@ test "VALUES of values known before the run is one read: twenty thousand rows in
     defer alloc.free(got);
     try std.testing.expectEqualStrings("n,s,named\n20000,199990000,10000\n", got);
 }
+
+test "GROUP BY ALL over a * groups by its columns wherever the * stands, aggregates reading what EXCEPT left out or REPLACE changed" {
+    const alloc = std.testing.allocator;
+    const input = "k,g,x\n1,a,10\n1,a,10\n2,b,5\n1,a,7\n2,,5\n";
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT *, count(*) AS n FROM '$IN' GROUP BY ALL ORDER BY k, g, x", .want = "k,g,x,n\n1,a,7,1\n1,a,10,2\n2,b,5,1\n2,,5,1\n" },
+        .{ .q = "SELECT * EXCEPT (x), sum(x) AS s FROM '$IN' GROUP BY ALL ORDER BY k, g", .want = "k,g,s\n1,a,27\n2,b,5\n2,,5\n" },
+        .{ .q = "SELECT count(*) AS n, * FROM '$IN' GROUP BY ALL HAVING count(*) > 1", .want = "n,k,g,x\n2,1,a,10\n" },
+        .{ .q = "SELECT * EXCEPT (x), x > 6 AS big, sum(x) + count(*) AS s FROM '$IN' GROUP BY ALL ORDER BY k, g", .want = "k,g,big,s\n1,a,true,30\n2,b,false,6\n2,,false,6\n" },
+        .{ .q = "SELECT * REPLACE (k * 2 AS k), max(k) AS m, count(*) AS n FROM '$IN' GROUP BY ALL HAVING k > 2 AND g IS NOT NULL", .want = "k,g,x,m,n\n4,b,5,2,1\n" },
+        .{ .q = "SELECT * RENAME (g AS grp) , count(*) AS n FROM '$IN' GROUP BY ALL ORDER BY n DESC, x, grp LIMIT 2", .want = "k,grp,x,n\n1,a,10,2\n2,b,5,1\n" },
+        .{ .q = "SELECT a.*, sum(b.x) AS s FROM (SELECT DISTINCT k, g FROM '$IN') a JOIN '$IN' b ON a.k = b.k AND a.g = b.g GROUP BY ALL ORDER BY k", .want = "k,g,s\n1,a,27\n2,b,5\n" },
+        .{ .q = "WITH c AS (SELECT * EXCEPT (x), avg(x) AS m, count(DISTINCT x) AS d FROM '$IN' GROUP BY ALL) SELECT m, d FROM c WHERE k = 1", .want = "m,d\n9,2\n" },
+    };
+    for (cases) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const out = try runToString(alloc, &tmp, input, c.q);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(c.want, out) catch |e| {
+            std.debug.print("{s}\n", .{c.q});
+            return e;
+        };
+    }
+}

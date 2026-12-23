@@ -58,6 +58,20 @@ SELECT region, upper(status) AS st, 'acme' AS tag, SUM(amount) AS revenue
 FROM 'orders.parquet' GROUP BY region, upper(status);
 ```
 
+With a `*` in the list it groups by each of the star's columns, so a wide table is
+added up without writing them out. An aggregate may read a column that `EXCEPT` takes
+out of the keys:
+
+```sql
+SELECT * EXCEPT (id, amount), COUNT(*) AS orders, SUM(amount) AS revenue
+FROM 'orders.parquet' GROUP BY ALL;
+
+SELECT *, COUNT(*) AS copies FROM 'orders.parquet' GROUP BY ALL HAVING COUNT(*) > 1;
+```
+
+`GROUP BY ALL` still needs an aggregate, as any `GROUP BY` does: `SELECT DISTINCT *`
+gives each different row once.
+
 `ORDER BY` may also sort by an aggregate the `SELECT` list does not compute —
 `ORDER BY MAX(amount) DESC`, `ORDER BY SUM(amount) / COUNT(*)` — which is
 computed beside the others and dropped after the `LIMIT`, as an aggregate only

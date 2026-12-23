@@ -282,7 +282,30 @@ test "sql: GROUP BY ALL groups by every SELECT item that is no aggregate, window
     }
     try testing.expectError(error.ParseFailed, parseSource(a, "SELECT g, x FROM 'in.csv' GROUP BY ALL;", &diag));
     try testing.expectEqualStrings("GROUP BY without aggregate functions in SELECT or HAVING", diag.msg);
-    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT *, count(*) AS n FROM 'in.csv' GROUP BY ALL;", &diag));
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT *, count(*) AS n FROM 'in.csv' GROUP BY g;", &diag));
+}
+
+test "sql: GROUP BY ALL over a * groups by its columns, which the aggregate leaves to the plan, and is refused with no aggregate or beside a window" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const cases = [_]struct { q: []const u8, stages: []const std.meta.Tag(@FieldType(ast.Stage, "node")), rest: usize }{
+        .{ .q = "SELECT *, count(*) AS n FROM 'in.csv' GROUP BY ALL;", .stages = &.{ .read, .aggregate, .write }, .rest = 0 },
+        .{ .q = "SELECT * EXCEPT (x), sum(x) AS s, max(x + y) AS m FROM 'in.csv' GROUP BY ALL;", .stages = &.{ .read, .select, .aggregate, .write }, .rest = 2 },
+        .{ .q = "SELECT count(*) AS n, t.* FROM 'in.csv' t GROUP BY ALL HAVING max(x) > 1;", .stages = &.{ .read, .aggregate, .filter, .select, .write }, .rest = 0 },
+    };
+    for (cases) |c| {
+        const got = (try parseSource(a, c.q, &diag)).stmts[1].output.stages;
+        try testing.expectEqual(c.stages.len, got.len);
+        for (c.stages, got) |w, g| try testing.expectEqual(w, std.meta.activeTag(g.node));
+        const ag = got[aggStageIndex(got)].node.aggregate;
+        try testing.expectEqual(@as(usize, 0), ag.by.len);
+        try testing.expectEqual(c.rest, ag.by_rest.?.len);
+    }
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT * FROM 'in.csv' GROUP BY ALL;", &diag));
+    try testing.expectEqualStrings("GROUP BY without aggregate functions in SELECT or HAVING — SELECT DISTINCT * gives each different row once", diag.msg);
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT *, count(*) AS n, rank() OVER (ORDER BY x) AS r FROM 'in.csv' GROUP BY ALL;", &diag));
 }
 
 test "sql: JOIN LATERAL refuses a body the join could not apply per row" {
