@@ -1175,6 +1175,11 @@ fn orderRows(idx: []usize, arrs: []const KeyArr, from: usize, threads: usize, ma
     return exact;
 }
 
+/// The words the radix passes' second buffer is moved off its start. Two large buffers
+/// begin alike within their pages, and rows already in order are then read and written
+/// at addresses that differ in high bits only, which a CPU's cache takes for one another.
+const apart = 64;
+
 /// Sorts `idx` stably: every row's key words (a null flag word first for a key
 /// with nulls) and its row number are packed once, in `idx` order, into records
 /// that an MSD byte radix then orders without reading a column again. Rows a long
@@ -1188,7 +1193,7 @@ fn sortRows(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact: b
         var stride: usize = 1;
         for (plans) |p| stride += p.words + @intFromBool(p.nulls);
         const recs = try arena.alloc(u64, n * stride);
-        const tmp = try arena.alloc(u64, n * stride);
+        const tmp = (try arena.alloc(u64, n * stride + apart))[apart..];
         var sl = driver.slices(0, n);
         while (try sl.next()) |s| for (idx[s[0]..s[1]], s[0]..) |row, r| {
             const rec = recs[r * stride ..][0..stride];
