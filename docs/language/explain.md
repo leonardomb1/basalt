@@ -173,7 +173,8 @@ The **summary** comes first:
 - **Sink** is where the rows would have gone and how much would have moved: the
   rows, and their size in memory before the target's encoding, so a Parquet file or
   a Stream Load's body comes out at another size.
-- **Row groups** read and skipped by their statistics, **Columns read** of
+- **Row groups** read, and skipped by their statistics or, in a remote file, by the
+  values of the filters' columns ([Parquet](formats.md)), **Columns read** of
   those the files and tables offer, and how much **spilled to disk** at most.
 - The **phases** outside any operator: opening the sources, a parallel path's
   merge and the writing of its result, and a top-k cut's count when the cut gave

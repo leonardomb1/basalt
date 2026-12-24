@@ -110,8 +110,14 @@ always the whole footer, or all of a smaller file, then read with no other. The
 chunks a row group needs are fetched together, nearby ones in one request, and
 under `-j` a file with several row groups is read on lanes, each over its own
 connection, as a local file is. From the second row group read on, those after it
-are asked for while the lanes decode, up to 64 of them or 64 MB. A connection is
-kept for the next file read from the same host. Azure, and a server that does not
+are asked for while the lanes decode, up to 64 of them or 64 MB. Where the filters
+compare columns with constants (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`) and the
+other columns hold more than 64 MB, the first of those row groups also tell how many
+hold no row that passes; when enough do, the filters' columns are asked for alone from
+then on, and the others only for the row groups where some row may pass. That spares
+most of a read whose rows are few and in few places, and nothing of one whose rows are
+all over the file, which only a copy sorted by the filters' columns makes short. A
+connection is kept for the next file read from the same host. Azure, and a server that does not
 read a range counted from the end, are asked for the length first; one that
 ignores `Range` sends the whole file once, which the lanes then share. Every
 answer is held to the version of the file the first one was of, by its ETag, or by

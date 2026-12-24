@@ -1486,6 +1486,45 @@ test "a LIMIT the first row group of a remote Parquet file satisfies asks for no
     try expectRequests(&srv, .{ 0, 1 + 1, 0 });
 }
 
+test "a remote Parquet file's row groups no row of which passes the filters are ruled out by the filters' columns, the others never fetched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS SELECT range AS id, range % 7 * 2 AS g, CASE WHEN range > 900000 THEN 'last' WHEN range % 3 > 0 THEN 't' || CAST(range % 50 AS VARCHAR) END AS s, 'v' || CAST(range * 2654435761 % 4294967296 AS VARCHAR) AS v FROM RANGE(1000000);", 1, &.{});
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cases = [_]struct { []const u8, bool }{
+        .{ "SELECT id, v FROM {s} WHERE g = 5 ORDER BY id", true },
+        .{ "SELECT count(*) AS n, max(v) AS m FROM {s} WHERE g IN (3, 5) AND s >= 't1'", true },
+        .{ "SELECT id, v FROM {s} WHERE g = 4 AND s = 'last' AND id % 9973 = 0 ORDER BY id", false },
+        .{ "SELECT count(*) AS n, max(v) AS m FROM {s} WHERE g = 4 AND s < 't2'", false },
+        .{ "SELECT id, v FROM (SELECT * FROM {s} ORDER BY id LIMIT 30) t WHERE g = 4", false },
+        .{ "SELECT id, v FROM {s} WHERE s = 'last' AND CAST(v AS INT) > 0", false },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        errdefer std.debug.print("{s} -j {d}\n", .{ c[0], threads });
+        const local = try std.fmt.allocPrint(a, "LOAD INTO '$B/want.csv' AS {s};", .{try std.mem.replaceOwned(u8, a, c[0], "{s}", "'$B/t.parquet'")});
+        var srv: basalt.http_fake.RangeServer = undefined;
+        try srv.start(data, false);
+        defer srv.stop();
+        const url = try std.fmt.allocPrint(a, "'{s}'", .{try srv.url(a, "/t.parquet")});
+        const remote = try std.fmt.allocPrint(a, "LOAD INTO '$B/got.csv' AS {s};", .{try std.mem.replaceOwned(u8, a, c[0], "{s}", url)});
+        if (std.mem.indexOf(u8, c[0], "CAST(v") != null) {
+            try harness.expectRunRefuses(alloc, &tmp, local, threads, "is not an INT");
+            try harness.expectRunRefuses(alloc, &tmp, remote, threads, "is not an INT");
+            continue;
+        }
+        try harness.checkAndRun(alloc, &tmp, local, 1, &.{});
+        try harness.checkAndRun(alloc, &tmp, remote, threads, &.{});
+        try harness.expectFile(&tmp, "got.csv", try tmp.dir.readFileAlloc(a, "want.csv", 1 << 22));
+        if (c[1] and threads == 1) try std.testing.expect(srv.sent.load(.seq_cst) < data.len * 3 / 4);
+    };
+}
+
 test "a join's keys skip a remote Parquet file's row groups, which are then never fetched" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

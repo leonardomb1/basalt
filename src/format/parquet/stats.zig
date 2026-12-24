@@ -28,6 +28,36 @@ pub const Bound = struct {
     values: []const Value = &.{},
 
     pub const Op = enum { lt, le, gt, ge, eq, in };
+
+    /// Drops from `keep` the rows of `c` the bound cannot hold for: a null, or a value
+    /// ordered against it. A dictionary's entries are compared once each.
+    pub fn narrow(b: Bound, arena: std.mem.Allocator, c: column.Column, keep: []bool) !void {
+        if (c.dict) |d| {
+            const may = try arena.alloc(bool, d.values.len);
+            for (may, d.values) |*m, v| m.* = b.mayHold(.{ .string = v });
+            for (keep, 0..) |*k, r| k.* = k.* and c.validity.get(r) and may[d.codes[r]];
+            return;
+        }
+        for (keep, 0..) |*k, r| k.* = k.* and c.validity.get(r) and b.mayHold(c.getValue(r));
+    }
+
+    /// Whether the bound may hold for `v`, not null: true for one it cannot be ordered
+    /// against.
+    pub fn mayHold(b: Bound, v: Value) bool {
+        if (b.op == .in) {
+            for (b.values) |x| if ((cmp(v, x) orelse .eq) == .eq) return true;
+            return false;
+        }
+        const o = cmp(v, b.value) orelse return true;
+        return switch (b.op) {
+            .lt => o == .lt,
+            .le => o != .gt,
+            .gt => o == .gt,
+            .ge => o != .lt,
+            .eq => o == .eq,
+            .in => unreachable,
+        };
+    }
 };
 
 pub fn groupMayMatch(
@@ -303,6 +333,41 @@ test "mergeMinMax: the lesser MIN and the greater MAX, nothing for an unorderabl
     try testing.expectEqual(@as(i32, 10), d.min.date);
     try testing.expectEqual(@as(i32, 30), d.max.date);
     try testing.expect(mergeMinMax(.{ .min = .{ .int = 1 }, .max = .{ .int = 2 } }, .{ .min = .{ .string = "a" }, .max = .{ .string = "b" } }) == null);
+}
+
+test "a bound keeps the rows its filter may keep: no null, any value it cannot be ordered against, a dictionary's by its entries" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const kept = struct {
+        fn f(arena: std.mem.Allocator, b: Bound, c: column.Column) ![]const u8 {
+            const keep = try arena.alloc(bool, c.len);
+            @memset(keep, true);
+            keep[0] = false;
+            try b.narrow(arena, c, keep);
+            const out = try arena.alloc(u8, c.len);
+            for (out, keep) |*o, k| o.* = if (k) '1' else '.';
+            return out;
+        }
+    }.f;
+    const ints = try column.intColumn(a, &.{ 5, 5, null, 4, 6, 7 });
+    const nums = [_]struct { Bound.Op, []const u8 }{ .{ .eq, ".1...." }, .{ .lt, "...1.." }, .{ .le, ".1.1.." }, .{ .gt, "....11" }, .{ .ge, ".1..11" } };
+    for (nums) |n| try testing.expectEqualStrings(n[1], try kept(a, .{ .column = "x", .op = n[0], .value = .{ .int = 5 } }, ints));
+    try testing.expectEqualStrings(".1...1", try kept(a, .{ .column = "x", .op = .in, .values = &.{ .{ .int = 7 }, .{ .decimal = .{ .unscaled = 50, .scale = 1 } } } }, ints));
+    try testing.expectEqualStrings(".1.111", try kept(a, .{ .column = "x", .op = .eq, .value = .{ .string = "5" } }, ints));
+
+    var bd = column.Builder.init(a, types.Type.init(.string).asNullable());
+    for ([_]?[]const u8{ "b", "b", null, "a", "b", "c" }) |s| try bd.append(if (s) |x| .{ .string = x } else .null);
+    const text = try bd.finish();
+    var coded = text;
+    const codes = [_]u32{ 1, 1, 9, 0, 1, 2 };
+    coded.dict = &.{ .values = &.{ "a", "b", "c" }, .codes = &codes };
+    coded.codes_only = true;
+    for ([_]column.Column{ text, coded }) |c| {
+        try testing.expectEqualStrings(".1..1.", try kept(a, .{ .column = "x", .op = .eq, .value = .{ .string = "b" } }, c));
+        try testing.expectEqualStrings(".1..11", try kept(a, .{ .column = "x", .op = .gt, .value = .{ .string = "a" } }, c));
+        try testing.expectEqualStrings("...1.1", try kept(a, .{ .column = "x", .op = .in, .values = &.{ .{ .string = "a" }, .{ .string = "c" } } }, c));
+    }
 }
 
 test "cmp: an unorderable pair is unknown, never a fabricated equality" {

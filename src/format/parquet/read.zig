@@ -307,14 +307,12 @@ pub const Reader = struct {
             if (rows == 0) continue;
             if (self.tally) |t| driver.ScanTally.add(&t.row_groups, 1);
             if (!self.wants(gi)) {
-                self.groups_skipped += 1;
-                if (self.tally) |t| driver.ScanTally.add(&t.row_groups_skipped, 1);
+                self.skipped();
                 continue;
             }
             if (self.threshold) |t| {
                 if (!groupBeatsThreshold(self.md.schema, self.leaves, g, t.*)) {
-                    self.groups_skipped += 1;
-                    if (self.tally) |ty| driver.ScanTally.add(&ty.row_groups_skipped, 1);
+                    self.skipped();
                     continue;
                 }
             }
@@ -328,7 +326,10 @@ pub const Reader = struct {
                 if (n > 0) gone = bm;
                 kept = rows - n;
             }
-            self.held = try self.fetched(arena, gi);
+            self.held = try self.fetched(arena, gi) orelse {
+                self.skipped();
+                continue;
+            };
             const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
             for (self.outputs, 0..) |o, ci| switch (o) {
                 .leaf => |li| {
@@ -375,6 +376,68 @@ pub const Reader = struct {
             return if (self.fit) |f| try f.apply(arena, b) else b;
         }
         return null;
+    }
+
+    fn skipped(self: *Reader) void {
+        self.groups_skipped += 1;
+        if (self.tally) |t| driver.ScanTally.add(&t.row_groups_skipped, 1);
+    }
+
+    /// The columns `bounds` compare, to be fetched and tested before the others; none
+    /// where the others hold less than `worth` bytes in the file.
+    pub fn filtersFirst(self: *const Reader, arena: std.mem.Allocator, worth: u64) ![]const Leaf {
+        if (self.bounds.len == 0) return &.{};
+        var out = std.array_list.Managed(Leaf).init(arena);
+        for (self.outputs) |o| if (o == .leaf) {
+            const lf = self.leaves[o.leaf];
+            for (self.bounds) |b| {
+                if (std.mem.eql(u8, b.column, lf.name)) break;
+            } else continue;
+            try out.append(lf);
+        };
+        if (out.items.len == 0) return &.{};
+        var spared: u64 = 0;
+        for (0..self.md.row_groups.len) |gi| if (self.wants(gi)) {
+            spared +|= self.groupBytes(gi, self.leaves) - self.groupBytes(gi, out.items);
+        };
+        return if (spared < worth) &.{} else out.items;
+    }
+
+    /// Whether some row of row group `gi` may pass every one of `bounds` on the columns
+    /// `first`, whose bytes are held. A value the bound cannot be ordered against may.
+    /// The rows are marked only once a column has decoded, as only that proves the
+    /// footer's row count.
+    pub fn mayPass(self: *Reader, arena: std.mem.Allocator, gi: usize, first: []const Leaf) !bool {
+        const g = self.md.row_groups[gi];
+        const rows = std.math.cast(usize, g.num_rows) orelse return true;
+        var marks: ?[]bool = null;
+        for (first) |lf| {
+            const chunk = try self.chunkOf(arena, g, lf);
+            const c = try readColumnChunkLevels(arena, chunk.bytes, chunk.meta, self.md.schema[lf.schema_idx], rows, lf.max_def, chunk.start, true);
+            const keep = marks orelse blk: {
+                const m = try arena.alloc(bool, c.len);
+                @memset(m, true);
+                marks = m;
+                break :blk m;
+            };
+            for (self.bounds) |b| if (std.mem.eql(u8, b.column, lf.name)) try b.narrow(arena, c, keep);
+            if (std.mem.indexOfScalar(bool, keep, true) == null) return false;
+        }
+        return true;
+    }
+
+    /// The columns read whose bytes are not held yet.
+    pub fn notHeld(self: *const Reader, arena: std.mem.Allocator, g: parquet.RowGroup) ![]const Leaf {
+        var out = std.array_list.Managed(Leaf).init(arena);
+        for (self.leaves) |lf| {
+            const meta = (if (lf.chunk_idx < g.columns.len) g.columns[lf.chunk_idx].meta else null) orelse return Error.CorruptParquetPage;
+            const start = std.math.cast(u64, meta.startOffset()) orelse return Error.CorruptParquetPage;
+            const end = chunkEnd(self.boundaries, start);
+            for (self.held) |h| {
+                if (start >= h.start and end <= h.start + h.bytes.len) break;
+            } else try out.append(lf);
+        }
+        return out.items;
     }
 
     /// Whether row group `gi` has rows, and any its bounds and keys may keep.
@@ -440,16 +503,21 @@ pub const Reader = struct {
 
     /// A gap between two chunks read through rather than paying another request:
     /// about a round trip's worth of transfer.
-    const hole_limit: u64 = 1 << 20;
+    pub const hole_limit: u64 = 1 << 20;
     /// The most one request asks for.
     const range_cap: u64 = 64 << 20;
 
     /// Row group `gi`'s bytes for the columns read, asked for ahead of this reader where
-    /// it shares an `Ahead`; none for a source whose chunks are read one by one.
-    fn fetched(self: *const Reader, arena: std.mem.Allocator, gi: usize) ![]const Held {
+    /// it shares an `Ahead`; none for a source whose chunks are read one by one, and null
+    /// where no row passes `bounds`.
+    fn fetched(self: *const Reader, arena: std.mem.Allocator, gi: usize) !?[]const Held {
         if (!self.src.coalesces()) return &.{};
-        if (self.threshold == null) if (self.ahead) |a| if (try a.take(self, gi, arena)) |early| return early;
-        return self.fetchGroup(arena, self.md.row_groups[gi], self.leaves);
+        if (self.threshold == null) if (self.ahead) |a| switch (try a.take(self, gi, arena)) {
+            .held => |early| return early,
+            .ruled_out => return null,
+            .none => {},
+        };
+        return try self.fetchGroup(arena, self.md.row_groups[gi], self.leaves);
     }
 
     /// Fetches the chunks of `g` for `leaves` as a few ranges, adjacent and nearby
@@ -483,11 +551,11 @@ pub const Reader = struct {
         return held.toOwnedSlice();
     }
 
-    /// The bytes of row group `gi`'s chunks for the columns read, as its footer has them.
-    pub fn groupBytes(self: *const Reader, gi: usize) u64 {
+    /// The bytes of row group `gi`'s chunks for `leaves`, as its footer has them.
+    pub fn groupBytes(self: *const Reader, gi: usize, leaves: []const Leaf) u64 {
         var n: u64 = 0;
         const g = self.md.row_groups[gi];
-        for (self.leaves) |lf| {
+        for (leaves) |lf| {
             const meta = (if (lf.chunk_idx < g.columns.len) g.columns[lf.chunk_idx].meta else null) orelse continue;
             const start = std.math.cast(u64, meta.startOffset()) orelse continue;
             n +|= chunkEnd(self.boundaries, start) -| start;
@@ -515,7 +583,7 @@ pub const Reader = struct {
     /// Row group `gi`'s chunks of the columns read, as stored, fetched as a decode
     /// fetches them; each runs to the next chunk's start (`chunkEnd`).
     pub fn chunks(self: *Reader, arena: std.mem.Allocator, gi: usize) ![]const Chunk {
-        self.held = try self.fetched(arena, gi);
+        self.held = try self.fetched(arena, gi) orelse &.{};
         defer self.held = &.{};
         const out = try arena.alloc(Chunk, self.leaves.len);
         for (self.leaves, out) |lf, *c| c.* = try self.chunkOf(arena, self.md.row_groups[gi], lf);

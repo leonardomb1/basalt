@@ -230,7 +230,8 @@ pub const HelloServer = struct {
 /// `swap_at` on they are `later`'s, as when another writer replaces the file. Past
 /// the next `cut_after` bodies, `cut` stop half way, the connection closed under them.
 /// With `hold_ms`, an answer past the second waits up to that long for another request
-/// to come before it is given, `met` counting those one came during.
+/// to come before it is given, `met` counting those one came during. `sent` counts the
+/// bytes of the bodies.
 pub const RangeServer = struct {
     listener: std.net.Server,
     data: []const u8,
@@ -249,6 +250,7 @@ pub const RangeServer = struct {
     cut_after: std.atomic.Value(usize) = .init(0),
     hold_ms: i32 = 0,
     met: std.atomic.Value(usize) = .init(0),
+    sent: std.atomic.Value(usize) = .init(0),
 
     pub fn start(self: *RangeServer, data: []const u8, ignore_range: bool) !void {
         self.* = .{ .listener = try listen(64), .data = data, .ignore_range = ignore_range };
@@ -306,6 +308,7 @@ pub const RangeServer = struct {
     }
 
     fn send(self: *RangeServer, stream: std.net.Stream, body: []const u8) !void {
+        _ = self.sent.fetchAdd(body.len, .seq_cst);
         const spared = self.cut_after.load(.seq_cst);
         if (spared > 0) {
             self.cut_after.store(spared - 1, .seq_cst);

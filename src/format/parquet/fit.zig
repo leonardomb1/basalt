@@ -26,7 +26,6 @@ const Bytes = @import("../bytes.zig").Bytes;
 const Reader = @import("read.zig").Reader;
 const SchemaElement = @import("footer.zig").SchemaElement;
 const Value = @import("../../exec/value.zig").Value;
-const cmp = @import("stats.zig").cmp;
 const column = @import("../../exec/column.zig");
 const eval = @import("../../exec/eval.zig");
 const cast = @import("../../exec/eval/cast.zig");
@@ -118,22 +117,7 @@ pub const Layout = struct {
             if (p >= file.parts.len) continue;
             const c = file.parts[p];
             if (c == .null) return true;
-            if (b.op == .in) {
-                for (b.values) |v| {
-                    if ((cmp(c, v) orelse .eq) == .eq) break;
-                } else return true;
-                continue;
-            }
-            const o = cmp(c, b.value) orelse continue;
-            const keeps = switch (b.op) {
-                .lt => o == .lt,
-                .le => o != .gt,
-                .gt => o == .gt,
-                .ge => o != .lt,
-                .eq => o == .eq,
-                .in => unreachable,
-            };
-            if (!keeps) return true;
+            if (!b.mayHold(c)) return true;
         }
         return false;
     }
