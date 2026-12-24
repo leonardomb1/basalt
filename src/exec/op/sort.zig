@@ -1117,8 +1117,9 @@ pub const SortCtx = struct {
     }
 };
 
-/// Sort `idx` (pre-filled 0..n) by `arrs`, first key most significant, stably,
-/// with the radix scheme the module header describes.
+/// Sort `idx`, rows of `arrs` in ascending order (all of them, or some as one group
+/// of a join holds), by `arrs`, first key most significant, stably, with the radix
+/// scheme the module header describes.
 pub fn sortIdx(out_arena: std.mem.Allocator, idx: []usize, arrs: []const KeyArr) !void {
     return sortIdxThreads(out_arena, idx, arrs, 1);
 }
@@ -1470,7 +1471,7 @@ fn orderSplit(idx: []usize, arrs: []const KeyArr, plans: []const KeyPlan, exact:
     const arena = scratch.allocator();
     var d = Deal{
         .words = try arena.alloc(u64, n),
-        .src = if (depth == 0) null else try arena.dupe(usize, idx),
+        .src = if (depth == 0 and n == arrs[0].col.len) null else try arena.dupe(usize, idx),
         .idx = idx,
         .nc = nc,
         .lo = try arena.alloc(u64, nc),
@@ -2099,18 +2100,20 @@ test "fuzz: rows of shared prefixes, common values, far outliers and mostly null
             }
             k.* = try KeyArr.prepare(a, try b.finish(), .{ .idx = 0, .desc = rnd.boolean(), .nulls_first = rnd.boolean() });
         }
-        const want = try a.alloc(usize, n);
-        for (want, 0..) |*x, i| x.* = i;
+        var rows = std.array_list.Managed(usize).init(a);
+        const some = rnd.uintLessThan(u8, 3) == 0;
+        for (0..n) |i| if (!some or rnd.uintLessThan(u8, 4) > 0) try rows.append(i);
+        if (rows.items.len == 0) continue;
+        const want = try a.dupe(usize, rows.items);
         std.mem.sort(usize, want, SortCtx{ .arrs = arrs }, SortCtx.lessThan);
         for ([_]usize{ 1, 4 }) |threads| {
-            const got = try a.alloc(usize, n);
-            for (got, 0..) |*x, i| x.* = i;
+            const got = try a.dupe(usize, rows.items);
             var mk = Marks{ .np = rnd.uintLessThan(usize, arrs.len + 1), .part = try a.alloc(bool, n), .peer = try a.alloc(bool, n) };
             try sortIdxMarked(a, got, arrs, threads, &mk);
             errdefer std.debug.print("round {d}, {d} rows, {d} keys, {d} threads\n", .{ round, n, arrs.len, threads });
             try testing.expect(std.mem.eql(usize, want, got));
             if (!mk.ok) continue;
-            for (1..n) |r| {
+            for (1..got.len) |r| {
                 const part = for (arrs[0..mk.np]) |k| {
                     if (k.order(got[r - 1], got[r]) != .eq) break true;
                 } else false;
