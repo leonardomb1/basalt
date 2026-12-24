@@ -529,10 +529,19 @@ pub const Env = struct {
         }
     }
 
+    /// Forgets every folder's resolution and has every lake table replayed anew, as one
+    /// is about to change or just did.
+    pub fn forgetTables(self: *Env) void {
+        if (self.tables) |m| m.endStatement(true);
+        self.folder_memo.clearRetainingCapacity();
+    }
+
     /// A statement ended: the lake tables it read are replayed anew by the next,
-    /// and after it `wrote` every table is.
+    /// and after it `wrote` every table is. The folders it resolved are too, those a
+    /// scan cache served among them, whose sources never opened (`forgetFolder`).
     pub fn endStatement(self: *Env, wrote: bool) void {
         if (self.tables) |m| m.endStatement(wrote);
+        self.folder_memo.clearRetainingCapacity();
         for (self.snapshot_holders.items) |c| c.close();
         self.snapshot_holders = .empty;
         self.probes = .empty;

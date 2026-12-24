@@ -351,6 +351,12 @@ def scan_cache(binary, lanes):
     c = st.get("scan_cache") or {}
     report(f"{tag}: a Delta commit is read at its new version", st["ok"] and got == want and got == [{"n": 105, "s": 5460}] and c.get("misses") == 1, (st, got, want))
 
+    n_of = f"SELECT count(*) AS n, sum(id) AS s FROM '{lake}' WHERE grp <> 'zz';"
+    for what, change, n in (("UPDATE", f"UPDATE '{lake}' SET grp = 'zz' WHERE id < 3;", 102), ("DELETE", f"DELETE FROM '{lake}' WHERE id < 10;", 95), ("CALL", f"CALL delta_restore('{lake}', 1);", 105)):
+        got, st = k.run(f"{n_of} {change} {n_of}")
+        report(f"{tag}: a script that reads a held Delta table, changes it by {what} and reads it again sees the change", st["ok"] and [x["n"] for x in rows(k.results[-1][1])] == [n], (st, got))
+        k.run(n_of)
+
     log = os.path.join(d, "explain.log")
     with open(log, "w") as err:
         ek = Kernel(binary, "--format", "json", "-j", lanes, "--scan-cache", "256MB", stderr=err)
@@ -667,7 +673,50 @@ def store_remote(binary, base):
     w.p.wait()
     taken, _ = outcomes(standby)
     report(f"{tag}: a second refresher is told the store is busy, and takes over once the first is killed", waits == ["busy", "busy"] and taken == ["unchanged", "unchanged"], (waits, taken))
+
+    lake = base + "mv/lake/"
+    o.run(f"LOAD INTO '{lake}' WITH (format = 'delta') REPLACE AS SELECT range AS id, 1 AS v FROM range(100);")
+    copied = rows(standby.run(f"CREATE MATERIALIZED VIEW lake REFRESH EVERY 1 MINUTE AS SELECT * FROM '{lake}'; REFRESH MATERIALIZED VIEW lake;")[0])
+    for path, end in ((one, ""), (lake, " WHERE id < 50")):
+        o.run(f"UPDATE '{path}' SET v = 20{end};")
+        q = f"SELECT v, count(*) AS n, sum(id) AS s FROM '{path}' GROUP BY v ORDER BY v;"
+        before = k.run(q)[1]
+        got, st = k.run(f"UPDATE '{path}' SET v = 30 WHERE id < 10; DELETE FROM '{path}' WHERE id = 11; {q}")
+        after, _ = k.run(q)
+        held = rows(o.run(q)[0])
+        report(f"{tag}: a script changes {'a Delta table' if end else 'a file'} another changed since its copy, and reads what it wrote, as the next does",
+               copied[0]["outcome"] == "copied" and before.get("store") == {"copy": 1, "source": 0} and st["ok"] and rows(got) == rows(after) == held and {x["v"] for x in held} >= {20, 30},
+               (copied, before, st, rows(got), rows(after), held))
     for x in (o, k, standby, box):
+        x.close()
+
+
+def store_catalog(binary, catalog, table, folder):
+    """`--store` holding a copy of a catalog table's folder: by its catalog name the
+    table is read, and written, as its catalog says it is now."""
+    d = tempfile.mkdtemp()
+    store = os.path.join(d, "store")
+    o = Kernel(binary, "--format", "json")
+    w = Kernel(binary, "--format", "json", "--store", store, "--store-write")
+
+    def write(v):
+        return o.run(f"{catalog} LOAD INTO {table} AS SELECT range AS id, {v} AS v FROM range(100);")[1]
+
+    made = write(1)
+    got, st = w.run(f"CREATE MATERIALIZED VIEW t REFRESH EVERY 1 MINUTE AS SELECT * FROM '{folder}'; REFRESH MATERIALIZED VIEW t;")
+    copied = rows(got) if st["ok"] else st
+    write(2)
+    q = "SELECT v, count(*) AS n FROM {} GROUP BY v ORDER BY v;"
+    k = Kernel(binary, "--format", "json", "--store", store)
+    path, st = k.run(q.format(f"'{folder}'"))
+    report("store iceberg: the folder's copy answers for its path", made["ok"] and st["ok"] and rows(path) == [{"v": 1, "n": 100}] and st.get("store") == {"copy": 1, "source": 0}, (made, copied, st, path))
+    now, st = k.run(f"{catalog} {q.format(table)}")
+    report("store iceberg: a catalog's table is read as the catalog has it, though its folder's copy is older", st["ok"] and rows(now) == [{"v": 1, "n": 100}, {"v": 2, "n": 100}], (st, now))
+    k.close()
+    k = Kernel(binary, "--format", "json", "--store", store)
+    now, st = k.run(f"{catalog} UPDATE {table} SET v = 3 WHERE id < 10; {q.format(table)}")
+    report("store iceberg: and so it is written", st["ok"] and rows(now) == [{"v": 1, "n": 90}, {"v": 2, "n": 90}, {"v": 3, "n": 20}], (st, now))
+    for x in (o, w, k):
         x.close()
 
 
@@ -1492,5 +1541,8 @@ if __name__ == "__main__":
     if len(sys.argv) > 3 and sys.argv[2] == "--scan-remote":
         scan_cache_remote(sys.argv[1], sys.argv[3])
         store_remote(sys.argv[1], sys.argv[3])
+        sys.exit(1 if failed else 0)
+    if len(sys.argv) > 5 and sys.argv[2] == "--store-catalog":
+        store_catalog(sys.argv[1], *sys.argv[3:6])
         sys.exit(1 if failed else 0)
     sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else os.path.join("zig-out", "bin", "basalt")))
