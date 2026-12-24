@@ -3,7 +3,9 @@
 //! its public API; the docs check reads docs/, so it always re-runs. The unit tests run
 //! from the repo root, since one of them reads src/. Coverage builds the
 //! tests with LLVM, since kcov cannot read the self-hosted backend's debug info, and makes
-//! zig-out/ first, since kcov creates only its own folder.
+//! zig-out/ first, since kcov creates only its own folder. It checks the two suites' exit
+//! code, as commands left the terminal wait for each other: they run at once, and each
+//! prints when it ends.
 
 const std = @import("std");
 
@@ -178,6 +180,7 @@ pub fn build(b: *std.Build) void {
             run.addArtifactArg(t);
             run.setCwd(b.path("."));
             run.has_side_effects = true;
+            run.expectExitCode(0);
             run.step.dependOn(&mkdir.step);
             merge.addArg(dir);
             merge.step.dependOn(&run.step);

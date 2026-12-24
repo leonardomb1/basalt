@@ -32,7 +32,7 @@ jobs:
     # Ubuntu 24.04 has no kcov package, and kcov's last prebuilt release (v42) is
     # built against 22.04's libraries, so the job runs there, as ZLS's does.
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
