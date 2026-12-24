@@ -38,6 +38,7 @@ const column = @import("../../exec/column.zig");
 const delta = @import("delta.zig");
 const dtypes = @import("delta_types.zig");
 const fit = @import("../parquet/fit.zig");
+const copies = @import("../../store/copies.zig");
 const folder = @import("../../store/folder.zig");
 const itypes = @import("iceberg_types.zig");
 const catalog = @import("iceberg_catalog.zig");
@@ -76,6 +77,7 @@ pub fn resolve(arena: std.mem.Allocator, root: []const u8, at: table.At, listed:
     const meta = if (catalog.isUrl(root)) blk: {
         const loaded = try catalog.load(arena, root);
         files_root = try catalogRoot(arena, root, name, loaded);
+        _ = try copies.passOver(files_root);
         break :blk loaded.metadata;
     } else if (isMetadataPath(root)) blk: {
         files_root = root[0 .. root.len - baseName(root).len - metadata_dir.len];

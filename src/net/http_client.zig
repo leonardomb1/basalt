@@ -477,8 +477,32 @@ pub fn shared() *HttpClient {
     return &shared_client;
 }
 
+/// `shared` for a caller with something to fall back on, which gives a server that is
+/// silent or out of reach up sooner (`hurry`).
+pub fn brief() *HttpClient {
+    brief_once.call();
+    return &brief_client;
+}
+
+/// Has `client` ask a server twice at most, some seconds each: one lost connection is
+/// made up for, and no caller waits long for a server that is down.
+pub fn hurry(client: *HttpClient) void {
+    client.io_timeout_s = brief_s;
+    client.connect_timeout_s = brief_s;
+    client.read_tries = 2;
+}
+
+const brief_s = if (@import("builtin").is_test) 1 else 5;
+
 var shared_client: HttpClient = undefined;
 var shared_once = std.once(initShared);
+var brief_client: HttpClient = undefined;
+var brief_once = std.once(initBrief);
+
+fn initBrief() void {
+    brief_client = initClient(platform.gpa);
+    hurry(&brief_client);
+}
 
 fn initShared() void {
     shared_client = initClient(platform.gpa);
@@ -486,7 +510,7 @@ fn initShared() void {
 }
 
 /// How long a ranged read, a listing or a HEAD waits for a server's next byte.
-const silent_s = 30;
+pub const silent_s = 30;
 
 /// A client of the caller's own for `url`, whose TLS handshake failed on `shared`, with
 /// the CA bundle that one lacks (`repairClient`); null when there is no more to trust.

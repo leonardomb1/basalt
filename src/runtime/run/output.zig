@@ -31,6 +31,7 @@ const env_mod = @import("../env.zig");
 const exceptColumns = @import("../connect.zig").exceptColumns;
 const factsIfWanted = @import("../connect.zig").factsIfWanted;
 const forHintIdent = @import("../env.zig").forHintIdent;
+const copies = @import("../../store/copies.zig");
 const ftp = @import("../../store/ftp.zig");
 const guardFileFormat = @import("../connect.zig").guardFileFormat;
 const hasAggregate = @import("../run.zig").hasAggregate;
@@ -127,6 +128,7 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     if (stages.len == 0) return planErr(env.diag, "empty pipeline");
     const last = stages[stages.len - 1].node;
     if (last != .write) return planErr(env.diag, "a top-level query must be a `LOAD INTO` or a terminal `SELECT`");
+    if (!env.explain) try readWritten(env, last.write.target);
     if (last.write.delete != null or last.write.update != null) {
         defer env.endStatement(!env.explain and !opts_in.explain);
         if (!env.explain and !opts_in.explain) catalog.markChanged(env, last.write.connector);
@@ -215,6 +217,12 @@ pub fn runOutput(env: *Env, out: ast.Pipeline, opts_in: RunOptions, stats: *Stat
     if (!is_load and !env.explain) if (env.shown_cap) |c| {
         stats.rows_out = load_rows0 + @min(stats.rows_out - load_rows0, c.kept);
     };
+}
+
+/// Has the run read the object, folder or table at `target`, which it writes, from its
+/// source and not from a local copy, a lake table replayed from one anew.
+pub fn readWritten(env: *Env, target: []const u8) !void {
+    if (try copies.passOver(target)) env.forgetTables();
 }
 
 /// What write stage `st` would write as, for a report: the format it names, else the

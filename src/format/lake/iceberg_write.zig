@@ -37,6 +37,7 @@ const Output = @import("../output.zig").Output;
 const op = @import("../../exec/op.zig");
 const spill = @import("../../exec/spill.zig");
 const Space = @import("../../exec/space.zig").Space;
+const copies = @import("../../store/copies.zig");
 const objstore = @import("../../store/objstore.zig");
 const avro = @import("../avro/read.zig");
 const delta = @import("delta.zig");
@@ -406,6 +407,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         const loc = str(m.get("location")) orelse return refuse("{s} has metadata with no location", .{name});
         location = std.mem.trimRight(u8, loc, "/");
         files_root = if (by_catalog) try dirOf(arena, try table.mapPath(arena, target, location)) else try dirOf(arena, target);
+        _ = try copies.passOver(files_root);
         var sid = int64(m.get("current-schema-id")) orelse 0;
         var schema_json = try schemaOf(m, sid, name);
         const own = if (schema_in.fields.len > 0) schema_in else try tableSchema(arena, name, schema_json);

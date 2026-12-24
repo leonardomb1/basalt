@@ -102,10 +102,16 @@ trade_cities,copied,17435278,31,0.604,2026-12-24 20:50:29.017000,
   copies of views no longer declared, once they are too old to be read.
 - **Age:** a copy is read while its last good check is no older than two of its
   intervals, and never less than five minutes. An older one is passed over for the
-  source. While the store does not answer, the copy is read however old it is.
-- **Writing:** a script that writes to a path it reads from a copy still reads the copy
-  until the next refresh. An `UPDATE`, `DELETE` or `INSERT` of a file made from an
-  older copy is refused, as the object changed since.
+  source. While the store does not answer, the copy is read however old it is: a read
+  that has one gives the store two tries of five seconds, and for a minute after the
+  kernel reads that store's old copies without asking it.
+- **Writing:** a script that writes to a path reads it from the source from then on,
+  as do the kernel's later runs until a refresh has checked the copy again. An
+  `UPDATE`, a `DELETE`, or a `LOAD INTO … REPLACE` that reads what it replaces starts
+  from the source's newest rows, not the copy's. Other kernels read the copy until it
+  is refreshed.
+- **Catalogs:** a table opened by its name in an Iceberg or Unity catalog is read from
+  its source, as the catalog says which version is the newest.
 
 A `run`'s status counts what served its reads, a folder as one, when the kernel has a
 store: `"store":{"copy":2,"source":1}`.

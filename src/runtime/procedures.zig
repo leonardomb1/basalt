@@ -75,13 +75,14 @@ pub fn arityProblem(arena: std.mem.Allocator, p: *const Proc, c: ast.CallStmt) !
 /// lake tables the run has replayed are replayed anew by the statements after it.
 pub fn run(env: *Env, p: *const Proc, c: ast.CallStmt, sc: analyze.Scope, dry: bool) !void {
     errdefer env.diag.stamp(c.pos);
-    defer if (!dry) if (env.tables) |m| m.endStatement(true);
+    defer if (!dry) env.forgetTables();
     if (try arityProblem(env.arena, p, c)) |why| return planErr(env.diag, why);
     const args = try env.arena.alloc(Value, c.args.len);
     for (c.args, args, 0..) |e, *v, i| v.* = switch (try analyze.fold(env.arena, e, sc)) {
         .value => |x| x,
         .failed => |why| return planErr(env.diag, try msgfmt.allocPrint(env.arena, "`{s}`: argument {d}: {s}", .{ p.name, i + 1, why })),
     };
+    if (args.len > 0 and args[0] == .string) try @import("run/output.zig").readWritten(env, args[0].string);
     if (std.mem.eql(u8, p.name, "execute_on")) return executeOn(env, args, dry);
     if (std.mem.eql(u8, p.name, "iceberg_expire_snapshots")) return expireSnapshots(env, p, args, dry);
     if (std.mem.eql(u8, p.name, "iceberg_remove_orphan_files")) return removeOrphans(env, p, args, dry);

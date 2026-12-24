@@ -23,6 +23,7 @@ const percent = @import("../../base/percent.zig");
 const platform = @import("../../base/platform.zig");
 const http_client = @import("../../net/http_client.zig");
 const remotefs = @import("../../store/remotefs.zig");
+const copies = @import("../../store/copies.zig");
 const objstore = @import("../../store/objstore.zig");
 const stores = @import("../../store/scheme.zig");
 const dlog = @import("delta_log.zig");
@@ -190,6 +191,7 @@ pub const Session = struct {
         var ops = std.array_list.Managed([]const u8).init(self.arena);
         if (v.object.get("allowed-maintenance-operations")) |xs| if (xs == .array) for (xs.array.items) |x| if (text(x)) |t| try ops.append(t);
         const root = try self.rootFor(loc);
+        _ = try copies.passOver(root);
         const latest = int(v.object.get("latest-table-version"));
         return .{
             .uuid = text(md.object.get("table-uuid")) orelse "",

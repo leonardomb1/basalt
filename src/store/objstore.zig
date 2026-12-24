@@ -618,6 +618,8 @@ pub const Object = struct {
     provider: *const Provider,
     url: []const u8,
     ptr: *const anyopaque,
+    /// The object as the script names it, told to `copies.passOver` by all that write it.
+    path: []const u8 = "",
 
     pub fn requestHeaders(self: Object, arena: std.mem.Allocator, method: []const u8, range: []const u8) ![]const std.http.Header {
         return self.provider.vtable.request_headers(self.ptr, arena, method, range);
@@ -633,6 +635,7 @@ pub const Object = struct {
 
     /// A null `client` has the writer make its own, freed on `finish` or `abort`.
     pub fn openWriter(self: Object, arena: std.mem.Allocator, client: ?*HttpClient, content_type: []const u8) !Writer {
+        _ = try copies.passOver(self.path);
         return self.provider.vtable.open_writer(self.ptr, arena, client, content_type);
     }
 
@@ -656,6 +659,7 @@ pub const Object = struct {
     /// Deletes the object, one signed DELETE; one already gone is no error, as a
     /// cleanup that failed halfway is simply run again.
     pub fn delete(self: Object, arena: std.mem.Allocator, client: *HttpClient) !void {
+        _ = try copies.passOver(self.path);
         const hdrs = try self.requestHeaders(arena, "DELETE", "");
         const r = try exchange(arena, client, .{ .method = .DELETE, .url = self.url, .headers = hdrs });
         switch (r.code) {
@@ -668,6 +672,7 @@ pub const Object = struct {
     /// when it made it, false when one existed. `why` gets the store's message on
     /// failure.
     pub fn putIfAbsent(self: Object, arena: std.mem.Allocator, client: *HttpClient, bytes: []const u8, content_type: []const u8, why: *[]const u8) !bool {
+        _ = try copies.passOver(self.path);
         return self.provider.vtable.put_if_absent(self.ptr, arena, client, bytes, content_type, why);
     }
 };
@@ -763,10 +768,9 @@ pub fn bareTag(etag: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, etag, "W/")) etag[2..] else etag;
 }
 
-/// The ETag of the object at `url` as this run reads it: its local copy's, so that what
-/// is written back over it is refused if the store has a newer one, else the store's, by
-/// a HEAD on the shared client; null for a path that is no object or a store that gives
-/// none.
+/// The ETag of the object at `url` as this run reads it: its local copy's, else the
+/// store's, by a HEAD on the shared client; null for a path that is no object or a store
+/// that gives none.
 pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
     if (!isUrl(url)) return null;
     switch (copies.find(arena, url)) {
@@ -774,7 +778,13 @@ pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
         .missing, .source => {},
     }
     const obj = try parse(arena, url);
-    return obj.etag(arena, http_client.shared());
+    return obj.etag(arena, if (copies.spare(url)) http_client.brief() else http_client.shared()) catch |e| {
+        if (copies.fallback(url, e)) switch (copies.find(arena, url)) {
+            .copy => |c| return c.etag,
+            .missing, .source => {},
+        };
+        return e;
+    };
 }
 
 /// The error an upload made under `If-Match` meets when the store holds another
@@ -809,13 +819,15 @@ pub const Error = error{NotObjectUrl};
 
 pub fn parse(arena: std.mem.Allocator, url: []const u8) !Object {
     const p = find(url) orelse return Error.NotObjectUrl;
-    return p.vtable.parse(arena, url);
+    var o = try p.vtable.parse(arena, url);
+    o.path = url;
+    return o;
 }
 
 /// The URLs of the objects under `url`, those of a local copy where one serves it.
 pub fn listPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) ![]const []const u8 {
     if (try copies.listed(arena, url)) |urls| return urls;
-    const got = listObjects(arena, client, url) catch |e| {
+    const got = listObjects(arena, if (copies.spare(url)) http_client.brief() else client, url) catch |e| {
         if (copies.fallback(url, e)) if (try copies.listed(arena, url)) |urls| return urls;
         return e;
     };

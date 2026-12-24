@@ -82,6 +82,14 @@ pub const Store = struct {
     listed: std.StringHashMapUnmanaged(void) = .empty,
     counted: std.StringHashMapUnmanaged(void) = .empty,
     counts: Counts = .{},
+    /// The paths this kernel's runs passed the copies over for, on `gpa`, each with when
+    /// the last that did so was over, `running` until it is: a copy last checked before
+    /// that may lack what the run wrote.
+    passed: std.StringArrayHashMapUnmanaged(i64) = .empty,
+
+    /// The store a read last fell back on a copy for (`rootOf`, hashed), and until when
+    /// this kernel's runs read the old copies of its objects without asking it again.
+    down: struct { root: u64 = 0, until_ms: i64 = 0 } = .{},
 
     /// What a run found of a source: nothing copied, a copy that serves it, or one too
     /// old to unless the source cannot be reached.
@@ -99,12 +107,52 @@ pub const Store = struct {
     }
 
     fn look(self: *Store, source: []const u8) !Seen {
-        if (self.seen.get(source)) |s| return s;
-        const a = self.arena.allocator();
-        const st = try read(a, self.dir, source);
-        const s: Seen = if (st) |x| (if (x.serves(std.time.milliTimestamp())) .{ .serving = x } else .{ .old = x }) else .none;
-        try self.seen.put(a, try a.dupe(u8, source), s);
-        return s;
+        const found = self.seen.get(source) orelse blk: {
+            const a = self.arena.allocator();
+            const st = try read(a, self.dir, source);
+            const now = std.time.milliTimestamp();
+            const s: Seen = if (st) |x| (if (x.serves(now) or self.isDown(source, now)) .{ .serving = x } else .{ .old = x }) else .none;
+            try self.seen.put(a, try a.dupe(u8, source), s);
+            break :blk s;
+        };
+        return switch (found) {
+            .none => .none,
+            .serving, .old => |x| if (self.isPassed(x)) .none else found,
+        };
+    }
+
+    fn isDown(self: *const Store, source: []const u8, now: i64) bool {
+        return now < self.down.until_ms and self.down.root == rootOf(source);
+    }
+
+    /// Whether this kernel passed over `st` or a part of it since the check that found it
+    /// the newest began.
+    fn isPassed(self: *const Store, st: *const State) bool {
+        for (self.passed.keys(), self.passed.values()) |p, over_ms| {
+            if (st.checked_ms <= over_ms and (std.mem.startsWith(u8, p, st.path) or std.mem.startsWith(u8, st.path, p))) return true;
+        }
+        return false;
+    }
+
+    /// Notes `path`; false when the run had done so before. Past `max_passed` paths it
+    /// notes the empty one in their place, which every other begins with.
+    fn note(self: *Store, path: []const u8) !bool {
+        for (self.passed.keys(), self.passed.values()) |p, over_ms| {
+            if (over_ms == running and std.mem.startsWith(u8, path, p)) return false;
+        }
+        const full = self.passed.count() >= max_passed;
+        const key = try self.gpa.dupe(u8, if (full) "" else path);
+        errdefer self.gpa.free(key);
+        if (full) self.clearPassed();
+        const got = try self.passed.getOrPut(self.gpa, key);
+        if (got.found_existing) self.gpa.free(key);
+        got.value_ptr.* = running;
+        return true;
+    }
+
+    fn clearPassed(self: *Store) void {
+        for (self.passed.keys()) |k| self.gpa.free(k);
+        self.passed.clearRetainingCapacity();
     }
 
     /// Counts a read of the object at `path`, one of a folder's once for all of them.
@@ -131,6 +179,12 @@ pub const Store = struct {
     }
 };
 
+/// When a run is over, while it goes on.
+const running = std.math.maxInt(i64);
+
+/// How many paths passed over a kernel tells apart.
+const max_passed = 1024;
+
 /// The kernel's store, set before its first run and for its life.
 var store: ?*Store = null;
 
@@ -143,6 +197,8 @@ pub fn use(gpa: std.mem.Allocator, dir: []const u8) !void {
 pub fn stop() void {
     const s = store orelse return;
     store = null;
+    s.clearPassed();
+    s.passed.deinit(s.gpa);
     s.arena.deinit();
     s.gpa.destroy(s);
 }
@@ -152,10 +208,31 @@ pub fn dirPath() ?[]const u8 {
     return if (store) |s| s.dir else null;
 }
 
-/// Forgets what the last run found, so the next reads the copies as they now are.
+/// Forgets what the last run found, so the next reads the copies as they now are, those
+/// of what it wrote once a refresh has seen that.
 pub fn beginRun() void {
     forget();
-    if (store) |s| s.counts = .{};
+    const s = store orelse return;
+    s.mu.lock();
+    defer s.mu.unlock();
+    s.counts = .{};
+    const now = std.time.milliTimestamp();
+    for (s.passed.values()) |*over_ms| {
+        if (over_ms.* == running) over_ms.* = now;
+    }
+}
+
+/// Has the run read `path` from its source from here on, and the folders it is in and the
+/// objects under it, and the runs after it until a copy was checked since. For a path it
+/// is about to write, as a copy would hide the write from the script that made it, or
+/// have it put older rows over newer ones; and for a table whose catalog says which
+/// version is the newest. True when a copy may have served it so far.
+pub fn passOver(path: []const u8) error{OutOfMemory}!bool {
+    const s = store orelse return false;
+    if (!objstore.isUrl(path)) return false;
+    s.mu.lock();
+    defer s.mu.unlock();
+    return s.note(path);
 }
 
 /// Has the rest of the run read the copies as they now are, after it renewed them.
@@ -235,12 +312,38 @@ pub fn fallback(path: []const u8, e: anyerror) bool {
     var up: ?[]const u8 = path;
     while (up) |p| : (up = folderAbove(p)) {
         const got = s.seen.getPtr(p) orelse continue;
-        const state = if (got.* == .old) got.old else continue;
+        const state = if (got.* == .old and !s.isPassed(got.old)) got.old else continue;
         got.* = .{ .serving = state };
+        s.down = .{ .root = rootOf(p), .until_ms = std.time.milliTimestamp() + down_for_ms };
         if (s.counted.remove(s.sourceOf(path))) s.counts.source -= 1;
         return true;
     }
     return false;
+}
+
+/// Whether the run has a last copy of `path` to read should its source be out of reach
+/// (`fallback`), which is then asked in haste.
+pub fn spare(path: []const u8) bool {
+    const s = store orelse return false;
+    if (!objstore.isUrl(path)) return false;
+    s.mu.lock();
+    defer s.mu.unlock();
+    var up: ?[]const u8 = path;
+    while (up) |p| : (up = folderAbove(p)) switch (s.look(p) catch return false) {
+        .old => return true,
+        .serving => return false,
+        .none => {},
+    };
+    return false;
+}
+
+/// How long a store that was out of reach is not asked for what an old copy holds.
+const down_for_ms = 60_000;
+
+/// The store `path` is of, by a hash of its bucket or account.
+fn rootOf(path: []const u8) u64 {
+    const at = if (std.mem.indexOf(u8, path, "://")) |i| i + 3 else 0;
+    return std.hash.Wyhash.hash(0, path[0 .. std.mem.indexOfScalarPos(u8, path, at, '/') orelse path.len]);
 }
 
 /// `path`'s folder with its `/`, null above the first one of a store's bucket or
@@ -436,6 +539,45 @@ test "a run reads a file, a folder and a file in it from their copies, the same 
     try testing.expectEqual(Counts{ .copy = 1 }, counts().?);
 }
 
+test "what a run passed over is read from its source, no last copy in its place, until a copy checked since; past a number of paths, everything is" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const file = [_]File{.{ .name = "", .etag = "\"1\"", .size = 1, .local = "x" }};
+    const then = std.time.milliTimestamp() - 1000;
+    var one = State{ .path = "s3://b/one", .every_ms = 60_000, .checked_ms = then, .files = &file };
+    var many = State{ .path = "s3://b/f/", .every_ms = 60_000, .checked_ms = then, .files = &.{.{ .name = "a", .etag = "\"1\"", .size = 1, .local = "y" }} };
+    try put(a, dir, one, &.{"1"});
+    try put(a, dir, many, &.{"1"});
+    try testing.expect(!try passOver("s3://b/one"));
+    try use(testing.allocator, dir);
+    defer stop();
+    beginRun();
+    try testing.expect(serves("s3://b/one") and serves("s3://b/f/a"));
+    try testing.expect(!try passOver("/tmp/one") and !try passOver(""));
+    try testing.expect(try passOver("s3://b/f/new") and !try passOver("s3://b/f/new"));
+    try testing.expect(serves("s3://b/one") and !serves("s3://b/f/a") and !serves("s3://b/f/"));
+    try testing.expect(try passOver("s3://b/") and !try passOver("s3://b/one"));
+    try testing.expect(find(a, "s3://b/one") == .source and !fallback("s3://b/one", error.ConnectionRefused));
+    beginRun();
+    try testing.expect(!serves("s3://b/one") and !serves("s3://b/f/"));
+    many.checked_ms = std.time.milliTimestamp() + 1000;
+    try put(a, dir, many, &.{"1"});
+    beginRun();
+    try testing.expect(!serves("s3://b/one") and serves("s3://b/f/a"));
+
+    one.checked_ms = many.checked_ms;
+    try put(a, dir, one, &.{"1"});
+    beginRun();
+    for (store.?.passed.count()..max_passed) |i| try testing.expect(try passOver(try std.fmt.allocPrint(a, "s3://c/{d}/", .{i})));
+    try testing.expect(serves("s3://b/one"));
+    try testing.expect(try passOver("s3://c/more") and !serves("s3://b/one") and !serves("s3://b/f/a"));
+    try testing.expectEqual(@as(usize, 1), store.?.passed.count());
+}
+
 test "a copy serves until two intervals, five minutes at least, past its last good check, longer while the source is known to be out of reach" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
@@ -452,12 +594,12 @@ test "a copy serves until two intervals, five minutes at least, past its last go
     const file = [_]File{.{ .name = "", .etag = "\"1\"", .size = 1, .local = "x" }};
     const old = now - 400_000;
     const cases = [_]struct { State, bool }{
-        .{ .{ .path = "s3://b/1", .every_ms = 60_000, .checked_ms = now - 200_000, .files = &file }, true },
-        .{ .{ .path = "s3://b/2", .every_ms = 60_000, .checked_ms = old, .files = &file }, false },
-        .{ .{ .path = "s3://b/3", .every_ms = 300_000, .checked_ms = old, .files = &file }, true },
-        .{ .{ .path = "s3://b/4", .every_ms = 60_000, .checked_ms = old, .unreachable_ms = now - 1000, .files = &file }, true },
-        .{ .{ .path = "s3://b/5", .every_ms = 60_000, .checked_ms = old - 900_000, .unreachable_ms = old, .files = &file }, false },
-        .{ .{ .path = "s3://b/6", .every_ms = 60_000, .checked_ms = now + 3_600_000, .files = &file }, true },
+        .{ .{ .path = "s3://b1/x", .every_ms = 60_000, .checked_ms = now - 200_000, .files = &file }, true },
+        .{ .{ .path = "s3://b2/x", .every_ms = 60_000, .checked_ms = old, .files = &file }, false },
+        .{ .{ .path = "s3://b3/x", .every_ms = 300_000, .checked_ms = old, .files = &file }, true },
+        .{ .{ .path = "s3://b4/x", .every_ms = 60_000, .checked_ms = old, .unreachable_ms = now - 1000, .files = &file }, true },
+        .{ .{ .path = "s3://b5/x", .every_ms = 60_000, .checked_ms = old - 900_000, .unreachable_ms = old, .files = &file }, false },
+        .{ .{ .path = "s3://b6/x", .every_ms = 60_000, .checked_ms = now + 3_600_000, .files = &file }, true },
     };
     try use(testing.allocator, dir);
     defer stop();
@@ -472,6 +614,29 @@ test "a copy serves until two intervals, five minutes at least, past its last go
         try testing.expectEqual(Counts{ .copy = 1 }, counts().?);
     }
     try testing.expect(!fallback("s3://b/none", error.ConnectionRefused));
+}
+
+test "once a store was out of reach its old copies serve at once, for the runs of a minute, but not a source the run read already nor another store's" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const file = [_]File{.{ .name = "", .etag = "\"1\"", .size = 1, .local = "x" }};
+    const paths = [_][]const u8{ "s3://b/1", "s3://b/2", "s3://b/3", "s3://c/1" };
+    for (paths) |p| try put(a, dir, .{ .path = p, .every_ms = 60_000, .checked_ms = 5, .files = &file }, &.{"1"});
+    try use(testing.allocator, dir);
+    defer stop();
+    beginRun();
+    try testing.expect(spare(paths[0]) and spare(paths[1]) and !spare("s3://b/4") and !spare("/tmp/1"));
+    try testing.expect(fallback(paths[0], error.ConnectionTimedOut));
+    try testing.expect(serves(paths[0]) and !spare(paths[0]) and !serves(paths[1]) and serves(paths[2]) and !serves(paths[3]));
+    beginRun();
+    try testing.expect(serves(paths[1]) and !serves(paths[3]));
+    store.?.down.until_ms = std.time.milliTimestamp();
+    beginRun();
+    for (paths) |p| try testing.expect(!serves(p) and spare(p));
 }
 
 test "a current file that is cut, of another format or another source, or names a file outside its folder is no copy" {

@@ -17,6 +17,7 @@ const platform = @import("../base/platform.zig");
 const HttpClient = @import("../net/http_std.zig");
 const eval = @import("../exec/eval.zig");
 const http_client = @import("../net/http_client.zig");
+const netconn = @import("../net/conn.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const objstore = @import("../store/objstore.zig");
 const copies = @import("../store/copies.zig");
@@ -295,11 +296,15 @@ pub const Stream = struct {
             req_url = obj.url;
             extra = try obj.getHeaders(arena);
         }
+        if (objstore.isUrl(url)) {
+            if (copies.spare(url)) http_client.hurry(&hf.client) else hf.client.io_timeout_s = http_client.silent_s;
+        }
         const uri = scheme.parseUri(req_url) catch return error.InvalidUrl;
         var prng = objstore.jitterPrng();
         var opening: HttpOpen = .{ .arena = arena, .hf = hf, .uri = uri, .extra = extra };
-        try objstore.retry(.{ .rand = prng.random() }, &opening, HttpOpen.attempt);
+        try objstore.retry(.{ .rand = prng.random(), .max_attempts = hf.client.read_tries }, &opening, HttpOpen.attempt);
         errdefer hf.req.deinit();
+        if (objstore.isUrl(url)) if (hf.req.connection) |c| netconn.setIoTimeout(c.stream_reader.getStream().handle, @divTrunc(netconn.request_timeout_ms, 1000));
         self.reader = try http_client.decodedBody(arena, &hf.response, &hf.transfer_buf);
         return hf;
     }

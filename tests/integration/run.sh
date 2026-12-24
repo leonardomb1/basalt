@@ -98,11 +98,11 @@ report() { # $1 name, $2 ok|bad
   fi
 }
 
-scan_remote() { # $1 base URL: the kernel's scan cache over that store
-  python3 tests/integration/kernel.py "$B" --scan-remote "$1" >"$out/scan-remote.log" 2>&1 || true
-  grep -E '^(PASS|FAIL) ' "$out/scan-remote.log" || tail -20 "$out/scan-remote.log"
-  pass=$((pass + $(grep -c '^PASS ' "$out/scan-remote.log" || true)))
-  fail=$((fail + $(grep -c '^FAIL ' "$out/scan-remote.log" || true)))
+kernel_part() { # one part of kernel.py, named by its flag, with the part's arguments
+  python3 tests/integration/kernel.py "$B" "$@" >"$out/kernel-part.log" 2>&1 || true
+  grep -E '^(PASS|FAIL) ' "$out/kernel-part.log" || tail -20 "$out/kernel-part.log"
+  pass=$((pass + $(grep -c '^PASS ' "$out/kernel-part.log" || true)))
+  fail=$((fail + $(grep -c '^FAIL ' "$out/kernel-part.log" || true)))
 }
 
 check() { # $1 name, $2 actual csv, $3 expected csv
@@ -2364,7 +2364,7 @@ if runs azure; then
     report "azure (run error)" bad
   fi
 
-  scan_remote "az://devstoreaccount1/basalt-it/"
+  kernel_part --scan-remote "az://devstoreaccount1/basalt-it/"
 
   # Prefix read: two blobs under one prefix must read back as a single table, in
   # listing order. Guards the multi-blob rollover, which one blob cannot.
@@ -2474,7 +2474,7 @@ if runs s3; then
     report "s3 (run error)" bad
   fi
 
-  scan_remote "s3://basalt-it/"
+  kernel_part --scan-remote "s3://basalt-it/"
 
   # Prefix read: two objects under one prefix must read back as a single table,
   # in listing order. ListObjectsV2 paging or ordering bugs show up here and
@@ -2713,6 +2713,7 @@ if runs iceberg; then
   else
     report "iceberg-catalog-bare-upsert (run error)" bad
   fi
+  kernel_part --store-catalog "$cat" "lake.$ns.copied" "s3://warehouse/$ns/copied/"
   net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$($COMPOSE ps -q s3)")
   if docker run --rm -i --network "$net" -e NS="$ns" python:3.12-slim sh -c "pip install -q --root-user-action=ignore 'pyiceberg[pyarrow]==0.10.0' >/dev/null 2>&1 && python -" >"$out/ice_pyiceberg.csv" 2>"$out/ice_pyiceberg.log" <<'PY'
 import csv, os, sys

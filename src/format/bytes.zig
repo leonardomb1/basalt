@@ -173,7 +173,11 @@ pub const Bytes = union(enum) {
 
     /// All of the file at `path`, over HTTP in one request.
     pub fn readAll(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-        if (comptime platform.net) if (isRemote(path) and !copies.serves(path)) return Remote.readAll(arena, path);
+        if (comptime platform.net) if (isRemote(path) and !copies.serves(path)) return Remote.readAll(arena, path) catch |e| {
+            const b = try orCopy(arena, path, null, e);
+            defer b.close();
+            return b.range(arena, 0, std.math.cast(usize, b.size()) orelse return error.FileTooBig);
+        };
         const b = try open(arena, path);
         defer b.close();
         return b.range(arena, 0, std.math.cast(usize, b.size()) orelse return error.FileTooBig);
@@ -296,6 +300,7 @@ pub const Remote = struct {
         const self = try init(arena, path, was);
         errdefer self.close();
         if (was == null) try self.measure(arena);
+        self.settle();
         return self;
     }
 
@@ -305,6 +310,7 @@ pub const Remote = struct {
     pub fn openEnd(arena: std.mem.Allocator, path: []const u8, was: ?Version) !*Remote {
         const self = try init(arena, path, was);
         errdefer self.close();
+        defer self.settle();
         if (was == null) {
             if ((if (self.object) |o| o.provider.suffix_ranges else true) and try self.fetchSuffix()) return self;
             try self.measure(arena);
@@ -328,8 +334,14 @@ pub const Remote = struct {
             self.object = o;
             self.url = o.url;
         }
-        self.client = http_client.shared();
+        self.client = if (was == null and copies.spare(path)) http_client.brief() else http_client.shared();
         return self;
+    }
+
+    /// Has a reader now open wait for its bytes as long as any does: a copy cannot take
+    /// over from it any more.
+    fn settle(self: *Remote) void {
+        if (self.own == null) self.client = http_client.shared();
     }
 
     pub fn close(self: *Remote) void {
