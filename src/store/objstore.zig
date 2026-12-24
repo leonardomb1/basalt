@@ -45,6 +45,7 @@ const platform = @import("../base/platform.zig");
 const HttpClient = @import("../net/http_std.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const azure = @import("azure.zig");
+const copies = @import("copies.zig");
 const xml = @import("../format/xml/token.zig");
 const driver = @import("../exec/driver.zig");
 const netconn = @import("../net/conn.zig");
@@ -558,16 +559,30 @@ pub fn ChunkStream(comptime File: type, comptime chunk_size: usize) type {
 pub const ListSpec = struct {
     item_tag: []const u8,
     next_tag: []const u8,
+    etag_tag: []const u8,
+    size_tag: []const u8,
 };
+
+/// An object as a listing gives it: `name` is its key as the provider lists it, then
+/// its URL as `listObjects` answers. `etag` is quoted as a GET's header is, whichever
+/// way the listing wrote it; it and `size` are null where the listing does not say.
+pub const Listed = struct { name: []const u8, etag: ?[]const u8 = null, size: ?u64 = null };
 
 /// Collects every item across a paginated listing. `pageFn(ctx, marker)` issues
 /// one request (`marker` empty for the first page) and returns the XML body or the provider's error.
-pub fn listPages(arena: std.mem.Allocator, spec: ListSpec, ctx: anytype, comptime pageFn: anytype) ![][]const u8 {
-    var out = std.array_list.Managed([]const u8).init(arena);
+pub fn listPages(arena: std.mem.Allocator, spec: ListSpec, ctx: anytype, comptime pageFn: anytype) ![]Listed {
+    var out = std.array_list.Managed(Listed).init(arena);
     var marker: []const u8 = "";
     while (true) {
         const body: []const u8 = try pageFn(ctx, marker);
-        try out.appendSlice(try xml.elementTexts(arena, body, spec.item_tag));
+        const names = try xml.elementTexts(arena, body, spec.item_tag);
+        const etags = try xml.elementTexts(arena, body, spec.etag_tag);
+        const sizes = try xml.elementTexts(arena, body, spec.size_tag);
+        for (names, 0..) |n, i| try out.append(.{
+            .name = n,
+            .etag = if (etags.len == names.len and etags[i].len > 0) try quotedTag(arena, etags[i]) else null,
+            .size = if (sizes.len == names.len) std.fmt.parseInt(u64, sizes[i], 10) catch null else null,
+        });
         const next = try xml.elementTexts(arena, body, spec.next_tag);
         if (next.len == 0 or next[0].len == 0) break;
         marker = next[0];
@@ -575,16 +590,23 @@ pub fn listPages(arena: std.mem.Allocator, spec: ListSpec, ctx: anytype, comptim
     return out.toOwnedSlice();
 }
 
+fn quotedTag(arena: std.mem.Allocator, tag: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, tag, "\"")) return bareTag(tag);
+    return std.mem.concat(arena, u8, &.{ "\"", tag, "\"" });
+}
+
 pub const Provider = struct {
     scheme: scheme.Scheme,
     empty_prefix: anyerror,
+    /// What a GET of an object that is not there fails with.
+    missing: anyerror,
     /// Whether the store reads `Range: bytes=-n` as an object's last `n` bytes.
     suffix_ranges: bool = true,
     vtable: *const VTable,
 
     pub const VTable = struct {
         parse: *const fn (arena: std.mem.Allocator, url: []const u8) anyerror!Object,
-        list_prefix: *const fn (arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]const []const u8,
+        list_prefix: *const fn (arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]Listed,
         request_headers: *const fn (ptr: *const anyopaque, arena: std.mem.Allocator, method: []const u8, range: []const u8) anyerror![]const std.http.Header,
         status_to_error: *const fn (code: u16, body: []const u8) anyerror,
         open_writer: *const fn (ptr: *const anyopaque, arena: std.mem.Allocator, client: ?*HttpClient, content_type: []const u8) anyerror!Writer,
@@ -741,10 +763,16 @@ pub fn bareTag(etag: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, etag, "W/")) etag[2..] else etag;
 }
 
-/// The ETag of the object at `url` as it stands, by a HEAD on the shared client;
-/// null for a path that is no object or a store that gives none.
+/// The ETag of the object at `url` as this run reads it: its local copy's, so that what
+/// is written back over it is refused if the store has a newer one, else the store's, by
+/// a HEAD on the shared client; null for a path that is no object or a store that gives
+/// none.
 pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
     if (!isUrl(url)) return null;
+    switch (copies.find(arena, url)) {
+        .copy => |c| return c.etag,
+        .missing, .source => {},
+    }
     const obj = try parse(arena, url);
     return obj.etag(arena, http_client.shared());
 }
@@ -771,6 +799,12 @@ pub fn isUrl(url: []const u8) bool {
     return find(url) != null;
 }
 
+/// The error a read of the object at `url` ends in when the store has none there.
+pub fn missing(url: []const u8) anyerror {
+    const p = find(url) orelse return Error.NotObjectUrl;
+    return p.missing;
+}
+
 pub const Error = error{NotObjectUrl};
 
 pub fn parse(arena: std.mem.Allocator, url: []const u8) !Object {
@@ -778,11 +812,24 @@ pub fn parse(arena: std.mem.Allocator, url: []const u8) !Object {
     return p.vtable.parse(arena, url);
 }
 
+/// The URLs of the objects under `url`, those of a local copy where one serves it.
 pub fn listPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) ![]const []const u8 {
-    const p = find(url) orelse return Error.NotObjectUrl;
-    const urls = try p.vtable.list_prefix(arena, client, url);
-    if (urls.len == 0) return p.empty_prefix;
+    if (try copies.listed(arena, url)) |urls| return urls;
+    const got = listObjects(arena, client, url) catch |e| {
+        if (copies.fallback(url, e)) if (try copies.listed(arena, url)) |urls| return urls;
+        return e;
+    };
+    const urls = try arena.alloc([]const u8, got.len);
+    for (got, urls) |o, *u| u.* = o.name;
     return urls;
+}
+
+/// The objects under `url` as the store lists them now, each by its URL.
+pub fn listObjects(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) ![]const Listed {
+    const p = find(url) orelse return Error.NotObjectUrl;
+    const got = try p.vtable.list_prefix(arena, client, url);
+    if (got.len == 0) return p.empty_prefix;
+    return got;
 }
 
 test "parseError pulls the code and first message line out of a fault body" {
@@ -1024,10 +1071,10 @@ test "listPages follows the continuation marker and stops on the page without on
         }
     };
     var pages = Pages{ .markers = std.array_list.Managed([]const u8).init(a) };
-    const names = try listPages(a, .{ .item_tag = "Name", .next_tag = "NextMarker" }, &pages, Pages.page);
+    const names = try listPages(a, azure.list_spec, &pages, Pages.page);
     try std.testing.expectEqual(@as(usize, 3), names.len);
-    try std.testing.expectEqualStrings("p/a.csv", names[0]);
-    try std.testing.expectEqualStrings("p/c.csv", names[2]);
+    try std.testing.expectEqualStrings("p/a.csv", names[0].name);
+    try std.testing.expectEqualStrings("p/c.csv", names[2].name);
     try std.testing.expectEqual(@as(usize, 2), pages.markers.items.len);
     try std.testing.expectEqualStrings("", pages.markers.items[0]);
     try std.testing.expectEqualStrings("2!abc", pages.markers.items[1]);
@@ -1038,7 +1085,7 @@ test "listPages follows the continuation marker and stops on the page without on
             return error.S3AuthFailed;
         }
     };
-    try std.testing.expectError(error.S3AuthFailed, listPages(a, .{ .item_tag = "Key", .next_tag = "NextContinuationToken" }, &bad, Broken.page));
+    try std.testing.expectError(error.S3AuthFailed, listPages(a, s3.list_spec, &bad, Broken.page));
 }
 
 test "find dispatches on the scheme alone" {

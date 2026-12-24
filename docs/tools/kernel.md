@@ -59,6 +59,57 @@ prelude serves: no file, URL, connection or environment of its own, no write, no
 declaration. On Linux it also confines its own files with Landlock to what the
 prelude reads. See [Sandbox](sandbox.md).
 
+### Store
+
+`basalt kernel --store DIR` reads object-store files and folders from the local copies
+that [materialized views](../language/user-functions.md#materialized-views) keep in
+`DIR`. One kernel refreshes them, started `--store DIR --store-write`; any number
+read them. A reading kernel needs no declaration: whatever names a path that has a
+copy reads the copy, a view's query, a path a script writes or one it builds, and so
+does a read of one file of a copied folder. A file the folder's copy lacks is missing,
+as in the store.
+
+```sql
+CREATE MATERIALIZED VIEW jobs_city REFRESH EVERY 1 MINUTE AS
+  SELECT * FROM 's3://vent-data/serve/jobs_city.parquet';
+CREATE MATERIALIZED VIEW trade_cities REFRESH EVERY 1 HOUR AS
+  SELECT * FROM 's3://vent-data/serve/trade_cities/';
+
+REFRESH MATERIALIZED VIEW jobs_city, trade_cities;
+```
+
+```text
+name,outcome,bytes,files,seconds,checked_at,reason
+jobs_city,unchanged,0,0,0,2026-12-24 20:50:29.017000,
+trade_cities,copied,17435278,31,0.604,2026-12-24 20:50:29.017000,
+```
+
+- **Refreshing** compares each object's ETag and size with the copy's, several views
+  under one folder of a bucket by one listing, and fetches the objects that changed,
+  over several connections. `bytes`, `files` and `seconds` are what it fetched;
+  `checked_at` (UTC) is when the copy was last found to be the newest. One view that
+  fails does not stop the others.
+- **Outcomes:** `unchanged`; `copied`; `skipped`, as the disk would be left with less
+  than `--store-keep-free` (`40GB`; nothing is kept free without it); `unreachable`,
+  the store not answering; `failed`; and `busy`, as another process refreshes this
+  store. `reason` says why for the last but `busy`. The first refresh of a kernel takes
+  the store, and holds it until the kernel ends, however it ends.
+- **Versions:** a refresh never writes over a file a query may be reading. It puts the
+  new version beside the old one and switches in one rename, so a refresh killed half
+  way leaves the old version in use. A script reads one version of a source from its
+  first read to its last. An older version's files are deleted `--store-keep-old`
+  seconds after (600), which must be longer than any script runs, and so are the
+  copies of views no longer declared, once they are too old to be read.
+- **Age:** a copy is read while its last good check is no older than two of its
+  intervals, and never less than five minutes. An older one is passed over for the
+  source. While the store does not answer, the copy is read however old it is.
+- **Writing:** a script that writes to a path it reads from a copy still reads the copy
+  until the next refresh. An `UPDATE`, `DELETE` or `INSERT` of a file made from an
+  older copy is refused, as the object changed since.
+
+A `run`'s status counts what served its reads, a folder as one, when the kernel has a
+store: `"store":{"copy":2,"source":1}`.
+
 ### Scan cache
 
 `basalt kernel --scan-cache 2GB` keeps the rows a script reads from a file or a

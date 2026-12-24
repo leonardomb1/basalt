@@ -141,6 +141,10 @@ pub fn declOf(stmt_in: []const u8) ?DeclId {
         if (!std.ascii.eqlIgnoreCase(w, "replace")) return null;
         w = nextWord(stmt, &i) orelse return null;
     }
+    if (std.ascii.eqlIgnoreCase(w, "materialized")) {
+        w = nextWord(stmt, &i) orelse return null;
+        if (!std.ascii.eqlIgnoreCase(w, "view")) return null;
+    }
     const kind: DeclKind = if (std.ascii.eqlIgnoreCase(w, "connection"))
         .connection
     else if (std.ascii.eqlIgnoreCase(w, "function"))

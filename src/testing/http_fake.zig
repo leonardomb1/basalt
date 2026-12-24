@@ -344,6 +344,189 @@ pub const RangeServer = struct {
     }
 };
 
+/// An S3 endpoint of one bucket, for what lists it and reads its objects by range:
+/// path-style, unsigned, one request per connection, each served on its own thread. A
+/// test changes `objects` between requests with `put` and `remove`; an object's ETag is
+/// of its bytes. `use` points the process's S3 environment at it. While `down`, each
+/// connection is closed unanswered. A PUT under an `If-Match` of another version is
+/// answered 412. `lists` and `gets` count the requests answered, and
+/// `cut` GETs end half way.
+pub const BucketServer = struct {
+    listener: std.net.Server,
+    gpa: std.mem.Allocator,
+    thread: std.Thread = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    mu: std.Thread.Mutex = .{},
+    objects: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    environ: [][*:0]u8 = &.{},
+    down: std.atomic.Value(bool) = .init(false),
+    lists: std.atomic.Value(usize) = .init(0),
+    gets: std.atomic.Value(usize) = .init(0),
+    cut: std.atomic.Value(usize) = .init(0),
+    busy: std.Thread.WaitGroup = .{},
+    silent: std.atomic.Value(Silent) = .init(.none),
+    hold: std.Thread.ResetEvent = .{},
+
+    /// The requests read and then never answered, their connections held.
+    pub const Silent = enum(u8) { none, gets, all };
+
+    pub fn hush(self: *BucketServer, what: Silent) void {
+        self.silent.store(what, .seq_cst);
+        if (what == .none) self.hold.set() else self.hold.reset();
+    }
+
+    pub fn start(self: *BucketServer, gpa: std.mem.Allocator) !void {
+        self.* = .{ .listener = try listen(64), .gpa = gpa };
+        self.thread = try std.Thread.spawn(.{}, serve, .{self});
+    }
+
+    /// Has the process reach this server as its S3 store until `stop`.
+    pub fn use(self: *BucketServer, arena: std.mem.Allocator) !void {
+        self.environ = std.os.environ;
+        const env = try arena.alloc([*:0]u8, std.os.environ.len + 3);
+        @memcpy(env[3..], std.os.environ);
+        env[0] = try std.fmt.allocPrintSentinel(arena, "AWS_ENDPOINT_URL={s}", .{try urlOf(arena, &self.listener, "")}, 0);
+        env[1] = try arena.dupeZ(u8, "AWS_ACCESS_KEY_ID=it");
+        env[2] = try arena.dupeZ(u8, "AWS_SECRET_ACCESS_KEY=it");
+        std.os.environ = env;
+    }
+
+    pub fn stop(self: *BucketServer) void {
+        if (self.environ.len > 0) std.os.environ = self.environ;
+        self.hush(.none);
+        self.stopping.store(true, .seq_cst);
+        wake(&self.listener);
+        self.thread.join();
+        self.busy.wait();
+        self.listener.deinit();
+        for (self.objects.keys(), self.objects.values()) |k, v| {
+            self.gpa.free(k);
+            self.gpa.free(v);
+        }
+        self.objects.deinit(self.gpa);
+    }
+
+    pub fn put(self: *BucketServer, key: []const u8, data: []const u8) !void {
+        self.remove(key);
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.objects.put(self.gpa, try self.gpa.dupe(u8, key), try self.gpa.dupe(u8, data));
+    }
+
+    pub fn remove(self: *BucketServer, key: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const old = self.objects.fetchOrderedRemove(key) orelse return;
+        self.gpa.free(old.key);
+        self.gpa.free(old.value);
+    }
+
+    fn serve(self: *BucketServer) void {
+        while (true) {
+            const conn = self.listener.accept() catch return;
+            if (self.stopping.load(.seq_cst)) return conn.stream.close();
+            self.busy.start();
+            const t = std.Thread.spawn(.{}, one, .{ self, conn.stream }) catch {
+                one(self, conn.stream);
+                continue;
+            };
+            t.detach();
+        }
+    }
+
+    fn one(self: *BucketServer, stream: std.net.Stream) void {
+        defer self.busy.finish();
+        defer stream.close();
+        if (self.down.load(.seq_cst)) return;
+        self.answer(stream) catch {};
+    }
+
+    /// Stores what a PUT sends, `head` being what came of it so far.
+    fn take(self: *BucketServer, stream: std.net.Stream, a: std.mem.Allocator, key: []const u8, head: []const u8, end: usize) !void {
+        const body = try a.alloc(u8, contentLength(head[0..end]));
+        const early = @min(body.len, head.len - end);
+        @memcpy(body[0..early], head[end..][0..early]);
+        var got = early;
+        while (got < body.len) {
+            const k = try stream.read(body[got..]);
+            if (k == 0) return;
+            got += k;
+        }
+        const match = "if-match: ";
+        const same = if (std.ascii.indexOfIgnoreCase(head[0..end], match)) |at| blk: {
+            const want = std.mem.sliceTo(head[at + match.len ..], '\r');
+            self.mu.lock();
+            defer self.mu.unlock();
+            const now = self.objects.get(key) orelse break :blk false;
+            break :blk std.mem.eql(u8, want, try std.fmt.allocPrint(a, "\"{x:0>16}\"", .{std.hash.Wyhash.hash(0, now)}));
+        } else true;
+        if (same) try self.put(key, body);
+        const none = "<Error><Code>PreconditionFailed</Code><Message>no</Message></Error>";
+        return stream.writeAll(if (same) "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" else std.fmt.comptimePrint("HTTP/1.1 412 Precondition Failed\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ none.len, none }));
+    }
+
+    fn answer(self: *BucketServer, stream: std.net.Stream) !void {
+        var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var head: [8192]u8 = undefined;
+        var n: usize = 0;
+        const end = try readHead(stream, &head, &n);
+        var words = std.mem.splitScalar(u8, std.mem.sliceTo(head[0..end], '\r'), ' ');
+        _ = words.next();
+        const target = words.next() orelse return;
+        const s = self.silent.load(.seq_cst);
+        if (s == .all or (s == .gets and std.mem.indexOf(u8, target, "list-type=2") == null)) {
+            return self.hold.wait();
+        }
+        if (std.mem.indexOf(u8, target, "list-type=2")) |_| {
+            _ = self.lists.fetchAdd(1, .seq_cst);
+            const raw = target[(std.mem.indexOf(u8, target, "prefix=") orelse return) + 7 ..];
+            const prefix = std.Uri.percentDecodeInPlace(try a.dupe(u8, raw));
+            var body = std.array_list.Managed(u8).init(a);
+            try body.appendSlice("<ListBucketResult>");
+            {
+                self.mu.lock();
+                defer self.mu.unlock();
+                const keys = try a.dupe([]const u8, self.objects.keys());
+                std.mem.sortUnstable([]const u8, keys, {}, struct {
+                    fn lt(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.lessThan(u8, x, y);
+                    }
+                }.lt);
+                for (keys) |k| if (std.mem.startsWith(u8, k, prefix)) {
+                    const v = self.objects.get(k).?;
+                    try body.writer().print("<Contents><Key>{s}</Key><ETag>&quot;{x:0>16}&quot;</ETag><Size>{d}</Size></Contents>", .{ k, std.hash.Wyhash.hash(0, v), v.len });
+                };
+            }
+            try body.appendSlice("</ListBucketResult>");
+            return stream.writeAll(try std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.items.len, body.items }));
+        }
+        const at = std.mem.indexOfScalarPos(u8, target, 1, '/') orelse return;
+        const key = std.Uri.percentDecodeInPlace(try a.dupe(u8, target[at + 1 ..]));
+        if (std.mem.startsWith(u8, head[0..end], "PUT ")) return self.take(stream, a, key, head[0..n], end);
+        const data = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk if (self.objects.get(key)) |v| try a.dupe(u8, v) else null;
+        } orelse {
+            const none = "<Error><Code>NoSuchKey</Code><Message>no</Message></Error>";
+            return stream.writeAll(std.fmt.comptimePrint("HTTP/1.1 404 Not Found\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ none.len, none }));
+        };
+        const probe = RangeServer{ .listener = undefined, .data = "", .ignore_range = false };
+        const r = probe.rangeOf(head[0..end], data.len);
+        const slice = if (r) |x| data[x[0] .. x[1] + 1] else data;
+        const status = if (r) |x| try std.fmt.allocPrint(a, "206 Partial Content\r\ncontent-range: bytes {d}-{d}/{d}", .{ x[0], x[1], data.len }) else "200 OK";
+        const is_head = std.mem.startsWith(u8, head[0..end], "HEAD ");
+        try stream.writeAll(try std.fmt.allocPrint(a, "HTTP/1.1 {s}\r\ncontent-length: {d}\r\netag: \"{x:0>16}\"\r\nconnection: close\r\n\r\n", .{ status, slice.len, std.hash.Wyhash.hash(0, data) }));
+        if (is_head) return;
+        _ = self.gets.fetchAdd(1, .seq_cst);
+        const left = self.cut.load(.seq_cst);
+        if (left > 0) self.cut.store(left - 1, .seq_cst);
+        try stream.writeAll(if (left > 0) slice[0 .. slice.len / 2] else slice);
+    }
+};
+
 /// A server that keeps its connections, answering `per` requests on each with `x` and
 /// then closing it without a word, as one does that drops an idle client. A `deaf` one
 /// closes it on reading the next request, as when the two cross. Counts the

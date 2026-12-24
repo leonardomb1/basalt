@@ -168,6 +168,7 @@ pub fn prescan(arena: std.mem.Allocator, toks: []const Token, file: u16) error{O
             var j = i + 1;
             if (j + 1 < toks.len and kw(toks[j], "or") and kw(toks[j + 1], "replace")) j += 2;
             if (j + 1 >= toks.len or !named(toks[j + 1])) continue;
+            if (kw(toks[j], "materialized") and kw(toks[j + 1], "view") and j + 2 < toks.len) j += 1;
             const what = toks[j];
             if (kw(what, "let") and opensTable(toks, j + 2)) continue;
             const kind: ?Kind = if (kw(what, "function") or kw(what, "view")) .func else if (kw(what, "connection")) .conn else if (exported and (kw(what, "param") or kw(what, "let"))) .variable else null;

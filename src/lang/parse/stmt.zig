@@ -102,11 +102,12 @@ pub fn parseStatement(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Err
     if (self.isKw("case")) return out.append(.{ .match = try self.parseCaseStmt() });
     if (self.isKw("throw")) return out.append(.{ .throw = try self.parseThrowStmt() });
     if (self.isKw("call")) return out.append(.{ .call = try self.parseCallStmt() });
+    if (self.isKw("refresh") and self.peekKw("materialized")) return out.append(.{ .refresh = try self.parseRefresh() });
     if (self.isKw("explain")) return self.parseExplainStmt(out);
     if (self.isKw("describe") or self.isKw("desc")) return self.parseDescribe(out);
     if (self.isKw("show")) return self.parseShow(out);
     if (self.atQuery()) return self.parseTerminalQuery(out);
-    return self.fail(self.curPos(), "expected a statement (CREATE / PARAM / LET / PRINT / THROW / EXPLAIN / DESCRIBE / SHOW / LOAD INTO / SELECT / FOR / CASE / CALL), found {s}", .{self.curTag().describe()});
+    return self.fail(self.curPos(), "expected a statement (CREATE / PARAM / LET / PRINT / THROW / EXPLAIN / DESCRIBE / SHOW / LOAD INTO / SELECT / FOR / CASE / CALL / REFRESH), found {s}", .{self.curTag().describe()});
 }
 
 /// `DESCRIBE <source|query>;`, lowered to a describe-mode EXPLAIN over `read | write
@@ -329,8 +330,9 @@ pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
         try self.conn_types.append(conn.connector);
         return out.append(.{ .connection = conn });
     }
+    const materialized = self.isKw("materialized") and self.peekKw("view") and self.eatKw("materialized");
     if (self.eatKw("view")) {
-        var fd = try self.parseView(pos, replace);
+        var fd = try self.parseView(pos, replace, materialized);
         fd.exported = exported;
         return out.append(.{ .func = fd });
     }
@@ -345,7 +347,7 @@ pub fn parseCreate(self: *Parser, out: *std.array_list.Managed(ast.Stmt)) Error!
     }
     if (self.isKw("resource"))
         return self.fail(pos, "CREATE RESOURCE is gone: an endpoint is a table function, CREATE FUNCTION name(param, ...) RETURNS TABLE AS SELECT * FROM conn.GET('/path') WITH (...); read FROM name(...), or per row JOIN LATERAL name(t.col)", .{});
-    return self.fail(self.curPos(), "expected CONNECTION, FUNCTION or VIEW after CREATE", .{});
+    return self.fail(self.curPos(), "expected CONNECTION, FUNCTION, VIEW or MATERIALIZED VIEW after CREATE", .{});
 }
 
 /// One dotted name atom: an identifier, or `IDENTIFIER(<expr>)` lowered to a `${...}`

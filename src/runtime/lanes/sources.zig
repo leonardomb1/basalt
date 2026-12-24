@@ -36,6 +36,7 @@ const chainAt = @import("../plan.zig").chainAt;
 const chainOps = @import("../plan.zig").chainOps;
 const recordsOf = @import("../plan/estimate.zig").recordsOf;
 const types = @import("../../lang/types.zig");
+const copies = @import("../../store/copies.zig");
 
 /// One open Parquet reader as a lane source, its row groups handed on in
 /// `Batch.max_rows` slices. `own` says whether closing the source closes the reader
@@ -97,7 +98,7 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
         one[0] = path;
         files = one;
     }
-    const remote = csv.CsvReader.isUrl(path);
+    const remote = csv.CsvReader.isUrl(path) and !copies.serves(path);
 
     const project = try readColumns(env, rd, hints, push_stages);
     const bounds = try filterBounds(env, push_stages);
@@ -186,7 +187,7 @@ fn tableSplit(env: *Env, layout: *const pqdecode.Layout, path: []const u8, rd: a
     for (layout.files, 0..) |_, k| {
         if (!layout.pruned(k, bounds)) live += 1;
     }
-    const remote = csv.CsvReader.isUrl(path);
+    const remote = csv.CsvReader.isUrl(path) and !copies.serves(path);
     const by_file = remote or live >= lanes *| files_per_lane;
     var items = std.array_list.Managed(PqItem).init(arena);
     var noted = false;

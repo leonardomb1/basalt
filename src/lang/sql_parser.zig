@@ -1318,6 +1318,7 @@ pub const Parser = struct {
     pub const envCall = @import("parse/decl.zig").envCall;
     pub const parseFunction = @import("parse/decl.zig").parseFunction;
     pub const parseView = @import("parse/decl.zig").parseView;
+    pub const parseRefresh = @import("parse/decl.zig").parseRefresh;
     pub const parseFnParam = @import("parse/decl.zig").parseFnParam;
     pub const parseCallStmt = @import("parse/decl.zig").parseCallStmt;
     pub const parseThrowStmt = @import("parse/decl.zig").parseThrowStmt;

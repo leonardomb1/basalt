@@ -5,6 +5,7 @@
 
 const http_client = @import("../net/http_client.zig");
 const objstore = @import("../store/objstore.zig");
+const copies = @import("../store/copies.zig");
 const scheme = @import("../store/scheme.zig");
 const http_fake = @import("../testing/http_fake.zig");
 const sftp = @import("../store/sftp.zig");
@@ -22,9 +23,10 @@ pub fn isRemote(path: []const u8) bool {
     return scheme.of(path).has(.http_ranged);
 }
 
-/// Whether `Bytes.open` reads `path` by ranged requests over a network.
+/// Whether `Bytes.open` reads `path`, a file or a folder's files, by ranged requests
+/// over a network: not one that this run reads from its local copy (`store/copies.zig`).
 pub fn overNetwork(path: []const u8) bool {
-    return sftp.isUrl(path) or smb.isUrl(path) or isRemote(path);
+    return (sftp.isUrl(path) or smb.isUrl(path) or isRemote(path)) and !copies.serves(path);
 }
 
 /// Whether `len` bytes at `off` lie within `total`, without the sum that a huge
@@ -105,9 +107,10 @@ pub const Bytes = union(enum) {
     /// `open` of a file an earlier open found to be `was`, and refused as another
     /// (`Version`); an HTTP file is then not asked for its size again.
     pub fn openAs(arena: std.mem.Allocator, path: []const u8, was: ?Version) !Bytes {
-        if (overNetwork(path)) {
+        if (try openCopy(arena, path, was)) |b| return b;
+        if (sftp.isUrl(path) or smb.isUrl(path) or isRemote(path)) {
             if (comptime !platform.net) return error.NetworkNotBuiltIn;
-            if (!sftp.isUrl(path) and !smb.isUrl(path)) return .{ .remote = try Remote.openAs(arena, path, was) };
+            if (!sftp.isUrl(path) and !smb.isUrl(path)) return .{ .remote = Remote.openAs(arena, path, was) catch |e| return orCopy(arena, path, was, e) };
             const b: Bytes = if (sftp.isUrl(path)) .{ .sftp = try sftp.File.open(arena, path) } else .{ .smb = try smb.File.open(arena, path) };
             errdefer b.close();
             if (was) |w| try w.refuse(b.version(), path);
@@ -124,7 +127,37 @@ pub const Bytes = union(enum) {
     /// `openAs` for a reader that starts at the file's end (`Remote.openEnd`).
     pub fn openEnd(arena: std.mem.Allocator, path: []const u8, was: ?Version) !Bytes {
         if (comptime !platform.net) return openAs(arena, path, was);
-        return if (isRemote(path)) .{ .remote = try Remote.openEnd(arena, path, was) } else openAs(arena, path, was);
+        if (!isRemote(path)) return openAs(arena, path, was);
+        if (try openCopy(arena, path, was)) |b| return b;
+        return .{ .remote = Remote.openEnd(arena, path, was) catch |e| return orCopy(arena, path, was, e) };
+    }
+
+    /// The object at `path` from its local copy, where the run reads it there
+    /// (`store/copies.zig`); null where it reads the source, as when the copy's file is
+    /// gone. An object a copied folder lacks is missing, as its store would say.
+    fn openCopy(arena: std.mem.Allocator, path: []const u8, was: ?Version) !?Bytes {
+        const c = switch (copies.find(arena, path)) {
+            .source => return null,
+            .missing => return objstore.missing(path),
+            .copy => |x| x,
+        };
+        const f = std.fs.cwd().openFile(c.local, .{}) catch return null;
+        errdefer f.close();
+        const st = try f.stat();
+        if (st.size != c.size) {
+            f.close();
+            return null;
+        }
+        const now = Version{ .size = st.size, .etag = objstore.bareTag(c.etag), .written = st.mtime, .inode = st.inode };
+        if (was) |w| try w.refuse(now, path);
+        return .{ .file = .{ .f = f, .version = now } };
+    }
+
+    /// The last copy of `path`, however old, once its source failed with `e` as one that
+    /// cannot be reached does; else `e`.
+    fn orCopy(arena: std.mem.Allocator, path: []const u8, was: ?Version, e: anyerror) !Bytes {
+        if (copies.fallback(path, e)) if (try openCopy(arena, path, was)) |b| return b;
+        return e;
     }
 
     /// Another reader of the same version of the file, for any thread, with its own
@@ -140,7 +173,7 @@ pub const Bytes = union(enum) {
 
     /// All of the file at `path`, over HTTP in one request.
     pub fn readAll(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-        if (comptime platform.net) if (isRemote(path)) return Remote.readAll(arena, path);
+        if (comptime platform.net) if (isRemote(path) and !copies.serves(path)) return Remote.readAll(arena, path);
         const b = try open(arena, path);
         defer b.close();
         return b.range(arena, 0, std.math.cast(usize, b.size()) orelse return error.FileTooBig);
@@ -465,7 +498,7 @@ pub const Remote = struct {
         var out: objstore.Response = undefined;
         var prng = objstore.jitterPrng();
         const Ctx = struct { r: *Remote, arena: std.mem.Allocator, method: std.http.Method, range_hdr: []const u8, max_body: ?usize, out: *objstore.Response };
-        objstore.retry(.{ .rand = prng.random(), .sleep = self.sleep }, Ctx{
+        objstore.retry(.{ .rand = prng.random(), .sleep = self.sleep, .max_attempts = self.client.read_tries }, Ctx{
             .r = self,
             .arena = arena,
             .method = method,

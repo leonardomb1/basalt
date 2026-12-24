@@ -1356,7 +1356,7 @@ pub fn isDynamicName(q: ast.QualName) bool {
 /// which may only PRINT. One rule for `check` and `run`.
 pub fn hasRunnable(stmts: []const ast.Stmt) bool {
     for (stmts) |s| switch (s) {
-        .output, .for_each, .match, .call, .explain => return true,
+        .output, .for_each, .match, .call, .explain, .refresh => return true,
         else => {},
     };
     return false;
@@ -1713,7 +1713,7 @@ const Ctx = struct {
             else
                 try self.checkTableLet(l),
             .param => |pd| if (!top) try self.note(self.failNear(pd.pos, "PARAM `{s}` must be declared at the top level of the script", .{pd.name})),
-            .kind, .connection, .call, .throw, .print => {},
+            .kind, .connection, .call, .throw, .print, .refresh => {},
         }
     }
 
@@ -1760,7 +1760,7 @@ const Ctx = struct {
             else
                 try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name})),
             .let_table => |l| try self.note(self.failNear(l.pos, "LET `{s}` must be declared at the top level of the script", .{l.name})),
-            .param, .kind, .connection, .func => try self.note(self.failNear(stmtPos(s).?, "{s}", .{body_stmt_rule})),
+            .param, .kind, .connection, .func, .refresh => try self.note(self.failNear(stmtPos(s).?, "{s}", .{body_stmt_rule})),
         };
     }
 

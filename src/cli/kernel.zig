@@ -156,6 +156,8 @@ const parser = @import("../lang/sql_parser.zig");
 const obs = @import("../exec/obs.zig");
 const jsontext = @import("../exec/jsontext.zig");
 const utf16 = @import("../base/utf16.zig");
+const copies = @import("../store/copies.zig");
+const copies_refresh = @import("../store/copies_refresh.zig");
 
 const Request = struct {
     op: []const u8,
@@ -363,6 +365,74 @@ const Opts = struct {
     scan_cache: ?*runtime.ScanCache = null,
 };
 
+/// `--store DIR`, the local copies this kernel reads (`store/copies.zig`), and what lets
+/// the one that refreshes them write there.
+const StoreFlags = struct {
+    dir: ?[]const u8 = null,
+    write: bool = false,
+    keep_free: ?u64 = null,
+    keep_old_s: ?u32 = null,
+
+    /// How long an older version's files stay when `--store-keep-old` does not say.
+    const default_keep_old_s = 600;
+
+    /// Reads the flag at `args[i]`; false once a bad one is reported.
+    fn take(self: *StoreFlags, args: [][:0]u8, i: *usize, stderr: *std.Io.Writer) !bool {
+        const flag = args[i.*];
+        if (std.mem.eql(u8, flag, "--store-write")) {
+            self.write = true;
+            return true;
+        }
+        const known = for ([_][]const u8{ "--store", "--store-keep-free", "--store-keep-old" }) |k| {
+            if (std.mem.eql(u8, flag, k)) break true;
+        } else false;
+        if (!known) {
+            try stderr.print("error: unknown option `{s}` for `kernel` — see `basalt help`\n", .{flag});
+            return false;
+        }
+        const v = (try args_mod.nextVal(args, i, flag, stderr)) orelse return false;
+        if (std.mem.eql(u8, flag, "--store")) {
+            self.dir = v;
+        } else if (std.mem.eql(u8, flag, "--store-keep-free")) {
+            self.keep_free = (try args_mod.sizeFlag(v, flag, stderr)) orelse return false;
+        } else self.keep_old_s = std.fmt.parseInt(u32, v, 10) catch {
+            try stderr.print("error: --store-keep-old takes the seconds an older version's files stay, longer than any run lasts, not `{s}`\n", .{v});
+            return false;
+        };
+        return true;
+    }
+
+    /// Opens the store for the process; false once a wrong set of flags, or a folder that
+    /// cannot be made, is reported.
+    fn open(self: *const StoreFlags, alloc: std.mem.Allocator, sandboxed: bool, stderr: *std.Io.Writer) !bool {
+        const writes = self.write or self.keep_free != null or self.keep_old_s != null;
+        if (writes and !self.write) {
+            try stderr.writeAll("error: --store-keep-free and --store-keep-old are for the kernel that refreshes the store, started with --store-write\n");
+            return false;
+        }
+        const dir = self.dir orelse {
+            if (writes) try stderr.writeAll("error: --store-write needs `--store DIR`, the folder to write\n");
+            return !writes;
+        };
+        if (self.write and sandboxed) {
+            try stderr.writeAll("error: --store-write is refused with --sandbox: whoever writes the store decides what every kernel reads, so refresh it from a kernel that serves nobody\n");
+            return false;
+        }
+        std.fs.cwd().makePath(dir) catch |e| {
+            try stderr.print("error: --store `{s}`: {s}\n", .{ dir, @errorName(e) });
+            return false;
+        };
+        try copies.use(alloc, dir);
+        if (self.write) copies_refresh.allow(self.keep_free orelse 0, @as(u64, self.keep_old_s orelse default_keep_old_s) * std.time.ms_per_s);
+        return true;
+    }
+
+    fn close() void {
+        copies_refresh.disallow();
+        copies.stop();
+    }
+};
+
 pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var err_buf: [4096]u8 = undefined;
     var err_file = std.fs.File.stderr().writerStreaming(&err_buf);
@@ -378,6 +448,7 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
     var scan_cache: ?runtime.ScanCache = null;
     defer if (scan_cache) |*c| c.deinit();
     var sandbox_path: ?[]const u8 = null;
+    var store = StoreFlags{};
     var max_bytes: ?u64 = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -401,6 +472,10 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
             scan_cache = runtime.ScanCache.init(alloc, n);
             continue;
         }
+        if (std.mem.startsWith(u8, args[i], "--store")) {
+            if (!try store.take(args, &i, stderr)) return 2;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--max-bytes")) {
             const v = (try args_mod.nextVal(args, &i, "--max-bytes", stderr)) orelse return 2;
             max_bytes = (try args_mod.sizeFlag(v, "--max-bytes", stderr)) orelse return 2;
@@ -416,6 +491,8 @@ pub fn cmdKernel(alloc: std.mem.Allocator, args: [][:0]u8) !u8 {
         try stderr.print("error: " ++ env_mod.max_bytes_format_fmt ++ "\n", .{ "--max-bytes", @tagName(format) });
         return 2;
     }
+    if (!try store.open(alloc, sandbox_path != null, stderr)) return 2;
+    defer StoreFlags.close();
     var spill_buf: [std.fs.max_path_bytes]u8 = undefined;
     const spill: ?[]const u8 = if (comptime !platform.landlock) null else if (sandbox_path == null) null else (try sandboxSpill(&spill_buf, stderr)) orelse return 2;
     const opts = Opts{ .format = format, .max_rows = fl.max_rows, .max_bytes = max_bytes, .threads = fl.threads, .op_memory = fl.op_memory, .spill_cap = fl.spill_cap, .spill_dir = spill, .log = fl.log, .catalog = &catalog_cache, .conn_pool = &conn_pool, .scan_cache = if (scan_cache) |*c| c else null };
@@ -671,6 +748,10 @@ fn confineFiles(a: std.mem.Allocator, path: []const u8, text: []const u8, decls:
     };
     if (spill) |s| {
         try rules.append(.{ .path = s, .write = true });
+        try named.append(null);
+    }
+    if (copies.dirPath()) |d| {
+        try rules.append(.{ .path = d });
         try named.append(null);
     }
     _ = (runtime.RunOptions{}).lanes();
@@ -1108,6 +1189,7 @@ const Status = struct {
     definition: ?[]const u8 = null,
     formatted: ?[]const u8 = null,
     scan_cache: ?runtime.ScanCache.Stats = null,
+    store: ?copies.Counts = null,
     cost: ?Cost = null,
 };
 
@@ -1148,6 +1230,7 @@ fn reply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, st: Status) !void {
         try w.print(",\"rows_changed\":{d}", .{changed});
     }
     if (st.scan_cache) |c| try w.print(",\"scan_cache\":{{\"hits\":{d},\"misses\":{d},\"bytes\":{d},\"entries\":{d}}}", .{ c.hits, c.misses, c.bytes, c.entries });
+    if (st.store) |c| try w.print(",\"store\":{{\"copy\":{d},\"source\":{d}}}", .{ c.copy, c.source });
     if (st.cost) |c| {
         try w.writeAll(",\"cost\":");
         try writeObject(w, c);
@@ -1651,6 +1734,7 @@ const Capture = struct {
 fn runReply(a: std.mem.Allocator, out: *Out, id: ?[]const u8, opts: Opts, st_in: Status) !void {
     var st = st_in;
     if (opts.scan_cache) |c| st.scan_cache = c.stats();
+    st.store = copies.counts();
     return reply(a, out, id, st);
 }
 
@@ -1665,6 +1749,7 @@ fn runScript(
 ) !void {
     const meter = Meter.start();
     if (opts.scan_cache) |c| c.beginRequest();
+    copies.beginRun();
     const decls = shared.decls;
     const id = req.id orelse "";
     const script = req.script orelse
@@ -2360,4 +2445,40 @@ test "writeObject: a run error whose message is not UTF-8 still makes a JSON sta
     const got = try std.json.parseFromSliceLeaky(ErrorInfo, a, aw.written(), .{});
     try std.testing.expectEqualStrings("cannot cast 'caf\u{FFFD}'", got.msg);
     try std.testing.expectEqualStrings("x\u{FFFD}.sql", got.file.?);
+}
+
+test "StoreFlags: a store is written by the one kernel told to, which serves nobody else's queries" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "a", "store" });
+    const cases = [_]struct { args: []const []const u8, boxed: bool = false, want: ?[]const u8 }{
+        .{ .args = &.{}, .want = null },
+        .{ .args = &.{ "--store", dir }, .boxed = true, .want = null },
+        .{ .args = &.{ "--store", dir, "--store-write", "--store-keep-free", "40GB", "--store-keep-old", "90" }, .want = null },
+        .{ .args = &.{ "--store", dir, "--store-write" }, .boxed = true, .want = "refused with --sandbox" },
+        .{ .args = &.{"--store-write"}, .want = "needs `--store DIR`" },
+        .{ .args = &.{ "--store", dir, "--store-keep-old", "90" }, .want = "started with --store-write" },
+        .{ .args = &.{ "--store", dir, "--store-write", "--store-keep-old", "soon" }, .want = "not `soon`" },
+        .{ .args = &.{ "--store", dir, "--store-write", "--store-keep-free", "lots" }, .want = "invalid --store-keep-free `lots`" },
+        .{ .args = &.{"--stored"}, .want = "unknown option `--stored`" },
+        .{ .args = &.{"--store"}, .want = "missing value after `--store`" },
+        .{ .args = &.{ "--store", "/dev/null/x" }, .want = "error: --store `/dev/null/x`" },
+    };
+    for (cases) |c| {
+        defer StoreFlags.close();
+        var aw = std.Io.Writer.Allocating.init(a);
+        const argv = try args_mod.testArgv(a, c.args);
+        var fl = StoreFlags{};
+        var i: usize = 0;
+        const ok = while (i < argv.len) : (i += 1) {
+            if (!try fl.take(argv, &i, &aw.writer)) break false;
+        } else try fl.open(std.testing.allocator, c.boxed, &aw.writer);
+        errdefer std.debug.print("{s}\n", .{aw.written()});
+        try std.testing.expectEqual(c.want == null, ok);
+        if (c.want) |w| try std.testing.expect(std.mem.indexOf(u8, aw.written(), w) != null);
+        try std.testing.expectEqual(ok and c.args.len > 0, copies.dirPath() != null);
+    }
 }

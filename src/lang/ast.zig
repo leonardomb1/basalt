@@ -1111,6 +1111,19 @@ pub const FnDecl = struct {
     /// Declared `CREATE VIEW`: a table function of no parameters, read by its bare
     /// name (`FROM v`) as well as called (`FROM v()`).
     view: bool = false,
+    /// Declared `CREATE MATERIALIZED VIEW`: the source its query reads whole, of which
+    /// a kernel's store keeps a copy, and how often that is refreshed.
+    copied: ?Copied = null,
+};
+
+pub const Copied = struct { path: []const u8, every_ms: u64 };
+
+/// `REFRESH MATERIALIZED VIEW a, b`: the views named, and the sources of all those
+/// declared by then, whose copies stay.
+pub const Refresh = struct {
+    views: []const struct { name: []const u8, copied: Copied },
+    declared: []const []const u8,
+    pos: Pos,
 };
 
 /// A table function's body as parsed where it is declared, its `$params` left
@@ -1178,6 +1191,7 @@ pub const Stmt = union(enum) {
     call: CallStmt,
     throw: Throw,
     explain: ExplainStmt,
+    refresh: Refresh,
 };
 
 pub fn stmtPos(s: Stmt) ?Pos {
@@ -1196,6 +1210,7 @@ pub fn stmtPos(s: Stmt) ?Pos {
         .call => |c| c.pos,
         .throw => |t| t.pos,
         .explain => |e| e.pos,
+        .refresh => |r| r.pos,
     };
 }
 

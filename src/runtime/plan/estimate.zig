@@ -46,6 +46,7 @@ const sql = @import("../../db/sql.zig");
 const std = @import("std");
 const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
+const copies = @import("../../store/copies.zig");
 
 pub const Estimate = struct {
     rows: ?u64 = null,
@@ -131,17 +132,23 @@ pub fn recordsOf(stats: ?[]const u8) ?u64 {
     return std.fmt.parseInt(u64, text[start..i], 10) catch null;
 }
 
-/// A local file's size, and its rows where the format tells them cheaply; a remote
-/// one is unknown here.
+/// A local file's size, and its rows where the format tells them cheaply, the local
+/// copy of an object included (`store/copies.zig`); a remote one is unknown here.
 pub fn ofFile(path: []const u8) Estimate {
-    if (std.mem.indexOf(u8, path, "://") != null) return .{};
-    const st = std.fs.cwd().statFile(path) catch return .{};
+    var ar = std.heap.ArenaAllocator.init(pagecache.process);
+    defer ar.deinit();
+    const at = switch (copies.find(ar.allocator(), path)) {
+        .copy => |c| c.local,
+        else => path,
+    };
+    if (std.mem.indexOf(u8, at, "://") != null) return .{};
+    const st = std.fs.cwd().statFile(at) catch return .{};
     if (st.kind != .file) return .{};
     var est = Estimate{ .bytes = st.size };
     if (pqread.Reader.isPath(path)) {
         est.rows = parquetRows(path);
     } else if (lineFormat(path)) {
-        est.rows = sampledRows(path, st.size);
+        est.rows = sampledRows(at, st.size);
     }
     return est;
 }

@@ -105,6 +105,7 @@ fn stmtRefusal(arena: std.mem.Allocator, s: ast.Stmt, req: Request) !?[]const u8
         .let_const => |l| if (std.mem.startsWith(u8, l.name, "__scalar")) null else try declares(arena, req),
         .param, .connection, .func, .let_table => try declares(arena, req),
         .call => "sandbox: CALL is refused: a request only reads",
+        .refresh => "sandbox: REFRESH MATERIALIZED VIEW is refused: a request only reads",
         .for_each, .match, .print, .throw => "sandbox: a request is one or more queries; FOR EACH, a CASE statement, PRINT and THROW are refused",
     };
 }
@@ -473,7 +474,7 @@ fn fuzzOne(_: void, input: []const u8) anyerror!void {
     for (prog.stmts) |st| {
         switch (st) {
             .connection, .func, .let_table, .param => declared += 1,
-            .call, .for_each, .match, .print, .throw => return error.SandboxEscaped,
+            .call, .for_each, .match, .print, .throw, .refresh => return error.SandboxEscaped,
             else => {},
         }
         const pipe: ?ast.Pipeline = switch (st) {

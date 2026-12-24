@@ -123,9 +123,12 @@ pub fn retry(policy: Policy, ctx: anytype, comptime attemptFn: anytype) anyerror
     }
 }
 
+/// Set by a test whose server refuses every try, to go through them without waiting.
+pub var no_wait = false;
+
 /// Sleeps `ms` in `slice_ms` slices; false as soon as the run starts aborting.
 pub fn pauseWith(sleep: Sleep, ms: u64) bool {
-    var left = ms;
+    var left = if (@import("builtin").is_test and no_wait) 0 else ms;
     while (left > 0) {
         const step: u64 = @min(left, slice_ms);
         sleep(step * std.time.ns_per_ms);

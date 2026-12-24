@@ -220,7 +220,7 @@ pub fn run(gpa: std.mem.Allocator, raw_program: ast.Program, opts_in: RunOptions
         .connection => |c| try connections.put(c.name, try bindConnection(arena, c, &params, conn_scope)),
         .func => |fd| try fns.put(fd.name, fd),
         .print, .binding => {},
-        .output, .for_each, .match, .call, .explain => runnable += 1,
+        .output, .for_each, .match, .call, .explain, .refresh => runnable += 1,
         .param, .kind, .let_const, .let_table, .throw => {},
     };
 
@@ -357,6 +357,10 @@ fn runStmts(env: *Env, stmts: []const ast.Stmt, opts: RunOptions, stats: *Stats,
                 try runScalarLet(env, l, of_explain, opts, lanes_used, batch_arena);
             },
             .let_table => |l| try runTableLet(env, l, opts, lanes_used, batch_arena),
+            .refresh => |r| {
+                env.noteResult("refresh", r.pos);
+                try runRefresh(env, r, stats);
+            },
             else => {},
         }
         env.endStatement(env.wrote_sink);
@@ -488,6 +492,7 @@ fn runStmt(env: *Env, s: *const ast.Stmt, opts: RunOptions, stats: *Stats, lanes
             try registerIceberg(env, c);
         },
         .let_const => |l| try runScalarLet(env, l, false, opts, lanes_used, batch_arena),
+        .refresh => |r| try runRefresh(env, r, stats),
         .let_table, .param, .func, .kind => unreachable,
     }
 }
@@ -670,6 +675,8 @@ pub const plan_fields = @import("run/explain.zig").plan_fields;
 const resolveParams = @import("run/params.zig").resolveParams;
 const resolveLets = @import("run/params.zig").resolveLets;
 const heldValue = @import("env.zig").heldValue;
+
+const runRefresh = @import("run/refresh.zig").runRefresh;
 
 const describe_fields = [_]types.Schema.Field{
     .{ .name = "column", .ty = types.Type.init(.string) },
@@ -892,6 +899,7 @@ fn runForStmt(env: *Env, s: *const ast.Stmt, lr: LoopRow, opts: RunOptions, stat
         .throw => |t| try runThrow(env, t, lr),
         .binding => |b| try env.bindings.put(b.name, try renderBound(env, b.pipeline, lr)),
         .for_each => |fe| try runForEach(env, try renderForSource(env.arena, fe, lr), opts, stats, lanes_used, batch_arena, runForBody, &lr),
+        .refresh => |r| try runRefresh(env, r, stats),
         .let_const, .let_table, .param, .kind, .connection, .func => unreachable,
     }
 }

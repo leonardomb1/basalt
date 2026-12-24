@@ -165,20 +165,91 @@ pub fn parseFunction(self: *Parser, pos: Pos, replace: bool) Error!ast.FnDecl {
 
 /// `CREATE [OR REPLACE] VIEW name AS <query>;`: a table function of no parameters,
 /// read `FROM name` as well as `FROM name()`, its query inlined where it is read, as a
-/// CTE's is, so a filter or the columns a read takes still reach the source.
-pub fn parseView(self: *Parser, pos: Pos, replace: bool) Error!ast.FnDecl {
+/// CTE's is, so a filter or the columns a read takes still reach the source. A
+/// `materialized` one, `CREATE MATERIALIZED VIEW name REFRESH EVERY 1 MINUTE AS SELECT *
+/// FROM '<path>';`, is read the same way, its source from the store's copy where there is
+/// one (`store/copies.zig`).
+pub fn parseView(self: *Parser, pos: Pos, replace: bool, materialized: bool) Error!ast.FnDecl {
     const name = try self.ownName(.func, try self.expectIdent());
     if (table_builtins.lookup(name) != null)
         return self.fail(pos, "`{s}` is a built-in table function and cannot name a view", .{name});
     if (self.at(.lparen))
         return self.fail(self.curPos(), "a view's columns are named in its query: `CREATE VIEW {s} AS SELECT x AS a, ...`; one with parameters is a table function, `CREATE FUNCTION {s}(...) RETURNS TABLE AS SELECT ...`", .{ name, name });
+    const every: ?u64 = if (materialized) try parseEvery(self, name) else null;
     try self.expectKw("as");
     if (!self.atQuery())
         return self.fail(self.curPos(), "`{s}`: a view's body is a query — SELECT ..., WITH ... or VALUES ...", .{name});
+    const at = self.curPos();
     const body = try self.checkTableBody();
-    const fd = ast.FnDecl{ .name = name, .params = &.{}, .body = .{ .table = body.toks }, .replace = replace, .pos = pos, .table_check = body.check, .view = true };
+    const fd = ast.FnDecl{
+        .name = name,
+        .params = &.{},
+        .body = .{ .table = body.toks },
+        .replace = replace,
+        .pos = pos,
+        .table_check = body.check,
+        .view = true,
+        .copied = if (every) |ms| .{ .path = copiedPath(body.check) orelse return self.fail(at, "`{s}`: a materialized view copies one file or folder of an object store as it is, `AS SELECT * FROM 's3://bucket/folder/'`; put columns, filters and joins in a view that reads it", .{name}), .every_ms = ms } else null,
+    };
     try self.table_fns.append(fd);
     return fd;
+}
+
+/// `REFRESH EVERY <n> SECOND|MINUTE|HOUR|DAY[S]`, in milliseconds.
+fn parseEvery(self: *Parser, name: []const u8) Error!u64 {
+    const units = [_]struct { []const u8, u64 }{ .{ "second", std.time.ms_per_s }, .{ "minute", std.time.ms_per_min }, .{ "hour", std.time.ms_per_hour }, .{ "day", std.time.ms_per_day } };
+    const pos = self.curPos();
+    if (self.eatKw("refresh") and self.eatKw("every") and self.at(.int)) {
+        const n = std.fmt.parseInt(u32, self.advance().text, 10) catch 0;
+        for (units) |u| if (self.eatKw(u[0]) or self.eatKw(try std.mem.concat(self.arena, u8, &.{ u[0], "s" })))
+            if (n > 0) return n * u[1];
+    }
+    return self.fail(pos, "`{s}`: a materialized view says how often its copy is refreshed, a whole number of seconds, minutes, hours or days: `CREATE MATERIALIZED VIEW {s} REFRESH EVERY 1 MINUTE AS SELECT * FROM 's3://bucket/folder/'`", .{ name, name });
+}
+
+/// The object store path a view's body reads whole, every column under its own name;
+/// null for any other query.
+fn copiedPath(check: ast.TableCheck) ?[]const u8 {
+    if (check.bindings.len > 0) return null;
+    for (check.pipeline.stages, 0..) |st, i| switch (st.node) {
+        .read => |r| if (i > 0 or r.where.len > 0 or r.form != .path) return null,
+        .select => |items| if (i != 1 or items.len != 1 or items[0] != .star) return null,
+        else => return null,
+    };
+    const stages = check.pipeline.stages;
+    if (stages.len == 0 or stages[0].node != .read) return null;
+    const path = stages[0].node.read.form.path;
+    const known = std.ascii.startsWithIgnoreCase(path, "s3://") or std.ascii.startsWithIgnoreCase(path, "az://");
+    return if (known and std.mem.indexOfAny(u8, path, "*?[$") == null and std.mem.indexOf(u8, path, "::") == null) path else null;
+}
+
+/// `REFRESH MATERIALIZED VIEW a[, b ...];`: the views as they are declared here.
+pub fn parseRefresh(self: *Parser) Error!ast.Refresh {
+    const pos = self.curPos();
+    try self.expectKw("refresh");
+    try self.expectKw("materialized");
+    try self.expectKw("view");
+    var views = std.array_list.Managed(@typeInfo(@FieldType(ast.Refresh, "views")).pointer.child).init(self.arena);
+    while (true) {
+        const at = self.curPos();
+        const written = try self.expectIdent();
+        const npos = self.prevPos();
+        const name = if (self.scopes.len == 0) written else if (self.libOf(written, npos.file)) |lib| blk: {
+            _ = try self.expect(.dot);
+            break :blk try self.libName(lib, .func, try self.expectIdent(), npos);
+        } else try self.scopedFn(written, npos);
+        const fd = self.findView(name) orelse return self.fail(at, "unknown view `{s}` — declare it with CREATE MATERIALIZED VIEW {s} REFRESH EVERY 1 MINUTE AS SELECT * FROM 's3://bucket/folder/'", .{ written, written });
+        const copied = fd.copied orelse return self.fail(at, "`{s}` is a plain view, which holds nothing to refresh; declare it CREATE MATERIALIZED VIEW to keep a copy of its source", .{written});
+        try views.append(.{ .name = written, .copied = copied });
+        if (!self.eat(.comma)) break;
+    }
+    try self.endStmt();
+    var declared = std.array_list.Managed([]const u8).init(self.arena);
+    for (self.table_fns.items) |fd| {
+        const now = self.findView(fd.name) orelse continue;
+        if (now.copied) |c| try declared.append(c.path);
+    }
+    return .{ .views = views.items, .declared = declared.items, .pos = pos };
 }
 
 /// Whether the body after `AS` starts as only a statement does, so a body missing

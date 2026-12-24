@@ -399,6 +399,7 @@ fn stmtWord(st: ast.Stmt) []const u8 {
         .call => "CALL",
         .throw => "THROW",
         .explain => "EXPLAIN",
+        .refresh => "REFRESH MATERIALIZED VIEW",
     };
 }
 

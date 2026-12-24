@@ -79,6 +79,9 @@ io_timeout_s: u32 = @intCast(@divTrunc(netconn.request_timeout_ms, 1000)),
 /// Seconds a connect may wait; null waits `io_timeout_s`.
 connect_timeout_s: ?u32 = netconn.http_connect_s,
 
+/// The tries of a read from a store that fails in passing (`retry.zig`).
+read_tries: usize = 5,
+
 /// When this is `true`, the next time this client performs an HTTPS request,
 /// it will first rescan the system for root certificates.
 next_https_rescan_certs: bool = true,

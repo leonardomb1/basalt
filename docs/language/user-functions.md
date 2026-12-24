@@ -115,3 +115,28 @@ FROM orders_open
 WHERE total > 1000
 GROUP BY customer;
 ```
+
+### Materialized views
+
+A plain view reads its source each time. A materialized one keeps a local copy of
+the file or folder it reads, for a [kernel](../tools/kernel.md#store) to serve
+queries from:
+
+```sql
+CREATE MATERIALIZED VIEW jobs_city REFRESH EVERY 1 MINUTE AS
+  SELECT * FROM 's3://vent-data/serve/jobs_city.parquet';
+```
+
+Its query is `SELECT * FROM` one path of an object store (`s3://`, `az://`), a file
+or a folder ending in `/`, with the read's `WITH (...)` options if it needs any. The
+copy is of the objects as they are, byte for byte, so a query over the view skips row
+groups and columns as it does over the source. What picks columns, filters or joins
+goes in a view that reads this one. The interval is a whole number of `SECOND`,
+`MINUTE`, `HOUR` or `DAY` (or their plurals): how often the copy is meant to be
+refreshed, and so how old it may be.
+
+`REFRESH MATERIALIZED VIEW a, b, c;` brings the copies up to date and answers a row a
+view. basalt starts no refresh by itself: whoever runs the kernel sends the statement
+as often as the views say. It needs a kernel with a store that it may write; anywhere
+else, `basalt run` included, a materialized view is read as a plain view is, from its
+source.

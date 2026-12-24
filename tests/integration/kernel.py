@@ -589,6 +589,88 @@ def scan_cache_remote(binary, base):
     o.close()
 
 
+def store_remote(binary, base):
+    """`--store` over an object store: one kernel refreshes the copies of materialized views,
+    the others read them in the source's place, sandboxed or not, while they change."""
+    tag = f"store {base.split(':')[0]}"
+    d = tempfile.mkdtemp()
+    store = os.path.join(d, "store")
+    one, many = base + "mv/one.parquet", base + "mv/years/"
+    decl = (f"CREATE MATERIALIZED VIEW one REFRESH EVERY 1 MINUTE AS SELECT * FROM '{one}';\n"
+            f"CREATE MATERIALIZED VIEW years REFRESH EVERY 1 MINUTE AS SELECT * FROM '{many}';\n")
+    refresh = "REFRESH MATERIALIZED VIEW one, years;"
+    o = Kernel(binary, "--format", "json", "-j", "4")
+    k = Kernel(binary, "--format", "json", "-j", "4", "--store", store)
+    w = Kernel(binary, "--format", "json", "--store", store, "--store-write")
+    standby = Kernel(binary, "--format", "json", "--store", store, "--store-write")
+
+    def write(n):
+        ok = True
+        for path, y in ((one, 0), (many + "2024.parquet", 2024), (many + "2025.parquet", 2025)):
+            ok = o.run(f"LOAD INTO '{path}' AS SELECT range AS id, {n} AS v, {y} AS y FROM range({250000 + n});")[1]["ok"] and ok
+        return ok
+
+    def outcomes(kernel):
+        got, st = kernel.run(refresh)
+        return [x["outcome"] for x in rows(got)], st
+
+    report(f"{tag}: the sources are written", write(1))
+    qs = [f"SELECT v, count(*) AS n, sum(id) AS s FROM '{one}' GROUP BY v;", f"SELECT y, v, count(*) AS n FROM '{many}' GROUP BY y, v ORDER BY y;",
+          f"SELECT max(id) AS m FROM '{many}2025.parquet' WHERE id % 1000 = 7;"]
+    want = [rows(o.run(q)[0]) for q in qs]
+    _, st = w.run(decl)
+    _, st2 = standby.run(decl)
+    first, st3 = outcomes(w)
+    report(f"{tag}: the first refresh copies a file and a folder", st["ok"] and st2["ok"] and first == ["copied", "copied"], (first, st3))
+    got = [k.run(q) for q in qs]
+    report(f"{tag}: a kernel that knows no view reads the copies, the rows the source gives",
+           [rows(g) for g, _ in got] == want and all(s.get("store") == {"copy": 1, "source": 0} for _, s in got), got)
+    a, b = k.run(f"SELECT * FROM '{many}1999.parquet';")[1], o.run(f"SELECT * FROM '{many}1999.parquet';")[1]
+    report(f"{tag}: a file the copied folder lacks is missing, as in the store", not a["ok"] and a["error"]["msg"] == b["error"]["msg"], (a, b))
+    again, _ = outcomes(w)
+    report(f"{tag}: a refresh with nothing new copies nothing", again == ["unchanged", "unchanged"], again)
+    write(2)
+    old = rows(k.run(qs[0])[0])
+    changed, _ = outcomes(w)
+    new = rows(k.run(qs[0])[0])
+    report(f"{tag}: a new version is read once a refresh has copied it", old == want[0] and changed == ["copied", "copied"] and new == rows(o.run(qs[0])[0]) and new != old, (old, changed, new))
+
+    pre = os.path.join(d, "prelude.sql")
+    with open(pre, "w") as f:
+        f.write(decl)
+    box = Kernel(binary, "--format", "json", "--store", store, "--sandbox", pre)
+    seen, stop, bad = set(), threading.Event(), []
+
+    def reads(kernel, q):
+        while not stop.is_set():
+            got, st = kernel.run(q)
+            if not st["ok"]:
+                bad.append(st)
+                return
+            r = rows(got)
+            if len({x["v"] for x in r}) != 1 or any(x["n"] != 250000 + x["v"] for x in r):
+                bad.append(r)
+            seen.add(r[0]["v"])
+
+    ts = [threading.Thread(target=reads, args=(k, qs[1])), threading.Thread(target=reads, args=(box, "SELECT y, v, count(*) AS n FROM years GROUP BY y, v ORDER BY y;"))]
+    for t in ts:
+        t.start()
+    for n in range(3, 9):
+        write(n)
+        outcomes(w)
+    stop.set()
+    for t in ts:
+        t.join()
+    report(f"{tag}: scripts read one whole version each while it is replaced, a sandboxed kernel's too, started before", not bad and len(seen) > 1, (bad[:2], seen))
+    waits, _ = outcomes(standby)
+    w.p.kill()
+    w.p.wait()
+    taken, _ = outcomes(standby)
+    report(f"{tag}: a second refresher is told the store is busy, and takes over once the first is killed", waits == ["busy", "busy"] and taken == ["unchanged", "unchanged"], (waits, taken))
+    for x in (o, k, standby, box):
+        x.close()
+
+
 def cost(binary):
     """Every run's status carries its `cost`: CPU time, bytes read, bytes of output and
     the row groups Parquet reads read and skipped."""
@@ -1409,5 +1491,6 @@ def main(binary):
 if __name__ == "__main__":
     if len(sys.argv) > 3 and sys.argv[2] == "--scan-remote":
         scan_cache_remote(sys.argv[1], sys.argv[3])
+        store_remote(sys.argv[1], sys.argv[3])
         sys.exit(1 if failed else 0)
     sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else os.path.join("zig-out", "bin", "basalt")))

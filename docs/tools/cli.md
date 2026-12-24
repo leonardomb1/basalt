@@ -7,7 +7,7 @@ basalt complete <script>|-|-c "<inline>" [--pos N] [--connect] [--utf16]
 basalt catalog  [--format json]
 basalt fmt      <script>|-|-c "<inline>" [--check] [--known t1,t2]
 basalt repl
-basalt kernel   [--format table|json|csv|tsv|arrow|parquet|xlsx] [-j threads] [--max-rows N] [--max-bytes SIZE] [--op-memory SIZE] [--spill-cap SIZE] [--catalog-ttl SECONDS] [--scan-cache SIZE] [--sandbox FILE]
+basalt kernel   [--format table|json|csv|tsv|arrow|parquet|xlsx] [-j threads] [--max-rows N] [--max-bytes SIZE] [--op-memory SIZE] [--spill-cap SIZE] [--catalog-ttl SECONDS] [--scan-cache SIZE] [--store DIR [--store-write [--store-keep-free SIZE] [--store-keep-old SECONDS]]] [--sandbox FILE]
 basalt version
 ```
 

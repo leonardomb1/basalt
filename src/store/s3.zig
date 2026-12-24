@@ -426,7 +426,7 @@ const ListPage = struct {
         var body: []const u8 = "";
         var prng = objstore.jitterPrng();
         const Ctx = struct { c: ListPage, q: []const []const u8, url: []const u8, out: *[]const u8 };
-        try objstore.retry(.{ .rand = prng.random(), .sleep = c.sleep }, Ctx{ .c = c, .q = q.items, .url = url.items, .out = &body }, struct {
+        try objstore.retry(.{ .rand = prng.random(), .sleep = c.sleep, .max_attempts = c.client.read_tries }, Ctx{ .c = c, .q = q.items, .url = url.items, .out = &body }, struct {
             fn attempt(x: Ctx) !objstore.Verdict {
                 const hdrs = try signedHeaders(x.c.arena, x.c.creds, .{
                     .method = "GET",
@@ -454,7 +454,7 @@ pub fn listPrefix(
     bucket: []const u8,
     prefix: []const u8,
     endpoint: ?[]const u8,
-) ![][]const u8 {
+) ![]objstore.Listed {
     const region = regionFromEnv(arena);
     const base = try bucketBase(arena, bucket, region, endpoint);
     const ctx = ListPage{
@@ -467,8 +467,10 @@ pub fn listPrefix(
         .host = base.host,
         .uri_path = base.uri_path,
     };
-    return objstore.listPages(arena, .{ .item_tag = "Key", .next_tag = "NextContinuationToken" }, ctx, ListPage.page);
+    return objstore.listPages(arena, list_spec, ctx, ListPage.page);
 }
+
+pub const list_spec = objstore.ListSpec{ .item_tag = "Key", .next_tag = "NextContinuationToken", .etag_tag = "ETag", .size_tag = "Size" };
 
 pub const part_size = 8 * 1024 * 1024;
 
@@ -1023,9 +1025,10 @@ test "a listing page that meets SlowDown is fetched again" {
         .uri_path = base.uri_path,
         .sleep = testSleep,
     };
-    const keys = try objstore.listPages(a, .{ .item_tag = "Key", .next_tag = "NextContinuationToken" }, ctx, ListPage.page);
+    const keys = try objstore.listPages(a, list_spec, ctx, ListPage.page);
     try std.testing.expectEqual(@as(usize, 1), keys.len);
-    try std.testing.expectEqualStrings("p/a.csv", keys[0]);
+    try std.testing.expectEqualStrings("p/a.csv", keys[0].name);
+    try std.testing.expect(keys[0].etag == null and keys[0].size == null);
     try std.testing.expectEqual(@as(usize, 2), srv.requests());
 }
 
@@ -1165,6 +1168,7 @@ test "multipartEtag is the MD5 of the binary part MD5s plus the part count" {
 pub const provider = objstore.Provider{
     .scheme = .s3,
     .empty_prefix = Error.S3EmptyPrefix,
+    .missing = Error.S3KeyNotFound,
     .vtable = &.{
         .parse = vtParse,
         .list_prefix = vtListPrefix,
@@ -1181,12 +1185,11 @@ fn vtParse(arena: std.mem.Allocator, url: []const u8) anyerror!objstore.Object {
     return .{ .provider = &provider, .url = o.url, .ptr = o };
 }
 
-fn vtListPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]const []const u8 {
+fn vtListPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]objstore.Listed {
     const p = try parsePrefix(url);
-    const keys = try listPrefix(arena, client, p.bucket, p.prefix, endpointFromEnv(arena));
-    const urls = try arena.alloc([]const u8, keys.len);
-    for (keys, urls) |k, *u| u.* = try msgfmt.allocPrint(arena, "s3://{s}/{s}", .{ p.bucket, k });
-    return urls;
+    const got = try listPrefix(arena, client, p.bucket, p.prefix, endpointFromEnv(arena));
+    for (got) |*o| o.name = try msgfmt.allocPrint(arena, "s3://{s}/{s}", .{ p.bucket, o.name });
+    return got;
 }
 
 fn vtRequestHeaders(ptr: *const anyopaque, arena: std.mem.Allocator, method: []const u8, range: []const u8) anyerror![]const std.http.Header {

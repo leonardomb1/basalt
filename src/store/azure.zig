@@ -798,7 +798,7 @@ const ListPage = struct {
         var body: []const u8 = "";
         var prng = objstore.jitterPrng();
         const Ctx = struct { c: ListPage, q: []const []const u8, url: []const u8, out: *[]const u8 };
-        try objstore.retry(.{ .rand = prng.random(), .sleep = c.sleep }, Ctx{ .c = c, .q = q.items, .url = url, .out = &body }, struct {
+        try objstore.retry(.{ .rand = prng.random(), .sleep = c.sleep, .max_attempts = c.client.read_tries }, Ctx{ .c = c, .q = q.items, .url = url, .out = &body }, struct {
             fn attempt(x: Ctx) !objstore.Verdict {
                 const hdrs = try signedHeaders(x.c.arena, x.c.account, x.c.cred, .{
                     .method = "GET",
@@ -825,7 +825,7 @@ pub fn listPrefix(
     prefix: []const u8,
     endpoint: ?[]const u8,
     cred: Cred,
-) ![][]const u8 {
+) ![]objstore.Listed {
     const base = try containerBase(arena, account, container, endpoint);
     const ctx = ListPage{
         .arena = arena,
@@ -836,8 +836,10 @@ pub fn listPrefix(
         .canon = try canonicalResource(arena, account, base.path),
         .cred = cred,
     };
-    return objstore.listPages(arena, .{ .item_tag = "Name", .next_tag = "NextMarker" }, ctx, ListPage.page);
+    return objstore.listPages(arena, list_spec, ctx, ListPage.page);
 }
+
+pub const list_spec = objstore.ListSpec{ .item_tag = "Name", .next_tag = "NextMarker", .etag_tag = "Etag", .size_tag = "Content-Length" };
 
 test "statusToError distinguishes causes instead of one catch-all" {
     try std.testing.expectEqual(Error.AzureAuthFailed, statusToError(403, "<Error><Code>AuthorizationFailure</Code></Error>"));
@@ -877,6 +879,7 @@ test "prefix URLs may have an empty prefix" {
 pub const provider = objstore.Provider{
     .scheme = .az,
     .empty_prefix = Error.AzureEmptyPrefix,
+    .missing = Error.AzureBlobNotFound,
     .suffix_ranges = false,
     .vtable = &.{
         .parse = vtParse,
@@ -900,13 +903,12 @@ fn vtParse(arena: std.mem.Allocator, url: []const u8) anyerror!objstore.Object {
     return .{ .provider = &provider, .url = try authed(arena, b.url, b.cred), .ptr = b };
 }
 
-fn vtListPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]const []const u8 {
+fn vtListPrefix(arena: std.mem.Allocator, client: *HttpClient, url: []const u8) anyerror![]objstore.Listed {
     const p = try parsePrefix(url);
     const t = resolve(arena, p.account);
-    const names = try listPrefix(arena, client, t.account, p.container, p.prefix, t.endpoint, t.cred);
-    const urls = try arena.alloc([]const u8, names.len);
-    for (names, urls) |n, *u| u.* = try msgfmt.allocPrint(arena, "az://{s}/{s}/{s}", .{ p.account, p.container, n });
-    return urls;
+    const got = try listPrefix(arena, client, t.account, p.container, p.prefix, t.endpoint, t.cred);
+    for (got) |*o| o.name = try msgfmt.allocPrint(arena, "az://{s}/{s}/{s}", .{ p.account, p.container, o.name });
+    return got;
 }
 
 fn vtRequestHeaders(ptr: *const anyopaque, arena: std.mem.Allocator, method: []const u8, range: []const u8) anyerror![]const std.http.Header {
@@ -1018,7 +1020,7 @@ test "a connection's SAS token rides in every request's query, with no Authoriza
 
     const urls = try vtListPrefix(a, &client, "az://tenant_sas_unit/c/dir/");
     try std.testing.expectEqual(@as(usize, 1), urls.len);
-    try std.testing.expectEqualStrings("az://tenant_sas_unit/c/dir/f.csv", urls[0]);
+    try std.testing.expectEqualStrings("az://tenant_sas_unit/c/dir/f.csv", urls[0].name);
     try std.testing.expect(std.mem.indexOf(u8, srv.line(2), "comp=list&prefix=dir%2F&" ++ sas ++ " ") != null);
 }
 

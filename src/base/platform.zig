@@ -187,6 +187,18 @@ pub fn syncDir(fd: std.posix.fd_t) std.posix.SyncError!void {
     return std.posix.fsync(fd);
 }
 
+/// The bytes this user may still write on the disk holding `path`, a folder; null where
+/// Linux does not say.
+pub fn freeBytes(path: []const u8) ?u64 {
+    if (comptime !procfs) return null;
+    const linux = std.os.linux;
+    const Statfs = extern struct { type: isize, bsize: isize, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64, fsid: [2]i32, namelen: isize, frsize: isize, flags: isize, spare: [4]isize };
+    const z = std.posix.toPosixPath(path) catch return null;
+    var st: Statfs = undefined;
+    if (linux.E.init(linux.syscall2(.statfs, @intFromPtr(&z), @intFromPtr(&st))) != .SUCCESS) return null;
+    return st.bavail *| @as(u64, @intCast(@max(if (st.frsize > 0) st.frsize else st.bsize, 0)));
+}
+
 /// The process's own CPU time (`getrusage`).
 pub const rusage = !wasm;
 

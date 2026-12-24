@@ -19,6 +19,7 @@ const eval = @import("../exec/eval.zig");
 const http_client = @import("../net/http_client.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const objstore = @import("../store/objstore.zig");
+const copies = @import("../store/copies.zig");
 const scheme = @import("../store/scheme.zig");
 const sftp = @import("../store/sftp.zig");
 const smb = @import("../store/smb.zig");
@@ -200,10 +201,33 @@ pub const Stream = struct {
             self.reader = &st.interface;
             self.name = path;
         } else if (isUrl(path)) {
-            const hf = try self.openHttp(path);
+            if (try self.attachCopy(path)) return;
+            const hf = self.openHttp(path) catch |e| {
+                if (copies.fallback(path, e)) if (try self.attachCopy(path)) return;
+                return e;
+            };
             self.backend = .{ .http = hf };
             self.name = path;
         }
+    }
+
+    /// Reads the object at `path` from its local copy where the run does
+    /// (`store/copies.zig`), named as its source is; false where it reads the source.
+    fn attachCopy(self: *Stream, path: []const u8) !bool {
+        const local = switch (copies.find(self.arena, path)) {
+            .source => return false,
+            .missing => return objstore.missing(path),
+            .copy => |c| c.local,
+        };
+        self.attachFile(std.fs.cwd().openFile(local, .{}) catch return false, path);
+        return true;
+    }
+
+    fn attachFile(self: *Stream, file: std.fs.File, name: []const u8) void {
+        self.backend = .{ .file = .{ .file = file, .fr = undefined } };
+        self.backend.file.fr = file.reader(&self.read_buf);
+        self.reader = &self.backend.file.fr.interface;
+        self.name = name;
     }
 
     fn attach(self: *Stream, path: []const u8) !void {
@@ -221,10 +245,7 @@ pub const Stream = struct {
                 file.close();
                 return explainf(error.IsDir, "`{s}` is a folder; end it with `/` to read the files in it", .{path});
             }
-            self.backend = .{ .file = .{ .file = file, .fr = undefined } };
-            self.backend.file.fr = file.reader(&self.read_buf);
-            self.reader = &self.backend.file.fr.interface;
-            self.name = path;
+            self.attachFile(file, path);
         }
     }
 

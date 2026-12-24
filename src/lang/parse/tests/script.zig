@@ -1014,3 +1014,54 @@ test "an azure connection, which has no login, is given no NAME_USER / NAME_PASS
     try testing.expectEqual(@as(usize, 1), conn.config.len);
     try testing.expectEqualStrings("sas_token", conn.config[0].key);
 }
+
+test "sql: a MATERIALIZED VIEW is a view of one stored file or folder with an interval, and REFRESH names those declared" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const prog = try parseTest(a,
+        \\CREATE MATERIALIZED VIEW x REFRESH EVERY 90 SECONDS AS SELECT * FROM 's3://b/x.csv' WITH (delimiter = ';');
+        \\create or replace materialized view y refresh every 1 day as select * from 'az://a/c/y/';
+        \\CREATE VIEW z AS SELECT id FROM x WHERE id > 1;
+        \\CREATE OR REPLACE MATERIALIZED VIEW x REFRESH EVERY 2 HOURS AS SELECT * FROM 's3://b/x2.csv';
+        \\REFRESH MATERIALIZED VIEW y, x;
+        \\SELECT * FROM y;
+    );
+    const x = prog.stmts[1].func;
+    try testing.expect(x.view and x.copied.?.every_ms == 90_000);
+    try testing.expectEqualStrings("s3://b/x.csv", x.copied.?.path);
+    try testing.expect(prog.stmts[2].func.copied.?.every_ms == std.time.ms_per_day and prog.stmts[3].func.copied == null);
+    const r = prog.stmts[5].refresh;
+    try testing.expectEqual(@as(usize, 2), r.views.len);
+    try testing.expectEqualStrings("az://a/c/y/", r.views[0].copied.path);
+    try testing.expectEqualStrings("s3://b/x2.csv", r.views[1].copied.path);
+    try testing.expect(r.views[1].copied.every_ms == 2 * std.time.ms_per_hour);
+    for (r.declared) |d| try testing.expect(!std.mem.eql(u8, d, "s3://b/x.csv"));
+
+    const head = "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 MINUTE AS ";
+    const bad = [_][2][]const u8{
+        .{ "CREATE MATERIALIZED VIEW v AS SELECT * FROM 's3://b/x';", "says how often its copy is refreshed" },
+        .{ "CREATE MATERIALIZED VIEW v REFRESH EVERY 0 MINUTES AS SELECT * FROM 's3://b/x';", "says how often its copy is refreshed" },
+        .{ "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 WEEK AS SELECT * FROM 's3://b/x';", "says how often its copy is refreshed" },
+        .{ "CREATE MATERIALIZED VIEW v REFRESH EVERY 1.5 HOURS AS SELECT * FROM 's3://b/x';", "says how often its copy is refreshed" },
+        .{ head ++ "SELECT id FROM 's3://b/x';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/x' WHERE id > 1;", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/x' LIMIT 1;", "copies one file or folder" },
+        .{ head ++ "SELECT * EXCEPT (id) FROM 's3://b/x';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/x' a JOIN 's3://b/y' b ON a.id = b.id;", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/x' UNION ALL SELECT * FROM 's3://b/y';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM '/data/x.parquet';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 'https://h/x.parquet';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/x*.parquet';", "copies one file or folder" },
+        .{ head ++ "SELECT * FROM 's3://b/${y}.parquet';", "copies one file or folder" },
+        .{ "REFRESH MATERIALIZED VIEW nope;", "unknown view `nope`" },
+        .{ "CREATE VIEW v AS SELECT 1 AS x; REFRESH MATERIALIZED VIEW v;", "is a plain view" },
+        .{ "CREATE MATERIALIZED TABLE v AS SELECT 1 AS x;", "MATERIALIZED VIEW after CREATE" },
+    };
+    for (bad) |b| {
+        var d: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        errdefer std.debug.print("{s}\n  -> {s}\n", .{ b[0], d.msg });
+        try testing.expect(std.meta.isError(parseSource(a, b[0], &d)));
+        try testing.expect(std.mem.indexOf(u8, d.msg, b[1]) != null);
+    }
+}

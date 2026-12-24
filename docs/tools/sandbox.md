@@ -14,8 +14,8 @@ any script has. It may only declare:
 
 - `CREATE CONNECTION`s to databases and stores, their credentials from `env()` or
   `secret()` as usual;
-- `CREATE VIEW`s ([Views](../language/user-functions.md#views)), the tables a
-  request reads by name;
+- `CREATE VIEW`s and `CREATE MATERIALIZED VIEW`s
+  ([Views](../language/user-functions.md#views)), the tables a request reads by name;
 - `CREATE FUNCTION`s, among them table functions a request calls with arguments;
 - `LET`s, among them table LETs whose rows the kernel holds for every request.
 
@@ -105,6 +105,8 @@ kernel. Nothing the kernel starts can lift this. It may open:
   to its first wildcard, an SFTP connection's `key_file` and `known_hosts`;
 - the CA certificates TLS verifies with (the system's, and `BASALT_CA_BUNDLE` or
   `SSL_CERT_FILE`), and `/etc/hosts` and `/etc/resolv.conf`, for name lookups;
+- the folder of its [store](kernel.md#store), given with `--store`, to read: a copy
+  refreshed later is read without a restart. A sandboxed kernel never writes it;
 - its spill folder, `$TMPDIR/basalt-sandbox-<uid>` (under `/tmp` without
   `TMPDIR`), which it makes private to the user the first time and keeps. Each run
   spills in a folder of its own under it, removed when the run ends.

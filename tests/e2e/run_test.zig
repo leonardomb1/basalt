@@ -20,4 +20,5 @@ test {
     _ = @import("avro.zig");
     _ = @import("lookup.zig");
     _ = @import("file_dml.zig");
+    _ = @import("copies.zig");
 }

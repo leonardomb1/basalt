@@ -500,7 +500,7 @@ test "openMember: an archive replaced after its directory was read is refused, n
 /// An object store whose every request carries a credential, so a test can see
 /// which hosts it reaches; only the calls a ranged read makes are implemented.
 const signed_store = struct {
-    const provider: objstore.Provider = .{ .scheme = .s3, .empty_prefix = error.Unsupported, .vtable = &.{
+    const provider: objstore.Provider = .{ .scheme = .s3, .empty_prefix = error.Unsupported, .missing = error.Unsupported, .vtable = &.{
         .parse = parse,
         .list_prefix = listPrefix,
         .request_headers = requestHeaders,
@@ -521,7 +521,7 @@ const signed_store = struct {
         return error.Unsupported;
     }
 
-    fn listPrefix(_: std.mem.Allocator, _: *HttpClient, _: []const u8) anyerror![]const []const u8 {
+    fn listPrefix(_: std.mem.Allocator, _: *HttpClient, _: []const u8) anyerror![]objstore.Listed {
         return error.Unsupported;
     }
 

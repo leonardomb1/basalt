@@ -197,7 +197,9 @@ fn usage(w: anytype) !void {
         \\  basalt repl  interactive read-eval-print loop
         \\  basalt kernel [--format FMT] [-j N] [--catalog-ttl S] [--scan-cache SIZE]
         \\               [--max-rows N] [--max-bytes SIZE] [--op-memory SIZE]
-        \\               [--spill-cap SIZE] [--sandbox FILE]
+        \\               [--spill-cap SIZE] [--sandbox FILE] [--store DIR]
+        \\               [--store-write] [--store-keep-free SIZE]
+        \\               [--store-keep-old S]
         \\               a session for a notebook: NDJSON requests on stdin, framed
         \\               results and a JSON status per script on stdout; what
         \\               database catalogs answered is kept S seconds (300), and
@@ -205,7 +207,10 @@ fn usage(w: anytype) !void {
         \\               to SIZE, while their source's version stands; with
         \\               --sandbox FILE, FILE's declarations run first, trusted,
         \\               each request may read only the tables they serve, and on
-        \\               Linux the kernel opens only the files FILE reads
+        \\               Linux the kernel opens only the files FILE reads; with
+        \\               --store DIR, what materialized views copied there is
+        \\               read in their sources' place, and with --store-write
+        \\               REFRESH MATERIALIZED VIEW renews it
         \\  basalt version  print the version and exit
         \\  basalt help  show this help
         \\

@@ -174,6 +174,7 @@ fn expandStmt(cx: *Ctx, s: ast.Stmt) Error!ast.Stmt {
         .let_table => |l| .{ .let_table = .{ .name = l.name, .pipeline = try expandPipeline(cx, l.pipeline), .pos = l.pos } },
         .print => |p| .{ .print = .{ .expr = try expandExpr(cx, p.expr, null, 0), .pos = p.pos } },
         .call => |c| try expandCallStmt(cx, c),
+        .refresh => s,
         .throw => |t| .{ .throw = .{
             .message = try expandExpr(cx, t.message, null, 0),
             .when = if (t.when) |w| try expandExpr(cx, w, null, 0) else null,
