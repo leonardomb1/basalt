@@ -345,6 +345,60 @@ test "aggregate: variance folded in two halves and merged matches one fold, and 
     try testing.expect((try Probe.init(pop).finish()) == .null);
 }
 
+test "aggregate: a lane's groups keyed by text ids and another's keyed by bytes merge alike, whichever comes first" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const in_schema = types.Schema{ .fields = &.{
+        .{ .name = "v", .ty = types.Type.init(.int).asNullable() },
+        .{ .name = "k", .ty = types.Type.init(.string).asNullable() },
+    } };
+    const out_schema = types.Schema{ .fields = &.{
+        .{ .name = "k", .ty = types.Type.init(.string).asNullable() },
+        .{ .name = "s", .ty = types.Type.init(.int).asNullable() },
+    } };
+    const fv = ast.Expr{ .field = .{ .parts = &[_][]const u8{"v"} } };
+    const aggs = [_]Aggregate.Agg{.{ .func = .sum, .arg = &fv, .ty = types.Type.init(.int).asNullable() }};
+    const n = 1000;
+    const ones = try a.alloc(?i64, n);
+    @memset(ones, 1);
+    const few = try a.alloc(?[]const u8, n);
+    const many = try a.alloc(?[]const u8, n);
+    for (few, many, 0..) |*f, *m, i| {
+        f.* = if (i % 5 == 4) null else try std.fmt.allocPrint(a, "k{d}", .{i % 5});
+        m.* = if (i % 100 == 99) null else try std.fmt.allocPrint(a, "k{d}", .{i});
+    }
+    for ([_]bool{ false, true }) |bytes_first| {
+        var strs = keytable.StrTable.init(a);
+        var sets: [2]Aggregate.GroupSet = undefined;
+        var agg: Aggregate = undefined;
+        for (&sets, [_][]const ?[]const u8{ few, many }) |*set, keys| {
+            const batch = [_]Batch{try kvBatch(a, &in_schema, ones, keys)};
+            var ts = TestSource{ .schema_ = in_schema, .batches = &batch };
+            var scan = Scan{ .src = ts.src() };
+            agg = .{ .child = .{ .scan = &scan }, .in_schema = &in_schema, .by = &.{1}, .aggs = &aggs, .out_schema = &out_schema, .state = a, .gpa = a, .strs = &strs };
+            set.* = try agg.drainSet();
+        }
+        try testing.expect(sets[0].store == .fixed and sets[1].store == .bytes);
+        if (bytes_first) std.mem.swap(Aggregate.GroupSet, &sets[0], &sets[1]);
+        var merge = try Aggregate.GroupMerge.init(a, &sets[0], &aggs);
+        defer merge.deinit();
+        for (&sets) |*set| try merge.addSet(set);
+        const out = try agg.emitSets(a, &.{try merge.result()}, null);
+        try testing.expectEqual(@as(usize, 991), out.len);
+        var seen = std.StringHashMap(i64).init(a);
+        for (0..out.len) |r| {
+            const k = out.columns[0].getValue(r);
+            try seen.putNoClobber(if (k.isNull()) "" else k.string, out.columns[1].getValue(r).int);
+        }
+        for (0..n) |i| {
+            const want: i64 = if (i < 4) 201 else 1;
+            if (i % 100 != 99) try testing.expectEqual(want, seen.get(try std.fmt.allocPrint(a, "k{d}", .{i})).?);
+        }
+        try testing.expectEqual(@as(i64, 210), seen.get("").?);
+    }
+}
+
 test "aggregate: bit_and starts from its first value, not zero, through a merge too" {
     const A = Aggregate;
     const fx = ast.Expr{ .field = .{ .parts = &[_][]const u8{"x"} } };

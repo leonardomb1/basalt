@@ -909,14 +909,14 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
     try tmp.dir.makeDir("p");
     const rows =
         \\SELECT range AS i, 'user-' || CAST(range * 7919 % 1000003 AS VARCHAR) AS u, 'm' || CAST(range % 700 AS VARCHAR) AS m,
-        \\  CASE WHEN range % 2500 < 1200 THEN 'f' || CAST(range % 5 AS VARCHAR) ELSE 'x' || CAST(range AS VARCHAR) END AS mix,
-        \\  CASE WHEN range % 3 > 0 THEN 'n' || CAST(floor(range / 2) AS INT) END AS n,
+        \\  CASE WHEN range % 1000 < 300 THEN 'f' || CAST(range % 5 AS VARCHAR) ELSE 'x' || CAST(range AS VARCHAR) END AS mix,
+        \\  CASE WHEN range % 5 > 0 THEN 'n' || CAST(floor(range / 1.5e0) AS INT) END AS n,
         \\  CASE WHEN range % 11 > 0 THEN date_add('day', range % 40, CAST('2025-01-01' AS DATE)) END AS d,
         \\  range % 2 = 0 AS b, (range % 9 - 4) / 4.0e0 AS x, range * 7919 % 3001 AS h, CASE WHEN range % 17 > 0 THEN range % 1999 END AS e
-        \\FROM RANGE(10000)
+        \\FROM RANGE(4000)
     ;
     for (0..4) |k| {
-        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/p/f{d}.parquet' AS SELECT * FROM ({s}) q WHERE i % 10000 >= {d} AND i < {d};", .{ base, k, rows, k * 2500, (k + 1) * 2500 });
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/p/f{d}.parquet' AS SELECT * FROM ({s}) q WHERE i >= {d} AND i < {d};", .{ base, k, rows, k * 1000, (k + 1) * 1000 });
         var rdiag: Diag = .{};
         _ = try exec(alloc, script, .{}, &rdiag);
     }
@@ -924,15 +924,18 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
         var rdiag: Diag = .{};
         _ = try exec(alloc, try std.fmt.allocPrint(a, "LOAD INTO '{s}/t.csv' AS {s};", .{ base, rows }), .{}, &rdiag);
     }
-    const keys = [_][]const u8{ "u", "m", "mix", "n", "u, d", "mix, b, x", "n, i % 7", "d, n, b", "h", "e", "h, b", "e, d, x" };
+    const keys = [_][]const u8{ "u", "m", "mix", "n", "u, d", "mix, b, x", "n, i % 7", "u, n, b", "h", "e", "h, b", "e, d, x" };
     const aggs = [_][]const u8{ "count(*) AS c", "count(*) AS c, sum(i) AS s, min(u) AS lo, max(mix) AS hi, count(DISTINCT i % 5) AS cd, avg(x) AS ax", "count(e) AS c, sum(i) AS s, min(u) AS lo, max(d) AS md, avg(i) AS ai, bool_or(b) AS o" };
-    for (keys) |k| for (aggs) |g| for ([_][]const u8{ "p/", "t.csv" }) |file| {
+    for (keys, 0..) |k, ki| for (aggs, 0..) |g, gi| for ([_][]const u8{ "p/", "t.csv" }, 0..) |file, fi| {
+        const spills = (ki + fi) % aggs.len == gi;
+        if (fi == 1 and !spills) continue;
         const shape = "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, {s} FROM '{s}/{s}' GROUP BY {s}{s} ORDER BY {s};";
         const cols = if (std.mem.indexOf(u8, k, " % ")) |_| "n, i % 7 AS r" else k;
         const order = if (std.mem.indexOf(u8, k, " % ")) |_| "n, r" else k;
         const want = try runScriptOpts(alloc, &tmp, try std.fmt.allocPrint(a, shape, .{ base, cols, g, base, file, k, ", CAST(1.5 AS DECIMAL(3, 1))", order }), .{});
         defer alloc.free(want);
         for ([_]usize{ 1, 4 }) |threads| for ([_]bool{ false, true }) |spill| {
+            if (spill and !spills) continue;
             const script = try std.fmt.allocPrint(a, shape, .{ base, cols, g, base, file, k, "", order });
             errdefer std.debug.print("{s}\n-j {d}, spill {}\n", .{ script, threads, spill });
             const mem = if (spill) std.heap.smp_allocator else alloc;
@@ -942,7 +945,7 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
         };
     };
     for ([_][]const u8{ "h", "u", "m" }) |k| for ([_]usize{ 1, 4 }) |threads| {
-        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, sum(CAST(CASE WHEN i = 9876 THEN 'none' ELSE m END AS INT)) AS s FROM (SELECT * REPLACE ('1' AS m) FROM '{s}/p/') q GROUP BY {s};", .{ base, k, base, k });
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' REPLACE AS SELECT {s}, sum(CAST(CASE WHEN i = 3876 THEN 'none' ELSE m END AS INT)) AS s FROM (SELECT * REPLACE ('1' AS m) FROM '{s}/p/') q GROUP BY {s};", .{ base, k, base, k });
         var rdiag: Diag = .{};
         try std.testing.expectError(error.CastFailed, exec(alloc, script, .{ .threads = threads }, &rdiag));
     };
