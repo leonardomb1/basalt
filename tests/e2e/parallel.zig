@@ -1375,6 +1375,34 @@ test "a remote Parquet file splits at row groups over coalesced ranged reads, op
     }
 }
 
+test "a remote Parquet file copied into a Parquet file as its chunks stand has its footer read once and its row groups asked for ahead" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/t.parquet' AS " ++ remote_rows ++ ";", 1, &.{});
+    try harness.checkAndRun(alloc, &tmp, "LOAD INTO '$B/want.parquet' AS SELECT s AS t, id FROM '$B/t.parquet';", 1, &.{});
+    const data = try tmp.dir.readFileAlloc(alloc, "t.parquet", 1 << 26);
+    defer alloc.free(data);
+    const want = try tmp.dir.readFileAlloc(alloc, "want.parquet", 1 << 26);
+    defer alloc.free(want);
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]bool{ false, true }) |ignore| {
+        var srv: basalt.http_fake.RangeServer = undefined;
+        try srv.start(data, ignore);
+        defer srv.stop();
+        srv.hold_ms = 2000;
+        try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/got.parquet' AS SELECT s AS t, id FROM '{s}';", .{try srv.url(a, "/t.parquet")}), 1, &.{});
+        const got = try tmp.dir.readFileAlloc(a, "got.parquet", 1 << 26);
+        try std.testing.expect(std.mem.eql(u8, want, got));
+        if (ignore) continue;
+        try expectRequests(&srv, .{ 0, 1 + 3, 0 });
+        try std.testing.expect(srv.met.load(.seq_cst) > 0);
+    }
+}
+
 test "a file whose connection is lost part way fails the run, whatever its format, and never answers from the part that came" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

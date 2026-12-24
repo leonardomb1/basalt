@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const chunkEnd = @import("folder.zig").chunkEnd;
+const driver = @import("../../exec/driver.zig");
 const parquet = @import("footer.zig");
 const thrift = @import("thrift.zig");
 const Leaf = @import("read.zig").Leaf;
@@ -99,15 +100,18 @@ pub fn plan(arena: std.mem.Allocator, rd: *const Reader, cols: []const Col) !?Pl
     return p;
 }
 
-/// Writes the planned chunks to `w`, then the footer; returns the bytes written.
+/// Writes the planned chunks to `w`, then the footer; returns the bytes written. `rd`
+/// then reads the planned columns alone. A cancelled run stops at the next row group.
 pub fn copy(arena: std.mem.Allocator, scratch: *std.heap.ArenaAllocator, rd: *Reader, p: Plan, w: *std.Io.Writer) !u64 {
     const moved = try arena.alloc([]Moved, rd.md.row_groups.len);
     try w.writeAll(parquet.magic);
     var off: u64 = parquet.magic.len;
-    for (rd.md.row_groups, moved) |g, *mv| {
+    rd.leaves = p.fetch;
+    for (moved, 0..) |*mv, gi| {
+        if (driver.aborting()) return error.Aborted;
         defer _ = scratch.reset(.retain_capacity);
         const sa = scratch.allocator();
-        const chunks = try rd.chunks(sa, g, p.fetch);
+        const chunks = try rd.chunks(sa, gi);
         const lens = try sa.alloc(usize, chunks.len);
         for (chunks, lens) |c, *n| n.* = try pageSpan(c.bytes, c.meta.num_values);
         mv.* = try arena.alloc(Moved, p.slot.len);
@@ -491,6 +495,19 @@ test "a chunk copy of every column under its own name rewrites a file basalt wro
     try writeFixture(a, src, 4, 3);
     const bytes = (try copied(a, src, &.{ .{ .field = 0, .to = "id" }, .{ .field = 1, .to = "name" }, .{ .field = 2, .to = "amt" }, .{ .field = 3, .to = "day" } })).?;
     try testing.expectEqualSlices(u8, try std.fs.cwd().readFileAlloc(a, src, 1 << 20), bytes);
+}
+
+test "a chunk copy stops at the next row group once the run is cancelled" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "src.parquet" });
+    try writeFixture(a, src, 3, 2);
+    driver.requestAbort();
+    defer driver.resetAbort();
+    try testing.expectError(error.Aborted, copied(a, src, &.{.{ .field = 0, .to = "id" }}));
 }
 
 test "pageSpan frames a chunk's pages up to its value count, ignores what follows, and refuses a cut or a short count" {

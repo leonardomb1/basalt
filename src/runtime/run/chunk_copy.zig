@@ -17,6 +17,7 @@ const localRead = @import("../connect/source.zig").localRead;
 const msgfmt = @import("../../base/msgfmt.zig");
 const planErr = @import("../env.zig").planErr;
 const pqcopy = @import("../../format/parquet/copy.zig");
+const pqheld = @import("../connect/pqheld.zig");
 const pqread = @import("../../format/parquet/read.zig");
 const pqwrite = @import("../../format/parquet/write.zig");
 const projectedFrom = @import("../pushdown/hoist.zig").projectedFrom;
@@ -27,8 +28,8 @@ const uniqueTargetColumns = @import("../connect/sink.zig").uniqueTargetColumns;
 pub fn run(env: *Env, stages: []const ast.Stage, w: ast.Write, stats: *Stats) !bool {
     const arena = env.arena;
     const path = (try localRead(env, stages[0].node.read)).form.path;
-    const rd = pqread.Reader.open(arena, path) catch return false;
-    defer rd.close();
+    const rd = pqheld.open(env, path, null) catch return false;
+    defer if (!pqheld.giveBack(env, rd)) rd.close();
     const items: []const ast.SelectItem = if (stages.len == 3) stages[1].node.select else &.{.star};
     const resolved = (try columns(env, rd.schema, items)) orelse return false;
     const p = (try pqcopy.plan(arena, rd, resolved.cols)) orelse return false;

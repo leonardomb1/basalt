@@ -229,6 +229,8 @@ pub const HelloServer = struct {
 /// `tagged` each answer carries an ETag of the bytes it is of, and from request
 /// `swap_at` on they are `later`'s, as when another writer replaces the file. Past
 /// the next `cut_after` bodies, `cut` stop half way, the connection closed under them.
+/// With `hold_ms`, an answer past the second waits up to that long for another request
+/// to come before it is given, `met` counting those one came during.
 pub const RangeServer = struct {
     listener: std.net.Server,
     data: []const u8,
@@ -245,6 +247,8 @@ pub const RangeServer = struct {
     swap_at: usize = 0,
     cut: std.atomic.Value(usize) = .init(0),
     cut_after: std.atomic.Value(usize) = .init(0),
+    hold_ms: i32 = 0,
+    met: std.atomic.Value(usize) = .init(0),
 
     pub fn start(self: *RangeServer, data: []const u8, ignore_range: bool) !void {
         self.* = .{ .listener = try listen(64), .data = data, .ignore_range = ignore_range };
@@ -267,6 +271,10 @@ pub const RangeServer = struct {
             const conn = self.listener.accept() catch return;
             defer conn.stream.close();
             if (self.stopping.load(.seq_cst)) return;
+            if (self.hold_ms > 0 and self.requests() >= 2) {
+                var fds = [_]std.posix.pollfd{.{ .fd = self.listener.stream.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+                if (std.posix.poll(&fds, self.hold_ms) catch 0 > 0) _ = self.met.fetchAdd(1, .seq_cst);
+            }
             self.answer(conn.stream) catch {};
         }
     }

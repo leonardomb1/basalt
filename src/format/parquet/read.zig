@@ -328,10 +328,7 @@ pub const Reader = struct {
                 if (n > 0) gone = bm;
                 kept = rows - n;
             }
-            if (self.src.coalesces()) {
-                const early = if (self.threshold == null) if (self.ahead) |a| try a.take(self, gi, arena) else null else null;
-                self.held = early orelse try self.fetchGroup(arena, g, self.leaves);
-            }
+            self.held = try self.fetched(arena, gi);
             const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
             for (self.outputs, 0..) |o, ci| switch (o) {
                 .leaf => |li| {
@@ -447,6 +444,14 @@ pub const Reader = struct {
     /// The most one request asks for.
     const range_cap: u64 = 64 << 20;
 
+    /// Row group `gi`'s bytes for the columns read, asked for ahead of this reader where
+    /// it shares an `Ahead`; none for a source whose chunks are read one by one.
+    fn fetched(self: *const Reader, arena: std.mem.Allocator, gi: usize) ![]const Held {
+        if (!self.src.coalesces()) return &.{};
+        if (self.threshold == null) if (self.ahead) |a| if (try a.take(self, gi, arena)) |early| return early;
+        return self.fetchGroup(arena, self.md.row_groups[gi], self.leaves);
+    }
+
     /// Fetches the chunks of `g` for `leaves` as a few ranges, adjacent and nearby
     /// chunks merged into one: each request over a network costs a round trip and
     /// restarts a cold transfer, so one range per chunk ran several times slower.
@@ -507,13 +512,13 @@ pub const Reader = struct {
         return .{ .bytes = try self.src.range(arena, start, @intCast(end - start)), .meta = meta, .start = start };
     }
 
-    /// Row group `g`'s chunks of `leaves`, as stored, fetched as a decode fetches
-    /// them; each runs to the next chunk's start (`chunkEnd`).
-    pub fn chunks(self: *Reader, arena: std.mem.Allocator, g: parquet.RowGroup, leaves: []const Leaf) ![]const Chunk {
-        self.held = if (self.src.coalesces()) try self.fetchGroup(arena, g, leaves) else &.{};
+    /// Row group `gi`'s chunks of the columns read, as stored, fetched as a decode
+    /// fetches them; each runs to the next chunk's start (`chunkEnd`).
+    pub fn chunks(self: *Reader, arena: std.mem.Allocator, gi: usize) ![]const Chunk {
+        self.held = try self.fetched(arena, gi);
         defer self.held = &.{};
-        const out = try arena.alloc(Chunk, leaves.len);
-        for (leaves, out) |lf, *c| c.* = try self.chunkOf(arena, g, lf);
+        const out = try arena.alloc(Chunk, self.leaves.len);
+        for (self.leaves, out) |lf, *c| c.* = try self.chunkOf(arena, self.md.row_groups[gi], lf);
         return out;
     }
 
