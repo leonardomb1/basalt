@@ -241,9 +241,9 @@ test "no thread starts past those the process may have, the row groups left to t
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    const data = try a.alloc(u8, 12 * 100);
+    const data = try a.alloc(u8, 40 * 100);
     @memset(data, 3);
-    const r = try readerOf(a, data, 12, 100);
+    const r = try readerOf(a, data, 40, 100);
     const before = threads_running.load(.seq_cst);
     for ([_]usize{ max_threads, max_threads - 2, 0 }, [_]usize{ 0, 2, 9 }) |busy, want| {
         threads_running.store(busy, .seq_cst);
