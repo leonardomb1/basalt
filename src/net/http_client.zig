@@ -470,7 +470,8 @@ pub fn initClient(gpa: std.mem.Allocator) HttpClient {
 /// The client every ranged read of the process goes through, whatever its thread, so a
 /// file opened after another at the same host takes over its connection. It is never
 /// closed, and its CA bundle must not be repaired, as others may be reading it: a read
-/// that needs that takes a client of its own.
+/// that needs that takes a client of its own. All it asks for are bytes a server has at
+/// hand, so one silent for `silent_s` is taken for lost and asked again.
 pub fn shared() *HttpClient {
     shared_once.call();
     return &shared_client;
@@ -481,7 +482,11 @@ var shared_once = std.once(initShared);
 
 fn initShared() void {
     shared_client = initClient(platform.gpa);
+    shared_client.io_timeout_s = silent_s;
 }
+
+/// How long a ranged read, a listing or a HEAD waits for a server's next byte.
+const silent_s = 30;
 
 /// A client of the caller's own for `url`, whose TLS handshake failed on `shared`, with
 /// the CA bundle that one lacks (`repairClient`); null when there is no more to trust.
