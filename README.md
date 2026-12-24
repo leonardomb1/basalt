@@ -309,52 +309,52 @@ lands all its rows. A query's time is its wall time less the engine's startup; a
 is something the engine cannot do (DataFusion reads no Iceberg and has no database
 connector, only Polars of the others writes lake tables, and only basalt writes SQL
 Server). The harness, its queries and the full results with memory are in
-[`bench/`](bench/README.md) ([this run](bench/results/2026-12-22-amd-ryzen-7-pro-8700ge-w-radeon-780m-gra.md)).
+[`bench/`](bench/README.md) ([this run](bench/results/2026-12-24-amd-ryzen-7-pro-8700ge-w-radeon-780m-gra.md)).
 
-| | basalt 0.19.3 | DuckDB 2.0 | ClickHouse 26.11 | Polars 2.1 | DataFusion 55 |
+| | basalt 0.19.8 | DuckDB 2.0 | ClickHouse 26.11 | Polars 2.1 | DataFusion 55 |
 |---|---|---|---|---|---|
-| startup | **1 ms**, 15 MB | 27 ms, 50 MB | 46 ms, 219 MB | 126 ms, 139 MB | 89 ms, 118 MB |
-| `count(DISTINCT)` | **18 ms** | 67 ms | 59 ms | 64 ms | 67 ms |
-| `LIKE` over long strings | **51 ms** | 79 ms | 61 ms | 62 ms | 76 ms |
-| TPC-H Q6 (filter) | 23 ms | 23 ms | 21 ms | **17 ms** | 31 ms |
-| TPC-H Q1 (aggregate) | 57 ms | **39 ms** | 73 ms | 58 ms | 74 ms |
-| TPC-H Q3 (join, top-N) | 48 ms | 42 ms | 73 ms | **26 ms** | 49 ms |
-| TPC-H Q5 (six-table join) | 56 ms | 43 ms | 68 ms | **26 ms** | 68 ms |
-| TPC-H Q18 (IN, HAVING) | 95 ms | **56 ms** | 83 ms | 61 ms | 148 ms |
-| TPC-H Q21 (EXISTS, NOT EXISTS) | 111 ms | **81 ms** | 121 ms | 111 ms | 138 ms |
-| running total, `LAG` | 66 ms | 64 ms | **59 ms** | 77 ms | 127 ms |
-| `ROLLUP` | 34 ms | **29 ms** | 47 ms | 87 ms | 58 ms |
-| `PIVOT` | 20 ms | **13 ms** | 20 ms | 16 ms | 15 ms |
-| exact median | 101 ms | **57 ms** | 81 ms | 157 ms | 99 ms |
-| Q1 over an Iceberg table | **64 ms** | 96 ms | 87 ms | 338 ms | — |
-| Q5 over an Iceberg table | **62 ms** | 101 ms | 185 ms | 328 ms | — |
-| Q1 over a Delta table | **61 ms** | 99 ms | 153 ms | 117 ms | 236 ms |
-| Q5 over a Delta table | **54 ms** | 114 ms | 157 ms | 76 ms | 217 ms |
-| `lineitem` Parquet → CSV | 1.27 s | 1.99 s | **0.47 s** | 1.28 s | 0.74 s |
-| `lineitem` Parquet → Parquet | **0.32 s** | 0.63 s | 0.71 s | 0.62 s | 1.09 s |
-| `lineitem` CSV → Parquet | 1.14 s | 1.11 s | 1.05 s | **1.01 s** | 1.18 s |
-| `lineitem` NDJSON → Parquet | **1.00 s** | 1.31 s | 1.80 s | 1.53 s | 1.68 s |
-| `lineitem` CSV.gz → Parquet | 1.78 s | 2.19 s | **1.26 s** | 1.41 s | 3.24 s |
-| `lineitem` Parquet → Iceberg | **0.79 s** | — | — | 1.78 s | — |
-| `lineitem` Parquet → Delta | **0.77 s** | — | — | 0.78 s | — |
-| `orders` PostgreSQL → Parquet | 0.47 s | **0.43 s** | 0.97 s | 1.35 s | — |
-| `orders` Parquet → PostgreSQL | **0.71 s** | 1.49 s | 3.50 s | 2.39 s | — |
-| `orders` MySQL → Parquet | **0.83 s** | 3.90 s | 0.89 s | 1.08 s | — |
-| `orders` Parquet → MySQL | **8.02 s** | 17.30 s | 10.20 s | — | — |
-| `orders` SQL Server → Parquet | **1.34 s** | — | — | 6.52 s | — |
-| `orders` Parquet → SQL Server | 1.21 s | — | — | — | — |
-| `orders` PostgreSQL → MySQL | **8.39 s** | 17.20 s | 11.00 s | — | — |
+| startup | **1 ms**, 15 MB | 28 ms, 52 MB | 47 ms, 214 MB | 126 ms, 137 MB | 92 ms, 118 MB |
+| `count(DISTINCT)` | **19 ms** | 67 ms | 67 ms | 64 ms | 64 ms |
+| `LIKE` over long strings | **51 ms** | 78 ms | 52 ms | 62 ms | 67 ms |
+| TPC-H Q6 (filter) | 24 ms | 24 ms | 21 ms | **16 ms** | 28 ms |
+| TPC-H Q1 (aggregate) | 60 ms | **40 ms** | 80 ms | 67 ms | 72 ms |
+| TPC-H Q3 (join, top-N) | 48 ms | 43 ms | 70 ms | **29 ms** | 45 ms |
+| TPC-H Q5 (six-table join) | 55 ms | 43 ms | 70 ms | **29 ms** | 64 ms |
+| TPC-H Q18 (IN, HAVING) | 93 ms | **57 ms** | 79 ms | 63 ms | 149 ms |
+| TPC-H Q21 (EXISTS, NOT EXISTS) | 112 ms | **81 ms** | 118 ms | 115 ms | 136 ms |
+| running total, `LAG` | 67 ms | **62 ms** | **62 ms** | 75 ms | 124 ms |
+| `ROLLUP` | 34 ms | **27 ms** | 45 ms | 88 ms | 60 ms |
+| `PIVOT` | 19 ms | 12 ms | 17 ms | 18 ms | **11 ms** |
+| exact median | 100 ms | **57 ms** | 70 ms | 158 ms | 92 ms |
+| Q1 over an Iceberg table | **61 ms** | 97 ms | 81 ms | 338 ms | — |
+| Q5 over an Iceberg table | **57 ms** | 93 ms | 158 ms | 324 ms | — |
+| Q1 over a Delta table | **61 ms** | 96 ms | 152 ms | 114 ms | 232 ms |
+| Q5 over a Delta table | **57 ms** | 112 ms | 179 ms | 76 ms | 214 ms |
+| `lineitem` Parquet → CSV | 1.48 s | 1.56 s | **0.47 s** | 1.12 s | 0.73 s |
+| `lineitem` Parquet → Parquet | **0.30 s** | 0.61 s | 0.71 s | 0.60 s | 1.12 s |
+| `lineitem` CSV → Parquet | 1.17 s | 1.12 s | 1.04 s | **0.97 s** | 1.20 s |
+| `lineitem` NDJSON → Parquet | **1.00 s** | 1.34 s | 1.82 s | 1.51 s | 1.69 s |
+| `lineitem` CSV.gz → Parquet | 1.78 s | 2.22 s | **1.27 s** | 1.43 s | 3.24 s |
+| `lineitem` Parquet → Iceberg | **0.78 s** | — | — | 1.80 s | — |
+| `lineitem` Parquet → Delta | **0.76 s** | — | — | 0.78 s | — |
+| `orders` PostgreSQL → Parquet | 0.47 s | **0.40 s** | 0.97 s | 1.32 s | — |
+| `orders` Parquet → PostgreSQL | **0.93 s** | 1.59 s | 3.43 s | 2.39 s | — |
+| `orders` MySQL → Parquet | **0.82 s** | 3.86 s | 0.88 s | 1.00 s | — |
+| `orders` Parquet → MySQL | **8.47 s** | 17.30 s | 10.50 s | — | — |
+| `orders` SQL Server → Parquet | **1.30 s** | — | — | 6.47 s | — |
+| `orders` Parquet → SQL Server | 1.17 s | — | — | — | — |
+| `orders` PostgreSQL → MySQL | **8.15 s** | 17.50 s | 10.70 s | — | — |
 
 basalt starts in a millisecond and holds the least memory on 15 of the 19 analytical
 queries. Lake tables and moving data are where it leads: it is the fastest on all ten
 Iceberg and Delta queries, with the least memory on each, writes Iceberg fastest and
 Delta level with Polars, and is the fastest into and out of PostgreSQL, MySQL and SQL
 Server but for reading PostgreSQL, a table both it and DuckDB read as page ranges on
-parallel connections, DuckDB a tenth faster. It copies Parquet to Parquet without
-decoding it, and is the fastest at distinct counts, `LIKE` and loading NDJSON. A file
-it writes is synced to disk before it replaces the target, which the others do not do
-and a write of `lineitem` as CSV pays for. On joins, windows, `ROLLUP` and `PIVOT` it
-is 1.12 to 2.15 times slower than the fastest engine.
+parallel connections, DuckDB a sixth faster. It copies Parquet to Parquet without
+decoding it, and is the fastest at distinct counts and loading NDJSON, level with
+ClickHouse at `LIKE`. A file it writes is synced to disk before it replaces the target,
+which the others do not do and a write of `lineitem` as CSV pays for. On joins, windows,
+`ROLLUP` and `PIVOT` it is 1.08 to 1.90 times slower than the fastest engine.
 
 ## What sets it apart
 
