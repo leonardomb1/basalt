@@ -25,6 +25,7 @@ const pagecache = @import("../../exec/pagecache.zig");
 const deflate = @import("deflate.zig");
 const inflate_mod = @import("../../base/inflate.zig");
 const varint = @import("../../base/varint.zig");
+const zstd = @import("zstd.zig");
 
 pub const Codec = enum(i32) {
     uncompressed = 0,
@@ -106,7 +107,7 @@ fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8
         .lz4_raw => try lz4Block(src, out),
         .lz4 => try lz4Hadoop(src, out),
         .gzip => try inflate(arena, src, out, .gzip),
-        .zstd => try zstdDecode(arena, src, out),
+        .zstd => try zstd.decompress(arena, src, out),
         else => unreachable,
     }
 }
@@ -154,27 +155,6 @@ fn inflate(
         .gzip => .gzip,
         .zlib => .zlib,
     }, win) catch return Error.CorruptCompressedData;
-}
-
-/// A frame's window is at most the size it decodes to, as no match reaches past the
-/// output's start, so the window is the larger of the default and `out`: a
-/// single-segment frame of a large buffer, whose window is its content size, reads.
-/// The buffer holds the window and a block besides, as the decoder requires.
-fn zstdDecode(arena: std.mem.Allocator, src: []const u8, out: []u8) Error!void {
-    const window = std.math.cast(u32, @max(std.compress.zstd.default_window_len, out.len)) orelse return Error.CorruptCompressedData;
-    const win = try arena.alloc(u8, @as(usize, window) + std.compress.zstd.block_size_max);
-    defer arena.free(win);
-    var in: std.Io.Reader = .fixed(src);
-    var d = std.compress.zstd.Decompress.init(&in, win, .{ .window_len = window });
-    d.reader.readSliceAll(out) catch return Error.CorruptCompressedData;
-    try expectExhausted(&d.reader);
-}
-
-/// `readSliceAll` stops once the destination is full, so a stream decoding to more
-/// than the page header promised would be silently truncated; one byte past the end
-/// must not be readable.
-fn expectExhausted(r: *std.Io.Reader) Error!void {
-    if (r.takeByte()) |_| return Error.CorruptCompressedData else |_| {}
 }
 
 fn snappyBlock(src: []const u8, out: []u8) Error!void {
@@ -343,7 +323,7 @@ pub fn lz4Frame(src: []const u8, out: []u8) Error!void {
 }
 
 pub fn zstdInto(arena: std.mem.Allocator, src: []const u8, out: []u8) Error!void {
-    return zstdDecode(arena, src, out);
+    return zstd.decompress(arena, src, out);
 }
 
 fn readLenExt(src: []const u8, i: *usize) Error!usize {
