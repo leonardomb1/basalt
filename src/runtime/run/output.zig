@@ -1183,7 +1183,7 @@ fn turnedJoin(env: *Env, shape: Turn) !?Pick {
         const after = try std.mem.concat(env.arena, ast.Stage, &.{ shape.joins[i + 1 ..], consumer });
         const rst = try rightStagesFor(env, st.node.join, after);
         const est = estimate.ofSide(env, rst).rows;
-        if (est) |n| if (joinorder.flippable(st) and fileSide(rst) and !later_unknown and later_max <= n / joinorder.flip_ratio and !cutsHead(shape.joins[i..])) {
+        if (est) |n| if (joinorder.flippable(st) and fileSide(rst) and !later_unknown and later_max <= n / joinorder.flip_ratio and !try cutsHead(env, shape.joins[i..])) {
             if (best == null or n > best.?.rows) best = .{ .at = i, .rows = n };
         };
         if (est) |n| later_max = @max(later_max, n) else later_unknown = true;
@@ -1194,23 +1194,31 @@ fn turnedJoin(env: *Env, shape: Turn) !?Pick {
 /// Whether a join after `span[0]` keys only on the rows held before it: no key names
 /// `span[0]`'s side or a join between, by its qualifier. As written its runtime filter
 /// cut the head (q18's IN, on `o.o_orderkey`), which a turn of
-/// `span[0]` would lose. A bare key could be either side's, and counts as held.
-fn cutsHead(span: []const ast.Stage) bool {
+/// `span[0]` would lose. A bare key is the side's whose file has a column of the name,
+/// and counts as held when no file read here does.
+fn cutsHead(env: *Env, span: []const ast.Stage) !bool {
     for (span[1..], 1..) |st, k| {
         if (st.node != .join) continue;
         const j = st.node.join;
         const reaches = for (j.left_keys) |q| {
-            if (q.parts.len < 2) continue;
             const named = for (span[0..k]) |x| {
                 if (x.node != .join) continue;
                 const xj = x.node.join;
-                if (std.mem.eql(u8, q.parts[0], if (xj.alias.len > 0) xj.alias else xj.binding)) break true;
+                if (q.parts.len < 2) {
+                    if (try sideHas(env, xj, q.last())) break true;
+                } else if (std.mem.eql(u8, q.parts[0], if (xj.alias.len > 0) xj.alias else xj.binding)) break true;
             } else false;
             if (named) break true;
         } else false;
         if (!reaches) return true;
     }
     return false;
+}
+
+/// Whether a join's right side has a column `name`, told without reading its rows.
+fn sideHas(env: *Env, j: ast.Join, name: []const u8) !bool {
+    const names = (try pushdown.bindingNames(env.arena, env.bindings, j.binding, env.tables)) orelse return false;
+    return ast.nameIn(names, name);
 }
 
 /// Whether `rst` is a local CSV or a Parquet file, or a folder (a Delta or Iceberg

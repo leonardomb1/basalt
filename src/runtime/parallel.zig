@@ -26,6 +26,7 @@ const trace = @import("../exec/trace.zig");
 const obs = @import("../exec/obs.zig");
 const driver = @import("../exec/driver.zig");
 const op = @import("../exec/op.zig");
+const Threshold = @import("../exec/value.zig").Threshold;
 const profile = @import("../exec/profile.zig");
 const spans = @import("../base/iotrace.zig");
 const pagecache = @import("../exec/pagecache.zig");
@@ -362,6 +363,9 @@ pub const LaneMem = struct {
     gpa: LaneGpa = .{},
     work: std.heap.ArenaAllocator = undefined,
     batch: std.heap.ArenaAllocator = undefined,
+    /// Where a lane's top-N publishes its running bound, for the lane's own reads to
+    /// skip by; null when no read of its can.
+    bound: ?*Threshold = null,
 
     pub fn init(self: *LaneMem) void {
         self.work = std.heap.ArenaAllocator.init(self.gpa.allocator());

@@ -20,6 +20,8 @@ pub const Threshold = struct {
     desc: bool = false,
     nulls_first: bool = false,
     full: bool = false,
+    /// More keys order the rows equal to the bound, so one of them may still beat it.
+    ties: bool = false,
     value: Value = .null,
 };
 

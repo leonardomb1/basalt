@@ -172,10 +172,10 @@ pub fn groupBeatsThreshold(
 
     if (t.desc) {
         const hi = bound(elem, meta, .max) orelse return true;
-        return cmp(hi, t.value) == .gt;
+        return cmp(hi, t.value) == .gt or (t.ties and cmp(hi, t.value) == .eq);
     }
     const lo = bound(elem, meta, .min) orelse return true;
-    return cmp(lo, t.value) == .lt;
+    return cmp(lo, t.value) == .lt or (t.ties and cmp(lo, t.value) == .eq);
 }
 
 pub const MinMax = struct { min: Value, max: Value };

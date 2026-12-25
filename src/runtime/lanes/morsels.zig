@@ -33,6 +33,7 @@ const types = @import("../../lang/types.zig");
 const runtime_filters = @import("../plan/runtime_filters.zig");
 const join_spill = @import("join_spill.zig");
 const later = @import("later.zig");
+const Threshold = @import("../../exec/value.zig").Threshold;
 
 const max_csv_morsels: usize = 1 << 16;
 
@@ -206,6 +207,7 @@ pub const Reader = struct {
     keep: std.heap.ArenaAllocator,
     held: ?HeldFile = null,
     item: ReaderSource = .{ .r = undefined, .schema_ = undefined, .own = false },
+    top: Threshold = .{},
 
     pub fn init(gpa: std.mem.Allocator) Reader {
         return .{ .gpa = gpa, .keep = .init(gpa) };
@@ -311,6 +313,10 @@ pub const Pipeline = struct {
     /// The columns of the rows it is handed that the sink reads itself, when it only
     /// picks rows of the others (`later.zig`); null when it may read any.
     reads: ?[]const usize = null,
+    /// The sink's first sort key, when it keeps only the best rows by it: a lane then
+    /// skips row groups that hold nothing better than the rows it has. It meets morsels
+    /// in order, so a row equal to its bound comes later and loses, but by other keys.
+    best: ?struct { key: usize, desc: bool, nulls_first: bool, ties: bool } = null,
     /// Set once the sink wants no more rows: every read ends, and no morsel is taken.
     stop: ?*const std.atomic.Value(bool) = null,
 };
@@ -347,7 +353,9 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
     if (ctx.p.per_lane) {
         var st = Stream{ .m = ctx.p.m, .queue = &ctx.queue, .rd = &rd, .scratch = mem.work.allocator() };
         defer st.source().close();
-        try vt.sink(ctx.snk.ptr, local, lane, try chainOver(ctx.p, st.source(), mem.work.allocator(), &rd), &st.cur_item);
+        const chain = try chainOver(ctx.p, st.source(), mem.work.allocator(), &rd);
+        mem.bound = if (rd.item.threshold != null) &rd.top else null;
+        try vt.sink(ctx.snk.ptr, local, lane, chain, &st.cur_item);
     } else while (ctx.queue.take()) |i| {
         if (vt.admit) |f| if (!f(ctx.snk.ptr, i)) break;
         const span = trace.begin("morsel", i);
@@ -388,7 +396,13 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader
     var chain = try chainOps(wa, p.errctx, p.recs, read);
     for (p.joins) |lj| chain = try buildLaneJoinChain(wa, p.errctx, lj, chain);
     try runtime_filters.wire(wa, &chain);
-    rd.item.stream.later = if (p.m.* == .parquet) try later.columns(wa, chain, p.reads) else &.{};
+    if (p.m.* == .parquet) {
+        rd.item.stream.later = try later.columns(wa, chain, p.reads);
+        if (p.best) |b| if (later.sourceOf(chain, b.key)) |name| {
+            rd.top = .{ .column = name, .desc = b.desc, .nulls_first = b.nulls_first, .ties = b.ties };
+            rd.item.threshold = &rd.top;
+        };
+    }
     return chain;
 }
 

@@ -35,6 +35,7 @@ const chainAt = @import("../plan.zig").chainAt;
 const chainOps = @import("../plan.zig").chainOps;
 const recordsOf = @import("../plan/estimate.zig").recordsOf;
 const types = @import("../../lang/types.zig");
+const Threshold = @import("../../exec/value.zig").Threshold;
 const copies = @import("../../store/copies.zig");
 
 /// One open Parquet reader as a lane source, its row groups read in batches of
@@ -47,6 +48,8 @@ pub const ReaderSource = struct {
     schema_: *const types.Schema,
     own: bool = true,
     stream: pqdecode.Stream = .{},
+    /// The running bound of a top-N over these rows, which row groups are skipped by.
+    threshold: ?*const Threshold = null,
 
     fn schemaFn(ptr: *anyopaque) types.Schema {
         const self: *ReaderSource = @ptrCast(@alignCast(ptr));
@@ -54,6 +57,7 @@ pub const ReaderSource = struct {
     }
     fn nextFn(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
         const self: *ReaderSource = @ptrCast(@alignCast(ptr));
+        if (self.threshold) |t| self.r.threshold = t;
         const b = try self.stream.next(self.r, arena);
         if (b == null and self.own) self.stream.deinit();
         return b;

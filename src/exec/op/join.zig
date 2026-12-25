@@ -344,8 +344,11 @@ const head_payload = Head{};
 /// words (or boxed), and `miss`, a row that cannot match (a NULL key, or a value no
 /// build key can equal).
 pub const Probe = struct {
+    /// Not worked out against a `JoinIndex.direct`, which hashes nothing.
     hashes: []u64,
     miss: []bool,
+    /// No row misses before it is looked up.
+    clean: bool = false,
     enc: ?keytable.Encoded = null,
     boxed: []const Value = &.{},
 };
@@ -397,6 +400,12 @@ pub const JoinIndex = struct {
     row_places: []const u32 = &.{},
     /// The distinct keys over every part, numbered `0..key_count` by `keyNumber`.
     key_count: u32 = 0,
+    /// For one fixed-width key whose words fill a good part of their range, the table
+    /// that range is: 1 + the first build row of key `direct_base + i` at `i`, 0 for
+    /// none. It takes the place of `parts` and `hashes`: a key is looked up by where it
+    /// is, and the table is smaller than one of hashed slots. Empty otherwise.
+    direct: []const u32 = &.{},
+    direct_base: i64 = 0,
 
     pub const no_place = std.math.maxInt(u32);
 
@@ -558,6 +567,7 @@ pub const JoinIndex = struct {
             enc.want = want;
             b.enc = try enc.encode(state, batch.columns, n, self.interner(state), false);
         }
+        if (!numbered and self.fixed and right_keys.len == 1) if (try self.fillDirect(&b, threads)) return self;
         const nparts: usize = if (n >= parallel_min and threads > 1) keytable.parts else 1;
         b.nc = par.chunks(n, 1 << 15);
         if (!self.fixed) b.vals = try state.alloc(Value, (b.nc + keytable.parts) * right_keys.len);
@@ -616,6 +626,69 @@ pub const JoinIndex = struct {
         self.null_keys = b.nulls;
         if (b.enc) |e| self.absent = e.absent;
         return self;
+    }
+
+    /// The words of a direct table's range at most, as many times the build's rows, which
+    /// makes it no larger than slots of them hashed; a range this short always has one.
+    const direct_spread = 4;
+    const direct_floor = 1 << 16;
+
+    /// Fills `direct`, and the chains of keys met twice, when the one key's words lie
+    /// close enough together; false, with nothing done but the nulls, when they do not.
+    fn fillDirect(self: *JoinIndex, b: *Build, threads: usize) !bool {
+        const e = b.enc.?;
+        const c = self.build_batch.columns[self.keys[0]];
+        for (b.nulls, 0..) |*nl, r| nl.* = !c.validity.get(r);
+        var lo: i64 = std.math.maxInt(i64);
+        var hi: i64 = std.math.minInt(i64);
+        for (e.keys[0..b.n], 0..) |k, r| if (!b.dropped(r)) {
+            lo = @min(lo, k);
+            hi = @max(hi, k);
+        };
+        if (hi < lo) return false;
+        const range = @as(u64, @bitCast(hi -% lo)) +| 1;
+        if (range > @min(1 << 30, @max(direct_floor, direct_spread *| b.n))) return false;
+        const t = try self.state.alloc(u32, @intCast(range));
+        @memset(t, 0);
+        self.direct = t;
+        self.direct_base = lo;
+        const lanes = if (b.n >= parallel_min) threads else 1;
+        var f = FillDirect{ .ix = self, .b = b, .keys = e.keys[0..b.n], .table = t, .share = (t.len + lanes - 1) / lanes };
+        try par.each(lanes, lanes, &f, FillDirect.one);
+        self.unique = std.mem.allEqual(u32, self.next, 0);
+        self.has_null_key = std.mem.indexOfScalar(bool, b.nulls, true) != null;
+        self.null_keys = b.nulls;
+        self.absent = e.absent;
+        return true;
+    }
+
+    /// Each lane its own stretch of the table, over every row in reverse, so prepending
+    /// leaves a key's chain in build order.
+    const FillDirect = struct {
+        ix: *JoinIndex,
+        b: *const Build,
+        keys: []const i64,
+        table: []u32,
+        share: usize,
+
+        fn one(f: *FillDirect, lane: usize) void {
+            const from = lane * f.share;
+            const next = @constCast(f.ix.next);
+            var r = f.keys.len;
+            while (r > 0) {
+                r -= 1;
+                const at: usize = @intCast(@as(u64, @bitCast(f.keys[r] -% f.ix.direct_base)));
+                if (at -% from >= f.share or f.b.dropped(r)) continue;
+                next[r] = f.table[at];
+                f.table[at] = @intCast(r + 1);
+            }
+        }
+    };
+
+    /// 1 + the first build row of key word `k` in `direct`, 0 for none.
+    pub inline fn directRow(self: *const JoinIndex, k: i64) u32 {
+        const at = @as(u64, @bitCast(k -% self.direct_base));
+        return if (at < self.direct.len) self.direct[@intCast(at)] else 0;
     }
 
     /// Whether build row `r` is in its key's chain: its key has no null and some
@@ -898,6 +971,12 @@ pub const JoinIndex = struct {
             for (miss, 0..) |*m, r| m.* = empty or anyNullKey(lb.columns, probe_keys, r);
         } else @memset(miss, false);
         if (empty) return .{ .hashes = hashes, .miss = miss };
+        if (self.direct.len > 0) {
+            const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
+            const e = try enc.?.encode(a, lb.columns, lb.len, in, true);
+            for (miss[0..e.absent.len], e.absent) |*m, x| m.* = m.* or x;
+            return .{ .hashes = hashes, .miss = miss, .enc = e, .clean = std.mem.indexOfScalar(bool, miss, true) == null };
+        }
         if (enc) |en| {
             const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
             const e = try en.encode(a, lb.columns, lb.len, in, true);
@@ -918,12 +997,14 @@ pub const JoinIndex = struct {
     }
 
     pub fn prefetch(self: *const JoinIndex, h: u64) void {
+        if (self.direct.len > 0) return;
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) return @prefetch(&pt.ints[@intCast(h & (pt.ints.len - 1))], .{ .rw = .read, .locality = 3 });
         pt.table.prefetch(h);
     }
 
     pub fn prefetchRecord(self: *const JoinIndex, h: u64) void {
+        if (self.direct.len > 0) return;
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) return;
         if (self.fixed) pt.table.prefetchRecord(h, pt.fixed) else pt.table.prefetchRecord(h, pt.boxed);
@@ -933,6 +1014,10 @@ pub const JoinIndex = struct {
     /// with `chainNext`.
     pub fn first(self: *const JoinIndex, p: Probe, r: usize) ?usize {
         if (p.miss[r]) return null;
+        if (self.direct.len > 0) {
+            const row = self.directRow(p.enc.?.keys[r]);
+            return if (row == 0) null else row - 1;
+        }
         const h = p.hashes[r];
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) {
@@ -1594,12 +1679,15 @@ pub const Join = struct {
         p.started = false;
     }
 
-    /// Whether the batch can take `stepUnique`: build keys unique, and a kind that
-    /// marks no build row and keeps each probe row at most once.
+    /// Whether the batch can take `stepUnique`: a kind that marks no build row and
+    /// keeps each probe row at most once, for its build keys are unique or, a semi or
+    /// anti join, it looks no further than whether there is one.
     fn uniqueStep(self: *const Join, ix: *const JoinIndex) bool {
-        if (!ix.unique or self.matched != null or self.shared_matched != null) return false;
+        if (self.matched != null or self.shared_matched != null) return false;
         return switch (self.kind) {
-            .inner, .left, .semi => true,
+            .inner, .left => ix.unique,
+            .semi => true,
+            .anti => !self.null_aware,
             else => false,
         };
     }
@@ -1614,17 +1702,26 @@ pub const Join = struct {
         const arena = fresh(self.state, &self.batch_mem);
         const left = self.kind == .left;
         const lidx = try arena.alloc(usize, lb.len - p.r);
-        const ridx = try arena.alloc(usize, if (self.kind == .semi) 0 else lb.len - p.r);
+        const one_side = self.kind == .semi or self.kind == .anti;
+        const ridx = try arena.alloc(usize, if (one_side) 0 else lb.len - p.r);
         const rnull = try arena.alloc(bool, if (left) lb.len - p.r else 0);
         const from = p.r;
         var n: usize = 0;
         var r = p.r;
+        if (ix.direct.len > 0 and p.probe.clean) {
+            const keys = p.probe.enc.?.keys[from..lb.len];
+            n = switch (self.kind) {
+                inline .inner, .left, .semi, .anti => |k| lookUp(k, ix, keys, from, lidx, ridx, rnull),
+                else => unreachable,
+            };
+            r = lb.len;
+        }
         while (r < lb.len) : (r += 1) {
             if (r + 16 < lb.len and !p.probe.miss[r + 16]) ix.prefetch(p.probe.hashes[r + 16]);
             if (r + 8 < lb.len and !p.probe.miss[r + 8]) ix.prefetchRecord(p.probe.hashes[r + 8]);
             const hit = ix.first(p.probe, r);
             switch (self.kind) {
-                .semi => if (hit != null) {
+                .semi, .anti => if ((hit != null) == (self.kind == .semi)) {
                     lidx[n] = r;
                     n += 1;
                 },
@@ -1643,7 +1740,42 @@ pub const Join = struct {
         }
         self.pending = null;
         const same = from == 0 and n == lb.len;
-        return self.gatherOut(out, ix, lb, lidx[0..n], if (self.kind == .semi) &.{} else ridx[0..n], if (left) rnull[0..n] else &.{}, n, same);
+        return self.gatherOut(out, ix, lb, lidx[0..n], if (one_side) &.{} else ridx[0..n], if (left) rnull[0..n] else &.{}, n, same);
+    }
+
+    /// How far ahead a direct table too large for the cache is read, and how large.
+    const direct_ahead = 24;
+    const direct_cached = 1 << 18;
+
+    /// `stepUnique`'s rows by a direct table, from row `from` on, whose keys are `keys`:
+    /// a row is written where the next one kept goes and counted only if it is kept, so
+    /// whether it is takes no branch. How many are.
+    fn lookUp(comptime kind: ast.JoinKind, ix: *const JoinIndex, keys: []const i64, from: usize, lidx: []usize, ridx: []usize, rnull: []bool) usize {
+        const far = ix.direct.len > direct_cached;
+        var n: usize = 0;
+        for (keys, 0..) |k, i| {
+            if (far and i + direct_ahead < keys.len) {
+                const at = @as(u64, @bitCast(keys[i + direct_ahead] -% ix.direct_base));
+                if (at < ix.direct.len) @prefetch(&ix.direct[@intCast(at)], .{ .rw = .read, .locality = 3 });
+            }
+            const row = ix.directRow(k);
+            lidx[n] = from + i;
+            switch (kind) {
+                .inner => {
+                    ridx[n] = row -% 1;
+                    n += @intFromBool(row != 0);
+                },
+                .left => {
+                    ridx[n] = row -| 1;
+                    rnull[n] = row == 0;
+                    n += 1;
+                },
+                .semi => n += @intFromBool(row != 0),
+                .anti => n += @intFromBool(row == 0),
+                else => comptime unreachable,
+            }
+        }
+        return n;
     }
 
     fn stepPlain(self: *Join, out: std.mem.Allocator, ix: *JoinIndex) anyerror!Batch {

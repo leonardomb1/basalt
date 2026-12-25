@@ -43,7 +43,8 @@ fn hoistableKind(k: ast.JoinKind) bool {
     };
 }
 
-fn bindingNames(
+/// The names of binding `name`'s columns, null when only running it would tell.
+pub fn bindingNames(
     arena: std.mem.Allocator,
     bindings: *const std.StringHashMap(ast.Pipeline),
     name: []const u8,

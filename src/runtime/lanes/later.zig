@@ -6,6 +6,7 @@
 //! worked out from the operators a lane built, so no plan has to agree with it.
 
 const std = @import("std");
+const ast = @import("../../lang/ast.zig");
 const op = @import("../../exec/op.zig");
 const types = @import("../../lang/types.zig");
 const exprNames = @import("../plan.zig").exprNames;
@@ -64,4 +65,43 @@ pub fn columns(arena: std.mem.Allocator, root: op.Op, reads: ?[]const usize) ![]
     };
     for (out, picked, schema.fields, 0..) |*o, p, f, i| o.* = !p and !names.contains(f.name) and schema.indexOf(f.name) == i;
     return out;
+}
+
+/// The scan's column that column `at` of what `root` yields is, unchanged or renamed,
+/// over filters, projections and joins whose rows are each made from one of its rows;
+/// null for any other.
+pub fn sourceOf(root: op.Op, at_in: usize) ?[]const u8 {
+    var at = at_in;
+    var cur = root;
+    while (true) switch (cur) {
+        .scan => |s| return (s.as orelse return null).fields[at].name,
+        .filter => |f| cur = f.child,
+        .project => |p| {
+            cur = p.child;
+            at = switch (p.cols[at].source) {
+                .passthrough => |i| i,
+                .expr => |e| return renamed(cur, e),
+            };
+        },
+        .runtime_filter => |rf| cur = rf.child,
+        inline .join, .nl_join => |j| {
+            switch (j.kind) {
+                .inner, .left, .semi, .anti, .cross => {},
+                else => return null,
+            }
+            if (at >= j.left_schema.fields.len) return null;
+            cur = j.probe;
+        },
+        else => return null,
+    };
+}
+
+/// The scan's column `e` names, when it is one column by its bare name.
+fn renamed(under: op.Op, e: *const ast.Expr) ?[]const u8 {
+    if (e.* != .field or e.field.dollar or e.field.parts.len != 1) return null;
+    var cur = under;
+    while (cur == .filter) cur = cur.filter.child;
+    if (cur != .scan) return null;
+    const s = cur.scan.as orelse return null;
+    return if (s.indexOf(e.field.last())) |i| s.fields[i].name else null;
 }

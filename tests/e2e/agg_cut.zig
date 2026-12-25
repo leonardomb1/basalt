@@ -167,7 +167,7 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
     }
 }
 
-test "a top-k cut never reads its input again for the whole aggregate: a key on most rows is cut; few keys, keys unique over the probe's sample and a filter leaving few rows keep the whole aggregate" {
+test "a top-k cut never reads its input again for the whole aggregate: a key on most rows is cut; text coded by a small dictionary, few keys, keys unique over the probe's sample and a filter leaving few rows keep the whole aggregate" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
     defer ar.deinit();
@@ -195,7 +195,7 @@ test "a top-k cut never reads its input again for the whole aggregate: a key on 
         .{ .q = "SELECT s, count(*) AS c FROM '$B/few.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 10", .path = whole_path },
         .{ .q = "SELECT s, count(*) AS c FROM '$B/cycle.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 25", .path = whole_path },
         .{ .q = "SELECT k, count(*) AS c FROM '$B/d.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = cut_path ++ "5 by count" },
-        .{ .q = "SELECT s, count(*) AS c FROM '$B/d.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 5", .path = cut_path ++ "5 by count" },
+        .{ .q = "SELECT s, count(*) AS c FROM '$B/d.parquet' GROUP BY s ORDER BY c DESC, s LIMIT 5", .path = whole_path },
         .{ .q = "SELECT s, count(*) AS c FROM '$B/t.parquet' WHERE s = 's1' OR s = 's2' GROUP BY s ORDER BY c DESC LIMIT 2", .path = whole_path },
     }) |c| {
         const q = c.q;

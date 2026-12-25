@@ -175,6 +175,7 @@ const TopNSink = struct {
             .state = mem.batch.allocator(),
             .gpa = mem.gpa.allocator(),
             .item = at,
+            .threshold = mem.bound,
         };
         const prof = self.env.profile;
         const t0 = if (prof != null) std.time.Instant.now() catch null else null;
@@ -203,6 +204,10 @@ const TopNSink = struct {
 
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
+
+fn bestOf(keys: []const op.Sort.Key) @FieldType(Pipeline, "best") {
+    return .{ .key = keys[0].idx, .desc = keys[0].desc, .nulls_first = keys[0].nulls_first, .ties = keys.len > 1 };
+}
 
 /// The best rows of `p` by `keys`, a batch of `schema`, `lim` applied; null for none.
 fn rank(env: *Env, p: Pipeline, schema: *const types.Schema, keys: []const op.Sort.Key, lim: ast.Limit, kept: std.mem.Allocator, opts: RunOptions, lanes: *usize) !?op.Batch {
@@ -243,13 +248,13 @@ pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
     if (late) |*l| {
         const pre = try chainAt(env, l.m.schema().*, l.stages);
         const keys = (try resolveAt(env, pre.out.*, shape.srt)).plan.sort;
-        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{keys[0].idx} };
+        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{keys[0].idx}, .best = bestOf(keys) };
         const won = try rank(env, p, pre.out, keys, lim, kept_arena.allocator(), opts, &lanes);
         top = if (won) |b| try topn_late.finish(env, m, fed.recs, b, opts.lanes()) else null;
         if (won != null and top == null) late = null;
     }
     if (late == null) {
-        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{ks[0].idx} };
+        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{ks[0].idx}, .best = bestOf(ks) };
         top = try rank(env, p, row_schema, ks, lim, kept_arena.allocator(), opts, &lanes);
     }
     lanes_used.* = @max(lanes_used.*, lanes);
