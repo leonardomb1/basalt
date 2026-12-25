@@ -1338,6 +1338,34 @@ pub const Encoded = struct {
     pub fn hash(self: Encoded, r: usize) u64 {
         return fixedHash(self.hkeys[r * self.nk ..][0..self.nk], self.mask(r));
     }
+
+    /// For each of `n` rows, whether its key is the one of the row before; empty when
+    /// fewer than one in `repeats_worth` of the first `repeats_tried` are, as keys in no
+    /// order seldom repeat. An `absent` row repeats none and none repeats it: its string
+    /// has no id, only a word that says nothing.
+    pub fn repeats(self: Encoded, a: std.mem.Allocator, n: usize) ![]const bool {
+        const tried = @min(n, repeats_tried);
+        var count: usize = 0;
+        for (1..@max(tried, 1)) |r| count += @intFromBool(self.repeated(r));
+        if (count * repeats_worth < tried or n == 0) return &.{};
+        const out = try a.alloc(bool, n);
+        out[0] = false;
+        if (self.nk == 1 and self.masks.len == 0 and self.absent.len == 0) {
+            for (out[1..], self.keys[1..n], self.keys[0 .. n - 1]) |*o, k, p| o.* = k == p;
+        } else for (out[1..], 1..) |*o, r| {
+            o.* = self.repeated(r);
+        }
+        return out;
+    }
+
+    inline fn repeated(self: Encoded, r: usize) bool {
+        const at = r * self.nk;
+        if (self.absent.len > 0 and (self.absent[r] or self.absent[r - 1])) return false;
+        return self.mask(r) == self.mask(r - 1) and std.mem.eql(i64, self.keys[at..][0..self.nk], self.keys[at - self.nk ..][0..self.nk]);
+    }
+
+    const repeats_tried = 256;
+    const repeats_worth = 4;
 };
 
 /// Key columns (`cols`, each of `kinds`, from `keyhash.keyKindOf`) encoded a column at
@@ -2013,4 +2041,26 @@ test "KeyBytes: equal keys encode alike, NULL apart from empty text, text split 
     const kd = try KeyBytes.encode(a, &dcol, &.{0}, &.{ 1, 0 }, 2);
     try std.testing.expectEqualStrings(kp.at(0), kd.at(0));
     try std.testing.expectEqualStrings(kp.at(1), kd.at(1));
+}
+
+test "repeats: a row whose key and nulls are the row before's, and nothing where few are" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var one = [_]i64{ 5, 5, 0, 0, 7, 7 };
+    var nulls = [_]u64{ 0, 0, 0, 1, 0, 0 };
+    var e = Encoded{ .nk = 1, .keys = &one, .hkeys = &one, .masks = &nulls, .absent = &.{} };
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, try e.repeats(a, 6));
+    e.masks = &.{};
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, true, false, true }, try e.repeats(a, 6));
+    var gone = [_]bool{ false, false, true, false, false, false };
+    e.absent = &gone;
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, true }, try e.repeats(a, 6));
+    var two = [_]i64{ 1, 2, 1, 2, 1, 3, 2, 3 };
+    e = .{ .nk = 2, .keys = &two, .hkeys = &two, .masks = &.{}, .absent = &.{} };
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false }, try e.repeats(a, 4));
+    var apart = [_]i64{ 1, 2, 3, 4, 5, 5 };
+    e = .{ .nk = 1, .keys = &apart, .hkeys = &apart, .masks = &.{}, .absent = &.{} };
+    try std.testing.expectEqual(@as(usize, 0), (try e.repeats(a, 6)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try e.repeats(a, 0)).len);
 }

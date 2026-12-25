@@ -291,7 +291,8 @@ fn noteFirst(self: *const Aggregate, parts: anytype) void {
 
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
-/// past it a batch is walked a partition at a time so probes share a table.
+/// past it a batch is walked a partition at a time so probes share a table. Rows whose
+/// key is the row before's take its group unprobed, where many are (`Encoded.repeats`).
 pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) anyerror![]GroupSet {
     var scratch = std.heap.ArenaAllocator.init(self.gpa);
     defer freeArena(&scratch);
@@ -341,7 +342,10 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
             dest[r] = 0;
         };
         if (direct) |*d| d.hits(e, tails, pidx);
-        for (hashes, tails, 0..) |*h, t, r| h.* = if (t != null) 0 else e.hash(r);
+        const again = try e.repeats(pull, b.len);
+        if (again.len > 0) {
+            for (hashes, tails, again, 0..) |*h, t, a, r| h.* = if (t != null or a) 0 else e.hash(r);
+        } else for (hashes, tails, 0..) |*h, t, r| h.* = if (t != null) 0 else e.hash(r);
 
         var groups: usize = 0;
         if (self.part_state == null) groups = parts[0].store.len else for (parts) |*pp| {
@@ -349,7 +353,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         }
         const live = try pull.alloc(u32, b.len);
         var m: usize = 0;
-        for (tails, 0..) |t, r| if (t == null and (!first or partOf(hashes[r]) == 0)) {
+        for (tails, 0..) |t, r| if (t == null and (again.len == 0 or !again[r]) and (!first or partOf(hashes[r]) == 0)) {
             live[m] = @intCast(r);
             m += 1;
         };
@@ -360,6 +364,11 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
 
         var fold = Fold(FixedStore){ .self = self, .parts = parts, .layout = layout, .tails = tails, .pidx = pidx, .dest = dest, .frozen = frozen, .direct = if (direct) |*d| d else null };
         try keytable.probe(FixedStore, .alias, &runs, 0, m, &fold);
+        for (again, 0..) |a, r| if (a) {
+            tails[r] = tails[r - 1];
+            pidx[r] = pidx[r - 1];
+            if (dest.len > 0) dest[r] = dest[r - 1];
+        };
 
         if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         if (counts_only) countRows(tails[0..b.len], self.aggs.len) else try foldRows(self, pull, b, layout, tails[0..b.len], parts, pidx[0..b.len]);
