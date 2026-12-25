@@ -5,7 +5,8 @@
 //! the join keeps the pipeline serial (`path.choose`).
 //!
 //! The left side is read into memory first, once, while it stays as small as a serial
-//! join's read-ahead (`op.default_prefetch_rows`). The right side is then run as a semi
+//! join's read-ahead (`op.default_prefetch_rows`), as its size tells or, under a filter,
+//! the share of its first rows that pass. The right side is then run as a semi
 //! join on its keys, on the lanes when there are any, skipping the row groups that hold
 //! none of them (`lanes/join.zig` `narrowMorsels`), and only the rows some left row
 //! matches are held. The join then runs as written over the two sides in memory. One
@@ -36,6 +37,7 @@ const changes = @import("../connect/changes.zig");
 const classifyLaneShape = @import("../lanes/shape.zig").classify;
 const narrowHead = @import("../lanes/join.zig").narrowHead;
 const parquetSplit = @import("../lanes/sources.zig").parquetSplit;
+const passingRows = @import("../lanes/sources.zig").passingRows;
 const msgfmt = @import("../../base/msgfmt.zig");
 const op = @import("../../exec/op.zig");
 const output = @import("output.zig");
@@ -87,7 +89,8 @@ pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used:
     const right_rows = right_est.rows orelse return null;
     const left_est = estimate.ofSide(env, stages[0..ji]);
     const left_rows = left_est.rows orelse return null;
-    if (left_rows > @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio)) return null;
+    const cap = @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio);
+    if (left_rows > cap and !try leavesFew(env, opts, stages[0..ji], left_rows, cap)) return null;
 
     const rows = try env.arena.create(std.heap.ArenaAllocator);
     rows.* = .init(env.gpa);
@@ -135,6 +138,17 @@ pub fn reads(env: *Env, st: ast.Stage, right: []const ast.Stage) !bool {
     if (keypush.disabled(st.hints) or !keypush.rightMayNarrow(st.node.join)) return false;
     if (!try keypush.parquetSide(env, right) or right[0].hints.len > 0) return false;
     return (estimate.ofSide(env, right).rows orelse 0) >= min_rows;
+}
+
+/// Whether the filters of the left side `left`, a read of `rows` rows, leave no more than
+/// `cap` of them, going by the first it reads.
+fn leavesFew(env: *Env, opts: RunOptions, left: []const ast.Stage, rows: u64, cap: u64) !bool {
+    if (left[0].node != .read) return false;
+    for (left[1..]) |st| {
+        if (st.node == .filter) break;
+    } else return false;
+    const w = ast.Write{ .connector = "", .form = null, .target = "", .mode = .append };
+    return try passingRows(env, left, w, opts, rows, op.default_prefetch_rows) <= cap;
 }
 
 /// Where the first join of `stages` is, past filters and selects alone.
