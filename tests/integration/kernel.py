@@ -925,6 +925,11 @@ def byte_cap(binary):
         report(f"max_bytes: an endless {fmt} result stops within 1000 bytes and says it was cut",
                st["ok"] and st.get("truncated") is True and k.results and k.results[0][0]["truncated"] is True
                and 0 < len(data) <= 1000 + slack and st["results"][0]["rows"] > 0 and time.time() - t0 < 10, (len(data), st))
+    uneven = "SELECT CASE WHEN range % 7 = 3 THEN repeat('x', 60) ELSE CAST(range AS STRING) END AS s FROM RANGE(60000);"
+    whole, _ = k.run(uneven)
+    cuts = [(m, k.run(uneven, max_bytes=m)[0]) for m in range(100, 400, 7)]
+    holed = [(m, d[-60:]) for m, d in cuts if not whole.startswith(d)]
+    report("max_bytes: a cut result is the first rows, no later row that still fits after one that did not", not holed, holed[:2])
     data, st = k.run("SELECT range FROM RANGE(3);", max_bytes="1KB")
     report("max_bytes: a result that fits is whole and not cut", st["ok"] and st.get("truncated") is False and data == b"range\n0\n1\n2\n", (data, st))
     data, st = k.run("SELECT range FROM RANGE(3);", max_bytes=0)
@@ -943,6 +948,32 @@ def byte_cap(binary):
     p = subprocess.run([binary, "kernel", "--format", "parquet", "--max-bytes", "1KB"], capture_output=True, text=True, input="")
     report("--max-bytes: a kernel whose results are laid out when they close refuses it",
            p.returncode == 2 and "--max-bytes counts a result's bytes as they are written" in p.stderr, p.stderr)
+
+
+def capped_reads(binary):
+    """A row cap and a LIMIT end the read of a large file with the rows they want, on
+    every lane count, and give the same rows at each."""
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "big.parquet")
+    k1, k4 = (Kernel(binary, "--format", "csv", "-j", j) for j in ("1", "4"))
+    _, st = k1.run(f"LOAD INTO '{p}' AS SELECT range AS id, range % 1000 AS g, 'v' || CAST(range AS STRING) AS s FROM RANGE(4000000);")
+    size = os.path.getsize(p)
+    for what, q, kw, few in (
+        ("max_rows over a plain read", f"SELECT * FROM '{p}';", {"max_rows": 100}, True),
+        ("max_rows over a filter", f"SELECT id, s FROM '{p}' WHERE g < 500;", {"max_rows": 1000}, True),
+        ("max_bytes over a filter", f"SELECT id, s FROM '{p}' WHERE g < 500;", {"max_bytes": 5000}, True),
+        ("LIMIT past a filter that keeps much", f"SELECT id, s FROM '{p}' WHERE g > 3 LIMIT 50 OFFSET 7;", {}, True),
+        ("LIMIT past a filter that keeps little", f"SELECT id, s FROM '{p}' WHERE g = 7 LIMIT 3000;", {}, False),
+        ("LIMIT of more rows than there are", f"SELECT id, s FROM '{p}' WHERE g = 7 LIMIT 5000;", {}, False),
+        ("LIMIT past a join", f"SELECT a.id, b.s FROM '{p}' a JOIN (SELECT * FROM '{p}' WHERE id < 100) b ON a.g = b.id LIMIT 90;", {}, False),
+    ):
+        one, s1 = k1.run(q, **kw)
+        four, s4 = k4.run(q, **kw)
+        read = (s4.get("cost") or {}).get("bytes_read", size)
+        report(f"capped reads: {what} gives the rows one lane gives" + (", reading a part of the file" if few else ""),
+               st["ok"] and s1["ok"] and s4["ok"] and one == four and len(four) > 100 and s1["truncated"] == s4["truncated"] and (not few or read < size / 3), (len(one), len(four), read, size, s4))
+    k1.close()
+    k4.close()
 
 
 def run_limits(binary):
@@ -1531,6 +1562,7 @@ def main(binary):
     sandbox_files(binary)
     memory_limits(binary)
     byte_cap(binary)
+    capped_reads(binary)
     run_limits(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")

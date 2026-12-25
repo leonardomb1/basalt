@@ -126,6 +126,7 @@ const StdoutSink = struct {
         };
         self.mu.lock();
         defer self.mu.unlock();
+        if (c.truncated) return;
         const room = c.max - c.kept;
         var take: usize = @intCast(@min(room, b.len));
         if (b.len > room) {
