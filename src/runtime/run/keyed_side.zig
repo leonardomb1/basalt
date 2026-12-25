@@ -6,7 +6,10 @@
 //!
 //! The left side is read into memory first, once, while it stays as small as a serial
 //! join's read-ahead (`op.default_prefetch_rows`), as its size tells or, under a filter,
-//! the share of its first rows that pass. The right side is then run as a semi
+//! the share of its first rows that pass; and under a filter up to `max_left_rows` where
+//! the join does not turn around (`plan/joinorder.zig`), which reads the right side once
+//! and holds none of it. Of a chain of joins each is taken in turn, what the joins before
+//! it leave being the next one's left side. The right side is then run as a semi
 //! join on its keys, on the lanes when there are any, skipping the row groups that hold
 //! none of them (`lanes/join.zig` `narrowMorsels`), and only the rows some left row
 //! matches are held. The join then runs as written over the two sides in memory. One
@@ -49,6 +52,14 @@ const types = @import("../../lang/types.zig");
 /// its own.
 const min_rows: u64 = 1 << 16;
 
+/// The right side's rows from which holding them all costs more than sampling the left
+/// side's filter, holding what passes and reading the right side for its keys.
+const costly_rows: u64 = if (@import("builtin").is_test) 1 << 17 else 1 << 22;
+
+/// The most rows of a filtered left side held for its keys, where the join would hold the
+/// right side whole otherwise.
+const max_left_rows: u64 = 8 << 20;
+
 /// The pipeline over the two sides held in memory, which `drop` lets go of once it ran.
 pub const Keyed = struct {
     stages: []const ast.Stage,
@@ -79,18 +90,24 @@ pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used:
         .ref => |name| if (!env.materialized.contains(name)) return null,
         else => return null,
     }
-    const ji = 1 + (firstJoin(stages[1..]) orelse return null);
+    if (classifyLaneShape(stages)) |s| if (s == .sink) return null;
+    const ji = (try joinToKey(env, stages)) orelse return null;
     const st = stages[ji];
     const j = st.node.join;
-    if (classifyLaneShape(stages)) |s| if (s == .sink) return null;
     const right = try plan.rightStagesFor(env, j, stages[ji + 1 .. stages.len - 1]);
-    if (!try reads(env, st, right)) return null;
     const right_est = estimate.ofSide(env, right);
     const right_rows = right_est.rows orelse return null;
     const left_est = estimate.ofSide(env, stages[0..ji]);
-    const left_rows = left_est.rows orelse return null;
-    const cap = @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio);
-    if (left_rows > cap and !try leavesFew(env, opts, stages[0..ji], left_rows, cap)) return null;
+    const small = @min(op.default_prefetch_rows, right_rows / joinorder.flip_ratio);
+    const large = @min(max_left_rows, right_rows / joinorder.flip_ratio);
+    const turns = joinorder.flippable(st) and joinorder.orderFreeIn(env, stages[ji + 1 ..]) and joinorder.decide(left_est, right_est, try plan.joinSpillAt(env, st.hints)) != null;
+    const cap = if (left_est.rows) |n| blk: {
+        if (n <= small) break :blk small;
+        if (right_rows < costly_rows) return null;
+        const passing = (try passingLeft(env, opts, stages[0..ji], n)) orelse return null;
+        if (passing > small and (turns or passing > large)) return null;
+        break :blk if (passing > small) large else small;
+    } else if (stages[0].node == .ref) large else return null;
 
     const rows = try env.arena.create(std.heap.ArenaAllocator);
     rows.* = .init(env.gpa);
@@ -105,7 +122,7 @@ pub fn apply(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used:
 
     const left = try env.arena.dupe(ast.Stage, stages[0..ji]);
     if (left[0].hints.len == 0) left[0] = try narrowHead(env, left[0], stages[1 .. stages.len - 1]);
-    const lm = (try hold(env, opts, left, held.names[0], left_est, .{ .rows = op.default_prefetch_rows, .bytes = op.default_prefetch_bytes }, rows, lanes_used, batch_arena)) orelse return null;
+    const lm = (try hold(env, opts, left, held.names[0], left_est, .{ .rows = cap, .bytes = @max(op.default_prefetch_bytes, env.op_memory / 8) }, rows, lanes_used, batch_arena)) orelse return null;
     const semi = (try semiOnKeys(env, opts, st, lm, right, held.names[1], stages[0].pos)) orelse return null;
     const cut = try std.mem.concat(env.arena, ast.Stage, &.{ right, &.{.{ .node = .{ .join = semi }, .pos = st.pos }} });
     const side = if (j.alias.len > 0) j.alias else j.binding;
@@ -140,15 +157,33 @@ pub fn reads(env: *Env, st: ast.Stage, right: []const ast.Stage) !bool {
     return (estimate.ofSide(env, right).rows orelse 0) >= min_rows;
 }
 
-/// Whether the filters of the left side `left`, a read of `rows` rows, leave no more than
-/// `cap` of them, going by the first it reads.
-fn leavesFew(env: *Env, opts: RunOptions, left: []const ast.Stage, rows: u64, cap: u64) !bool {
-    if (left[0].node != .read) return false;
+/// The join of `stages` whose right side is to be read for the keys before it: the first,
+/// or, over a head in memory, one after joins with sides in memory too, as those this
+/// read already are. So each large file of a chain is read for the few rows the joins
+/// before it leave.
+fn joinToKey(env: *Env, stages: []const ast.Stage) !?usize {
+    const held = stages[0].node == .ref;
+    for (stages[1 .. stages.len - 1], 1..) |st, i| {
+        if (st.node != .join) {
+            if (!analyze.isMap(st.node, false)) return null;
+            continue;
+        }
+        const right = try plan.rightStagesFor(env, st.node.join, stages[i + 1 .. stages.len - 1]);
+        if (try reads(env, st, right)) return i;
+        if (!held or right.len == 0 or right[0].node != .ref or !env.materialized.contains(right[0].node.ref)) return null;
+    }
+    return null;
+}
+
+/// The rows that the filters of the left side `left`, a read of `rows`, are likely to
+/// leave, going by the first it reads; null for one that filters none.
+fn passingLeft(env: *Env, opts: RunOptions, left: []const ast.Stage, rows: u64) !?u64 {
+    if (left[0].node != .read) return null;
     for (left[1..]) |st| {
         if (st.node == .filter) break;
-    } else return false;
+    } else return null;
     const w = ast.Write{ .connector = "", .form = null, .target = "", .mode = .append };
-    return try passingRows(env, left, w, opts, rows, op.default_prefetch_rows) <= cap;
+    return try passingRows(env, left, w, opts, rows, op.default_prefetch_rows);
 }
 
 /// Where the first join of `stages` is, past filters and selects alone.

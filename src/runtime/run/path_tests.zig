@@ -810,3 +810,35 @@ test "a sort or top-N over a join prints the same rows in the same order at ever
         try testing.expect(std.mem.count(u8, want.?, "\n") > 500);
     }
 }
+
+test "a chain of joins reads each large file for the few rows the joins before it leave, the rows and their order the written chain's" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{ "a.parquet", "b.parquet", "c.parquet" }) |n| try writeParquet(a, try std.fs.path.join(a, &.{ base, n }), 200_000, 10_000);
+    const chains = [_]struct { []const u8, usize }{
+        .{ "SELECT a.id, b.v, c.g FROM '$B/a.parquet' a JOIN '$B/b.parquet' b ON b.id = a.id$W JOIN '$B/c.parquet' c ON c.id = b.id$W WHERE a.v = 3 AND a.id < 20000 ORDER BY b.v DESC, a.id LIMIT 500", 2 },
+        .{ "SELECT a.id, b.v, c.g FROM '$B/a.parquet' a JOIN '$B/b.parquet' b ON b.id = a.id$W LEFT JOIN '$B/c.parquet' c ON c.id = a.id AND c.v = 3$W WHERE a.v = 3 AND a.id < 20000 ORDER BY a.id", 2 },
+        .{ "SELECT a.id, b.g FROM '$B/a.parquet' a JOIN '$B/b.parquet' b ON b.id = a.id$W WHERE a.v = 3 AND a.id < 20000", 1 },
+        .{ "SELECT a.id, b.g FROM '$B/a.parquet' a JOIN '$B/b.parquet' b ON b.id = a.id$W WHERE a.v > 0", 0 },
+    };
+    for (chains) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const here = try std.mem.replaceOwned(u8, a, c[0], "$B", base);
+        const q = try std.mem.replaceOwned(u8, a, here, "$W", "");
+        const plain = try std.mem.replaceOwned(u8, a, here, "$W", " WITH (key_pushdown = false, join_order = 'written')");
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q }), 4, true);
+        errdefer std.debug.print("{s}\n", .{printed});
+        try testing.expectEqual(c[1], std.mem.count(u8, printed, "semi on "));
+        var want: ?[]const u8 = null;
+        for ([_][]const u8{ plain, q, q, q }, [_]usize{ 1, 1, 2, 4 }) |x, threads| {
+            _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, x }), threads, false);
+            const got = try tmp.dir.readFileAlloc(a, "out.csv", 64 << 20);
+            if (want) |w| try testing.expect(std.mem.eql(u8, w, got)) else want = got;
+        }
+        try testing.expect(std.mem.count(u8, want.?, "\n") > 500);
+    }
+}
