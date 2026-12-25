@@ -161,10 +161,23 @@ pub const SumDecimal = struct {
     }
     /// Narrow cells at the sum's own scale, added as whole numbers; false for others.
     pub fn addCells(s: *State, cells: []const i64, scale: u8, cx: Ctx) bool {
-        if (scale != cx.out.scale) return false;
+        if (!cellsAt(scale, cx)) return false;
         s.s += wideSum(cells);
         s.n += @intCast(cells.len);
         return true;
+    }
+    /// Whether a narrow cell at `scale` adds as the whole number it is (`addCell`).
+    pub fn cellsAt(scale: u8, cx: Ctx) bool {
+        return scale == cx.out.scale;
+    }
+    pub const addCell = addCellTo(State);
+    fn addCellTo(comptime S: type) fn (*S, i64) callconv(.@"inline") void {
+        return struct {
+            inline fn f(s: *S, x: i64) void {
+                decimal_ops.addWhole(&s.s, x);
+                s.n += 1;
+            }
+        }.f;
     }
     pub fn remove(s: *State, x: Decimal, cx: Ctx) !void {
         const u = (decimal.rescaleTo(x, cx.out.scale) orelse return decimal_ops.decimalOverflow()).unscaled;
@@ -237,11 +250,15 @@ pub const AvgDecimal = struct {
     }
     /// Narrow cells at the argument's own scale, added as whole numbers.
     pub fn addCells(s: *State, cells: []const i64, scale: u8, cx: Ctx) bool {
-        if (scale != cx.ty.scale) return false;
+        if (!cellsAt(scale, cx)) return false;
         s.s += wideSum(cells);
         s.n += @intCast(cells.len);
         return true;
     }
+    pub fn cellsAt(scale: u8, cx: Ctx) bool {
+        return scale == cx.ty.scale;
+    }
+    pub const addCell = SumDecimal.addCellTo(State);
     pub fn merge(d: *State, s: *const State, _: Ctx) !void {
         d.s += s.s;
         d.f += s.f;

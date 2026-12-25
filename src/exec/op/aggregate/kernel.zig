@@ -145,12 +145,21 @@ pub fn make(comptime Op: type) Kernel {
             switch (lanes(Op.In)[@intFromEnum(c.ty.kind)]) {
                 inline else => |l| if (comptime l == .slow) unreachable else if (comptime read.laneKind(Op.In, l)) |kind| {
                     if (comptime kind != .decimal) return foldRowsLoop(kind, .any, tails, off, c, rows, all);
+                    if (comptime @hasDecl(Op, "addCell")) if (all and c.data == .d64) {
+                        const v = column.decimals(c).narrow;
+                        if (Op.cellsAt(v.scale, rows.cx)) return foldCells(tails, off, @ptrCast(v.cells[0..tails.len]));
+                    };
                     return switch (read.layoutOf(c)) {
                         inline .wide, .narrow => |lay| foldRowsLoop(kind, lay, tails, off, c, rows, all),
                         .any => unreachable,
                     };
                 } else unreachable,
             }
+        }
+
+        /// Whole-number cells, each into its row's group.
+        fn foldCells(tails: []const ?[*]u8, off: usize, cells: []const i64) void {
+            for (tails, cells) |t, x| if (t) |tp| Op.addCell(st(tp + off), x);
         }
 
         inline fn foldRowsLoop(comptime kind: types.TypeKind, comptime lay: read.Layout, tails: []const ?[*]u8, off: usize, c: column.Column, rows: Rows, all: bool) anyerror!void {
@@ -188,6 +197,12 @@ pub fn make(comptime Op: type) Kernel {
                 pub inline fn put(self: @This(), r: usize, d: Decimal) eval.EvalError!void {
                     const tp = self.tails[r] orelse return;
                     try @call(.always_inline, Op.add, .{ st(tp + self.off), d, if (needs_alloc) self.rows.at(r) else self.rows.cx });
+                }
+                pub fn all(self: @This(), cells: []const i64, scale: u8) bool {
+                    if (comptime !@hasDecl(Op, "addCell")) return false;
+                    if (!Op.cellsAt(scale, self.rows.cx)) return false;
+                    foldCells(self.tails, self.off, cells);
+                    return true;
                 }
             };
             return eval.decFold(rows.cx.scratch, e, b, Sink{ .tails = tails, .off = off, .rows = rows });
