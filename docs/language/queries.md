@@ -90,6 +90,11 @@ does not order its rows (a table has none). `DISTINCT` keeps the first row per
 key in input order at any `-j`. Add `ORDER BY` whenever the order is part of
 the answer.
 
+A `LIMIT` without `ORDER BY` gives the first rows in that order, and ends the read once it
+has them: past a filter or a join it starts on one lane and brings in more while rows are
+still missing, so a filter that few rows pass is read on all of them. A kernel's `max_rows`
+and `max_bytes` end a read the same way.
+
 An `ORDER BY` whose input passes `--op-memory` sorts it in pieces: each piece is
 written as a sorted run to the scratch directory and the runs are merged as rows
 are read out. A piece counts its rows and what ordering them takes (the sort keys

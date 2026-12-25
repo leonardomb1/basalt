@@ -282,7 +282,12 @@ cap's rows, what comes before them is read into memory first the same way, and
 each of those files is read under a filter by the keys the held rows hold: a row of
 theirs whose key no held row has can match none, so it is dropped as it is read
 rather than indexed (TPC-H Q21: two 6M-row lineitem indexes cut to 360K and 250K
-rows for the 76K rows its joins leave). Any other lane pipeline probes with its head read in every lane and
+rows for the 76K rows its joins leave).
+
+An `ORDER BY` after a join, with or without a `LIMIT`, sorts the joined rows on every
+lane, its first join's side chosen by their sizes as a serial run chooses it, so rows it
+ranks alike come in the same order at every `-j`; after two inner joins in a row, which a
+serial run may take in another order, it is serial. Any other lane pipeline probes with its head read in every lane and
 keeps the written order, a chain of joins included when none is a right or full join
 — a right side too big for the lanes sends the pipeline back to the serial plan,
 where the choice is made. Key pushdown follows the sides: a SQL right side streamed through an
@@ -407,8 +412,12 @@ alone. A Parquet right side skips in two ways. Turned around (see
 that streams, on the lanes if any, skipping as a left one does. Otherwise, as when the query
 keeps its rows' order, the left side is read into memory first and the right side
 is read for its keys, holding only the rows that match one, whether or not a row
-group can be skipped; the join
-then runs over the two, the same rows in the same order at any `-j`. That takes a single
+group can be skipped. A left side is small enough for that by its own size or, before a
+right side of 4M rows or more, by what its filter leaves, going by its first rows: 100,000
+rows, or 8M where the right side would be held whole otherwise, and never more than a
+quarter of the right side's. In a chain of joins the rows one leaves are the next one's
+left side, so a few filtered rows joined to two large files hold neither. The join
+then runs over the two sides held, the same rows in the same order at any `-j`. That takes a single
 Parquet file, or a local Delta or Iceberg table, of 65,536 rows or more, and a left
 side of a quarter of its rows or fewer, within the read-ahead's
 limits; matching rows past `--op-memory` run the join as written. No side reads less of a row group it
