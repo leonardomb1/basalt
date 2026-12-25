@@ -729,3 +729,45 @@ test "a split-parallel union shown on stdout is one result, as the serial union 
         };
     }
 }
+
+test "a filtered join turns around alike over local files, the objects of a store and their local copies" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const copies = @import("../../store/copies.zig");
+    const copies_refresh = @import("../../store/copies_refresh.zig");
+    var srv: @import("../../testing/http_fake.zig").BucketServer = undefined;
+    try srv.start(testing.allocator);
+    defer srv.stop();
+    try srv.use(a);
+    var views: [2]copies_refresh.View = undefined;
+    for ([_][]const u8{ "big.parquet", "wide.parquet" }, &views) |name, *v| {
+        const file = try std.fs.path.join(a, &.{ base, name });
+        try writeParquet(a, file, 300_000, 10_000);
+        try srv.put(name, try tmp.dir.readFileAlloc(a, name, 64 << 20));
+        v.* = .{ .name = name, .path = try msgfmt.allocPrint(a, "s3://buck/{s}", .{name}), .every_ms = 60_000 };
+    }
+    defer copies.stop();
+    defer copies_refresh.disallow();
+    const q = "SELECT w.g, COUNT(*) AS n, SUM(w.id) AS t FROM '$P/big.parquet' b JOIN '$P/wide.parquet' w ON b.id = w.id WHERE b.v = 3 GROUP BY w.g";
+    var want: ?[]const u8 = null;
+    for ([_][]const u8{ base, "s3://buck", "s3://buck" }, 0..) |from, i| {
+        if (i == 2) {
+            try copies.use(testing.allocator, try std.fs.path.join(a, &.{ base, "store" }));
+            copies_refresh.allow(0, 60_000);
+            for (try copies_refresh.refresh(a, &views, &.{ views[0].path, views[1].path })) |r| try testing.expect(r.outcome == .copied);
+            copies.beginRun();
+        }
+        const here = try std.mem.replaceOwned(u8, a, q, "$P", from);
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, here }), 4, true);
+        errdefer std.debug.print("{s}\n", .{printed});
+        try testing.expect(std.mem.indexOf(u8, printed, "that join turned around") != null);
+        _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s} ORDER BY w.g;", .{ base, here }), 4, false);
+        const got = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16);
+        if (want) |x| try testing.expectEqualStrings(x, got) else want = got;
+    }
+    try testing.expectEqual(copies.Counts{ .copy = 2 }, copies.counts().?);
+}

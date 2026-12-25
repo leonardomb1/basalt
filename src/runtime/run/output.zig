@@ -503,7 +503,7 @@ fn keySource(env: *Env, stages: []const ast.Stage, binding: []const u8, lk: ast.
         if (best == null or rows < best.?.rows) best = .{ .join = j0, .side = side, .col = col, .rows = rows };
     }
     if (lo != 1 or stages[0].node != .read or lk.parts.len != 1) return best;
-    const head = offlineSchema(env.arena, stages[0].node.read, stages[0].hints, env.tables) orelse return best;
+    const head = columnsOf(env, stages[0].node.read, stages[0].hints) orelse return best;
     if (head.indexOf(lk.last()) == null) return best;
     for (stages[1..at], 1..) |st, k| {
         if (st.node != .join or st.node.join.kind == .semi or st.node.join.kind == .anti) continue;
@@ -1265,7 +1265,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
         else => return null,
     };
     var own = std.array_list.Managed(?types.Schema).init(env.arena);
-    if (pre[0].node == .read) try own.append(offlineSchema(env.arena, pre[0].node.read, pre[0].hints, env.tables));
+    if (pre[0].node == .read) try own.append(columnsOf(env, pre[0].node.read, pre[0].hints));
     for (pre[1..], 1..) |st, i| if (st.node == .join) try own.append(try sideSchema(env, st.node.join, pre[i + 1 ..]));
 
     var seen = std.StringHashMap(void).init(env.arena);
@@ -1292,13 +1292,20 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
     return try out.toOwnedSlice();
 }
 
+/// The columns of the file `rd` reads, a remote Parquet file's by the footer its read
+/// goes on from; null when only the read tells.
+fn columnsOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) ?types.Schema {
+    if (offlineSchema(env.arena, rd, hints, env.tables)) |s| return s;
+    return if (rd.form == .path and hints.len == 0 and std.mem.eql(u8, rd.connector, "csv")) pqheld.schema(env, rd.form.path) else null;
+}
+
 /// A joined side's columns when it is a file read with only filters and selects after
 /// it (a subquery's renamed keys, as an EXISTS's).
 fn sideSchema(env: *Env, j: ast.Join, after: []const ast.Stage) !?types.Schema {
     const rst = try rightStagesFor(env, j, after);
     if (rst.len == 0 or rst[0].node != .read) return null;
     for (rst[1..]) |x| if (x.node != .filter and x.node != .select) return null;
-    const sch = offlineSchema(env.arena, rst[0].node.read, rst[0].hints, env.tables) orelse return null;
+    const sch = columnsOf(env, rst[0].node.read, rst[0].hints) orelse return null;
     for (rst[1..]) |x| if (x.node == .select) {
         var ad = analyze.Diag{};
         const ch = analyze.resolveChain(env.arena, sch, rst[1..], env.params_expr, &ad) catch return null;

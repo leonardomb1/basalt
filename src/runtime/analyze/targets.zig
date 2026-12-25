@@ -17,6 +17,7 @@ const xmlread = @import("../../format/xml/read.zig");
 const xmlwrite = @import("../../format/xml/write.zig");
 const recordswrite = @import("../../format/records/write.zig");
 const fail = @import("../analyze.zig").fail;
+const copies = @import("../../store/copies.zig");
 const folder = @import("../../store/folder.zig");
 const ftp = @import("../../store/ftp.zig");
 const pqdecode = @import("../../format/parquet/read.zig");
@@ -729,7 +730,8 @@ fn recordLanes(call: ast.BuiltinRead) bool {
 
 /// A local CSV header, parquet footer, Parquet folder's first file, workbook's first
 /// pass or JSON file's (or JSON folder's first file's) sampled rows, as the run reads
-/// them; everything else stays unresolved.
+/// them, an object's this run reads from its local copy (`store/copies.zig`) too;
+/// everything else stays unresolved.
 pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.Hint, tables: ?*lake.Memo) ?types.Schema {
     if (std.mem.eql(u8, rd.connector, "unit")) {
         if (rd.form == .values) return switch (@import("../connect/values.zig").schemaOf(arena, rd.form.values) catch return null) {
@@ -740,7 +742,7 @@ pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.
     }
     if (rd.form == .builtin) return .{ .fields = arena.dupe(types.Schema.Field, table_builtins.schemaOf(rd.form.builtin).fields) catch return null };
     if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) {
-        if (csv.CsvReader.isUrl(rd.form.path) or ftp.isUrl(rd.form.path)) return null;
+        if ((csv.CsvReader.isUrl(rd.form.path) or ftp.isUrl(rd.form.path)) and !copies.serves(rd.form.path)) return null;
         if (folder.isMany(rd.form.path)) {
             if (offlineTable(arena, rd.form.path, hints, tables) catch null) |t| return t.layout.schema;
             var fdiag = Diag{};
@@ -813,8 +815,11 @@ pub fn offlineTable(arena: std.mem.Allocator, path: []const u8, hints: []const a
     const explicit = formatFromHints(hints, &d) catch return null;
     const named = lake.Kind.of(explicit);
     if (explicit != null and named == null) return null;
-    if (!lake.isTablePath(path) or folder.isPattern(path) or std.mem.indexOf(u8, path, "://") != null) return null;
-    std.fs.cwd().access(path, .{}) catch return null;
+    if (!lake.isTablePath(path) or folder.isPattern(path)) return null;
+    if (!copies.serves(path)) {
+        if (std.mem.indexOf(u8, path, "://") != null) return null;
+        std.fs.cwd().access(path, .{}) catch return null;
+    }
     const at = lakeAt(hints, &d) catch return null;
     if (tables) |m| if (m.find(path, named, at)) |t| return t;
     const found: lake.Found = if (named) |k| .{ .kind = k } else (lake.detect(arena, path) catch |e| return if (e == lake.Error.LakeTableRefused) e else null) orelse

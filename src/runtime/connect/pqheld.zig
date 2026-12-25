@@ -15,6 +15,7 @@ const Env = @import("../env.zig").Env;
 const bytes = @import("../../format/bytes.zig");
 const parseFooterOf = @import("../../format/parquet/folder.zig").parseFooterOf;
 const pqdecode = @import("../../format/parquet/read.zig");
+const types = @import("../../lang/types.zig");
 
 /// One file's footer and version. `src` is what it was read over: readers share it,
 /// or the first takes it.
@@ -121,6 +122,15 @@ pub fn open(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecod
         return r;
     }
     return pqdecode.Reader.openProjected(env.arena, path, project);
+}
+
+/// The columns of the Parquet file `path` names over a network, by the footer its read
+/// goes on from; null when it is no such file or could not be read.
+pub fn schema(env: *Env, path: []const u8) ?types.Schema {
+    if (filesFor(env, path) == null) return null;
+    const r = open(env, path, null) catch return null;
+    defer if (!giveBack(env, r)) r.close();
+    return r.schema;
 }
 
 /// Hands back the open file of a reader that only looked at it, for the next one to
