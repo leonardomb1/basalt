@@ -120,6 +120,17 @@ pub const Hybrid = struct {
         }
     }
 
+    pub fn skip(self: *Hybrid, n: usize) Error!void {
+        if (self.width == 0) return;
+        var i: usize = 0;
+        while (i < n) {
+            const k = @min(try self.ahead(), n - i);
+            self.at += k;
+            self.left -= k;
+            i += k;
+        }
+    }
+
     /// Whether the next `n` values are RLE runs of `want` alone, which are then passed;
     /// else nothing is.
     pub fn same(self: *Hybrid, n: usize, want: u32) Error!bool {

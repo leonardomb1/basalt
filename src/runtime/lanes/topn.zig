@@ -175,6 +175,12 @@ const TopNSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
+fn keysOf(arena: std.mem.Allocator, keys: []const op.Sort.Key) ![]const usize {
+    const out = try arena.alloc(usize, keys.len);
+    for (out, keys) |*o, k| o.* = k.idx;
+    return out;
+}
+
 /// The top-N pipeline `shape` over `m_in`, or over the right side of its first join when
 /// that turns around (`feed`); false sends it to the serial plan.
 pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape: TopNShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
@@ -202,7 +208,7 @@ pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
         .kept_arena = kept_arena.allocator(),
     };
     defer g.kept.deinit();
-    const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at };
+    const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = try keysOf(arena, ks) };
     const lanes = try drive(arena, p, g.parallelSink(), opts.lanes());
     lanes_used.* = @max(lanes_used.*, lanes);
     const what = (LaneShape{ .top_n = shape }).name();

@@ -324,6 +324,16 @@ fn takeRows(b: Bytes, idx: []const u32, values: []u8, ends: []i32, off: usize) u
 
 /// The rows `sel` keeps of `c`, its dictionary view carried along (`carryDict`).
 pub fn select(arena: std.mem.Allocator, c: Column, sel: Selection) error{OutOfMemory}!Column {
+    if (c.later) |l| {
+        const rows = try selRows(arena, sel);
+        if (l.rows) |was| for (rows) |*r| {
+            r.* = was[r.*];
+        };
+        var out = c;
+        out.len = sel.kept;
+        out.later.?.rows = rows;
+        return out;
+    }
     if (c.codes_only) return codesOf(arena, c, try selectSlice(u32, arena, c.dict.?.codes, sel), try selectValidity(arena, c.validity, c.len, sel));
     const bm = try selectValidity(arena, c.validity, c.len, sel);
     const Op = struct {
@@ -358,6 +368,30 @@ fn selRows(arena: std.mem.Allocator, sel: Selection) error{OutOfMemory}![]usize 
     }
     for (sel.idx[w..], out[w..]) |i, *o| o.* = i;
     return out;
+}
+
+/// `cols` with every column the scan had not decoded read now, only the rows left in
+/// it, into `arena`.
+pub fn settle(arena: std.mem.Allocator, cols: []Column) anyerror!void {
+    for (cols) |*c| if (c.later) |l| {
+        c.* = try l.vtable.take(l.src, arena, l.rows);
+    };
+}
+
+/// `c`, or its whole batch decoded when the scan had not, for one whose rows were not
+/// picked from yet.
+pub fn decoded(c: Column) anyerror!Column {
+    const l = c.later orelse return c;
+    std.debug.assert(l.rows == null);
+    return l.vtable.all(l.src);
+}
+
+/// Rows `idx` of `c`, codes kept as codes, a dictionary carried as `select` carries it.
+pub fn pick(arena: std.mem.Allocator, c: Column, idx: []const usize) error{OutOfMemory}!Column {
+    if (!c.codes_only) return permute(arena, c, idx);
+    const codes = try arena.alloc(u32, idx.len);
+    for (codes, idx) |*o, r| o.* = c.dict.?.codes[r];
+    return codesOf(arena, c, codes, try permuteValidity(arena, c.validity, c.len, idx));
 }
 
 pub fn gather(arena: std.mem.Allocator, c: Column, keep: []const bool, kept: usize) !Column {
@@ -551,6 +585,7 @@ fn concatBytes(arena: std.mem.Allocator, chunks: []const Column, total: usize) !
 }
 
 pub fn permute(arena: std.mem.Allocator, c_in: Column, idx: []const usize) error{OutOfMemory}!Column {
+    std.debug.assert(c_in.later == null);
     const c = try spell(arena, c_in);
     const bm = try permuteValidity(arena, c.validity, c.len, idx);
     const Op = struct {
@@ -650,6 +685,7 @@ pub fn takeAcross(a: std.mem.Allocator, srcs_raw: []const Column, refs: anytype)
 /// The validity is a view too when `start` is a multiple of 8, and otherwise copied
 /// shifted to row 0, as a view would read another row's bit.
 pub fn slice(arena: std.mem.Allocator, c: Column, start: usize, n: usize) error{OutOfMemory}!Column {
+    std.debug.assert(c.later == null);
     std.debug.assert(start + n <= c.len);
     var out = c;
     out.len = n;
@@ -687,6 +723,7 @@ fn permuteValidity(arena: std.mem.Allocator, v: Bitmap, n: usize, idx: []const u
 /// order, without the gather. Only the rows' own span is copied, as `c` may view a
 /// larger buffer; a small dictionary view comes along (`carryDict`).
 pub fn copy(arena: std.mem.Allocator, c: Column) error{OutOfMemory}!Column {
+    if (c.later != null) return c;
     if (c.codes_only) {
         const bm = try Bitmap.initFull(arena, c.len);
         @memcpy(bm.bits, c.validity.bits[0..bm.bits.len]);
@@ -1145,6 +1182,26 @@ pub const Column = struct {
     /// its read's plan proved the stage after the filters, a select or aggregate,
     /// never names it.
     keep_codes: bool = false,
+    /// Set for rows the scan has not decoded: `data` holds nothing. A scan hands such a
+    /// column only to an operator that picks rows of it and reads no value
+    /// (`runtime/lanes/later.zig`): a filter, which settles what it keeps (`settle`), and
+    /// the top-k core, which decodes a batch it keeps a row of (`decoded`).
+    later: ?Later = null,
+
+    /// Rows of a scan's batch still to be decoded, all of them or `rows`, by asking the
+    /// scan before its next batch.
+    pub const Later = struct {
+        src: *anyopaque,
+        vtable: *const VTable,
+        rows: ?[]const usize = null,
+
+        pub const VTable = struct {
+            /// The rows given, all when null, decoded into the arena.
+            take: *const fn (*anyopaque, std.mem.Allocator, ?[]const usize) anyerror!Column,
+            /// The whole batch's, decoded once however often it is asked for.
+            all: *const fn (*anyopaque) anyerror!Column,
+        };
+    };
 
     /// A column's values as codes into `values`; `id`, when not 0, names the
     /// dictionary for the process, so a consumer may remember what it made of it.
@@ -1162,6 +1219,7 @@ pub const Column = struct {
     };
 
     pub fn getValue(self: Column, i: usize) Value {
+        std.debug.assert(self.later == null);
         if (!self.validity.get(i)) return .null;
         if (self.codes_only) {
             const v = self.dict.?.values[self.dict.?.codes[i]];

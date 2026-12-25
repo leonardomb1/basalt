@@ -644,7 +644,8 @@ fn codesNamed(cs: []const pqdecode.Codes, name: []const u8) bool {
     return false;
 }
 
-fn exprNames(arena: std.mem.Allocator, e: *const ast.Expr, set: *std.StringHashMap(void)) !bool {
+/// The names `e` reads, onto `set`; false when it reads columns it does not name.
+pub fn exprNames(arena: std.mem.Allocator, e: *const ast.Expr, set: *std.StringHashMap(void)) !bool {
     if (ast.searchesRows(e)) return false;
     var quals = std.array_list.Managed(ast.QualName).init(arena);
     try refsOf(arena, e, &quals);

@@ -37,10 +37,14 @@ pub const Cursor = struct {
     cast: chunk.Cast = undefined,
     max_def: u32 = 0,
     codes_only: bool = false,
+    /// The chunk's dictionary, decoded when a row first needs it, and where its page is.
     dict: ?chunk.Dict = null,
+    dict_at: ?usize = null,
     /// Rows left in the chunk, and of them in the page.
     rows: usize = 0,
     left: usize = 0,
+    /// While rows are being passed, how many.
+    passing: usize = 0,
     /// The page's definition levels, null when every row is present.
     levels: ?encoding.Hybrid = null,
     vals: Vals = .{ .plain = &.{} },
@@ -67,6 +71,7 @@ pub const Cursor = struct {
     fn clear(self: *Cursor) std.mem.Allocator {
         _ = self.chunk.reset(.retain_capacity);
         self.dict = null;
+        self.dict_at = null;
         self.rows = 0;
         self.left = 0;
         return self.chunk.allocator();
@@ -211,7 +216,7 @@ pub const Cursor = struct {
                 body.* = body.*[n * plainWidth(self.meta.ty, len) ..];
             },
             .dict => |*h| {
-                const d = if (self.dict) |*x| x else return Error.CorruptParquetPage;
+                const d = try self.dictionary() orelse return Error.CorruptParquetPage;
                 const idx = try arena.alloc(u32, n);
                 try h.fill(idx);
                 if (d.col.data == .bytes and !(b.codes_only and b.takesCodes(d.id))) _ = try d.flatFor(self.chunk.allocator());
@@ -243,6 +248,15 @@ pub const Cursor = struct {
         }
     }
 
+    fn dictionary(self: *Cursor) !?*chunk.Dict {
+        if (self.dict == null) {
+            const a = self.chunk.allocator();
+            const pg = try chunk.readPageOf(a, self.bytes, self.dict_at orelse return null, self.meta, self.elem);
+            self.dict = try chunk.readDict(a, pg, self.meta, self.elem, self.cast);
+        }
+        return &self.dict.?;
+    }
+
     fn plainWidth(ty: parquet.PhysicalType, type_length: i32) usize {
         return switch (ty) {
             .int32, .float => 4,
@@ -253,27 +267,83 @@ pub const Cursor = struct {
         };
     }
 
+    /// Passes the next `n` rows. A page all of whose rows are passed is never opened.
+    fn skip(self: *Cursor, n_in: usize) !void {
+        var n = n_in;
+        if (n > self.rows) return Error.CorruptParquetPage;
+        var buf: [1024]i64 = undefined;
+        while (n > 0) {
+            if (self.left == 0) {
+                self.passing = n;
+                defer self.passing = 0;
+                n -= try self.turnPast();
+                if (n == 0) break;
+            }
+            const k = @min(n, self.left, buf.len);
+            var fba = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(&buf));
+            const at = try self.present(fba.allocator(), k);
+            switch (self.vals) {
+                .plain => |*body| if (self.meta.ty == .byte_array) {
+                    for (0..at.n) |_| {
+                        if (body.len < 4) return Error.CorruptParquetPage;
+                        const len: usize = std.mem.readInt(u32, body.*[0..4], .little);
+                        if (len > body.len - 4) return Error.CorruptParquetPage;
+                        body.* = body.*[4 + len ..];
+                    }
+                } else {
+                    const size = at.n * plainWidth(self.meta.ty, self.elem.type_length orelse 0);
+                    if (size > body.len) return Error.CorruptParquetPage;
+                    body.* = body.*[size..];
+                },
+                .dict => |*h| try h.skip(at.n),
+                .delta => |*d| try d.fill(buf[0..at.n]),
+                .delta_length => |*x| {
+                    try x.lens.fill(buf[0..at.n]);
+                    var off: usize = 0;
+                    for (buf[0..at.n]) |l| off +|= @intCast(@max(0, l));
+                    if (off > x.body.len) return Error.CorruptParquetPage;
+                    x.body = x.body[off..];
+                },
+                .whole => |*w| w.at += k,
+            }
+            self.took(k);
+            n -= k;
+        }
+    }
+
     /// Opens the next data page with rows in it.
     fn turn(self: *Cursor) !void {
+        _ = try self.turnPast();
+    }
+
+    /// `turn`, past the pages that hold no more rows than are being passed; the rows of
+    /// those.
+    fn turnPast(self: *Cursor) !usize {
+        var past: usize = 0;
         while (true) {
+            if (past == self.passing and past > 0) return past;
             if (self.offset >= self.bytes.len) return Error.CorruptParquetPage;
             const at = self.offset;
             const pg = try parquet.pageAt(self.bytes, at);
             self.offset = pg.next;
             switch (pg.header.ty) {
                 .dictionary_page => {
-                    _ = self.page.reset(.retain_capacity);
-                    const d = try chunk.readPageOf(self.page.allocator(), self.bytes, at, self.meta, self.elem);
-                    self.dict = try chunk.readDict(self.chunk.allocator(), d, self.meta, self.elem, self.cast);
+                    self.dict = null;
+                    self.dict_at = at;
                 },
                 .data_page, .data_page_v2 => {
                     const n = std.math.cast(usize, pg.header.num_values) orelse return Error.CorruptParquetPage;
                     if (n > self.rows) return Error.CorruptParquetPage;
                     if (n == 0) continue;
+                    if (n <= self.passing - past) {
+                        self.rows -= n;
+                        past += n;
+                        continue;
+                    }
                     _ = self.page.reset(.retain_capacity);
                     if (!try self.openPage(pg, n)) try self.openWhole(at, n);
                     self.left = n;
-                    return;
+                    return past;
                 },
                 .index_page => {},
                 else => return Error.CorruptParquetPage,
@@ -351,11 +421,45 @@ pub const Cursor = struct {
         self.levels = null;
         const pg = try chunk.readPageOf(a, self.bytes, at, self.meta, self.elem);
         var b = try column.Builder.initCapacity(a, self.cast.ty, n);
-        _ = try chunk.appendDataPage(a, &b, pg, self.meta, self.elem, self.cast, self.max_def, if (self.dict) |*d| d else null, 0, null, n);
+        _ = try chunk.appendDataPage(a, &b, pg, self.meta, self.elem, self.cast, self.max_def, try self.dictionary(), 0, null, n);
         const col = try b.finish();
         chunk.readUnsigned(self.elem, col);
         self.vals = .{ .whole = .{ .col = col, .at = 0 } };
     }
+};
+
+/// A column of the batch last handed on that was not decoded (`Column.Later`). Its cursor
+/// stands at the batch's first row until the column is asked for, or passed.
+const Pending = struct {
+    cursor: *Cursor,
+    /// The batch's own memory, which lasts as long as the batch.
+    arena: std.mem.Allocator,
+    n: usize,
+    keep_codes: bool,
+    reader: *Reader,
+    got: ?column.Column = null,
+    owed: bool = true,
+
+    fn read(self: *Pending, arena: std.mem.Allocator) !column.Column {
+        self.owed = false;
+        var c = self.cursor.read(arena, self.n) catch |e| return self.reader.named(e);
+        c.keep_codes = self.keep_codes and c.codes_only;
+        return c;
+    }
+
+    fn all(p: *anyopaque) anyerror!column.Column {
+        const self: *Pending = @ptrCast(@alignCast(p));
+        if (self.got == null) self.got = try self.read(self.arena);
+        return self.got.?;
+    }
+
+    fn take(p: *anyopaque, arena: std.mem.Allocator, rows: ?[]const usize) anyerror!column.Column {
+        const self: *Pending = @ptrCast(@alignCast(p));
+        const idx = rows orelse return if (self.got) |c| column.copy(arena, c) else self.read(arena);
+        return column.pick(arena, try all(p), idx);
+    }
+
+    const vtable = column.Column.Later.VTable{ .take = take, .all = all };
 };
 
 /// The row groups of a reader, or of one after another, a batch at a time. Its buffers
@@ -368,6 +472,10 @@ pub const Stream = struct {
     cursors: std.ArrayListUnmanaged(Cursor) = .empty,
     nested: []?column.Column = &.{},
     turn: Reader.Turn = undefined,
+    /// For each column, whether the operator above takes it undecoded; those of the last
+    /// batch that were.
+    later: []const bool = &.{},
+    pending: std.ArrayListUnmanaged(Pending) = .empty,
     at: usize = 0,
     rows: usize = 0,
 
@@ -375,15 +483,24 @@ pub const Stream = struct {
     /// last call's only after a null or `drop`.
     pub fn next(self: *Stream, r: *Reader, arena: std.mem.Allocator) !?Batch {
         while (true) {
-            if (self.at == self.rows) if (!try self.open(r)) return null;
+            if (self.at == self.rows) {
+                if (!try self.open(r)) return null;
+            } else for (self.pending.items) |*p| if (p.owed) p.cursor.skip(p.n) catch |e| return r.named(e);
+            self.pending.clearRetainingCapacity();
+            try self.pending.ensureTotalCapacity(self.back, r.outputs.len);
+            const leave = r.fit == null and !r.positions and self.turn.gone == null and self.later.len == r.outputs.len;
             const n = @min(Batch.max_rows, self.rows - self.at);
             const cols = try arena.alloc(column.Column, r.outputs.len + @intFromBool(r.positions));
             var k: usize = 0;
-            for (r.outputs, self.nested, cols[0..r.outputs.len]) |o, whole, *c| switch (o) {
+            for (r.outputs, self.nested, cols[0..r.outputs.len], 0..) |o, whole, *c, i| switch (o) {
                 .leaf => |li| {
-                    c.* = self.cursors.items[k].read(arena, n) catch |e| return r.named(e);
-                    if (r.codesOnly(r.leaves[li].schema_idx)) |codes| c.keep_codes = codes.keep and c.codes_only;
+                    const codes = r.codesOnly(r.leaves[li].schema_idx);
+                    var p = Pending{ .cursor = &self.cursors.items[k], .arena = arena, .n = n, .keep_codes = codes != null and codes.?.keep, .reader = r };
                     k += 1;
+                    if (leave and self.later[i]) {
+                        self.pending.appendAssumeCapacity(p);
+                        c.* = try notYet(arena, p.cursor.cast.ty, n, &self.pending.items[self.pending.items.len - 1]);
+                    } else c.* = try p.read(arena);
                 },
                 .nested => c.* = try column.slice(arena, whole.?, self.at, n),
             };
@@ -392,6 +509,14 @@ pub const Stream = struct {
             const b = try r.finishBatch(arena, cols, self.turn, from, n);
             if (b.len > 0) return b;
         }
+    }
+
+    fn notYet(arena: std.mem.Allocator, ty: types.Type, n: usize, p: *Pending) !column.Column {
+        var b = try column.Builder.initCapacity(arena, ty, 0);
+        var c = try b.finish();
+        c.len = n;
+        c.later = .{ .src = p, .vtable = &Pending.vtable };
+        return c;
     }
 
     /// Leaves the row group being read, and whatever is held of it.
@@ -428,6 +553,7 @@ pub const Stream = struct {
     pub fn deinit(self: *Stream) void {
         for (self.cursors.items) |*c| c.deinit();
         self.cursors.deinit(self.back);
+        self.pending.deinit(self.back);
         if (self.group) |*g| g.deinit();
         self.* = .{ .back = self.back };
     }

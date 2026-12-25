@@ -32,6 +32,7 @@ const trace = @import("../../exec/trace.zig");
 const types = @import("../../lang/types.zig");
 const runtime_filters = @import("../plan/runtime_filters.zig");
 const join_spill = @import("join_spill.zig");
+const later = @import("later.zig");
 
 const max_csv_morsels: usize = 1 << 16;
 
@@ -307,6 +308,9 @@ pub const Pipeline = struct {
     /// each morsel's chain taking its own copy, and what `EXPLAIN ANALYZE` names them by.
     slots: []const op.RuntimeFilter.Slot = &.{},
     slots_note: []const u8 = "",
+    /// The columns of the rows it is handed that the sink reads itself, when it only
+    /// picks rows of the others (`later.zig`); null when it may read any.
+    reads: ?[]const usize = null,
     /// Set once the sink wants no more rows: every read ends, and no morsel is taken.
     stop: ?*const std.atomic.Value(bool) = null,
 };
@@ -343,7 +347,7 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
     if (ctx.p.per_lane) {
         var st = Stream{ .m = ctx.p.m, .queue = &ctx.queue, .rd = &rd, .scratch = mem.work.allocator() };
         defer st.source().close();
-        try vt.sink(ctx.snk.ptr, local, lane, try chainOver(ctx.p, st.source(), mem.work.allocator()), &st.cur_item);
+        try vt.sink(ctx.snk.ptr, local, lane, try chainOver(ctx.p, st.source(), mem.work.allocator(), &rd), &st.cur_item);
     } else while (ctx.queue.take()) |i| {
         if (vt.admit) |f| if (!f(ctx.snk.ptr, i)) break;
         const span = trace.begin("morsel", i);
@@ -354,15 +358,15 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
         var none = OneBatch{ .b = null, .sch = ctx.p.m.schema().* };
         const src = (try ctx.p.m.open(i, &rd, wa)) orelse none.source();
         defer src.close();
-        try vt.sink(ctx.snk.ptr, local, i, try chainOver(ctx.p, src, wa), &i);
+        try vt.sink(ctx.snk.ptr, local, i, try chainOver(ctx.p, src, wa, &rd), &i);
     }
     if (!ctx.queue.failed.load(.seq_cst)) try vt.combine(ctx.snk.ptr, local);
 }
 
 /// `src` counted, then through `p`'s map stages and join probes, on `wa`, with the
-/// runtime filters the probes own. Rows held in memory were counted where they were
+/// runtime filters the probes own, `rd` told which columns to leave undecoded. Rows held in memory were counted where they were
 /// read, and are not again.
-fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator) !op.Op {
+fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader) !op.Op {
     var counted = src;
     if (p.m.* != .mem and p.m.* != .parts) {
         const cs = try wa.create(obs.CountingSource);
@@ -384,6 +388,7 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator) !op.Op {
     var chain = try chainOps(wa, p.errctx, p.recs, read);
     for (p.joins) |lj| chain = try buildLaneJoinChain(wa, p.errctx, lj, chain);
     try runtime_filters.wire(wa, &chain);
+    rd.item.stream.later = if (p.m.* == .parquet) try later.columns(wa, chain, p.reads) else &.{};
     return chain;
 }
 

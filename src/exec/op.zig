@@ -595,7 +595,9 @@ pub const Filter = struct {
             _ = self.scratch.?.reset(.retain_capacity);
             const b = (try self.child.next(self.scratch.?.allocator())) orelse return null;
             const out = try self.filterInto(arena, self.scratch.?.allocator(), b, &self.memo);
-            if (out.len > 0) return out;
+            if (out.len == 0) continue;
+            try column.settle(arena, out.columns);
+            return out;
         }
     }
 

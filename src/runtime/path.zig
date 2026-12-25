@@ -205,7 +205,7 @@ fn mapJoin(stages: []const ast.Stage) ?lanes.MapJoinShape {
 /// Preconditions every lane path shares. A hinted read is left to the paths that honour
 /// the hint: any hint used to keep a read serial while EXPLAIN called it morsel-parallel.
 pub fn laneEligible(stages: []const ast.Stage, n: usize) bool {
-    return n > 1 and stages.len >= 2 and stages[0].node == .read and laneHints(stages[0]);
+    return n > 0 and stages.len >= 2 and stages[0].node == .read and laneHints(stages[0]) and (n > 1 or connect.isParquetFileRead(stages[0].node.read));
 }
 
 /// Whether a binding of `stages` that a pipeline reads is aggregated first, in

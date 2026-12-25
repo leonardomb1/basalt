@@ -264,7 +264,7 @@ pub const TopK = struct {
         const a = self.store.allocator();
         const cols = try a.alloc(column.Column, b.columns.len);
         for (cols, b.columns) |*o, c| {
-            var plain = c;
+            var plain = try column.decoded(c);
             plain.dict = null;
             o.* = try column.permute(a, plain, rows);
         }
