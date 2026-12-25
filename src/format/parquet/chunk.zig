@@ -218,19 +218,22 @@ fn reserveOf(meta: parquet.ColumnMetaData, entries: usize) usize {
     return @min(entries, @max(capacity_hint, bytes *| entries_per_byte));
 }
 
-fn readPageOf(arena: std.mem.Allocator, file_bytes: []const u8, offset: usize, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement) !parquet.Page {
+pub fn readPageOf(arena: std.mem.Allocator, file_bytes: []const u8, offset: usize, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement) !parquet.Page {
     return parquet.readPage(arena, file_bytes, offset, meta.compression) catch |e| {
-        if (e != error.UnsupportedCodec) return e;
-        var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` is compressed with {s}, which basalt does not read (it reads snappy, gzip, zstd and lz4)", .{ elem.name, @tagName(meta.compression) }) catch "a parquet codec basalt does not read";
-        return @errorCast(eval.explain(e, msg));
+        return if (e == error.UnsupportedCodec) unreadCodec(elem, meta.compression) else e;
     };
+}
+
+pub fn unreadCodec(elem: parquet.SchemaElement, codec: codecs.Codec) codecs.Error {
+    var buf: [256]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` is compressed with {s}, which basalt does not read (it reads snappy, gzip, zstd and lz4)", .{ elem.name, @tagName(codec) }) catch "a parquet codec basalt does not read";
+    return @errorCast(eval.explain(error.UnsupportedCodec, msg));
 }
 
 /// A chunk whose metadata stores another physical type than its schema element
 /// declares: every cast is chosen by the element, so its values would be read as
 /// another width, and the file is corrupt.
-fn physicalMismatch(elem: parquet.SchemaElement, phys: parquet.PhysicalType) Error {
+pub fn physicalMismatch(elem: parquet.SchemaElement, phys: parquet.PhysicalType) Error {
     const declared = if (elem.ty) |t| t.label() else "no type";
     var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "parquet column `{s}` has a chunk stored as {s} where its schema declares {s}; a chunk holds its column's physical type, so the file is corrupt", .{ elem.name, phys.label(), declared }) catch "a parquet chunk stored as another physical type than its column's";
@@ -240,7 +243,7 @@ fn physicalMismatch(elem: parquet.SchemaElement, phys: parquet.PhysicalType) Err
 /// Every decode path sign-extends a physical int, so an unsigned INT column, one
 /// narrower than 64 bits, is mended once here; a UINT64 is a DECIMAL(20,0) its
 /// `Cast` reads unsigned.
-fn readUnsigned(elem: parquet.SchemaElement, col: column.Column) void {
+pub fn readUnsigned(elem: parquet.SchemaElement, col: column.Column) void {
     if (col.ty.kind != .int) return;
     const bits = unsignedBits(elem) orelse return;
     for (col.data.i64, 0..) |*x, i| {
@@ -250,14 +253,14 @@ fn readUnsigned(elem: parquet.SchemaElement, col: column.Column) void {
 
 /// The page kernel's cast for a leaf: its type, its temporal unit, and whether its
 /// 64-bit ints are UINT64s.
-fn castOf(elem: parquet.SchemaElement) Error!Cast {
+pub fn castOf(elem: parquet.SchemaElement) Error!Cast {
     return .{ .ty = try basaltType(elem), .tick = temporalTick(elem), .unsigned = unsignedBits(elem) == 64 };
 }
 
 /// A dictionary decoded once into a typed column; a byte dictionary also keeps its
 /// values as slices, which pages gather from and the column notes as its codes,
 /// with an `id` no other dictionary in the process shares (an address can be reused).
-const Dict = struct {
+pub const Dict = struct {
     col: column.Column,
     entries: []const []const u8,
     id: u64,
@@ -267,7 +270,7 @@ const Dict = struct {
     flat: []const u8 = &.{},
     offs: []const i32 = &.{},
 
-    fn flatFor(d: *Dict, arena: std.mem.Allocator) ![]const u8 {
+    pub fn flatFor(d: *Dict, arena: std.mem.Allocator) ![]const u8 {
         if (d.flat.len > 0) return d.flat;
         const bs = d.col.data.bytes;
         const used: usize = @intCast(bs.offsets[d.col.len]);
@@ -282,7 +285,7 @@ const Dict = struct {
 var dict_ids = platform.Atomic(u64).init(1);
 
 /// The dictionary page is PLAIN, so it goes through the same kernel as a data page.
-fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement, cast: Cast) Error!Dict {
+pub fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement, cast: Cast) Error!Dict {
     const n = std.math.cast(usize, pg.header.num_values) orelse return Error.CorruptParquetPage;
     if (!plainFits(meta.ty, elem.type_length orelse 0, pg.data.len, n)) return Error.CorruptParquetPage;
     var db = try column.Builder.initCapacity(arena, cast.ty, n);
@@ -304,7 +307,7 @@ fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMeta
 /// definition levels place them and mark the rest null. A page counting more than
 /// the `room` entries its chunk has left is corrupt before anything is decoded, as
 /// an RLE run of a few bytes may claim any count and is sized from it.
-fn appendDataPage(
+pub fn appendDataPage(
     arena: std.mem.Allocator,
     b: *column.Builder,
     pg: parquet.Page,
@@ -410,7 +413,7 @@ fn appendDataPage(
 
 /// How a physical value becomes the column's store type: the only per-type code
 /// the kernel runs. Ints widen to i64 before they arrive.
-const Cast = struct {
+pub const Cast = struct {
     ty: types.Type,
     tick: civil.Tick,
     unsigned: bool = false,
@@ -459,7 +462,7 @@ const Cast = struct {
 /// The kernel's destination for a page: the `n` present values of `src`, each
 /// through `conv`, land at the rows whose definition level is `max_def` and the
 /// rest read null. A page with no nulls is written straight into the store.
-const Rows = struct {
+pub const Rows = struct {
     arena: std.mem.Allocator,
     b: *column.Builder,
     defs: ?[]const u32,
@@ -534,7 +537,7 @@ fn landed(e: anytype) Error {
 }
 
 /// Physical ints, and booleans as 0 or 1, into whichever store the column's kind has.
-fn pushInts(sink: anytype, cast: Cast, src: anytype, n: usize) Error!void {
+pub fn pushInts(sink: anytype, cast: Cast, src: anytype, n: usize) Error!void {
     return switch (cast.ty.kind) {
         .int => sink.put(i64, cast, Cast.same, src, n),
         .time, .timestamp => switch (cast.tick) {
@@ -576,7 +579,7 @@ fn pushFloats(sink: anytype, cast: Cast, src: anytype, n: usize) Error!void {
 
 /// Text and binary columns take the slices as they are; a decimal reads each as
 /// a big-endian unscaled value.
-fn pushBytes(sink: anytype, cast: Cast, vals: []const []const u8) Error!void {
+pub fn pushBytes(sink: anytype, cast: Cast, vals: []const []const u8) Error!void {
     switch (cast.ty.kind) {
         .string, .bytes => try sink.bytes(cast, vals),
         .decimal => {
@@ -594,7 +597,7 @@ fn pushBytes(sink: anytype, cast: Cast, vals: []const []const u8) Error!void {
 
 /// PLAIN values (a data or dictionary page's, byte-stream-split ones once
 /// interleaved back, or a statistic's), fixed-width ones read in place.
-fn pushPlain(
+pub fn pushPlain(
     arena: std.mem.Allocator,
     sink: anytype,
     cast: Cast,
@@ -688,7 +691,7 @@ const Int96 = struct {
 };
 
 /// Values an encoding already decoded into a slice.
-fn Items(comptime S: type) type {
+pub fn Items(comptime S: type) type {
     return struct {
         items: []const S,
 
@@ -721,7 +724,7 @@ const NarrowGather = struct {
 };
 
 /// Byte arrays are slices of the page body.
-fn plainByteArrays(arena: std.mem.Allocator, body: []const u8, count: usize) Error![]const []const u8 {
+pub fn plainByteArrays(arena: std.mem.Allocator, body: []const u8, count: usize) Error![]const []const u8 {
     const out = try arena.alloc([]const u8, count);
     var pos: usize = 0;
     for (out) |*o| {
@@ -745,7 +748,7 @@ fn fixedByteArrays(arena: std.mem.Allocator, body: []const u8, type_length: i32,
 }
 
 /// Indices are bounds-checked once, then gathered through the typed dictionary.
-fn pushDict(rows: Rows, cast: Cast, d: *Dict, idx: []const u32) Error!void {
+pub fn pushDict(rows: Rows, cast: Cast, d: *Dict, idx: []const u32) Error!void {
     var top: u32 = 0;
     for (idx) |ix| top = @max(top, ix);
     if (idx.len > 0 and top >= d.col.len) return Error.CorruptParquetPage;

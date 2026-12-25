@@ -61,11 +61,110 @@ pub fn bitWidth(max: u32) u6 {
 /// count, so past this the output grows only as values actually arrive.
 pub const capacity_hint = 1 << 20;
 
-/// RLE/bit-packed hybrid: each run's varint header has its low bit set for
-/// `(header >> 1) * 8` bit-packed values, clear for an RLE run of `header >> 1`
-/// copies. Run counts are checked before they are multiplied, as they can wrap.
-/// `count` only pre-sizes the output up to `capacity_hint`; each run then
-/// reserves what it yields, so a short page claiming billions fails cheaply.
+/// The RLE/bit-packed hybrid read a run of values at a time: each run's varint header
+/// has its low bit set for `(header >> 1) * 8` bit-packed values, clear for an RLE run
+/// of `header >> 1` copies. Run counts are checked before they are multiplied, as they
+/// can wrap.
+pub const Hybrid = struct {
+    src: []const u8,
+    width: u6,
+    pos: usize = 0,
+    /// Values left of the current run: copies of `v`, or those of `run` from `at` on.
+    left: usize = 0,
+    run: ?[]const u8 = null,
+    at: usize = 0,
+    v: u32 = 0,
+
+    pub fn init(src: []const u8, width: u6) Hybrid {
+        return .{ .src = src, .width = width };
+    }
+
+    /// The values left of the current run, the next one's when it is spent.
+    fn ahead(self: *Hybrid) Error!usize {
+        if (self.width == 0) return std.math.maxInt(usize);
+        while (self.left == 0) {
+            const header = try readVarint(self.src, &self.pos);
+            if (header & 1 == 1) {
+                const groups = std.math.cast(usize, header >> 1) orelse return Error.CorruptParquetPage;
+                const bytes = std.math.mul(usize, groups, self.width) catch return Error.CorruptParquetPage;
+                if (bytes > self.src.len - self.pos) return Error.CorruptParquetPage;
+                self.run = self.src[self.pos..][0..bytes];
+                self.at = 0;
+                self.left = groups * 8;
+                self.pos += bytes;
+            } else {
+                const run = std.math.cast(usize, header >> 1) orelse return Error.CorruptParquetPage;
+                if (run == 0) return Error.CorruptParquetPage;
+                const vb = (@as(usize, self.width) + 7) / 8;
+                if (vb > self.src.len - self.pos) return Error.CorruptParquetPage;
+                self.v = 0;
+                for (0..vb) |k| self.v |= @as(u32, self.src[self.pos + k]) << @intCast(8 * k);
+                self.pos += vb;
+                self.run = null;
+                self.left = run;
+            }
+        }
+        return self.left;
+    }
+
+    pub fn fill(self: *Hybrid, out: []u32) Error!void {
+        if (self.width == 0) return @memset(out, 0);
+        var i: usize = 0;
+        while (i < out.len) {
+            const k = @min(try self.ahead(), out.len - i);
+            const dst = out[i..][0..k];
+            if (self.run) |run| try unpackRun(run, self.width, self.at, dst) else @memset(dst, self.v);
+            self.at += k;
+            self.left -= k;
+            i += k;
+        }
+    }
+
+    /// Whether the next `n` values are RLE runs of `want` alone, which are then passed;
+    /// else nothing is.
+    pub fn same(self: *Hybrid, n: usize, want: u32) Error!bool {
+        if (self.width == 0) return want == 0;
+        const was = self.*;
+        var i: usize = 0;
+        while (i < n) {
+            const k = @min(try self.ahead(), n - i);
+            if (self.run != null or self.v != want) {
+                self.* = was;
+                return false;
+            }
+            self.left -= k;
+            i += k;
+        }
+        return true;
+    }
+};
+
+/// The values of the bit-packed run `run` from its `at`th on into `dst`: whole groups of
+/// eight by a kernel of their width, the rest a word at a time.
+fn unpackRun(run: []const u8, width: u6, at: usize, dst: []u32) Error!void {
+    var i: usize = 0;
+    var head = BitReader{ .buf = run, .bit_pos = at * width };
+    while (i < dst.len and (at + i) % 8 != 0) : (i += 1) dst[i] = @truncate(try head.read(width));
+    const rest = dst[i..];
+    const from = run[(at + i) / 8 * width ..];
+    const mask = (@as(u64, 1) << width) - 1;
+    var k: usize = switch (width) {
+        inline 1...32 => |w| unpackGroups(w, from, rest),
+        else => 0,
+    };
+    while (width <= 32 and k < rest.len) : (k += 1) {
+        const bit = k * width;
+        const byte = bit >> 3;
+        if (byte + 8 > from.len) break;
+        rest[k] = @intCast((std.mem.readInt(u64, from[byte..][0..8], .little) >> @intCast(bit & 7)) & mask);
+    }
+    var br = BitReader{ .buf = from, .bit_pos = k * width };
+    while (k < rest.len) : (k += 1) rest[k] = @intCast(try br.read(width));
+}
+
+/// `count` values of a hybrid section. `count` only pre-sizes the output up to
+/// `capacity_hint`; each run then reserves what it yields, so a short page claiming
+/// billions fails cheaply.
 pub fn decodeRleHybrid(
     arena: std.mem.Allocator,
     src: []const u8,
@@ -73,46 +172,10 @@ pub fn decodeRleHybrid(
     count: usize,
 ) Error![]u32 {
     var out: std.ArrayList(u32) = try .initCapacity(arena, @min(count, capacity_hint));
-    if (width == 0) {
-        @memset(try out.addManyAsSlice(arena, count), 0);
-        return out.toOwnedSlice(arena);
-    }
-
-    var pos: usize = 0;
+    var h = Hybrid.init(src, width);
     while (out.items.len < count) {
-        const left = count - out.items.len;
-        const header = try readVarint(src, &pos);
-        if (header & 1 == 1) {
-            const groups = std.math.cast(usize, header >> 1) orelse return Error.CorruptParquetPage;
-            const bytes = std.math.mul(usize, groups, width) catch return Error.CorruptParquetPage;
-            if (bytes > src.len - pos) return Error.CorruptParquetPage;
-            const vals = groups * 8;
-            const run = src[pos..][0..bytes];
-            const dst = try out.addManyAsSlice(arena, @min(vals, left));
-            const mask = (@as(u64, 1) << width) - 1;
-            var i: usize = switch (width) {
-                inline 1...32 => |w| unpackGroups(w, run, dst),
-                else => 0,
-            };
-            while (width <= 32 and i < dst.len) : (i += 1) {
-                const bit = i * width;
-                const byte = bit >> 3;
-                if (byte + 8 > run.len) break;
-                dst[i] = @intCast((std.mem.readInt(u64, run[byte..][0..8], .little) >> @intCast(bit & 7)) & mask);
-            }
-            var br = BitReader{ .buf = run, .bit_pos = i * width };
-            while (i < dst.len) : (i += 1) dst[i] = @intCast(try br.read(width));
-            pos += bytes;
-        } else {
-            const run: usize = @intCast(header >> 1);
-            if (run == 0) return Error.CorruptParquetPage;
-            const vb = (@as(usize, width) + 7) / 8;
-            if (pos + vb > src.len) return Error.CorruptParquetPage;
-            var v: u32 = 0;
-            for (0..vb) |k| v |= @as(u32, src[pos + k]) << @intCast(8 * k);
-            pos += vb;
-            @memset(try out.addManyAsSlice(arena, @min(run, left)), v);
-        }
+        const k = @min(try h.ahead(), count - out.items.len);
+        try h.fill(try out.addManyAsSlice(arena, k));
     }
     return out.toOwnedSlice(arena);
 }
@@ -292,46 +355,118 @@ fn deltaBytesCap(page_len: usize) usize {
     return @min(std.math.maxInt(i32), @max(64 << 20, page_len *| 256));
 }
 
+/// A DELTA_BINARY_PACKED stream read a run of values at a time. It ends with the
+/// miniblock that holds the last value: the last block's miniblocks past that one have
+/// no bytes, whatever their width bytes say, which the spec lets a writer leave
+/// arbitrary (parquet-mr leaves the block before's there).
+pub const Delta = struct {
+    src: []const u8,
+    pos: usize,
+    h: DeltaHeader,
+    /// The last value read, the first until any is; the values left.
+    value: i64,
+    left: usize,
+    fresh: bool = true,
+    least: i64 = 0,
+    /// The block's miniblock widths still to come, and the current miniblock: its width,
+    /// where its next value starts, in bits, and how many it has left.
+    widths: []const u8 = &.{},
+    width: u7 = 0,
+    bit: usize = 0,
+    mini: usize = 0,
+
+    pub fn init(src: []const u8) Error!Delta {
+        var pos: usize = 0;
+        const h = try deltaHeader(src, &pos);
+        return .{ .src = src, .pos = pos, .h = h, .value = h.first, .left = h.total };
+    }
+
+    fn miniblock(self: *Delta) Error!void {
+        if (self.widths.len == 0) {
+            self.least = try readZigZagAt(self.src, &self.pos);
+            if (self.h.miniblocks > self.src.len - self.pos) return Error.CorruptParquetPage;
+            self.widths = self.src[self.pos..][0..self.h.miniblocks];
+            self.pos += self.h.miniblocks;
+        }
+        const w = self.widths[0];
+        self.widths = self.widths[1..];
+        if (w > 64) return Error.CorruptParquetPage;
+        const bytes = (self.h.per_mini * @as(usize, w) + 7) / 8;
+        if (bytes > self.src.len - self.pos) return Error.CorruptParquetPage;
+        self.width = @intCast(w);
+        self.bit = self.pos * 8;
+        self.mini = self.h.per_mini;
+        self.pos += bytes;
+    }
+
+    pub fn fill(self: *Delta, out: []i64) Error!void {
+        if (out.len > self.left) return Error.CorruptParquetPage;
+        self.left -= out.len;
+        var i: usize = 0;
+        if (self.fresh and out.len > 0) {
+            out[0] = self.value;
+            self.fresh = false;
+            i = 1;
+        }
+        while (i < out.len) {
+            if (self.mini == 0) try self.miniblock();
+            const k = @min(self.mini, out.len - i);
+            try self.sum(out[i..][0..k]);
+            self.mini -= k;
+            i += k;
+        }
+    }
+
+    /// The next values of the miniblock, each the one before plus the block's least delta
+    /// and its own distance from it.
+    fn sum(self: *Delta, out: []i64) Error!void {
+        const w: usize = self.width;
+        const least = self.least;
+        var v = self.value;
+        var k: usize = 0;
+        if (w <= 56) {
+            const mask = (@as(u64, 1) << @intCast(w)) - 1;
+            const last = (self.bit + out.len * w) / 8;
+            const n = if (last + 8 <= self.src.len) out.len else 0;
+            for (out[0..n], 0..) |*o, i| {
+                const bit = self.bit + i * w;
+                const raw = std.mem.readInt(u64, self.src[bit / 8 ..][0..8], .little) >> @intCast(bit % 8) & mask;
+                v +%= least +% @as(i64, @bitCast(raw));
+                o.* = v;
+            }
+            k = n;
+        }
+        var br = BitReader{ .buf = self.src, .bit_pos = self.bit + k * w };
+        for (out[k..]) |*o| {
+            v +%= least +% @as(i64, @bitCast(try br.read(self.width)));
+            o.* = v;
+        }
+        self.bit += out.len * w;
+        self.value = v;
+    }
+
+    /// Where the stream ends in its bytes, found by its miniblocks' widths alone.
+    pub fn end(self: *const Delta) Error!usize {
+        var d = self.*;
+        var left = self.left -| @intFromBool(self.fresh) -| self.mini;
+        while (left > 0) : (left -|= d.h.per_mini) try d.miniblock();
+        return d.pos;
+    }
+};
+
 /// `decodeDeltaBinaryPacked` that also reports where the stream ended, so a
-/// caller can find the payload that follows it. It ends with the miniblock that
-/// holds the last value: the last block's miniblocks past that one have no bytes,
-/// whatever their width bytes say, which the spec lets a writer leave arbitrary
-/// (parquet-mr leaves the block before's there).
+/// caller can find the payload that follows it.
 fn decodeDeltaBinaryPackedTracking(
     arena: std.mem.Allocator,
     src: []const u8,
     count: usize,
     end: *usize,
 ) Error![]i64 {
-    var pos: usize = 0;
-    const h = try deltaHeader(src, &pos);
-    const miniblocks = h.miniblocks;
-    const per_mini = h.per_mini;
-    var value: i64 = h.first;
-
-    var out = try deltaOutput(arena, h, src.len - pos, count);
-    if (count > 0) try out.append(arena, value);
-    while (out.items.len < count) {
-        const min_delta = try readZigZagAt(src, &pos);
-        if (miniblocks > src.len - pos) return Error.CorruptParquetPage;
-        const widths = src[pos..][0..miniblocks];
-        pos += miniblocks;
-        for (widths) |w| {
-            if (out.items.len >= count) break;
-            if (w > 64) return Error.CorruptParquetPage;
-            const width: u7 = @intCast(w);
-            const bytes = (per_mini * @as(usize, width) + 7) / 8;
-            if (pos + bytes > src.len) return Error.CorruptParquetPage;
-            var br = BitReader{ .buf = src[pos..][0..bytes] };
-            for (try out.addManyAsSlice(arena, @min(per_mini, count - out.items.len))) |*o| {
-                const raw: i64 = @bitCast(try br.read(width));
-                value +%= min_delta +% raw;
-                o.* = value;
-            }
-            pos += bytes;
-        }
-    }
-    end.* = pos;
+    var d = try Delta.init(src);
+    var out = try deltaOutput(arena, d.h, src.len - d.pos, count);
+    while (out.items.len < count)
+        try d.fill(try out.addManyAsSlice(arena, @min(d.h.per_mini, count - out.items.len)));
+    end.* = d.pos;
     return out.toOwnedSlice(arena);
 }
 

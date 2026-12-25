@@ -123,6 +123,7 @@ pub const Layout = @import("fit.zig").Layout;
 pub const View = @import("fit.zig").View;
 pub const Deletes = @import("fit.zig").Deletes;
 pub const Ahead = @import("ahead.zig").Ahead;
+pub const Stream = @import("cursor.zig").Stream;
 const roaring = @import("../lake/roaring.zig");
 const source_vtable = driver.sourceVTable(Reader);
 const chunkEnd = @import("folder.zig").chunkEnd;
@@ -174,7 +175,7 @@ pub const Reader = struct {
     /// use asks for it (`plan.codesOnlyColumns`).
     codes_only: []const Codes = &.{},
 
-    fn codesOnly(self: *const Reader, schema_idx: usize) ?Codes {
+    pub fn codesOnly(self: *const Reader, schema_idx: usize) ?Codes {
         const name = self.md.schema[schema_idx].name;
         for (self.codes_only) |c| if (std.mem.eql(u8, c.name, name)) return c;
         return null;
@@ -293,11 +294,15 @@ pub const Reader = struct {
         return self;
     }
 
-    /// One row group per call. Empty groups are skipped, since a zero-row batch reads
-    /// as end-of-stream downstream. A deletion mask and the row positions are sized
-    /// only once the columns have decoded, as only they prove the footer's row count;
-    /// the deletes load before, given that count unproven (`Deletes`).
-    pub fn next(self: *Reader, arena: std.mem.Allocator) !?Batch {
+    /// A row group to read: its number and rows, and of them those the table deletes,
+    /// null when it deletes none of these.
+    pub const Turn = struct { gi: usize, rows: usize, gone: ?*const roaring.Bitmap };
+
+    /// The next row group with rows to read, past those its statistics or a threshold
+    /// rule out, its bytes fetched into `arena` where they are asked for together. Empty
+    /// groups are skipped, since a zero-row batch reads as end-of-stream downstream. The
+    /// deletes load before the columns decode, given a row count unproven (`Deletes`).
+    pub fn turnGroup(self: *Reader, arena: std.mem.Allocator) !?Turn {
         const last = self.rg_end orelse self.md.row_groups.len;
         while (self.rg < last) {
             const gi = self.rg;
@@ -317,65 +322,87 @@ pub const Reader = struct {
                 }
             }
             var gone: ?*const roaring.Bitmap = null;
-            var kept = rows;
             if (self.deletes) |d| {
                 const bm = try self.deletedRows(d);
                 const held = bm.count(self.firsts[gi], rows);
                 const n = if (d.only) rows - held else held;
                 if (n == rows) continue;
                 if (n > 0) gone = bm;
-                kept = rows - n;
             }
             self.held = try self.fetched(arena, gi) orelse {
                 self.skipped();
                 continue;
             };
-            const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
-            for (self.outputs, 0..) |o, ci| switch (o) {
-                .leaf => |li| {
-                    const lf = self.leaves[li];
-                    const chunk = try self.chunkOf(arena, g, lf);
-                    const codes = self.codesOnly(lf.schema_idx);
-                    cols[ci] = readColumnChunkLevels(
-                        arena,
-                        chunk.bytes,
-                        chunk.meta,
-                        self.md.schema[lf.schema_idx],
-                        rows,
-                        lf.max_def,
-                        chunk.start,
-                        codes != null,
-                    ) catch |e| return self.named(e);
-                    if (codes) |c| cols[ci].keep_codes = c.keep and cols[ci].codes_only;
-                },
-                .nested => |n| {
-                    const entries = try arena.alloc(Entries, n.leaves.len);
-                    for (entries, n.leaves) |*e, li| {
-                        const lf = self.leaves[li];
-                        const chunk = try self.chunkOf(arena, g, lf);
-                        e.* = readEntries(arena, chunk.bytes, chunk.meta, self.md.schema[lf.schema_idx], lf.max_def, lf.max_rep, chunk.start) catch |err| return self.named(err);
-                    }
-                    cols[ci] = try assembleNested(arena, self.md.schema, &n.root, entries, rows);
-                },
-            };
-            if (self.positions) {
-                const ps = try arena.alloc(i64, rows);
-                for (ps, 0..) |*x, r| x.* = @intCast(self.firsts[gi] + r);
-                cols[self.outputs.len] = column.Column.derived(types.Type.init(.int), rows, try column.Bitmap.initFull(arena, rows), .{ .i64 = ps });
-            }
-            if (gone) |bm| if (cols.len > 0) {
-                const k = try arena.alloc(bool, rows);
+            return .{ .gi = gi, .rows = rows, .gone = gone };
+        }
+        return null;
+    }
+
+    /// Rows `from..from + n` of the row group `t` as a batch: `cols` are the columns
+    /// read, their list with room for the positions, which are added here, as deleted
+    /// rows are dropped and a table's schema applied. Everything sized by `n` is only
+    /// made now, as only decoded columns prove the footer's row count.
+    pub fn finishBatch(self: *Reader, arena: std.mem.Allocator, cols: []column.Column, t: Turn, from: usize, n: usize) !Batch {
+        if (self.positions) {
+            const ps = try arena.alloc(i64, n);
+            for (ps, 0..) |*x, r| x.* = @intCast(self.firsts[t.gi] + from + r);
+            cols[self.outputs.len] = column.Column.derived(types.Type.init(.int), n, try column.Bitmap.initFull(arena, n), .{ .i64 = ps });
+        }
+        var kept = n;
+        if (t.gone) |bm| {
+            const first = self.firsts[t.gi] + from;
+            const held = bm.count(first, n);
+            kept = if (self.deletes.?.only) held else n - held;
+            if (kept < n and cols.len > 0) {
+                const k = try arena.alloc(bool, n);
                 @memset(k, true);
-                _ = bm.clear(self.firsts[gi], k);
+                _ = bm.clear(first, k);
                 if (self.deletes.?.only) for (k) |*x| {
                     x.* = !x.*;
                 };
                 try column.gatherColumns(arena, cols, cols, k, kept);
-            };
-            const b = Batch{ .schema = &self.schema, .columns = cols, .len = kept };
-            return if (self.fit) |f| try f.apply(arena, b) else b;
+            }
         }
-        return null;
+        const b = Batch{ .schema = &self.schema, .columns = cols, .len = kept };
+        return if (self.fit) |f| try f.apply(arena, b) else b;
+    }
+
+    /// The column `n` of row group `g`, of `rows` rows, assembled from all its leaves.
+    pub fn nestedColumn(self: *Reader, arena: std.mem.Allocator, g: parquet.RowGroup, n: *const Nested, rows: usize) !column.Column {
+        const entries = try arena.alloc(Entries, n.leaves.len);
+        for (entries, n.leaves) |*e, li| {
+            const lf = self.leaves[li];
+            const chunk = try self.chunkOf(arena, g, lf);
+            e.* = readEntries(arena, chunk.bytes, chunk.meta, self.md.schema[lf.schema_idx], lf.max_def, lf.max_rep, chunk.start) catch |err| return self.named(err);
+        }
+        return assembleNested(arena, self.md.schema, &n.root, entries, rows);
+    }
+
+    /// One row group per call, decoded whole (`Stream` reads one in batches).
+    pub fn next(self: *Reader, arena: std.mem.Allocator) !?Batch {
+        const t = try self.turnGroup(arena) orelse return null;
+        const g = self.md.row_groups[t.gi];
+        const cols = try arena.alloc(column.Column, self.outputs.len + @intFromBool(self.positions));
+        for (self.outputs, 0..) |o, ci| switch (o) {
+            .leaf => |li| {
+                const lf = self.leaves[li];
+                const chunk = try self.chunkOf(arena, g, lf);
+                const codes = self.codesOnly(lf.schema_idx);
+                cols[ci] = readColumnChunkLevels(
+                    arena,
+                    chunk.bytes,
+                    chunk.meta,
+                    self.md.schema[lf.schema_idx],
+                    t.rows,
+                    lf.max_def,
+                    chunk.start,
+                    codes != null,
+                ) catch |e| return self.named(e);
+                if (codes) |c| cols[ci].keep_codes = c.keep and cols[ci].codes_only;
+            },
+            .nested => |n| cols[ci] = try self.nestedColumn(arena, g, n, t.rows),
+        };
+        return try self.finishBatch(arena, cols, t, 0, t.rows);
     }
 
     fn skipped(self: *Reader) void {
@@ -564,12 +591,12 @@ pub const Reader = struct {
     }
 
     /// A decode failure's account, prefixed with this file, which a folder read needs.
-    fn named(self: *const Reader, e: anyerror) anyerror {
+    pub fn named(self: *const Reader, e: anyerror) anyerror {
         const why = eval.takeFailure(e) orelse return e;
         return stream.explainf(e, "`{s}`: {s}", .{ self.path, why });
     }
 
-    fn chunkOf(self: *Reader, arena: std.mem.Allocator, g: parquet.RowGroup, lf: Leaf) !Chunk {
+    pub fn chunkOf(self: *Reader, arena: std.mem.Allocator, g: parquet.RowGroup, lf: Leaf) !Chunk {
         if (lf.chunk_idx >= g.columns.len) return Error.CorruptParquetPage;
         const meta = g.columns[lf.chunk_idx].meta orelse return Error.CorruptParquetPage;
         const start = std.math.cast(u64, meta.startOffset()) orelse return Error.CorruptParquetPage;

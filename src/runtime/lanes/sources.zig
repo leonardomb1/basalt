@@ -8,7 +8,6 @@ const PqMorsels = @import("morsels.zig").PqMorsels;
 const groupRows = @import("morsels.zig").groupRows;
 const Morsels = @import("morsels.zig").Morsels;
 const Batch = @import("../../exec/batch.zig").Batch;
-const Slicer = @import("../../exec/batch.zig").Slicer;
 const RunOptions = @import("../env.zig").RunOptions;
 const analyze = @import("../analyze.zig");
 const ast = @import("../../lang/ast.zig");
@@ -38,17 +37,16 @@ const recordsOf = @import("../plan/estimate.zig").recordsOf;
 const types = @import("../../lang/types.zig");
 const copies = @import("../../store/copies.zig");
 
-/// One open Parquet reader as a lane source, its row groups handed on in
-/// `Batch.max_rows` slices. `own` says whether closing the source closes the reader
-/// and gives the slicer's rows back; a lane that keeps its reader open across items
-/// (a morsel worker, a join build lane) points `r` at each in turn and keeps the
-/// slicer's pages warm across them (a fresh slicer per row group faulted its pages in
-/// anew, and a -j 1 scan ran 2x slower), releasing it when it finishes.
+/// One open Parquet reader as a lane source, its row groups read in batches of
+/// `Batch.max_rows`. `own` says whether closing the source closes the reader and gives
+/// the stream's buffers back; a lane that keeps its reader open across items (a morsel
+/// worker, a join build lane) points `r` at each in turn and keeps the stream's pages
+/// warm across them, releasing it when it finishes.
 pub const ReaderSource = struct {
     r: *pqdecode.Reader,
     schema_: *const types.Schema,
     own: bool = true,
-    slicer: Slicer = .{},
+    stream: pqdecode.Stream = .{},
 
     fn schemaFn(ptr: *anyopaque) types.Schema {
         const self: *ReaderSource = @ptrCast(@alignCast(ptr));
@@ -56,18 +54,18 @@ pub const ReaderSource = struct {
     }
     fn nextFn(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
         const self: *ReaderSource = @ptrCast(@alignCast(ptr));
-        const b = try self.slicer.read(arena, self.r);
-        if (b == null and self.own) self.slicer.deinit();
+        const b = try self.stream.next(self.r, arena);
+        if (b == null and self.own) self.stream.deinit();
         return b;
     }
     fn closeFn(ptr: *anyopaque) void {
         const self: *ReaderSource = @ptrCast(@alignCast(ptr));
         if (!self.own) {
-            self.slicer.pend = null;
+            self.stream.drop();
             return;
         }
         self.r.close();
-        self.slicer.deinit();
+        self.stream.deinit();
     }
     pub const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
 };

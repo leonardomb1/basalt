@@ -213,7 +213,7 @@ pub const Reader = struct {
     pub fn deinit(self: *Reader) void {
         if (self.held) |h| h.r.close();
         self.held = null;
-        self.item.slicer.deinit();
+        self.item.stream.deinit();
         self.keep.deinit();
     }
 };

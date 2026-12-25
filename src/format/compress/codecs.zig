@@ -113,7 +113,7 @@ fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8
 
 /// A declared size the bytes cannot produce is refused before it is allocated:
 /// Snappy states its length up front, and the others are held to `maxExpansion`.
-fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void {
+pub fn plausible(codec: Codec, src: []const u8, uncompressed_len: usize) Error!void {
     switch (codec) {
         .snappy => {
             var i: usize = 0;
