@@ -7,6 +7,7 @@
 
 const Aggregate = @import("../aggregate.zig").Aggregate;
 const Batch = @import("../../batch.zig").Batch;
+const Dense = Aggregate.Dense;
 const Direct = Aggregate.Direct;
 const BytesStore = Aggregate.BytesStore;
 const FixedStore = Aggregate.FixedStore;
@@ -292,7 +293,9 @@ fn noteFirst(self: *const Aggregate, parts: anytype) void {
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
 /// past it a batch is walked a partition at a time so probes share a table. Rows whose
-/// key is the row before's take its group unprobed, where many are (`Encoded.repeats`).
+/// key is the row before's take its group unprobed, where many are (`Encoded.repeats`),
+/// and so do those of one whole-number key whose values lie close together (`Dense`); a
+/// fold that opened such a window sets no rows aside, its groups counted in it.
 pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) anyerror![]GroupSet {
     var scratch = std.heap.ArenaAllocator.init(self.gpa);
     defer freeArena(&scratch);
@@ -306,17 +309,20 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     errdefer if (!moved) dropPairs(self.pairs);
     var direct: ?Direct = if (Direct.serves(kinds) and self.onto == null) try Direct.init(self.gpa, kinds.len) else null;
     defer if (direct) |d| d.deinit(self.gpa);
+    var dense: ?Dense = if (self.window > 0 and self.first == null and Dense.serves(kinds, layout)) .init(self.gpa, layout, self.window) else null;
+    defer if (dense) |*d| d.deinit();
     const enc = try Encoder.init(self.state, self.by, kinds);
     var text = NewText.init(kinds);
     const aside = if (text.on) null else self.cold;
 
+    var opened = false;
     var left: ?Batch = null;
     while (left orelse try self.child.next(pull)) |got| {
         if (left == null) {
             if (self.seen) |sn| try sn.f(sn.ctx, got);
             if (self.past) |p| try p.check();
         }
-        if (aside) |c| if (try setAside(c, parts, pull, enc, got)) {
+        if (aside) |c| if (!opened) if (try setAside(c, parts, pull, enc, got)) {
             _ = scratch.reset(.retain_capacity);
             continue;
         };
@@ -324,6 +330,10 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         const b_in = if (head > 0) try got.slice(pull, 0, head) else got;
         left = if (head > 0) try got.slice(pull, head, got.len - head) else null;
         const frozen = self.overBudget(parts);
+        if (frozen) if (dense) |*d| {
+            try d.spread(parts);
+            dense = null;
+        };
         if (!frozen and text.most(self)) {
             const held = try partsByBytes(self, parts);
             moved = true;
@@ -341,7 +351,9 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         for (e.absent, 0..) |x, r| if (x) {
             dest[r] = 0;
         };
-        if (direct) |*d| d.hits(e, tails, pidx);
+        const near = if (dense) |*d| try d.hits(e, tails, pidx) else true;
+        if (dense) |d| opened = opened or d.width > 0;
+        if (direct) |*d| if (dense == null or dense.?.width == 0) d.hits(e, tails, pidx);
         const again = try e.repeats(pull, b.len);
         if (again.len > 0) {
             for (hashes, tails, again, 0..) |*h, t, a, r| h.* = if (t != null or a) 0 else e.hash(r);
@@ -373,8 +385,13 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         if (counts_only) countRows(tails[0..b.len], self.aggs.len) else try foldRows(self, pull, b, layout, tails[0..b.len], parts, pidx[0..b.len]);
         noteFirst(self, parts);
+        if (!near) {
+            try dense.?.spread(parts);
+            dense = null;
+        }
         if (left == null) _ = scratch.reset(.retain_capacity);
     }
+    if (dense) |*d| try d.spread(parts);
     if (aside) |c| try c.close(pull, enc);
     return self.foldSets(.fixed, parts);
 }

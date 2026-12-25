@@ -60,6 +60,9 @@ pub const Aggregate = struct {
     /// partitions then folded into its merge's groups by an aggregate with `onto`.
     cold: ?*Cold = null,
     onto: ?@import("aggregate/cold.zig").Onto = null,
+    /// The bytes a lane's window over its key's values may take (`Dense.share`); 0 for
+    /// none, as in a serial fold, whose groups come out in the order they were met.
+    window: usize = 0,
     table_gpa: ?std.mem.Allocator = null,
     strs: ?*StrTable = null,
     str_cache: keytable.StrCache = .{},
@@ -130,6 +133,7 @@ pub const Aggregate = struct {
     pub const fold_parts = @import("aggregate/drain.zig").fold_parts;
     pub const partOf = @import("aggregate/drain.zig").partOf;
     pub const FoldPart = @import("aggregate/drain.zig").FoldPart;
+    pub const Dense = @import("aggregate/dense.zig").Dense;
     pub const foldParts = @import("aggregate/drain.zig").foldParts;
     pub const newIn = @import("aggregate/drain.zig").newIn;
     pub const foldSets = @import("aggregate/drain.zig").foldSets;

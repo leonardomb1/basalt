@@ -172,7 +172,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, window: usize) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -189,6 +189,7 @@ const LaneAgg = struct {
             .seen = seen,
             .first = first,
             .cold = cold,
+            .window = window,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         const sets = try agg.drainParts();
@@ -479,7 +480,7 @@ const AggSink = struct {
         var tap: ?agg_cut.Tap = if (self.cut) |c| try c.tap(mem.gpa.allocator(), at) else null;
         defer if (tap) |*t| t.deinit();
         const past = if (self.budget > 0 or self.cut != null) probe.past() else null;
-        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (self.setsAside()) &ls.cold else null) catch |e| {
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (self.setsAside()) &ls.cold else null, op.Aggregate.Dense.share(self.threads, self.budget)) catch |e| {
             if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
             try tap.?.drain(chain, &mem.batch);
             try tap.?.finish();
