@@ -38,6 +38,7 @@ const narrowHead = @import("join.zig").narrowHead;
 const narrowMorsels = @import("join.zig").narrowMorsels;
 const keyExprs = @import("../plan.zig").keyExprs;
 const keypush = @import("../plan/keypush.zig");
+const mem_connector = @import("../connect.zig").mem_connector;
 const resolveUpsertKeys = @import("../connect.zig").resolveUpsertKeys;
 const SinkGuard = @import("../../exec/guard.zig").SinkGuard;
 const schemaPtr = @import("../env.zig").schemaPtr;
@@ -636,7 +637,14 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
         ordered = try OrderedOut.init(arena, 2 * nthreads, sink_mode.shared);
         if (stop) |s| ordered.sparing(s);
         g.ordered = &ordered;
+        if (env.mem_sink) |ms| if (std.mem.eql(u8, wr.connector, mem_connector)) {
+            ms.taken = &ordered.next;
+            ms.of = m.count();
+        };
     }
+    defer if (env.mem_sink) |ms| {
+        ms.taken = null;
+    };
     if (stop != null) if (env.max_rows) |n| {
         g.most = n +| 1;
     };

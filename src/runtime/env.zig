@@ -600,6 +600,11 @@ pub const MemSink = struct {
     /// The rows it takes before failing with `error.PastMemCap`, which abandons a
     /// run held only as long as it stays small (`run/output.zig`'s `flipLaterJoin`).
     cap_rows: ?u64 = null,
+    /// The morsels whose rows these are, of how many, when they come in turn from a file
+    /// (`lanes/map.zig`): with `cap_rows`, the run is given up as soon as the first of
+    /// them say it will not stay under it (`wontFit`).
+    taken: ?*const usize = null,
+    of: usize = 0,
     /// The bytes it holds before failing with `error.PastMemCap`: a scan cache entry's.
     cap_bytes: ?u64 = null,
     rows: u64 = 0,
@@ -616,6 +621,14 @@ pub const MemSink = struct {
     /// with its reader.
     named: ?*types.Schema = null,
 
+    /// Whether the morsels taken, a sixteenth of them and three at least, held so many
+    /// rows that all of them would hold a quarter more than `cap`.
+    fn wontFit(self: *const MemSink, cap: u64) bool {
+        const n = (self.taken orelse return false).*;
+        if (n < 3 or n * 16 < self.of) return false;
+        return @as(u128, self.rows) * self.of > @as(u128, cap + cap / 4) * n;
+    }
+
     pub fn sink(self: *MemSink) driver.Sink {
         return .{ .ptr = self, .vtable = &vtable };
     }
@@ -625,7 +638,7 @@ pub const MemSink = struct {
             fn f(p: *anyopaque, _: std.mem.Allocator, b: Batch) anyerror!void {
                 const self: *MemSink = @ptrCast(@alignCast(p));
                 self.rows += b.len;
-                if (self.cap_rows) |cap| if (self.rows > cap) return error.PastMemCap;
+                if (self.cap_rows) |cap| if (self.rows > cap or self.wontFit(cap)) return error.PastMemCap;
                 if (self.cap_bytes) |cap| {
                     self.bytes += b.heapBytes();
                     if (self.bytes > cap) return error.PastMemCap;
