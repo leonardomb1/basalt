@@ -898,6 +898,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                         continue;
                     }
                     if (ast.nameIn(have_names.items, k.field.last())) continue;
+                    if (try placeStrippedKey(self, &extended, proj.len, &k.field)) continue;
                     try have_names.append(k.field.last());
                     const hidden = for (computed.items) |c| {
                         if (std.mem.eql(u8, c.computed.name, k.field.last())) break c;
@@ -907,6 +908,7 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                 }
                 if (extended.items.len != proj.len) {
                     nameApart(self.arena, extended.items[0..proj.len]) catch return error.OutOfMemory;
+                    for (sort_keys) |*k| try followRename(self, extended.items[0..proj.len], &k.field);
                     hidden_drop = keepOutputs(self.arena, visible orelse extended.items[0..proj.len]) catch return error.OutOfMemory;
                     stages.items[si].node.select = try extended.toOwnedSlice();
                 }
@@ -1094,16 +1096,18 @@ fn distinctOnOutputs(self: *Parser, items: *std.array_list.Managed(ast.SelectIte
     }
     if (items.items.len == visible) return null;
     nameApart(self.arena, items.items[0..visible]) catch return error.OutOfMemory;
+    for (on) |*k| try followRename(self, items.items[0..visible], k);
     return keepOutputs(self.arena, items.items[0..visible]) catch return error.OutOfMemory;
 }
 
 /// A sort or `DISTINCT ON` key written with the FROM table (`a.s`, stripped to `s`)
-/// where the outputs `items[0..visible]` have a column of its name: that column when
-/// it is the key's own, else a hidden copy of the key. False when none has the name.
+/// where `items`, the outputs up to `visible` and the keys carried beside them, have a
+/// column of its name: that column when it is an output and the key's own, else a hidden
+/// copy of the key, as the name alone would find the first of them (`ORDER BY b.s, a.s`).
+/// False when none has the name.
 fn placeStrippedKey(self: *Parser, items: *std.array_list.Managed(ast.SelectItem), visible: usize, k: *ast.QualName) Error!bool {
-    const vis = items.items[0..visible];
-    if (ownsStrippedKey(vis, k.*)) return true;
-    if (!providesName(vis, k.last())) return false;
+    if (ownsStrippedKey(items.items[0..visible], k.*)) return true;
+    if (!providesName(items.items, k.last())) return false;
     const b = try self.bindName(try self.mk(.{ .field = k.* }), &.{});
     if (!providesName(items.items, b.name)) try items.append(.{ .computed = .{ .name = b.name, .expr = try self.mk(.{ .field = k.* }) } });
     k.* = try self.singleName(b.name);
@@ -1147,6 +1151,15 @@ fn placeKey(self: *Parser, items: *std.array_list.Managed(ast.SelectItem), visib
         .as_is => {},
         .renamed => |nm| k.* = try self.singleName(nm),
         .missing => try items.append(.{ .field = k.* }),
+    }
+}
+
+/// Repoints a key written with its table at the name `nameApart` gave its output.
+fn followRename(self: *Parser, outputs: []const ast.SelectItem, k: *ast.QualName) Error!void {
+    if (k.parts.len == 1) return;
+    switch (keyHome(outputs, k.*)) {
+        .renamed => |nm| k.* = try self.singleName(nm),
+        .as_is, .missing => {},
     }
 }
 

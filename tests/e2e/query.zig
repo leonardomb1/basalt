@@ -3586,3 +3586,35 @@ test "an item reads the aliases of the items before it, and WHERE any of them, u
         } else try harness.expectRefusedAlike(alloc, &tmp, load, c[1]);
     }
 }
+
+test "ORDER BY and DISTINCT ON keys of one name from both sides of a join each sort by their own column, selected, renamed or neither" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const with =
+        \\WITH a AS (SELECT * FROM (VALUES (1, 2, 9), (2, 1, 8), (3, 2, 7), (4, 1, 9)) t(id, v, w)),
+        \\     b AS (SELECT * FROM (VALUES (1, 5, 1), (2, 5, 2), (3, 6, 1), (4, 6, 2)) t(id, v, w)),
+        \\     c AS (SELECT * FROM (VALUES (1, 3, 0), (2, 3, 1), (3, 3, 0), (4, 4, 1)) t(id, v, w))
+    ;
+    const from = "FROM a JOIN b ON a.id = b.id JOIN c ON c.id = a.id";
+    const cases = [_][2][]const u8{
+        .{ "SELECT a.id $F ORDER BY b.v, a.v", "id\n2\n1\n4\n3\n" },
+        .{ "SELECT a.id $F ORDER BY b.v DESC, a.v", "id\n4\n3\n2\n1\n" },
+        .{ "SELECT a.id $F ORDER BY b.v, a.v LIMIT 1", "id\n2\n" },
+        .{ "SELECT a.id $F ORDER BY c.v DESC, b.v, a.v", "id\n4\n2\n1\n3\n" },
+        .{ "SELECT a.id, a.v $F ORDER BY c.v, b.v, a.v", "id,v\n2,1\n1,2\n3,2\n4,1\n" },
+        .{ "SELECT a.id, c.v, b.v $F ORDER BY a.v, b.v DESC", "id,v,v_r\n4,4,6\n2,3,5\n3,3,6\n1,3,5\n" },
+        .{ "SELECT a.id, a.w AS v $F ORDER BY b.v, a.v", "id,v\n2,8\n1,9\n4,9\n3,7\n" },
+        .{ "SELECT DISTINCT ON (b.v) a.id $F ORDER BY b.v, a.v", "id\n2\n4\n" },
+        .{ "SELECT DISTINCT ON (b.v, a.v) c.v, b.v, a.id $F ORDER BY b.v, a.v DESC", "v,v_r,id\n3,5,1\n3,5,2\n3,6,3\n4,6,4\n" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const q = try std.mem.replaceOwned(u8, alloc, c[0], "$F", from);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ with, q });
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, 1, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    }
+}
