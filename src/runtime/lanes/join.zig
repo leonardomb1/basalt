@@ -154,7 +154,7 @@ fn heldSlots(env: *Env, plans: []const PlannedJoin, stand: StandIn, rows: []cons
         const hs = try arena.create(types.Schema);
         hs.* = head;
         const ix = try arena.create(?*op.JoinIndex);
-        ix.* = try op.JoinIndex.fromBatchesMeeting(arena, rows, hs, head_cols, kinds, bytes, std.math.maxInt(usize), env.pipe.threads);
+        ix.* = try op.JoinIndex.fromBatchesMeeting(arena, rows, hs, head_cols, .{ .kinds = kinds, .held = true }, bytes, std.math.maxInt(usize), env.pipe.threads);
         try runtime_filters.addIndexSlot(arena, at.rf, ix, scan_cols, "the rows held before it");
     }
 }
@@ -406,7 +406,7 @@ const BuildSink = struct {
 /// order a serial read gives) and indexed.
 /// `seen`, on failure, takes the build side's bytes: all of them when every item was
 /// read, else what was read scaled by the items begun.
-fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analyze.Resolved, slots: []const op.RuntimeFilter.Slot, right_schema: *const types.Schema, right_keys: []const usize, left_kinds: []const types.TypeKind, cap: usize, root: *?profile.Id, seen: *u64) !*op.JoinIndex {
+fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analyze.Resolved, slots: []const op.RuntimeFilter.Slot, right_schema: *const types.Schema, right_keys: []const usize, asks: op.JoinIndex.Asks, cap: usize, root: *?profile.Id, seen: *u64) !*op.JoinIndex {
     const arena = env.arena;
     const nitems = split.count();
     const parts = try arena.alloc(BuildPart, nitems);
@@ -430,7 +430,7 @@ fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analy
     root.* = g.root;
     var chunks = std.array_list.Managed(Batch).init(arena);
     for (parts) |*p| try chunks.appendSlice(p.batches.items);
-    return op.JoinIndex.fromBatchesMeeting(arena, chunks.items, right_schema, right_keys, left_kinds, g.bytes.load(.monotonic), cap, env.pipe.threads);
+    return op.JoinIndex.fromBatchesMeeting(arena, chunks.items, right_schema, right_keys, asks, g.bytes.load(.monotonic), cap, env.pipe.threads);
 }
 
 /// Hoist the join out of the fan-out: materialize the build side into a shared index
@@ -509,10 +509,11 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, spill_parts: usize) 
     const cap = try laneJoinCap(env, j, pj.hints);
     var build_root: ?profile.Id = null;
     var seen: u64 = 0;
+    const asks = op.JoinIndex.Asks.of(pj.left_kinds, j.kind, jr.residual != null);
     const built = if (pj.split) |*sp|
-        indexInParallel(env, sp, profile.keyOf(pj.rstages[0].pos), pj.split_recs, splitSlots(build), jr.right.out, jr.plan.rks, pj.left_kinds, cap, &build_root, &seen)
+        indexInParallel(env, sp, profile.keyOf(pj.rstages[0].pos), pj.split_recs, splitSlots(build), jr.right.out, jr.plan.rks, asks, cap, &build_root, &seen)
     else
-        op.JoinIndex.createMeeting(arena, build, jr.right.out, jr.plan.rks, pj.left_kinds, cap, env.pipe.threads);
+        op.JoinIndex.createMeeting(arena, build, jr.right.out, jr.plan.rks, asks, cap, env.pipe.threads);
     const index = built catch |e| {
         if (e == error.JoinBuildTooLarge and j.null_aware) op.notInTooLarge(env.errctx, cap);
         if (e != error.JoinBuildTooLarge or !joinMaySpill(env, j)) {
@@ -569,7 +570,7 @@ fn laneOf(env: *Env, pj: *const PlannedJoin, index: *op.JoinIndex, shared_matche
 fn spillLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, parts: usize, seen: u64) !?LaneJoinPlan {
     const jr = pj.jr;
     if (!join_spill.fits(seen, parts, env.op_memory)) return null;
-    const empty = try op.JoinIndex.fromBatchesMeeting(env.arena, &.{}, jr.right.out, jr.plan.rks, pj.left_kinds, 0, std.math.maxInt(usize), 1);
+    const empty = try op.JoinIndex.fromBatchesMeeting(env.arena, &.{}, jr.right.out, jr.plan.rks, .{ .kinds = pj.left_kinds }, 0, std.math.maxInt(usize), 1);
     var lane = try laneOf(env, pj, empty, null, null);
     if (!join_spill.eligible(lane)) return null;
     lane.filter_off = true;
@@ -803,7 +804,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
     for (probe_kinds, jr.plan.rks) |*x, k| x.* = jr.right.out.fields[k].ty.kind;
     const build_chain = try chainOps(arena, env.errctx, jr.left.recs, lp.op);
     defer build_chain.release();
-    const index = op.JoinIndex.createMeeting(arena, build_chain, jr.left.out, jr.plan.lks, probe_kinds, cap, env.pipe.threads) catch |e| {
+    const index = op.JoinIndex.createMeeting(arena, build_chain, jr.left.out, jr.plan.lks, .{ .kinds = probe_kinds }, cap, env.pipe.threads) catch |e| {
         if (e == error.JoinBuildTooLarge) return not;
         return e;
     };

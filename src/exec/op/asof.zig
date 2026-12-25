@@ -479,9 +479,9 @@ pub const AsofJoin = struct {
         for (kinds, self.left_keys) |*k, i| k.* = self.left_schema.fields[i].ty.kind;
         const keyed = self.right_keys.len > 0;
         const keys = if (keyed)
-            try JoinIndex.createNumbered(a, build, self.right_schema, self.right_keys, kinds, self.build_cap, self.threads)
+            try JoinIndex.createNumbered(a, build, self.right_schema, self.right_keys, .{ .kinds = kinds }, self.build_cap, self.threads)
         else
-            try JoinIndex.createMeeting(a, build, self.right_schema, self.right_keys, kinds, self.build_cap, self.threads);
+            try JoinIndex.createMeeting(a, build, self.right_schema, self.right_keys, .{ .kinds = kinds }, self.build_cap, self.threads);
         const b = keys.build_batch;
         const n = b.len;
         const lt = self.left_schema.fields[self.left_on].ty;

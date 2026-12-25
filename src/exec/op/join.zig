@@ -41,6 +41,7 @@ const column = @import("../column.zig");
 const failLabel = @import("../op.zig").failLabel;
 const keyhash = @import("../keyhash.zig");
 const Bloom = @import("bloom.zig").Bloom;
+const DenseKeys = @import("dense_keys.zig").DenseKeys;
 const keyset = @import("keyset.zig");
 const par = @import("../par.zig");
 const keytable = @import("../keytable.zig");
@@ -344,11 +345,11 @@ const head_payload = Head{};
 /// words (or boxed), and `miss`, a row that cannot match (a NULL key, or a value no
 /// build key can equal).
 pub const Probe = struct {
-    /// Not worked out against a `JoinIndex.direct`, which hashes nothing.
-    hashes: []u64,
-    miss: []bool,
-    /// No row misses before it is looked up.
-    clean: bool = false,
+    hashes: []u64 = &.{},
+    miss: []bool = &.{},
+    /// Against a `JoinIndex.dense`, where each row's key lies there; nothing else is
+    /// worked out then.
+    places: []const u32 = &.{},
     enc: ?keytable.Encoded = null,
     boxed: []const Value = &.{},
 };
@@ -400,14 +401,23 @@ pub const JoinIndex = struct {
     row_places: []const u32 = &.{},
     /// The distinct keys over every part, numbered `0..key_count` by `keyNumber`.
     key_count: u32 = 0,
-    /// For one fixed-width key whose words fill a good part of their range, the table
-    /// that range is: 1 + the first build row of key `direct_base + i` at `i`, 0 for
-    /// none. It takes the place of `parts` and `hashes`: a key is looked up by where it
-    /// is, and the table is smaller than one of hashed slots. Empty otherwise.
-    direct: []const u32 = &.{},
-    direct_base: i64 = 0,
+    /// The keys as a bitmap over the range they span, when they lie close enough
+    /// together: it takes the place of `parts` and `hashes`.
+    dense: ?DenseKeys = null,
 
     pub const no_place = std.math.maxInt(u32);
+
+    /// What the probe side asks of an index: the kinds its key columns are of, one a key,
+    /// when they are not the build's, and whether it takes the build's rows or only
+    /// whether there is one (`held`), as a semi or anti join on its keys alone does.
+    pub const Asks = struct {
+        kinds: ?[]const types.TypeKind = null,
+        held: bool = false,
+
+        pub fn of(kinds: ?[]const types.TypeKind, kind: ast.JoinKind, residual: bool) Asks {
+            return .{ .kinds = kinds, .held = !residual and (kind == .semi or kind == .anti) };
+        }
+    };
 
     const Part = struct {
         table: keytable.GroupTable = undefined,
@@ -446,20 +456,20 @@ pub const JoinIndex = struct {
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
-        return createMeeting(state, build, right_schema, right_keys, null, cap, threads);
+        return createMeeting(state, build, right_schema, right_keys, .{}, cap, threads);
     }
 
-    /// `create` keyed for a probe whose key columns are of `left_kinds`, as `fromBatchesMeeting`.
+    /// `create` keyed for a probe whose key columns are of `asks.kinds`, as `fromBatchesMeeting`.
     pub fn createMeeting(
         state: std.mem.Allocator,
         build: Op,
         right_schema: *const types.Schema,
         right_keys: []const usize,
-        left_kinds: ?[]const types.TypeKind,
+        asks: Asks,
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
-        return drainAndIndex(state, build, right_schema, right_keys, left_kinds, cap, threads, false);
+        return drainAndIndex(state, build, right_schema, right_keys, asks, cap, threads, false);
     }
 
     /// `createMeeting`, its keys numbered (`part_rows`, `keyNumber`), for a join that
@@ -469,11 +479,11 @@ pub const JoinIndex = struct {
         build: Op,
         right_schema: *const types.Schema,
         right_keys: []const usize,
-        left_kinds: ?[]const types.TypeKind,
+        asks: Asks,
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
-        return drainAndIndex(state, build, right_schema, right_keys, left_kinds, cap, threads, true);
+        return drainAndIndex(state, build, right_schema, right_keys, asks, cap, threads, true);
     }
 
     fn drainAndIndex(
@@ -481,7 +491,7 @@ pub const JoinIndex = struct {
         build: Op,
         right_schema: *const types.Schema,
         right_keys: []const usize,
-        left_kinds: ?[]const types.TypeKind,
+        asks: Asks,
         cap: usize,
         threads: usize,
         numbered: bool,
@@ -490,7 +500,7 @@ pub const JoinIndex = struct {
         defer pull.deinit();
         var bytes: usize = 0;
         const chunks = try drainBuild(pull.allocator(), build, &bytes, cap);
-        return fromBatchesWith(state, chunks, right_schema, right_keys, left_kinds, bytes, cap, threads, numbered);
+        return fromBatchesWith(state, chunks, right_schema, right_keys, asks, bytes, cap, threads, numbered);
     }
 
     /// Index `chunks` (holding `bytes`), copied into `state`; checked against `cap`
@@ -505,22 +515,22 @@ pub const JoinIndex = struct {
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
-        return fromBatchesMeeting(state, chunks, right_schema, right_keys, null, bytes, cap, threads);
+        return fromBatchesMeeting(state, chunks, right_schema, right_keys, .{}, bytes, cap, threads);
     }
 
-    /// `fromBatches` keyed for a probe whose key columns are of `left_kinds` (one kind a
+    /// `fromBatches` keyed for a probe whose key columns are of `asks.kinds` (one kind a
     /// key), each build key column's words from `keyhash.meetKind`.
     pub fn fromBatchesMeeting(
         state: std.mem.Allocator,
         chunks: []const Batch,
         right_schema: *const types.Schema,
         right_keys: []const usize,
-        left_kinds: ?[]const types.TypeKind,
+        asks: Asks,
         bytes: usize,
         cap: usize,
         threads: usize,
     ) anyerror!*JoinIndex {
-        return fromBatchesWith(state, chunks, right_schema, right_keys, left_kinds, bytes, cap, threads, false);
+        return fromBatchesWith(state, chunks, right_schema, right_keys, asks, bytes, cap, threads, false);
     }
 
     fn fromBatchesWith(
@@ -528,7 +538,7 @@ pub const JoinIndex = struct {
         chunks: []const Batch,
         right_schema: *const types.Schema,
         right_keys: []const usize,
-        left_kinds: ?[]const types.TypeKind,
+        asks: Asks,
         bytes: usize,
         cap: usize,
         threads: usize,
@@ -547,7 +557,7 @@ pub const JoinIndex = struct {
         const want = try state.alloc(types.TypeKind, right_keys.len);
         const kinds = try state.alloc(keyhash.KeyKind, right_keys.len);
         for (right_keys, want, kinds, 0..) |k, *w, *kk, j| {
-            const m = keyhash.meetKind(right_schema.fields[k].ty.kind, if (left_kinds) |p| p[j] else null);
+            const m = keyhash.meetKind(right_schema.fields[k].ty.kind, if (asks.kinds) |p| p[j] else null);
             w.* = m.want;
             kk.* = m.kind orelse blk: {
                 self.fixed = false;
@@ -557,17 +567,15 @@ pub const JoinIndex = struct {
         if (right_keys.len > keyhash.max_fixed_keys) self.fixed = false;
         self.want = want;
         self.kinds = kinds;
-        const chain = try state.alloc(u32, if (numbered) 0 else n);
-        @memset(chain, 0);
-        self.next = chain;
-
-        var b = Build{ .ix = self, .n = n, .hashes = try state.alloc(u64, n), .nulls = try state.alloc(bool, n) };
+        var b = Build{ .ix = self, .n = n, .nulls = try state.alloc(bool, n) };
         if (self.fixed) {
             var enc = try keytable.Encoder.init(state, right_keys, kinds);
             enc.want = want;
             b.enc = try enc.encode(state, batch.columns, n, self.interner(state), false);
         }
-        if (!numbered and self.fixed and right_keys.len == 1) if (try self.fillDirect(&b, threads)) return self;
+        if (!numbered and self.fixed) if (try self.fillDense(&b, asks.held, threads)) return self;
+        const chain = try self.chains(if (numbered) 0 else n);
+        b.hashes = try state.alloc(u64, n);
         const nparts: usize = if (n >= parallel_min and threads > 1) keytable.parts else 1;
         b.nc = par.chunks(n, 1 << 15);
         if (!self.fixed) b.vals = try state.alloc(Value, (b.nc + keytable.parts) * right_keys.len);
@@ -628,67 +636,37 @@ pub const JoinIndex = struct {
         return self;
     }
 
-    /// The words of a direct table's range at most, as many times the build's rows, which
-    /// makes it no larger than slots of them hashed; a range this short always has one.
-    const direct_spread = 4;
-    const direct_floor = 1 << 16;
+    /// `next` for `n` rows, none chained yet.
+    fn chains(self: *JoinIndex, n: usize) ![]u32 {
+        const chain = try self.state.alloc(u32, n);
+        @memset(chain, 0);
+        self.next = chain;
+        return chain;
+    }
 
-    /// Fills `direct`, and the chains of keys met twice, when the one key's words lie
-    /// close enough together; false, with nothing done but the nulls, when they do not.
-    fn fillDirect(self: *JoinIndex, b: *Build, threads: usize) !bool {
+    /// Fills `dense`, and the chains of keys met twice, when the keys lie close enough
+    /// together; false, with nothing done but the nulls, when they do not. For a probe
+    /// that asks only whether a key is `held`, `first` gives some row and no chain.
+    fn fillDense(self: *JoinIndex, b: *Build, held: bool, threads: usize) !bool {
+        const cols = self.build_batch.columns;
+        if (keysAllValid(cols, self.keys, b.n)) @memset(b.nulls, false) else for (b.nulls, 0..) |*nl, r| {
+            nl.* = anyNullKey(cols, self.keys, r);
+        }
+        var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+        defer scratch.deinit();
         const e = b.enc.?;
-        const c = self.build_batch.columns[self.keys[0]];
-        for (b.nulls, 0..) |*nl, r| nl.* = !c.validity.get(r);
-        var lo: i64 = std.math.maxInt(i64);
-        var hi: i64 = std.math.minInt(i64);
-        for (e.keys[0..b.n], 0..) |k, r| if (!b.dropped(r)) {
-            lo = @min(lo, k);
-            hi = @max(hi, k);
+        const dropped = if (e.absent.len == 0) b.nulls else try scratch.allocator().alloc(bool, b.n);
+        if (e.absent.len > 0) for (dropped, 0..) |*d, r| {
+            d.* = b.dropped(r);
         };
-        if (hi < lo) return false;
-        const range = @as(u64, @bitCast(hi -% lo)) +| 1;
-        if (range > @min(1 << 30, @max(direct_floor, direct_spread *| b.n))) return false;
-        const t = try self.state.alloc(u32, @intCast(range));
-        @memset(t, 0);
-        self.direct = t;
-        self.direct_base = lo;
-        const lanes = if (b.n >= parallel_min) threads else 1;
-        var f = FillDirect{ .ix = self, .b = b, .keys = e.keys[0..b.n], .table = t, .share = (t.len + lanes - 1) / lanes };
-        try par.each(lanes, lanes, &f, FillDirect.one);
-        self.unique = std.mem.allEqual(u32, self.next, 0);
+        const made = (try DenseKeys.init(self.state, scratch.allocator(), e, dropped, if (b.n >= parallel_min) threads else 1)) orelse return false;
+        self.dense = made.keys;
+        self.unique = made.keys.count == made.indexed;
+        if (!held and !made.in_order) try self.dense.?.fillRows(self.state, made.places, if (self.unique) &.{} else try self.chains(b.n), if (b.n >= parallel_min) threads else 1);
         self.has_null_key = std.mem.indexOfScalar(bool, b.nulls, true) != null;
         self.null_keys = b.nulls;
         self.absent = e.absent;
         return true;
-    }
-
-    /// Each lane its own stretch of the table, over every row in reverse, so prepending
-    /// leaves a key's chain in build order.
-    const FillDirect = struct {
-        ix: *JoinIndex,
-        b: *const Build,
-        keys: []const i64,
-        table: []u32,
-        share: usize,
-
-        fn one(f: *FillDirect, lane: usize) void {
-            const from = lane * f.share;
-            const next = @constCast(f.ix.next);
-            var r = f.keys.len;
-            while (r > 0) {
-                r -= 1;
-                const at: usize = @intCast(@as(u64, @bitCast(f.keys[r] -% f.ix.direct_base)));
-                if (at -% from >= f.share or f.b.dropped(r)) continue;
-                next[r] = f.table[at];
-                f.table[at] = @intCast(r + 1);
-            }
-        }
-    };
-
-    /// 1 + the first build row of key word `k` in `direct`, 0 for none.
-    pub inline fn directRow(self: *const JoinIndex, k: i64) u32 {
-        const at = @as(u64, @bitCast(k -% self.direct_base));
-        return if (at < self.direct.len) self.direct[@intCast(at)] else 0;
     }
 
     /// Whether build row `r` is in its key's chain: its key has no null and some
@@ -717,7 +695,7 @@ pub const JoinIndex = struct {
     const Build = struct {
         ix: *JoinIndex,
         n: usize,
-        hashes: []u64,
+        hashes: []u64 = &.{},
         nulls: []bool,
         enc: ?keytable.Encoded = null,
         nc: usize = 0,
@@ -964,6 +942,10 @@ pub const JoinIndex = struct {
 
     /// `lb`'s keys hashed and encoded as the build's, column at a time.
     pub fn probe(self: *const JoinIndex, a: std.mem.Allocator, lb: Batch, probe_keys: []const usize, enc: ?keytable.Encoder) !Probe {
+        if (self.dense) |*d| {
+            const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
+            return .{ .places = try d.placesOf(a, try enc.?.encode(a, lb.columns, lb.len, in, true), lb.len) };
+        }
         const miss = try a.alloc(bool, lb.len);
         const hashes = try a.alloc(u64, lb.len);
         const empty = self.keys.len == 0 or self.build_batch.len == 0;
@@ -971,12 +953,6 @@ pub const JoinIndex = struct {
             for (miss, 0..) |*m, r| m.* = empty or anyNullKey(lb.columns, probe_keys, r);
         } else @memset(miss, false);
         if (empty) return .{ .hashes = hashes, .miss = miss };
-        if (self.direct.len > 0) {
-            const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
-            const e = try enc.?.encode(a, lb.columns, lb.len, in, true);
-            for (miss[0..e.absent.len], e.absent) |*m, x| m.* = m.* or x;
-            return .{ .hashes = hashes, .miss = miss, .enc = e, .clean = std.mem.indexOfScalar(bool, miss, true) == null };
-        }
         if (enc) |en| {
             const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
             const e = try en.encode(a, lb.columns, lb.len, in, true);
@@ -996,15 +972,21 @@ pub const JoinIndex = struct {
         return .{ .hashes = hashes, .miss = miss, .boxed = vals };
     }
 
+    /// Ahead of looking up row `r`: the slot of the row 16 on prefetched, and the record
+    /// of the row 8 on.
+    pub inline fn ahead(self: *const JoinIndex, p: Probe, r: usize) void {
+        if (self.dense != null) return;
+        if (r + 16 < p.miss.len and !p.miss[r + 16]) self.prefetch(p.hashes[r + 16]);
+        if (r + 8 < p.miss.len and !p.miss[r + 8]) self.prefetchRecord(p.hashes[r + 8]);
+    }
+
     pub fn prefetch(self: *const JoinIndex, h: u64) void {
-        if (self.direct.len > 0) return;
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) return @prefetch(&pt.ints[@intCast(h & (pt.ints.len - 1))], .{ .rw = .read, .locality = 3 });
         pt.table.prefetch(h);
     }
 
     pub fn prefetchRecord(self: *const JoinIndex, h: u64) void {
-        if (self.direct.len > 0) return;
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) return;
         if (self.fixed) pt.table.prefetchRecord(h, pt.fixed) else pt.table.prefetchRecord(h, pt.boxed);
@@ -1013,11 +995,8 @@ pub const JoinIndex = struct {
     /// The first build row whose keys equal probe row `r`'s, or null; walk the rest
     /// with `chainNext`.
     pub fn first(self: *const JoinIndex, p: Probe, r: usize) ?usize {
+        if (self.dense) |*d| return d.row(p.places[r]);
         if (p.miss[r]) return null;
-        if (self.direct.len > 0) {
-            const row = self.directRow(p.enc.?.keys[r]);
-            return if (row == 0) null else row - 1;
-        }
         const h = p.hashes[r];
         const pt = self.partOfHash(h);
         if (pt.ints.len > 0) {
@@ -1076,6 +1055,7 @@ pub const JoinIndex = struct {
     }
 
     pub fn chainNext(self: *const JoinIndex, row: usize) ?usize {
+        if (self.next.len == 0) return null;
         const nx = self.next[row];
         return if (nx == 0) null else nx - 1;
     }
@@ -1325,13 +1305,14 @@ pub const Join = struct {
         return @max(self.spill_at, self.build_cap orelse op_mod.join_build_byte_cap);
     }
 
-    /// The probe's key column kinds, which the build keys meet; worked out once.
-    fn probeKinds(self: *Join) ![]const types.TypeKind {
-        if (self.probe_kinds) |p| return p;
-        const p = try self.state.alloc(types.TypeKind, self.left_keys.len);
-        for (p, self.left_keys) |*x, k| x.* = self.left_schema.fields[k].ty.kind;
-        self.probe_kinds = p;
-        return p;
+    /// What the probe asks of the index; its key column kinds worked out once.
+    fn asks(self: *Join) !JoinIndex.Asks {
+        if (self.probe_kinds == null) {
+            const p = try self.state.alloc(types.TypeKind, self.left_keys.len);
+            for (p, self.left_keys) |*x, k| x.* = self.left_schema.fields[k].ty.kind;
+            self.probe_kinds = p;
+        }
+        return .of(self.probe_kinds, self.kind, self.residual != null);
     }
 
     /// The in-memory index, or null after switching to grace mode. A join that may
@@ -1340,7 +1321,7 @@ pub const Join = struct {
     fn buildIndex(self: *Join) anyerror!?*JoinIndex {
         const build = self.build orelse return error.JoinHasNoBuildSide;
         const cap = self.build_cap orelse op_mod.join_build_byte_cap;
-        if (!self.mayGrace()) return try JoinIndex.createMeeting(self.state, build, self.right_schema, self.right_keys, try self.probeKinds(), cap, self.threads);
+        if (!self.mayGrace()) return try JoinIndex.createMeeting(self.state, build, self.right_schema, self.right_keys, try self.asks(), cap, self.threads);
         var pull = std.heap.ArenaAllocator.init(pagecache.process);
         defer pull.deinit();
         var held = std.array_list.Managed(Batch).init(pull.allocator());
@@ -1353,7 +1334,7 @@ pub const Join = struct {
             rows += b.len;
             if (bytes > self.spill_at) break;
         } else if (bytes + indexOverhead(rows, self.right_keys.len) <= self.spill_at and rows < std.math.maxInt(u32)) {
-            return try JoinIndex.fromBatchesMeeting(self.state, held.items, self.right_schema, self.right_keys, try self.probeKinds(), bytes, std.math.maxInt(usize), self.threads);
+            return try JoinIndex.fromBatchesMeeting(self.state, held.items, self.right_schema, self.right_keys, try self.asks(), bytes, std.math.maxInt(usize), self.threads);
         }
         try self.startGrace(&pull, held.items, build);
         return null;
@@ -1562,7 +1543,7 @@ pub const Join = struct {
     /// `run`'s rows indexed in `pa`, under `partCap`; past it the error says why no
     /// split could help.
     fn indexPart(self: *Join, pa: std.mem.Allocator, run_opt: ?spill.Run, fit: Fit) anyerror!*JoinIndex {
-        const run = run_opt orelse return JoinIndex.fromBatchesMeeting(pa, &.{}, self.right_schema, self.right_keys, try self.probeKinds(), 0, std.math.maxInt(usize), self.threads);
+        const run = run_opt orelse return JoinIndex.fromBatchesMeeting(pa, &.{}, self.right_schema, self.right_keys, try self.asks(), 0, std.math.maxInt(usize), self.threads);
         var r = try spill.Reader.open(run);
         defer r.close();
         var held = std.array_list.Managed(Batch).init(pa);
@@ -1572,7 +1553,7 @@ pub const Join = struct {
             bytes += b.heapBytes();
         }
         const cap = self.partCap();
-        return JoinIndex.fromBatchesMeeting(pa, held.items, self.right_schema, self.right_keys, try self.probeKinds(), bytes, cap, self.threads) catch |e| {
+        return JoinIndex.fromBatchesMeeting(pa, held.items, self.right_schema, self.right_keys, try self.asks(), bytes, cap, self.threads) catch |e| {
             if (e != error.JoinBuildTooLarge) return e;
             const ec = self.err orelse return if (fit == .too_deep) error.SpillTooDeep else e;
             switch (fit) {
@@ -1660,12 +1641,10 @@ pub const Join = struct {
         return p;
     }
 
-    /// Row `r`'s chain looked up: the slot of the row 16 ahead prefetched, and the
-    /// record of the row 8 ahead.
+    /// Row `r`'s chain looked up.
     fn startRow(_: *Join, ix: *JoinIndex, p: *Pending) void {
         const r = p.r;
-        if (r + 16 < p.lb.len and !p.probe.miss[r + 16]) ix.prefetch(p.probe.hashes[r + 16]);
-        if (r + 8 < p.lb.len and !p.probe.miss[r + 8]) ix.prefetchRecord(p.probe.hashes[r + 8]);
+        ix.ahead(p.probe, r);
         p.cur = ix.first(p.probe, r);
         p.hit = p.cur != null;
         p.started = true;
@@ -1708,17 +1687,15 @@ pub const Join = struct {
         const from = p.r;
         var n: usize = 0;
         var r = p.r;
-        if (ix.direct.len > 0 and p.probe.clean) {
-            const keys = p.probe.enc.?.keys[from..lb.len];
+        if (ix.dense) |*d| {
             n = switch (self.kind) {
-                inline .inner, .left, .semi, .anti => |k| lookUp(k, ix, keys, from, lidx, ridx, rnull),
+                inline .inner, .left, .semi, .anti => |k| lookUp(k, d, p.probe.places[from..], from, lidx, ridx, rnull),
                 else => unreachable,
             };
             r = lb.len;
         }
         while (r < lb.len) : (r += 1) {
-            if (r + 16 < lb.len and !p.probe.miss[r + 16]) ix.prefetch(p.probe.hashes[r + 16]);
-            if (r + 8 < lb.len and !p.probe.miss[r + 8]) ix.prefetchRecord(p.probe.hashes[r + 8]);
+            ix.ahead(p.probe, r);
             const hit = ix.first(p.probe, r);
             switch (self.kind) {
                 .semi, .anti => if ((hit != null) == (self.kind == .semi)) {
@@ -1743,38 +1720,37 @@ pub const Join = struct {
         return self.gatherOut(out, ix, lb, lidx[0..n], if (one_side) &.{} else ridx[0..n], if (left) rnull[0..n] else &.{}, n, same);
     }
 
-    /// How far ahead a direct table too large for the cache is read, and how large.
-    const direct_ahead = 24;
-    const direct_cached = 1 << 18;
+    /// How far ahead a bitmap too large for the caches is read.
+    const far_ahead = 24;
 
-    /// `stepUnique`'s rows by a direct table, from row `from` on, whose keys are `keys`:
-    /// a row is written where the next one kept goes and counted only if it is kept, so
-    /// whether it is takes no branch. How many are.
-    fn lookUp(comptime kind: ast.JoinKind, ix: *const JoinIndex, keys: []const i64, from: usize, lidx: []usize, ridx: []usize, rnull: []bool) usize {
-        const far = ix.direct.len > direct_cached;
+    /// `stepUnique`'s rows by the bitmap `d`, from row `from` on, whose keys lie at
+    /// `places`: a row is written where the next one kept goes and counted only if it is
+    /// kept, so whether it is takes no branch. How many are.
+    fn lookUp(comptime kind: ast.JoinKind, d: *const DenseKeys, places: []const u32, from: usize, lidx: []usize, ridx: []usize, rnull: []bool) usize {
+        const far = d.far();
         var n: usize = 0;
-        for (keys, 0..) |k, i| {
-            if (far and i + direct_ahead < keys.len) {
-                const at = @as(u64, @bitCast(keys[i + direct_ahead] -% ix.direct_base));
-                if (at < ix.direct.len) @prefetch(&ix.direct[@intCast(at)], .{ .rw = .read, .locality = 3 });
-            }
-            const row = ix.directRow(k);
+        for (places, 0..) |p, i| {
+            if (far and i + far_ahead < places.len) d.prefetch(places[i + far_ahead]);
+            const held = d.holds(p);
             lidx[n] = from + i;
             switch (kind) {
                 .inner => {
-                    ridx[n] = row -% 1;
-                    n += @intFromBool(row != 0);
+                    ridx[n] = d.before(p);
+                    n += @intFromBool(held);
                 },
                 .left => {
-                    ridx[n] = row -| 1;
-                    rnull[n] = row == 0;
+                    ridx[n] = if (held) d.before(p) else 0;
+                    rnull[n] = !held;
                     n += 1;
                 },
-                .semi => n += @intFromBool(row != 0),
-                .anti => n += @intFromBool(row == 0),
+                .semi => n += @intFromBool(held),
+                .anti => n += @intFromBool(!held),
                 else => comptime unreachable,
             }
         }
+        if (d.rows.len > 0 and (kind == .inner or kind == .left)) for (ridx[0..n]) |*x| {
+            x.* = d.rows[x.*];
+        };
         return n;
     }
 
@@ -3232,7 +3208,7 @@ test "join: a numbered index gives equal keys one number and different keys anot
         const batch = Batch{ .schema = schema, .columns = cols, .len = sh.n };
         const keys = try a.alloc(usize, sh.tys.len);
         for (keys, 0..) |*k, i| k.* = i;
-        const ix = try JoinIndex.fromBatchesWith(a, &.{batch}, schema, keys, null, 0, std.math.maxInt(usize), sh.threads, true);
+        const ix = try JoinIndex.fromBatchesWith(a, &.{batch}, schema, keys, .{}, 0, std.math.maxInt(usize), sh.threads, true);
         try testing.expectEqual(@as(usize, 0), ix.next.len);
 
         const number = try a.alloc(?u32, sh.n);

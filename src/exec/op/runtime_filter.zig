@@ -4,7 +4,7 @@
 //! them): the scan columns its probe keys are, and the join's index, read once it
 //! is built. A row passes a slot when no key is null, its key can be encoded as the
 //! build side's, and the index's Bloom filter may hold its hash, hashed by the
-//! index's own `probe`, or its direct table holds its key, so the filter agrees with
+//! index's own `probe`, or its bitmap holds its key, so the filter agrees with
 //! the join by construction. A slot
 //! whose index is not built (a join that spilled) passes every row.
 //!
@@ -50,9 +50,9 @@ pub const RuntimeFilter = struct {
         dropped: u64 = 0,
         off: bool = false,
 
-        /// Whether the join may hold row `r`'s key: exactly, by a direct table.
+        /// Whether the join may hold row `r`'s key: exactly, by its bitmap.
         inline fn mayMatch(s: *const Slot, ix: *const JoinIndex, p: join.Probe, r: usize) bool {
-            return if (ix.direct.len > 0) ix.directRow(p.enc.?.keys[r]) != 0 else s.bloom.mayContain(p.hashes[r]);
+            return if (ix.dense) |*d| d.holds(p.places[r]) else !p.miss[r] and s.bloom.mayContain(p.hashes[r]);
         }
     };
 
@@ -76,7 +76,7 @@ pub const RuntimeFilter = struct {
             }
             if (!s.ready) {
                 s.enc = try ix.probeEncoder(self.back, s.cols);
-                if (ix.direct.len == 0) s.bloom = try ix.filter();
+                if (ix.dense == null) s.bloom = try ix.filter();
                 s.ready = true;
             }
             var dropped: usize = 0;
@@ -86,7 +86,7 @@ pub const RuntimeFilter = struct {
                 var j: usize = 0;
                 for (k) |*live| {
                     if (!live.*) continue;
-                    if (p.miss[j] or !s.mayMatch(ix, p, j)) {
+                    if (!s.mayMatch(ix, p, j)) {
                         live.* = false;
                         dropped += 1;
                     }
@@ -100,9 +100,9 @@ pub const RuntimeFilter = struct {
                     keep = m;
                     break :blk m;
                 };
-                for (k, p.miss, 0..) |*live, miss, r| {
+                for (k, 0..) |*live, r| {
                     if (!live.*) continue;
-                    if (miss or !s.mayMatch(ix, p, r)) {
+                    if (!s.mayMatch(ix, p, r)) {
                         live.* = false;
                         dropped += 1;
                     }
