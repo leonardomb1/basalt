@@ -358,7 +358,7 @@ pub fn select(arena: std.mem.Allocator, c: Column, sel: Selection) error{OutOfMe
 }
 
 /// The source row of each row `sel` keeps, for storage gathered row by row.
-fn selRows(arena: std.mem.Allocator, sel: Selection) error{OutOfMemory}![]usize {
+pub fn selRows(arena: std.mem.Allocator, sel: Selection) error{OutOfMemory}![]usize {
     const out = try arena.alloc(usize, sel.kept);
     var w: usize = 0;
     for (sel.runs) |r| {
@@ -370,20 +370,11 @@ fn selRows(arena: std.mem.Allocator, sel: Selection) error{OutOfMemory}![]usize 
     return out;
 }
 
-/// `cols` with every column the scan had not decoded read now, only the rows left in
-/// it, into `arena`.
-pub fn settle(arena: std.mem.Allocator, cols: []Column) anyerror!void {
-    for (cols) |*c| if (c.later) |l| {
-        c.* = try l.vtable.take(l.src, arena, l.rows);
-    };
-}
-
-/// `c`, or its whole batch decoded when the scan had not, for one whose rows were not
-/// picked from yet.
-pub fn decoded(c: Column) anyerror!Column {
+/// `c`, or, handed on undecoded, its rows left decoded: into `arena` when some were
+/// left out, else as the scan keeps them until its next batch.
+pub fn decoded(arena: std.mem.Allocator, c: Column) anyerror!Column {
     const l = c.later orelse return c;
-    std.debug.assert(l.rows == null);
-    return l.vtable.all(l.src);
+    return if (l.rows == null) l.vtable.all(l.src) else l.vtable.take(l.src, arena, l.rows);
 }
 
 /// Rows `idx` of `c`, codes kept as codes, a dictionary carried as `select` carries it.
@@ -685,8 +676,18 @@ pub fn takeAcross(a: std.mem.Allocator, srcs_raw: []const Column, refs: anytype)
 /// The validity is a view too when `start` is a multiple of 8, and otherwise copied
 /// shifted to row 0, as a view would read another row's bit.
 pub fn slice(arena: std.mem.Allocator, c: Column, start: usize, n: usize) error{OutOfMemory}!Column {
-    std.debug.assert(c.later == null);
     std.debug.assert(start + n <= c.len);
+    if (c.later) |l| {
+        var out = c;
+        out.len = n;
+        if (l.vtable == &Column.Later.unread) return out;
+        out.later.?.rows = if (l.rows) |r| r[start..][0..n] else blk: {
+            const r = try arena.alloc(usize, n);
+            for (r, start..) |*x, i| x.* = i;
+            break :blk r;
+        };
+        return out;
+    }
     var out = c;
     out.len = n;
     out.validity = if (start % 8 == 0) .{ .bits = c.validity.bits[start / 8 ..][0 .. (n + 7) / 8], .len = n } else blk: {
@@ -855,8 +856,9 @@ pub fn permuteThreads(arena: std.mem.Allocator, c_in: Column, idx: []const usize
 
 /// A column's heap, typed stores plus validity: what holding it costs. A byte
 /// column counts only its rows' span, as it may view a larger buffer; a nested one
-/// adds its children's.
+/// adds its children's, one not decoded nothing.
 pub fn heapBytes(c: Column) usize {
+    if (c.later != null) return 0;
     return c.validity.bits.len + switch (c.data) {
         .bytes => |b| b.span(c.len) + b.offsets.len * @sizeOf(i32),
         .nested => |nd| switch (nd.body) {
@@ -1184,12 +1186,13 @@ pub const Column = struct {
     keep_codes: bool = false,
     /// Set for rows the scan has not decoded: `data` holds nothing. A scan hands such a
     /// column only to an operator that picks rows of it and reads no value
-    /// (`runtime/lanes/later.zig`): a filter, which settles what it keeps (`settle`), and
-    /// the top-k core, which decodes a batch it keeps a row of (`decoded`).
+    /// (`runtime/lanes/later.zig`): a filter or a join, which gathers what it keeps or
+    /// hands it on so too (`picker.zig`), and the top-k core, which decodes a batch it
+    /// keeps a row of (`decoded`).
     later: ?Later = null,
 
-    /// Rows of a scan's batch still to be decoded, all of them or `rows`, by asking the
-    /// scan before its next batch.
+    /// Rows still to be decoded or gathered, all of them or `rows`, by asking whoever
+    /// handed them on before its next batch.
     pub const Later = struct {
         src: *anyopaque,
         vtable: *const VTable,
@@ -1201,6 +1204,18 @@ pub const Column = struct {
             /// The whole batch's, decoded once however often it is asked for.
             all: *const fn (*anyopaque) anyerror!Column,
         };
+
+        /// Of a column that was handed on undecoded and that nothing will ask for, kept
+        /// past the batch it came in.
+        pub const unread = VTable{ .take = noRows, .all = nothing };
+
+        fn noRows(_: *anyopaque, _: std.mem.Allocator, _: ?[]const usize) anyerror!Column {
+            return error.ColumnNotRead;
+        }
+
+        fn nothing(_: *anyopaque) anyerror!Column {
+            return error.ColumnNotRead;
+        }
     };
 
     /// A column's values as codes into `values`; `id`, when not 0, names the
@@ -1217,6 +1232,12 @@ pub const Column = struct {
         bytes: Bytes,
         nested: *const Nested,
     };
+
+    /// A column of no rows.
+    pub fn none(arena: std.mem.Allocator, ty: types.Type) !Column {
+        var b = try Builder.initCapacity(arena, ty, 0);
+        return b.finish();
+    }
 
     pub fn getValue(self: Column, i: usize) Value {
         std.debug.assert(self.later == null);

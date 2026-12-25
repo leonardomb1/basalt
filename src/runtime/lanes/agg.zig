@@ -47,6 +47,7 @@ const dispatchWorker = @import("../parallel.zig").dispatchWorker;
 const drive = @import("morsels.zig").drive;
 const driver = @import("../../exec/driver.zig");
 const dupeSchema = @import("../connect.zig").dupeSchema;
+const later = @import("later.zig");
 const op = @import("../../exec/op.zig");
 const openSink = @import("../connect.zig").openSink;
 const parallel = @import("../parallel.zig");
@@ -915,7 +916,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     if (drains) g.unmatched = f.joins;
     var g_live = true;
     defer if (g_live) g.deinit();
-    const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at };
+    const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at, .reads = try readBy(env.arena, la) };
     const read0 = rows_read.load(.monotonic);
     const mark = if (env.profile) |pr| pr.mark() else 0;
     const used = drive(env.arena, p, g.parallelSink(), f.opts.lanes()) catch |e| {
@@ -950,6 +951,17 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     return .written;
 }
 
+/// The columns of its input `la` reads: its keys and what its aggregates are over.
+fn readBy(arena: std.mem.Allocator, la: LaneAgg) ![]const usize {
+    const unread = try arena.alloc(bool, la.in_schema.fields.len);
+    @memset(unread, true);
+    for (la.by) |i| unread[i] = false;
+    for (la.aggs) |a| if (a.arg) |e| try later.unmark(arena, e, la.in_schema.*, unread);
+    var out = std.array_list.Managed(usize).init(arena);
+    for (unread, 0..) |u, i| if (!u) try out.append(i);
+    return out.toOwnedSlice();
+}
+
 /// A global aggregate whose DISTINCT values passed --op-memory, read again twice:
 /// its other aggregates folded on the lanes as they are in memory, into one row
 /// (`AggSink.to`), and its distinct counts with its rows partitioned to disk by their
@@ -962,6 +974,7 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     var again = obs.RowCounter{};
     var pp = p;
     pp.rows_read = &again;
+    pp.reads = null;
     const template = op.Aggregate{
         .child = undefined,
         .in_schema = la.in_schema,
@@ -1038,6 +1051,7 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
     var again = obs.RowCounter{};
     var pp = p;
     pp.rows_read = &again;
+    pp.reads = null;
     const template = op.Aggregate{
         .child = undefined,
         .in_schema = la.in_schema,

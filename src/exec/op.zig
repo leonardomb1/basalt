@@ -117,6 +117,7 @@ pub const Batch = @import("batch.zig").Batch;
 const eval = @import("eval.zig");
 const fieldIndex = @import("eval/support.zig").fieldIndex;
 const dict_filter = @import("op/dict_filter.zig");
+const picker = @import("picker.zig");
 const msgfmt = @import("../base/msgfmt.zig");
 const stack = @import("../base/stack.zig");
 pub const Value = @import("value.zig").Value;
@@ -588,16 +589,18 @@ pub const Filter = struct {
     scratch: ?std.heap.ArenaAllocator = null,
     label: []const u8 = "",
     memo: dict_filter.Memo = .{},
+    /// On a lane, which columns it may hand on undecoded (`runtime/lanes/later.zig`), its
+    /// rows then lasting only until it is asked for more.
+    leave: ?[]const bool = null,
 
     pub fn next(self: *Filter, arena: std.mem.Allocator) anyerror!?Batch {
         if (self.scratch == null) self.scratch = std.heap.ArenaAllocator.init(self.back);
         while (true) {
             _ = self.scratch.?.reset(.retain_capacity);
             const b = (try self.child.next(self.scratch.?.allocator())) orelse return null;
+            if (b.len == 0) continue;
             const out = try self.filterInto(arena, self.scratch.?.allocator(), b, &self.memo);
-            if (out.len == 0) continue;
-            try column.settle(arena, out.columns);
-            return out;
+            if (out.len > 0) return out;
         }
     }
 
@@ -608,7 +611,7 @@ pub const Filter = struct {
     /// With no `scratch`, the batch and the evaluation live in `out`, so a batch that
     /// keeps every row passes through uncopied.
     fn filterInto(self: *Filter, out: std.mem.Allocator, scratch: ?std.mem.Allocator, b: Batch, memo: ?*dict_filter.Memo) anyerror!Batch {
-        return applyFilter(out, scratch, b, self.pred, memo, self.back) catch |e| {
+        return applyFilter(out, scratch, b, self.pred, memo, self.back, if (scratch == null) null else self.leave) catch |e| {
             const own = self.pred.* == .call and std.mem.startsWith(u8, self.pred.call.name, "__change_");
             if (self.err) |ec| if (own) ec.set("{s}", .{failLabel(e)}) else ec.set("{s}: in filter predicate", .{failLabel(e)});
             return e;
@@ -724,7 +727,7 @@ pub const Limit = struct {
 /// short-circuit reaches. A conjunct over one dictionary-coded column is answered
 /// per entry (`dict_filter`), and a column the read handed on as codes that the
 /// predicate reads leaves spelled out (`spellRead`).
-fn applyFilter(arena: std.mem.Allocator, scratch_opt: ?std.mem.Allocator, b: Batch, pred: *const ast.Expr, memo: ?*dict_filter.Memo, back: std.mem.Allocator) anyerror!Batch {
+fn applyFilter(arena: std.mem.Allocator, scratch_opt: ?std.mem.Allocator, b: Batch, pred: *const ast.Expr, memo: ?*dict_filter.Memo, back: std.mem.Allocator, leave: ?[]const bool) anyerror!Batch {
     const scratch = scratch_opt orelse arena;
     var conj = std.array_list.Managed(*const ast.Expr).init(scratch);
     try ast.splitAnd(*const ast.Expr, pred, &conj);
@@ -742,6 +745,7 @@ fn applyFilter(arena: std.mem.Allocator, scratch_opt: ?std.mem.Allocator, b: Bat
         if (ci + 1 < conj.items.len and m.live * 2 < cur.len) cur = try m.narrow(scratch, cur);
     }
     const kept = try m.finish(scratch, cur.len);
+    if (leave) |lv| if (kept > 0) return spellRead(arena, try picker.gather(arena, cur, m.alive, kept, lv), pred, true);
     if (m.alive) |k| if (kept < cur.len) return spellRead(arena, try gatherBatch(arena, cur, k, kept), pred, true);
     if (scratch_opt == null) return spellRead(arena, cur, pred, false);
     const outcols = try arena.alloc(column.Column, cur.columns.len);

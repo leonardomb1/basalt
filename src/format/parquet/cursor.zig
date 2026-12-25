@@ -18,6 +18,7 @@ const chunk = @import("chunk.zig");
 const encoding = @import("encoding.zig");
 const codecs = @import("../compress/codecs.zig");
 const column = @import("../../exec/column.zig");
+const picker = @import("../../exec/picker.zig");
 const types = @import("../../lang/types.zig");
 const pagecache = @import("../../exec/pagecache.zig");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -499,7 +500,7 @@ pub const Stream = struct {
                     k += 1;
                     if (leave and self.later[i]) {
                         self.pending.appendAssumeCapacity(p);
-                        c.* = try notYet(arena, p.cursor.cast.ty, n, &self.pending.items[self.pending.items.len - 1]);
+                        c.* = try picker.later(arena, p.cursor.cast.ty, n, .{ .src = &self.pending.items[self.pending.items.len - 1], .vtable = &Pending.vtable });
                     } else c.* = try p.read(arena);
                 },
                 .nested => c.* = try column.slice(arena, whole.?, self.at, n),
@@ -509,14 +510,6 @@ pub const Stream = struct {
             const b = try r.finishBatch(arena, cols, self.turn, from, n);
             if (b.len > 0) return b;
         }
-    }
-
-    fn notYet(arena: std.mem.Allocator, ty: types.Type, n: usize, p: *Pending) !column.Column {
-        var b = try column.Builder.initCapacity(arena, ty, 0);
-        var c = try b.finish();
-        c.len = n;
-        c.later = .{ .src = p, .vtable = &Pending.vtable };
-        return c;
     }
 
     /// Leaves the row group being read, and whatever is held of it.

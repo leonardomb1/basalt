@@ -102,13 +102,21 @@ pub const Cold = struct {
         const per = try scratch.alloc(column.Column, self.batches.items.len);
         for (cols, 0..) |*o, ci| {
             for (per, self.batches.items) |*p, b| p.* = b.columns[ci];
-            o.* = try column.takeAcross(a, per, @as([]const Ref, refs));
+            o.* = if (first.columns[ci].later != null) try unread(a, first.columns[ci].ty, self.rows) else try column.takeAcross(a, per, @as([]const Ref, refs));
         }
         out.batch = .{ .schema = first.schema, .columns = cols, .len = self.rows };
         try self.blocks.append(a, out);
         self.batches = .empty;
         self.rows = 0;
         _ = self.pend.reset(.retain_capacity);
+    }
+
+    /// The place of a column the lane left undecoded, as the aggregate reads none of it.
+    fn unread(a: std.mem.Allocator, ty: types.Type, n: usize) !column.Column {
+        var c = try column.Column.none(a, ty);
+        c.len = n;
+        c.later = .{ .src = undefined, .vtable = &column.Column.Later.unread };
+        return c;
     }
 
     pub fn count(self: *const Cold, p: usize) usize {

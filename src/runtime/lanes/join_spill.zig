@@ -383,6 +383,8 @@ pub fn drive(arena: std.mem.Allocator, p: Pipeline, k: usize, snk: ParallelSink,
     var pb = p;
     pb.joins = p.joins[0..k];
     pb.per_lane = false;
+    pb.reads = null;
+    pb.best = null;
     const used = try @import("morsels.zig").drive(arena, pb, pr.parallelSink(), lanes);
 
     const parts = try arena.create(Parts);

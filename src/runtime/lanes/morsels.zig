@@ -311,7 +311,8 @@ pub const Pipeline = struct {
     slots: []const op.RuntimeFilter.Slot = &.{},
     slots_note: []const u8 = "",
     /// The columns of the rows it is handed that the sink reads itself, when it only
-    /// picks rows of the others (`later.zig`); null when it may read any.
+    /// picks rows of the others or never looks at them (`later.zig`); null when it may
+    /// read any.
     reads: ?[]const usize = null,
     /// The sink's first sort key, when it keeps only the best rows by it: a lane then
     /// skips row groups that hold nothing better than the rows it has. It meets morsels
@@ -396,8 +397,9 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader
     var chain = try chainOps(wa, p.errctx, p.recs, read);
     for (p.joins) |lj| chain = try buildLaneJoinChain(wa, p.errctx, lj, chain);
     try runtime_filters.wire(wa, &chain);
+    const undecoded = try later.plan(wa, chain, p.reads);
     if (p.m.* == .parquet) {
-        rd.item.stream.later = try later.columns(wa, chain, p.reads);
+        rd.item.stream.later = undecoded;
         if (p.best) |b| if (later.sourceOf(chain, b.key)) |name| {
             rd.top = .{ .column = name, .desc = b.desc, .nulls_first = b.nulls_first, .ties = b.ties };
             rd.item.threshold = &rd.top;

@@ -6,7 +6,8 @@
 //! as the bitmap is made, which key it is in key order. `rows` gives that key's first
 //! build row, and is not needed when the build came in key order with no key twice, as a
 //! table read by its primary key does. Several keys are laid out as the digits of one
-//! number, each over its own span.
+//! number, each over its own span, or only one of them is, the index then comparing the
+//! others' places.
 
 const keytable = @import("../keytable.zig");
 const par = @import("../par.zig");
@@ -17,38 +18,35 @@ const std = @import("std");
 const spread = 128;
 const floor = 1 << 20;
 
-pub const DenseKeys = struct {
-    spans: []const Span,
-    /// The bitmap, and after it one word with no bit set, where `none` lands.
-    words: []const Word,
-    /// 1 + the last place of the range, rounded up to a whole word: a key not in it.
+/// Which of the keys encoded: all of them, one, or all but one.
+pub const Which = union(enum) { all, only: usize, but: usize };
+
+/// The places of some keys over the range they span: the digits of one number.
+pub const Spans = struct {
+    of: []const Span,
+    /// The place of a key out of the range: past every other.
     none: u32,
-    /// Each distinct key's first build row, in key order; empty when that is its place.
-    rows: []const u32 = &.{},
-    count: usize,
 
-    /// One key's least word, how many words from it on it may take, and what each
-    /// counts for in the place.
-    const Span = struct { lo: i64, size: u64, stride: u64 };
-    const Word = extern struct { bits: u64 = 0, before: u64 = 0 };
+    /// The key `at` among those encoded: its least word, how many words from it on it may
+    /// take, and what each counts for in the place.
+    const Span = struct { at: usize, lo: i64, size: u64, stride: u64 };
 
-    /// The rows of the index being made: each one's place, `none` for a row left out,
-    /// how many are not, and whether they came in key order with no key twice.
-    pub const Placed = struct { keys: DenseKeys, places: []u32, indexed: usize, in_order: bool };
-
-    /// The set over `e`'s keys, the rows `dropped` marks left out, or null when they lie
-    /// too far apart. `rows` is still to be filled (`fillRows`) unless they came in order.
-    pub fn init(a: std.mem.Allocator, scratch: std.mem.Allocator, e: keytable.Encoded, dropped: []const bool, threads: usize) !?Placed {
-        const n = dropped.len;
-        const indexed = n - std.mem.count(bool, dropped, &.{true});
-        if (indexed == 0) return null;
-        const spans = try a.alloc(Span, e.nk);
+    /// Those of `e`'s keys, the rows `dropped` marks left out, or null when their range
+    /// is past `most` or no row is left.
+    pub fn over(a: std.mem.Allocator, e: keytable.Encoded, which: Which, dropped: []const bool, most: u64) !?Spans {
+        const whole = std.mem.indexOfScalar(bool, dropped, true) == null;
+        var of = std.array_list.Managed(Span).init(a);
         var range: u64 = 1;
-        for (spans, 0..) |*s, j| {
+        for (0..e.nk) |j| {
+            switch (which) {
+                .all => {},
+                .only => |k| if (j != k) continue,
+                .but => |k| if (j == k) continue,
+            }
             var lo: i64 = std.math.maxInt(i64);
             var hi: i64 = std.math.minInt(i64);
-            if (e.nk == 1 and indexed == n) {
-                for (e.keys[0..n]) |k| {
+            if (e.nk == 1 and whole) {
+                for (e.keys[0..dropped.len]) |k| {
                     lo = @min(lo, k);
                     hi = @max(hi, k);
                 }
@@ -56,20 +54,71 @@ pub const DenseKeys = struct {
                 lo = @min(lo, e.keys[r * e.nk + j]);
                 hi = @max(hi, e.keys[r * e.nk + j]);
             };
-            s.* = .{ .lo = lo, .size = @as(u64, @bitCast(hi -% lo)) +| 1, .stride = range };
-            range *|= s.size;
+            if (hi < lo) return null;
+            const size = @as(u64, @bitCast(hi -% lo)) +| 1;
+            try of.append(.{ .at = j, .lo = lo, .size = size, .stride = range });
+            range *|= size;
         }
-        if (range > @min(std.math.maxInt(u32) - 64, @max(floor, spread *| n))) return null;
-        const words = try a.alloc(Word, @intCast((range + 63) / 64 + 1));
-        @memset(words, .{});
-        var self = DenseKeys{ .spans = spans, .words = words, .none = @intCast((words.len - 1) * 64), .count = 0 };
-        const places = try self.placesOf(scratch, e, n);
-        if (indexed < n) for (dropped, places) |d, *p| if (d) {
-            p.* = self.none;
+        if (range > @min(most, std.math.maxInt(u32) - 64)) return null;
+        return .{ .of = try of.toOwnedSlice(), .none = @intCast(std.mem.alignForward(u64, range, 64)) };
+    }
+
+    /// Where each of `e`'s `n` rows' key lies: `none` for one out of the range, null, or
+    /// with no word there.
+    pub fn places(self: Spans, a: std.mem.Allocator, e: keytable.Encoded, n: usize) ![]u32 {
+        const out = try a.alloc(u32, n);
+        if (e.nk == 1) {
+            const lo = self.of[0].lo;
+            const none: u64 = self.none;
+            for (out, e.keys[0..n]) |*o, k| o.* = @intCast(@min(@as(u64, @bitCast(k -% lo)), none));
+        } else {
+            @memset(out, 0);
+            for (self.of) |s| for (out, 0..) |*o, r| {
+                const at = @as(u64, @bitCast(e.keys[r * e.nk + s.at] -% s.lo));
+                o.* = if (at < s.size and o.* != self.none) o.* + @as(u32, @intCast(at * s.stride)) else self.none;
+            };
+        }
+        for (e.masks, out[0..e.masks.len]) |m, *o| if (m != 0) {
+            o.* = self.none;
         };
-        var f = Fill{ .places = places, .words = words, .nc = par.chunks(n, 1 << 16), .none = self.none };
+        for (e.absent, out[0..e.absent.len]) |x, *o| if (x) {
+            o.* = self.none;
+        };
+        return out;
+    }
+};
+
+pub const DenseKeys = struct {
+    spans: Spans,
+    /// The bitmap, and after it one word with no bit set, where `none` lands.
+    words: []const Word,
+    /// Each distinct key's first build row, in key order; empty when that is its place.
+    rows: []const u32 = &.{},
+    count: usize,
+
+    const Word = extern struct { bits: u64 = 0, before: u64 = 0 };
+
+    /// The rows of the index being made: each one's place, `none` for a row left out,
+    /// how many are not, and whether they came in key order with no key twice.
+    pub const Placed = struct { keys: DenseKeys, places: []u32, indexed: usize, in_order: bool };
+
+    /// The set over those of `e`'s keys, the rows `dropped` marks left out, or null when
+    /// they lie too far apart. `rows` is still to be filled (`fillRows`) unless they came
+    /// in order.
+    pub fn init(a: std.mem.Allocator, scratch: std.mem.Allocator, e: keytable.Encoded, which: Which, dropped: []const bool, threads: usize) !?Placed {
+        const n = dropped.len;
+        const indexed = n - std.mem.count(bool, dropped, &.{true});
+        const spans = (try Spans.over(a, e, which, dropped, @max(floor, spread *| n))) orelse return null;
+        const words = try a.alloc(Word, spans.none / 64 + 1);
+        @memset(words, .{});
+        var self = DenseKeys{ .spans = spans, .words = words, .count = 0 };
+        const places = try spans.places(scratch, e, n);
+        if (indexed < n) for (dropped, places) |d, *p| if (d) {
+            p.* = spans.none;
+        };
+        var f = Fill{ .places = places, .words = words, .nc = par.chunks(n, 1 << 16), .none = spans.none };
         if (threads > 1 and f.nc > 1) try par.each(threads, f.nc, &f, Fill.shared) else for (places) |p| {
-            if (p != self.none) words[p >> 6].bits |= @as(u64, 1) << @intCast(p & 63);
+            if (p != spans.none) words[p >> 6].bits |= @as(u64, 1) << @intCast(p & 63);
         }
         var set: u64 = 0;
         for (words) |*w| {
@@ -150,30 +199,6 @@ pub const DenseKeys = struct {
         }
     };
 
-    /// Where each of `e`'s `n` rows' key lies, `none` for one no build row holds: out of
-    /// the range, null, or with no word there.
-    pub fn placesOf(self: *const DenseKeys, a: std.mem.Allocator, e: keytable.Encoded, n: usize) ![]u32 {
-        const out = try a.alloc(u32, n);
-        if (e.nk == 1) {
-            const lo = self.spans[0].lo;
-            const none: u64 = self.none;
-            for (out, e.keys[0..n]) |*o, k| o.* = @intCast(@min(@as(u64, @bitCast(k -% lo)), none));
-        } else {
-            @memset(out, 0);
-            for (self.spans, 0..) |s, j| for (out, 0..) |*o, r| {
-                const at = @as(u64, @bitCast(e.keys[r * e.nk + j] -% s.lo));
-                o.* = if (at < s.size and o.* != self.none) o.* + @as(u32, @intCast(at * s.stride)) else self.none;
-            };
-        }
-        for (e.masks, out[0..e.masks.len]) |m, *o| if (m != 0) {
-            o.* = self.none;
-        };
-        for (e.absent, out[0..e.absent.len]) |x, *o| if (x) {
-            o.* = self.none;
-        };
-        return out;
-    }
-
     pub inline fn holds(self: *const DenseKeys, place: u32) bool {
         return self.words[place >> 6].bits >> @intCast(place & 63) & 1 != 0;
     }
@@ -222,7 +247,7 @@ test "dense keys: every key found at its row, chains in build order, others not 
         const dropped = try a.alloc(bool, n);
         for (dropped) |*d| d.* = round % 3 == 0 and r.uintLessThan(u8, 9) == 0;
         const e = keytable.Encoded{ .nk = nk, .keys = keys, .hkeys = keys, .masks = &.{}, .absent = &.{} };
-        var made = (try DenseKeys.init(a, a, e, dropped, threads)) orelse continue;
+        var made = (try DenseKeys.init(a, a, e, .all, dropped, threads)) orelse continue;
         const next = try a.alloc(u32, if (made.keys.count < made.indexed) n else 0);
         @memset(next, 0);
         if (!made.in_order) try made.keys.fillRows(a, made.places, next, threads);
@@ -239,7 +264,7 @@ test "dense keys: every key found at its row, chains in build order, others not 
         try std.testing.expectEqual(firsts.count(), made.keys.count);
         const asked = try a.alloc(i64, 500 * nk);
         for (asked) |*k| k.* = if (r.uintLessThan(u8, 20) == 0) r.int(i64) else lo +| r.intRangeAtMost(i64, -9, span + 9);
-        const at = try made.keys.placesOf(a, .{ .nk = nk, .keys = asked, .hkeys = asked, .masks = &.{}, .absent = &.{} }, 500);
+        const at = try made.keys.spans.places(a, .{ .nk = nk, .keys = asked, .hkeys = asked, .masks = &.{}, .absent = &.{} }, 500);
         for (at, 0..) |p, i| {
             var k: [3]i64 = @splat(0);
             @memcpy(k[0..nk], asked[i * nk ..][0..nk]);

@@ -130,7 +130,7 @@ pub const TopK = struct {
             if (self.part.len == 0) if (self.lastBest()) |t| if (allPast(p.k0.?, t, at, end)) continue;
             const nc = if (self.part.len == 0) try self.prune(false, scratch, &p, at, end) else try self.prune(true, scratch, &p, at, end);
             if (nc == 0) continue;
-            const ci = try self.addChunk(b, p.cand[0..nc]);
+            const ci = try self.addChunk(scratch, b, p.cand[0..nc]);
             for (p.cand[0..nc], p.heads[0..nc], 0..) |r, h, i| {
                 const seq = if (seqs) |s| s[r] else seq0 + r;
                 try self.offer(if (p.gid.len == 0) 0 else p.gid[r], .{ .head = h, .seq = seq, .chunk = ci, .row = @intCast(i) });
@@ -291,18 +291,18 @@ pub const TopK = struct {
     /// a scan may leave them undecoded until then.
     fn prepare(self: *const TopK, a: std.mem.Allocator, cols: []const column.Column) ![]KeyArr {
         const out = try a.alloc(KeyArr, self.rest.len);
-        for (self.rest, out) |k, *o| o.* = try KeyArr.prepare(a, try column.decoded(cols[k.idx]), k);
+        for (self.rest, out) |k, *o| o.* = try KeyArr.prepare(a, try column.decoded(a, cols[k.idx]), k);
         return out;
     }
 
     /// Rows `rows` of `b` copied into a new chunk; its index. Dictionary views are
     /// left behind: a chunk may hold a handful of rows, and a copy of the dictionary
     /// per chunk would outweigh them in a store that lives for the whole input.
-    fn addChunk(self: *TopK, b: Batch, rows: []const usize) !u32 {
+    fn addChunk(self: *TopK, scratch: std.mem.Allocator, b: Batch, rows: []const usize) !u32 {
         const a = self.store.allocator();
         const cols = try a.alloc(column.Column, b.columns.len);
         for (cols, b.columns) |*o, c| {
-            var plain = try column.decoded(c);
+            var plain = try column.decoded(scratch, c);
             plain.dict = null;
             o.* = try column.permute(a, plain, rows);
         }

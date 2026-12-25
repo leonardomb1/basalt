@@ -1,70 +1,110 @@
-//! Which of a scan's columns a lane may leave undecoded (`Column.Later`): those the
-//! operator that takes the scan's batches only picks rows from. That is a filter, for a
-//! column its predicate does not name, and a sink that says which columns it reads
-//! itself (`Pipeline.reads`, a top-N's sort keys), over the scan or over a projection
-//! that passes the column through. A column a runtime filter hashes is read there. It is
-//! worked out from the operators a lane built, so no plan has to agree with it.
+//! Which columns a lane's operators may hand on undecoded (`Column.Later`): those the
+//! operator above reads no value of. Each operator that picks rows (a filter, a runtime
+//! filter, a hash join over an index made before the lanes) is told which of the columns
+//! it hands on may stay so (`leave`), and the scan which of its own; whoever reads a
+//! column gets it decoded by the one below. So a column is decoded, and its rows
+//! gathered, only once what is below the first that reads it has dropped the rows it
+//! will, and never when nothing does, as a join's keys above the join. It is worked out
+//! from the operators a lane built, so no plan has to agree with it.
 
 const std = @import("std");
 const ast = @import("../../lang/ast.zig");
 const op = @import("../../exec/op.zig");
 const types = @import("../../lang/types.zig");
-const exprNames = @import("../plan.zig").exprNames;
 
-const Names = std.StringHashMap(void);
-
-/// For each column of the scan under `root`, whether it may be left; empty when none may.
-pub fn columns(arena: std.mem.Allocator, root: op.Op, reads: ?[]const usize) ![]const bool {
-    var filters = std.array_list.Managed(*const op.RuntimeFilter).init(arena);
-    var above: ?op.Op = null;
-    var top = true;
+/// Tells every operator from `root` down to the scan what it may leave undecoded, and
+/// gives that for each column of the scan; empty when it may leave none. `reads` are the
+/// columns of `root`'s the sink reads itself, when it takes the others by picking rows of
+/// them or not at all.
+pub fn plan(arena: std.mem.Allocator, root: op.Op, reads: ?[]const usize) ![]const bool {
+    const width = (schemaOf(root) orelse return &.{}).fields.len;
+    var leave = try arena.alloc(bool, width);
+    @memset(leave, reads != null);
+    if (reads) |rs| for (rs) |i| {
+        leave[i] = false;
+    };
     var cur = root;
-    const scan = while (true) switch (cur) {
-        .scan => |s| break s,
+    while (true) switch (cur) {
+        .scan => |s| {
+            const schema = s.as.?;
+            for (leave, schema.fields, 0..) |*l, f, i| l.* = l.* and schema.indexOf(f.name) == i;
+            return leave;
+        },
         .runtime_filter => |rf| {
-            try filters.append(rf);
+            rf.leave = leave;
+            leave = (try below(arena, rf.child)) orelse return &.{};
+            for (rf.slots.items) |s| for (s.cols) |i| {
+                leave[i] = false;
+            };
             cur = rf.child;
         },
-        inline .filter, .project => |o| {
-            top = above == null and filters.items.len == 0;
-            filters.clearRetainingCapacity();
-            above = cur;
-            cur = o.child;
+        .filter => |f| {
+            f.leave = leave;
+            leave = (try below(arena, f.child)) orelse return &.{};
+            try unmark(arena, f.pred, schemaOf(f.child).?.*, leave);
+            cur = f.child;
         },
-        inline .join, .nl_join, .asof_join => |j| {
-            filters.clearRetainingCapacity();
-            top = false;
-            above = cur;
+        .project => |p| {
+            const under = (try below(arena, p.child)) orelse return &.{};
+            for (p.cols, leave) |c, l| switch (c.source) {
+                .passthrough => |i| under[i] = under[i] and l,
+                .expr => |e| try unmark(arena, e, schemaOf(p.child).?.*, under),
+            };
+            leave = under;
+            cur = p.child;
+        },
+        .join => |j| {
+            if (j.index == null) return &.{};
+            j.leave = leave;
+            leave = (try below(arena, j.probe)) orelse return &.{};
+            if (j.residual != null or j.kind == .cross) @memset(leave, false);
+            for (j.left_keys) |i| leave[i] = false;
             cur = j.probe;
         },
         else => return &.{},
     };
-    const schema = scan.as orelse return &.{};
-    const out = try arena.alloc(bool, schema.fields.len);
-    var names = Names.init(arena);
-    const picked = try arena.alloc(bool, schema.fields.len);
-    @memset(picked, false);
-    if (above) |a| switch (a) {
-        .filter => |f| if (!try exprNames(arena, f.pred, &names)) return &.{},
-        .project => |p| {
-            const keys = reads orelse return &.{};
-            if (!top) return &.{};
-            for (p.cols, 0..) |c, i| switch (c.source) {
-                .expr => |e| if (!try exprNames(arena, e, &names)) return &.{},
-                .passthrough => |at| if (std.mem.indexOfScalar(usize, keys, i) != null) {
-                    picked[at] = true;
-                },
-            };
-        },
-        else => return &.{},
-    } else for (reads orelse return &.{}) |k| {
-        picked[k] = true;
-    }
-    for (filters.items) |rf| for (rf.slots.items) |s| for (s.cols) |k| {
-        picked[k] = true;
-    };
-    for (out, picked, schema.fields, 0..) |*o, p, f, i| o.* = !p and !names.contains(f.name) and schema.indexOf(f.name) == i;
+}
+
+/// A mark for each column `o` hands on, all set; null when its columns are not known.
+fn below(arena: std.mem.Allocator, o: op.Op) !?[]bool {
+    const out = try arena.alloc(bool, (schemaOf(o) orelse return null).fields.len);
+    @memset(out, true);
     return out;
+}
+
+/// Clears in `marks`, one for each column of `schema`, those `e` may read: every one when
+/// it reads columns it does not name, or names one that is not found. A reference is the
+/// column it resolves to, or a struct one's field, and any whose name is a part of it.
+pub fn unmark(arena: std.mem.Allocator, e: *const ast.Expr, schema: types.Schema, marks: []bool) !void {
+    if (ast.searchesRows(e)) return @memset(marks, false);
+    var refs = std.array_list.Managed(ast.QualName).init(arena);
+    try ast.fieldsOf(e, &refs);
+    try ast.searchFields(arena, e, &refs);
+    for (refs.items) |q| {
+        if (q.dollar) continue;
+        var found = false;
+        for (1..q.parts.len + 1) |k| if (schema.resolve(q.parts[0..k])) |i| {
+            marks[i] = false;
+            found = true;
+        };
+        for (q.parts) |part| for (schema.fields, marks) |f, *m| if (std.mem.eql(u8, f.name, part)) {
+            m.* = false;
+            found = true;
+        };
+        if (!found) return @memset(marks, false);
+    }
+}
+
+fn schemaOf(o: op.Op) ?*const types.Schema {
+    var cur = o;
+    while (true) switch (cur) {
+        .scan => |s| return s.as,
+        .runtime_filter => |rf| cur = rf.child,
+        .filter => |f| cur = f.child,
+        .project => |p| return p.out_schema,
+        inline .join, .nl_join, .asof_join => |j| return j.out_schema,
+        else => return null,
+    };
 }
 
 /// The scan's column that column `at` of what `root` yields is, unchanged or renamed,

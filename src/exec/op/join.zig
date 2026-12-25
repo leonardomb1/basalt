@@ -41,7 +41,10 @@ const column = @import("../column.zig");
 const failLabel = @import("../op.zig").failLabel;
 const keyhash = @import("../keyhash.zig");
 const Bloom = @import("bloom.zig").Bloom;
+const Picker = picker.Picker;
+const picker = @import("../picker.zig");
 const DenseKeys = @import("dense_keys.zig").DenseKeys;
+const Spans = @import("dense_keys.zig").Spans;
 const keyset = @import("keyset.zig");
 const par = @import("../par.zig");
 const keytable = @import("../keytable.zig");
@@ -350,6 +353,8 @@ pub const Probe = struct {
     /// Against a `JoinIndex.dense`, where each row's key lies there; nothing else is
     /// worked out then.
     places: []const u32 = &.{},
+    /// With `JoinIndex.links`, where its other keys lie.
+    rest: []const u32 = &.{},
     enc: ?keytable.Encoded = null,
     boxed: []const Value = &.{},
 };
@@ -404,8 +409,16 @@ pub const JoinIndex = struct {
     /// The keys as a bitmap over the range they span, when they lie close enough
     /// together: it takes the place of `parts` and `hashes`.
     dense: ?DenseKeys = null,
+    /// With `dense` over one of several keys, every build row's `Mate`, in the place of
+    /// `next`, and the places of the others (`rest`). Empty otherwise.
+    links: []const Mate = &.{},
+    rest: Spans = undefined,
 
     pub const no_place = std.math.maxInt(u32);
+
+    /// The next build row with the one key `dense` is over, 1 + it, 0 for none, and where
+    /// this row's other keys lie in `rest`.
+    const Mate = extern struct { next: u32, rest: u32 };
 
     /// What the probe side asks of an index: the kinds its key columns are of, one a key,
     /// when they are not the build's, and whether it takes the build's rows or only
@@ -659,14 +672,100 @@ pub const JoinIndex = struct {
         if (e.absent.len > 0) for (dropped, 0..) |*d, r| {
             d.* = b.dropped(r);
         };
-        const made = (try DenseKeys.init(self.state, scratch.allocator(), e, dropped, if (b.n >= parallel_min) threads else 1)) orelse return false;
-        self.dense = made.keys;
-        self.unique = made.keys.count == made.indexed;
-        if (!held and !made.in_order) try self.dense.?.fillRows(self.state, made.places, if (self.unique) &.{} else try self.chains(b.n), if (b.n >= parallel_min) threads else 1);
+        const lanes = if (b.n >= parallel_min) threads else 1;
+        if (try DenseKeys.init(self.state, scratch.allocator(), e, .all, dropped, lanes)) |made| {
+            self.dense = made.keys;
+            self.unique = made.keys.count == made.indexed;
+            if (!held and !made.in_order) try self.dense.?.fillRows(self.state, made.places, if (self.unique) &.{} else try self.chains(b.n), lanes);
+        } else if (e.nk == 1 or !try self.fillByOne(b.n, e, scratch.allocator(), dropped, lanes)) return false;
         self.has_null_key = std.mem.indexOfScalar(bool, b.nulls, true) != null;
         self.null_keys = b.nulls;
         self.absent = e.absent;
         return true;
+    }
+
+    /// The rows one of several keys may be shared by, for `dense` to be over it alone.
+    const shared_max = 8;
+
+    /// Fills `dense` over the first of `e`'s keys that lies close enough together and
+    /// whose every value few rows share (an order's lines, a part's suppliers), and
+    /// `links`, which chain them; false when none is so, or the others' range is too large.
+    fn fillByOne(self: *JoinIndex, n: usize, e: keytable.Encoded, scratch: std.mem.Allocator, dropped: []const bool, lanes: usize) !bool {
+        for (0..e.nk) |j| {
+            const rest = (try Spans.over(self.state, e, .{ .but = j }, dropped, std.math.maxInt(u32))) orelse continue;
+            const made = (try DenseKeys.init(self.state, scratch, e, .{ .only = j }, dropped, lanes)) orelse continue;
+            if (made.keys.count * shared_max < made.indexed) continue;
+            var dense = made.keys;
+            const next = try scratch.alloc(u32, if (made.in_order) 0 else n);
+            @memset(next, 0);
+            if (!made.in_order) try dense.fillRows(self.state, made.places, next, lanes);
+            const links = try self.state.alloc(Mate, n);
+            for (links, try rest.places(scratch, e, n), 0..) |*l, p, r| l.* = .{ .next = if (next.len == 0) 0 else next[r], .rest = p };
+            var t = Twins{ .links = links, .nc = par.chunks(n, 1 << 16) };
+            try par.each(lanes, t.nc, &t, Twins.look);
+            if (t.long.load(.monotonic)) continue;
+            self.dense = dense;
+            self.links = links;
+            self.rest = rest;
+            self.unique = !t.found.load(.monotonic);
+            return true;
+        }
+        return false;
+    }
+
+    /// Whether any row's chain is past `shared_max`, or has a later row of all its keys.
+    const Twins = struct {
+        links: []const Mate,
+        nc: usize,
+        long: std.atomic.Value(bool) = .init(false),
+        found: std.atomic.Value(bool) = .init(false),
+
+        fn look(t: *Twins, c: usize) void {
+            const r0, const r1 = par.bounds(t.links.len, t.nc, c);
+            var twin = false;
+            for (t.links[r0..r1]) |l| {
+                var at = l.next;
+                var steps: usize = 1;
+                while (at != 0) : (at = t.links[at - 1].next) {
+                    steps += 1;
+                    if (steps > shared_max) return t.long.store(true, .monotonic);
+                    twin = twin or t.links[at - 1].rest == l.rest;
+                }
+            }
+            if (twin) t.found.store(true, .monotonic);
+        }
+    };
+
+    /// The first of the rows from `row` on along its chain whose other keys lie at `rest`;
+    /// `row` is 1 + it, 0 for none, as `Mate.next`.
+    inline fn agreeing(self: *const JoinIndex, rest: u32, row: u32) ?usize {
+        var at = row;
+        while (at != 0) : (at = self.links[at - 1].next) if (self.links[at - 1].rest == rest) return at - 1;
+        return null;
+    }
+
+    /// `first` of every probe row at once, 1 + the build row, 0 for none: the first row of
+    /// each one's chain, then of those that do not agree the next, and so on, each round
+    /// over the rows left without a branch on whether they agree. `who` and `at` are
+    /// scratch as long as the batch, as `out` is.
+    fn agreeingAll(self: *const JoinIndex, p: Probe, who: []usize, at: []usize, out: []u32) []const u32 {
+        const ahead_by = 16;
+        @memset(out, 0);
+        var left = Join.lookUp(.inner, &self.dense.?, p.places, 0, who, at, &.{});
+        while (left > 0) {
+            var n: usize = 0;
+            for (who[0..left], at[0..left], 0..) |r, b, i| {
+                if (i + ahead_by < left) @prefetch(&self.links[at[i + ahead_by]], .{ .rw = .read, .locality = 3 });
+                const l = self.links[b];
+                const same = l.rest == p.rest[r];
+                out[r] = if (same) @intCast(b + 1) else out[r];
+                who[n] = r;
+                at[n] = l.next -% 1;
+                n += @intFromBool(!same and l.next != 0);
+            }
+            left = n;
+        }
+        return out;
     }
 
     /// Whether build row `r` is in its key's chain: its key has no null and some
@@ -944,7 +1043,8 @@ pub const JoinIndex = struct {
     pub fn probe(self: *const JoinIndex, a: std.mem.Allocator, lb: Batch, probe_keys: []const usize, enc: ?keytable.Encoder) !Probe {
         if (self.dense) |*d| {
             const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
-            return .{ .places = try d.placesOf(a, try enc.?.encode(a, lb.columns, lb.len, in, true), lb.len) };
+            const e = try enc.?.encode(a, lb.columns, lb.len, in, true);
+            return .{ .places = try d.spans.places(a, e, lb.len), .rest = if (self.links.len > 0) try self.rest.places(a, e, lb.len) else &.{} };
         }
         const miss = try a.alloc(bool, lb.len);
         const hashes = try a.alloc(u64, lb.len);
@@ -995,7 +1095,10 @@ pub const JoinIndex = struct {
     /// The first build row whose keys equal probe row `r`'s, or null; walk the rest
     /// with `chainNext`.
     pub fn first(self: *const JoinIndex, p: Probe, r: usize) ?usize {
-        if (self.dense) |*d| return d.row(p.places[r]);
+        if (self.dense) |*d| {
+            const row = d.row(p.places[r]) orelse return null;
+            return if (self.links.len == 0) row else self.agreeing(p.rest[r], @intCast(row + 1));
+        }
         if (p.miss[r]) return null;
         const h = p.hashes[r];
         const pt = self.partOfHash(h);
@@ -1055,6 +1158,7 @@ pub const JoinIndex = struct {
     }
 
     pub fn chainNext(self: *const JoinIndex, row: usize) ?usize {
+        if (self.links.len > 0) return self.agreeing(self.links[row].rest, self.links[row].next);
         if (self.next.len == 0) return null;
         const nx = self.next[row];
         return if (nx == 0) null else nx - 1;
@@ -1091,6 +1195,9 @@ pub const Join = struct {
     /// is named by; `filter_off` keeps it from having one (`runtime_filter = false`).
     name: []const u8 = "",
     filter_off: bool = false,
+    /// On a lane, which columns it may hand on undecoded (`runtime/lanes/later.zig`), its
+    /// rows then lasting only until it is asked for more.
+    leave: ?[]const bool = null,
 
     /// Spilling: with a `space`, a build side past `spill_at` bytes switches the
     /// join to grace mode instead of failing, splitting a partition at most
@@ -1688,7 +1795,16 @@ pub const Join = struct {
         var n: usize = 0;
         var r = p.r;
         if (ix.dense) |*d| {
-            n = switch (self.kind) {
+            if (ix.links.len > 0) {
+                const rows = ix.agreeingAll(p.probe, try arena.alloc(usize, lb.len), try arena.alloc(usize, lb.len), try arena.alloc(u32, lb.len));
+                for (rows[from..], from..) |row, i| {
+                    const held = row != 0;
+                    lidx[n] = i;
+                    if (!one_side) ridx[n] = row -| 1;
+                    if (left) rnull[n] = !held;
+                    n += if (left) 1 else @intFromBool(held != (self.kind == .anti));
+                }
+            } else n = switch (self.kind) {
                 inline .inner, .left, .semi, .anti => |k| lookUp(k, d, p.probe.places[from..], from, lidx, ridx, rnull),
                 else => unreachable,
             };
@@ -1846,7 +1962,31 @@ pub const Join = struct {
     }
 
     fn gatherOut(self: *Join, arena: std.mem.Allocator, ix: *JoinIndex, lb: ?Batch, lidx: []const usize, ridx: []const usize, rnull: []const bool, n: usize, same_rows: bool) anyerror!Batch {
+        if (self.leave) |lv| if (lb) |b| return self.pickOut(arena, ix, b, lidx, ridx, rnull, n, same_rows, lv);
         return gatherRows(arena, self.out_schema, self.left_schema, self.kind, ix.build_batch, lb, lidx, ridx, rnull, n, same_rows);
+    }
+
+    /// `gatherRows` on a lane: a column only the operators further up read is handed on
+    /// ungathered, and the probe's own columns uncopied when every row of it is left.
+    fn pickOut(self: *Join, arena: std.mem.Allocator, ix: *JoinIndex, lb: Batch, lidx: []const usize, ridx: []const usize, rnull: []const bool, n: usize, same_rows: bool, leave: []const bool) anyerror!Batch {
+        const right = if (self.kind == .semi or self.kind == .anti) &.{} else ix.build_batch.columns;
+        const cols = try arena.alloc(column.Column, lb.columns.len + right.len);
+        const out = Batch{ .schema = self.out_schema, .columns = cols, .len = n };
+        if (n == 0) {
+            for (cols, 0..) |*o, i| o.* = try column.Column.none(arena, if (i < lb.columns.len) lb.columns[i].ty else right[i - lb.columns.len].ty);
+            return out;
+        }
+        var p = Picker{ .arena = arena, .rows = if (same_rows) null else lidx, .len = n };
+        for (lb.columns, cols[0..lb.columns.len], leave[0..lb.columns.len]) |c, *o, l| o.* = try column.spell(arena, try p.take(c, l));
+        var rows = ridx;
+        if (rnull.len > 0) {
+            const r = try arena.alloc(usize, n);
+            for (r, ridx, rnull) |*o, x, none| o.* = if (none) picker.no_row else x;
+            rows = r;
+        }
+        var q = Picker{ .arena = arena, .rows = rows, .len = n, .outer = rnull.len > 0 };
+        for (right, cols[lb.columns.len..], leave[lb.columns.len..]) |c, *o, l| o.* = try q.take(c, l);
+        return out;
     }
 
     fn gatherOuts(self: *Join, arena: std.mem.Allocator, ix: *JoinIndex, lb: Batch, o: Outs) anyerror!Batch {

@@ -24,6 +24,7 @@ const Op = @import("../op.zig").Op;
 const Stats = @import("../op.zig").Stats;
 const column = @import("../column.zig");
 const keytable = @import("../keytable.zig");
+const picker = @import("../picker.zig");
 const std = @import("std");
 
 pub const min_checked: u64 = 1 << 16;
@@ -37,6 +38,8 @@ pub const RuntimeFilter = struct {
     scratch: ?std.heap.ArenaAllocator = null,
     /// The joins the slots stand for, as `EXPLAIN ANALYZE` prints them.
     note: []const u8 = "",
+    /// On a lane, which columns it may hand on undecoded (`runtime/lanes/later.zig`).
+    leave: ?[]const bool = null,
 
     pub const Slot = struct {
         index: *const ?*JoinIndex,
@@ -52,7 +55,7 @@ pub const RuntimeFilter = struct {
 
         /// Whether the join may hold row `r`'s key: exactly, by its bitmap.
         inline fn mayMatch(s: *const Slot, ix: *const JoinIndex, p: join.Probe, r: usize) bool {
-            return if (ix.dense) |*d| d.holds(p.places[r]) else !p.miss[r] and s.bloom.mayContain(p.hashes[r]);
+            return if (ix.dense) |*d| (if (ix.links.len == 0) d.holds(p.places[r]) else ix.first(p, r) != null) else !p.miss[r] and s.bloom.mayContain(p.hashes[r]);
         }
     };
 
@@ -119,6 +122,7 @@ pub const RuntimeFilter = struct {
             }
             if (kept == 0) break;
         }
+        if (self.leave) |lv| return picker.gather(arena, b, keep, kept, lv);
         const k = keep orelse return b;
         if (kept == b.len) return b;
         const cols = try arena.alloc(column.Column, b.columns.len);
