@@ -383,7 +383,7 @@ pub const Cursor = struct {
                 body = body[4 + len ..];
             }
         }
-        if (self.levels) |*l| if (encoding.rleAllEqual(l.src, width, n, self.max_def)) {
+        if (self.levels) |*l| if (encoding.rleAllEqual(l.r.p, width, n, self.max_def)) {
             self.levels = null;
         };
         self.vals = switch (h.encoding) {

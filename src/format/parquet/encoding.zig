@@ -8,6 +8,7 @@ const std = @import("std");
 const civil = @import("../../base/civil.zig");
 const testing = std.testing;
 const varint = @import("../../base/varint.zig");
+const Bounded = @import("../../base/cursor.zig").Reader(.little, Error.CorruptParquetPage);
 
 const List = std.array_list.Managed(u8);
 
@@ -66,9 +67,8 @@ pub const capacity_hint = 1 << 20;
 /// of `header >> 1` copies. Run counts are checked before they are multiplied, as they
 /// can wrap.
 pub const Hybrid = struct {
-    src: []const u8,
+    r: Bounded,
     width: u6,
-    pos: usize = 0,
     /// Values left of the current run: copies of `v`, or those of `run` from `at` on.
     left: usize = 0,
     run: ?[]const u8 = null,
@@ -76,30 +76,24 @@ pub const Hybrid = struct {
     v: u32 = 0,
 
     pub fn init(src: []const u8, width: u6) Hybrid {
-        return .{ .src = src, .width = width };
+        return .{ .r = .{ .p = src }, .width = width };
     }
 
     /// The values left of the current run, the next one's when it is spent.
     fn ahead(self: *Hybrid) Error!usize {
         if (self.width == 0) return std.math.maxInt(usize);
         while (self.left == 0) {
-            const header = try readVarint(self.src, &self.pos);
+            const header = try readVarint(self.r.p, &self.r.i);
             if (header & 1 == 1) {
                 const groups = std.math.cast(usize, header >> 1) orelse return Error.CorruptParquetPage;
-                const bytes = std.math.mul(usize, groups, self.width) catch return Error.CorruptParquetPage;
-                if (bytes > self.src.len - self.pos) return Error.CorruptParquetPage;
-                self.run = self.src[self.pos..][0..bytes];
+                self.run = try self.r.bytes(std.math.mul(usize, groups, self.width) catch return Error.CorruptParquetPage);
                 self.at = 0;
                 self.left = groups * 8;
-                self.pos += bytes;
             } else {
                 const run = std.math.cast(usize, header >> 1) orelse return Error.CorruptParquetPage;
                 if (run == 0) return Error.CorruptParquetPage;
-                const vb = (@as(usize, self.width) + 7) / 8;
-                if (vb > self.src.len - self.pos) return Error.CorruptParquetPage;
                 self.v = 0;
-                for (0..vb) |k| self.v |= @as(u32, self.src[self.pos + k]) << @intCast(8 * k);
-                self.pos += vb;
+                for (try self.r.bytes((@as(usize, self.width) + 7) / 8), 0..) |b, k| self.v |= @as(u32, b) << @intCast(8 * k);
                 self.run = null;
                 self.left = run;
             }
@@ -371,8 +365,7 @@ fn deltaBytesCap(page_len: usize) usize {
 /// no bytes, whatever their width bytes say, which the spec lets a writer leave
 /// arbitrary (parquet-mr leaves the block before's there).
 pub const Delta = struct {
-    src: []const u8,
-    pos: usize,
+    r: Bounded,
     h: DeltaHeader,
     /// The last value read, the first until any is; the values left.
     value: i64,
@@ -389,25 +382,21 @@ pub const Delta = struct {
     pub fn init(src: []const u8) Error!Delta {
         var pos: usize = 0;
         const h = try deltaHeader(src, &pos);
-        return .{ .src = src, .pos = pos, .h = h, .value = h.first, .left = h.total };
+        return .{ .r = .{ .p = src, .i = pos }, .h = h, .value = h.first, .left = h.total };
     }
 
     fn miniblock(self: *Delta) Error!void {
         if (self.widths.len == 0) {
-            self.least = try readZigZagAt(self.src, &self.pos);
-            if (self.h.miniblocks > self.src.len - self.pos) return Error.CorruptParquetPage;
-            self.widths = self.src[self.pos..][0..self.h.miniblocks];
-            self.pos += self.h.miniblocks;
+            self.least = try readZigZagAt(self.r.p, &self.r.i);
+            self.widths = try self.r.bytes(self.h.miniblocks);
         }
         const w = self.widths[0];
         self.widths = self.widths[1..];
         if (w > 64) return Error.CorruptParquetPage;
-        const bytes = (self.h.per_mini * @as(usize, w) + 7) / 8;
-        if (bytes > self.src.len - self.pos) return Error.CorruptParquetPage;
         self.width = @intCast(w);
-        self.bit = self.pos * 8;
+        self.bit = self.r.i * 8;
         self.mini = self.h.per_mini;
-        self.pos += bytes;
+        try self.r.skip((self.h.per_mini * @as(usize, w) + 7) / 8);
     }
 
     pub fn fill(self: *Delta, out: []i64) Error!void {
@@ -438,16 +427,16 @@ pub const Delta = struct {
         if (w <= 56) {
             const mask = (@as(u64, 1) << @intCast(w)) - 1;
             const last = (self.bit + out.len * w) / 8;
-            const n = if (last + 8 <= self.src.len) out.len else 0;
+            const n = if (last + 8 <= self.r.p.len) out.len else 0;
             for (out[0..n], 0..) |*o, i| {
                 const bit = self.bit + i * w;
-                const raw = std.mem.readInt(u64, self.src[bit / 8 ..][0..8], .little) >> @intCast(bit % 8) & mask;
+                const raw = std.mem.readInt(u64, self.r.p[bit / 8 ..][0..8], .little) >> @intCast(bit % 8) & mask;
                 v +%= least +% @as(i64, @bitCast(raw));
                 o.* = v;
             }
             k = n;
         }
-        var br = BitReader{ .buf = self.src, .bit_pos = self.bit + k * w };
+        var br = BitReader{ .buf = self.r.p, .bit_pos = self.bit + k * w };
         for (out[k..]) |*o| {
             v +%= least +% @as(i64, @bitCast(try br.read(self.width)));
             o.* = v;
@@ -461,7 +450,7 @@ pub const Delta = struct {
         var d = self.*;
         var left = self.left -| @intFromBool(self.fresh) -| self.mini;
         while (left > 0) : (left -|= d.h.per_mini) try d.miniblock();
-        return d.pos;
+        return d.r.i;
     }
 };
 
@@ -474,10 +463,10 @@ fn decodeDeltaBinaryPackedTracking(
     end: *usize,
 ) Error![]i64 {
     var d = try Delta.init(src);
-    var out = try deltaOutput(arena, d.h, src.len - d.pos, count);
+    var out = try deltaOutput(arena, d.h, d.r.left(), count);
     while (out.items.len < count)
         try d.fill(try out.addManyAsSlice(arena, @min(d.h.per_mini, count - out.items.len)));
-    end.* = d.pos;
+    end.* = d.r.i;
     return out.toOwnedSlice(arena);
 }
 
