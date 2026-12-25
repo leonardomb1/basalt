@@ -736,6 +736,7 @@ test "a last join turned around on lanes, the joins before it held in memory fir
         "SELECT o.pri, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok GROUP BY o.pri ORDER BY o.pri",
         "SELECT s.mode, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = l.ship WHERE c.seg = 'B' AND o.d < 20 GROUP BY s.mode ORDER BY s.mode",
         "SELECT o.pri, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = o.d WHERE c.seg = 'B' AND o.d < 20 GROUP BY o.pri ORDER BY o.pri",
+        "SELECT pri, count(*) AS n, sum(price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON lk = ok WHERE seg = 'B' AND d < 20 GROUP BY pri ORDER BY pri",
     };
     for (queries) |tmpl| {
         const q = try std.mem.replaceOwned(u8, alloc, tmpl, "$B", base);
@@ -755,7 +756,7 @@ test "a last join turned around on lanes, the joins before it held in memory fir
         try std.testing.expectEqualStrings(outs[0], outs[1]);
     }
 
-    for ([_]struct { q: usize, flips: bool }{ .{ .q = 0, .flips = true }, .{ .q = 1, .flips = true }, .{ .q = 2, .flips = false }, .{ .q = 3, .flips = true }, .{ .q = 4, .flips = false } }) |cs| {
+    for ([_]struct { q: usize, flips: bool }{ .{ .q = 0, .flips = true }, .{ .q = 1, .flips = true }, .{ .q = 2, .flips = false }, .{ .q = 3, .flips = true }, .{ .q = 4, .flips = false }, .{ .q = 5, .flips = true } }) |cs| {
         const q = try std.mem.replaceOwned(u8, alloc, queries[cs.q], "$B", base);
         defer alloc.free(q);
         const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q });

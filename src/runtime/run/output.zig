@@ -1200,7 +1200,7 @@ fn cutsHead(env: *Env, span: []const ast.Stage) !bool {
     for (span[1..], 1..) |st, k| {
         if (st.node != .join) continue;
         const j = st.node.join;
-        const reaches = for (j.left_keys) |q| {
+        const reaches = for (try keyNames(env.arena, j)) |q| {
             const named = for (span[0..k]) |x| {
                 if (x.node != .join) continue;
                 const xj = x.node.join;
@@ -1213,6 +1213,16 @@ fn cutsHead(env: *Env, span: []const ast.Stage) !bool {
         if (!reaches) return true;
     }
     return false;
+}
+
+/// The names `j`'s keys may have on the rows before it: the left one of each pair, and
+/// the right one too of a loose pair, as either side may be written first (`ON
+/// l_orderkey = o_orderkey`).
+fn keyNames(arena: std.mem.Allocator, j: ast.Join) ![]const ast.QualName {
+    var out = std.array_list.Managed(ast.QualName).init(arena);
+    try out.appendSlice(j.left_keys);
+    for (j.right_keys, 0..) |q, i| if (j.looseKey(i)) try out.append(q);
+    return out.toOwnedSlice();
 }
 
 /// Whether a join's right side has a column `name`, told without reading its rows.
@@ -1244,7 +1254,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
     walk: for (rest, 0..) |st, i| switch (st.node) {
         .filter => |e| try ast.fieldsOf(e, &quals),
         .join => |j| {
-            try quals.appendSlice(j.left_keys);
+            try quals.appendSlice(try keyNames(env.arena, j));
             if (j.asof) |a| try quals.append(a.left);
             for (j.deferred) |d| {
                 try ast.fieldsOf(d.a, &quals);
