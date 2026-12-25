@@ -703,7 +703,7 @@ test "runtime filters: chains of joins over CSV, star and snowflake, give the sa
     }
 }
 
-test "a last join turned around on lanes, the joins before it held in memory first, gives the serial rows, and past its cap runs as planned; a middle one turns when the joins after it key on its side" {
+test "a last join turned around on lanes, the joins before it held in memory first, gives the serial rows, and past its cap runs as planned; a middle one turns unless a join after it that drops rows keys on the ones held" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -735,7 +735,8 @@ test "a last join turned around on lanes, the joins before it held in memory fir
         "SELECT o.pri, count(*) AS n, count(l.lk) AS m, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck LEFT JOIN '$B/l.csv' l ON l.lk = o.ok WHERE c.seg = 'C' GROUP BY o.pri ORDER BY o.pri",
         "SELECT o.pri, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok GROUP BY o.pri ORDER BY o.pri",
         "SELECT s.mode, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = l.ship WHERE c.seg = 'B' AND o.d < 20 GROUP BY s.mode ORDER BY s.mode",
-        "SELECT o.pri, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = o.d WHERE c.seg = 'B' AND o.d < 20 GROUP BY o.pri ORDER BY o.pri",
+        "SELECT o.pri, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = o.d WHERE c.seg = 'B' AND o.d < 20 AND s.mode = 'X' GROUP BY o.pri ORDER BY o.pri",
+        "SELECT s.mode, count(*) AS n, sum(l.price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON l.lk = o.ok JOIN '$B/s.csv' s ON s.ship = o.d WHERE c.seg = 'B' AND o.d < 20 GROUP BY s.mode ORDER BY s.mode",
         "SELECT pri, count(*) AS n, sum(price) AS rev FROM '$B/c.csv' c JOIN '$B/o.csv' o ON o.ck = c.ck JOIN '$B/l.csv' l ON lk = ok WHERE seg = 'B' AND d < 20 GROUP BY pri ORDER BY pri",
     };
     for (queries) |tmpl| {
@@ -756,7 +757,7 @@ test "a last join turned around on lanes, the joins before it held in memory fir
         try std.testing.expectEqualStrings(outs[0], outs[1]);
     }
 
-    for ([_]struct { q: usize, flips: bool }{ .{ .q = 0, .flips = true }, .{ .q = 1, .flips = true }, .{ .q = 2, .flips = false }, .{ .q = 3, .flips = true }, .{ .q = 4, .flips = false }, .{ .q = 5, .flips = true } }) |cs| {
+    for ([_]struct { q: usize, flips: bool }{ .{ .q = 0, .flips = true }, .{ .q = 1, .flips = true }, .{ .q = 2, .flips = false }, .{ .q = 3, .flips = true }, .{ .q = 4, .flips = false }, .{ .q = 5, .flips = true }, .{ .q = 6, .flips = true } }) |cs| {
         const q = try std.mem.replaceOwned(u8, alloc, queries[cs.q], "$B", base);
         defer alloc.free(q);
         const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q });

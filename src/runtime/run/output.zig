@@ -1169,7 +1169,7 @@ const Pick = struct { at: usize, rows: u64 };
 /// The join of `shape` a turn takes, with its right side's estimated rows: of the joins
 /// whose right side is a local CSV or a Parquet file read through map stages, the one of
 /// the most rows whose later joins all index sides of known rows under its cap and
-/// key on the turned side or a join after it (`cutsHead`).
+/// drop no row of the head by themselves (`cutsHead`).
 fn turnedJoin(env: *Env, shape: Turn) !?Pick {
     const consumer = try shape.consumer(env.arena);
     var best: ?Pick = null;
@@ -1183,7 +1183,7 @@ fn turnedJoin(env: *Env, shape: Turn) !?Pick {
         const after = try std.mem.concat(env.arena, ast.Stage, &.{ shape.joins[i + 1 ..], consumer });
         const rst = try rightStagesFor(env, st.node.join, after);
         const est = estimate.ofSide(env, rst).rows;
-        if (est) |n| if (joinorder.flippable(st) and fileSide(rst) and !later_unknown and later_max <= n / joinorder.flip_ratio and !try cutsHead(env, shape.joins[i..])) {
+        if (est) |n| if (joinorder.flippable(st) and fileSide(rst) and !later_unknown and later_max <= n / joinorder.flip_ratio and !try cutsHead(env, shape.joins[i..], consumer)) {
             if (best == null or n > best.?.rows) best = .{ .at = i, .rows = n };
         };
         if (est) |n| later_max = @max(later_max, n) else later_unknown = true;
@@ -1191,26 +1191,38 @@ fn turnedJoin(env: *Env, shape: Turn) !?Pick {
     return best;
 }
 
-/// Whether a join after `span[0]` keys only on the rows held before it: no key names
-/// `span[0]`'s side or a join between, by its qualifier. As written its runtime filter
-/// cut the head (q18's IN, on `o.o_orderkey`), which a turn of
-/// `span[0]` would lose. A bare key is the side's whose file has a column of the name,
-/// and counts as held when no file read here does.
-fn cutsHead(env: *Env, span: []const ast.Stage) !bool {
+/// Whether a join after `span[0]` that may drop rows (`drops`) keys only on the rows
+/// held before it: no key names `span[0]`'s side or a join between. As written its
+/// runtime filter cut the head (q18's IN, on `o.o_orderkey`), which a turn of
+/// `span[0]` would lose.
+fn cutsHead(env: *Env, span: []const ast.Stage, consumer: []const ast.Stage) !bool {
     for (span[1..], 1..) |st, k| {
         if (st.node != .join) continue;
-        const j = st.node.join;
-        const reaches = for (try keyNames(env.arena, j)) |q| {
-            const named = for (span[0..k]) |x| {
-                if (x.node != .join) continue;
-                const xj = x.node.join;
-                if (q.parts.len < 2) {
-                    if (try sideHas(env, xj, q.last())) break true;
-                } else if (std.mem.eql(u8, q.parts[0], if (xj.alias.len > 0) xj.alias else xj.binding)) break true;
-            } else false;
-            if (named) break true;
+        const reaches = for (span[0..k]) |x| {
+            if (x.node == .join and try keysOn(env, st.node.join, x.node.join)) break true;
         } else false;
-        if (!reaches) return true;
+        if (!reaches and try drops(env, span[k..], consumer)) return true;
+    }
+    return false;
+}
+
+/// Whether `span[0]`, a join, may leave out rows that reach it: a semi or anti join, or
+/// an inner one whose side is more than a file read whole, or is itself cut by a later
+/// join keyed on it (q05's nation, by its region). An inner join with a whole table
+/// (q10's nation) looks a key up; it drops next to nothing.
+fn drops(env: *Env, span: []const ast.Stage, consumer: []const ast.Stage) anyerror!bool {
+    const j = span[0].node.join;
+    switch (j.kind) {
+        .inner => {},
+        .semi, .anti => return true,
+        else => return false,
+    }
+    if (j.residual != null) return true;
+    const rst = try rightStagesFor(env, j, try std.mem.concat(env.arena, ast.Stage, &.{ span[1..], consumer }));
+    if (rst.len == 0 or rst[0].node != .read) return true;
+    for (rst[1..]) |x| if (x.node != .select) return true;
+    for (span[1..], 1..) |st, k| {
+        if (st.node == .join and try keysOn(env, st.node.join, j) and try drops(env, span[k..], consumer)) return true;
     }
     return false;
 }
@@ -1223,6 +1235,18 @@ fn keyNames(arena: std.mem.Allocator, j: ast.Join) ![]const ast.QualName {
     try out.appendSlice(j.left_keys);
     for (j.right_keys, 0..) |q, i| if (j.looseKey(i)) try out.append(q);
     return out.toOwnedSlice();
+}
+
+/// Whether a left key of `j` is a column of `side`'s: by its qualifier, or for a bare
+/// one by the side's file having a column of the name, held rows' when no file read
+/// here does.
+fn keysOn(env: *Env, j: ast.Join, side: ast.Join) !bool {
+    for (try keyNames(env.arena, j)) |q| {
+        if (q.parts.len < 2) {
+            if (try sideHas(env, side, q.last())) return true;
+        } else if (std.mem.eql(u8, q.parts[0], if (side.alias.len > 0) side.alias else side.binding)) return true;
+    }
+    return false;
 }
 
 /// Whether a join's right side has a column `name`, told without reading its rows.
