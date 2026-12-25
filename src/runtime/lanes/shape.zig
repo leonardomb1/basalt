@@ -29,7 +29,7 @@ pub const MapJoinShape = struct { prefix: []const ast.Stage, join: ast.Join, joi
 
 pub const DistinctShape = struct { prefix: []const ast.Stage, dist: ast.Stage, tail: []const ast.Stage };
 
-pub const TopNShape = struct { prefix: []const ast.Stage, srt: ast.Stage, lim: ast.Limit };
+pub const TopNShape = struct { prefix: []const ast.Stage, srt: ast.Stage, lim: ast.Limit, tail: []const ast.Stage };
 
 pub const SortShape = struct { prefix: []const ast.Stage, srt: ast.Stage, tail: []const ast.Stage };
 
@@ -110,10 +110,21 @@ fn distinctAt(m: []const ast.Stage, i: usize) ?DistinctShape {
     return .{ .prefix = m[0..i], .dist = m[i], .tail = m[i + 1 ..] };
 }
 
-/// An ORDER BY as the last stage but its LIMIT, which the top-N keeps.
+/// An ORDER BY and its LIMIT, which the top-N keeps, then a tail of one chain over
+/// those rows, as the projection that drops an ORDER BY column not selected.
 fn topN(m: []const ast.Stage, i: usize) ?TopNShape {
-    if (i + 2 != m.len or m[i + 1].node != .limit or !op.TopN.fits(m[i + 1].node.limit)) return null;
-    return .{ .prefix = m[0..i], .srt = m[i], .lim = m[i + 1].node.limit };
+    if (i + 2 > m.len or m[i + 1].node != .limit or !op.TopN.fits(m[i + 1].node.limit)) return null;
+    if (!isChain(m[i + 2 ..])) return null;
+    return .{ .prefix = m[0..i], .srt = m[i], .lim = m[i + 1].node.limit, .tail = m[i + 2 ..] };
+}
+
+/// Whether `tail` runs as one chain of row stages over what a breaker leaves.
+fn isChain(tail: []const ast.Stage) bool {
+    for (tail) |t| switch (t.node) {
+        .join, .read, .ref, .write, .union_ => return false,
+        else => {},
+    };
+    return true;
 }
 
 /// An ORDER BY not followed by a LIMIT the top-N takes, or a window that keeps
@@ -124,10 +135,7 @@ fn topN(m: []const ast.Stage, i: usize) ?TopNShape {
 fn sortAt(m: []const ast.Stage, i: usize) ?SortShape {
     const st = m[i];
     const tail = m[i + 1 ..];
-    for (tail) |t| switch (t.node) {
-        .join, .read, .ref, .write, .union_ => return null,
-        else => {},
-    };
+    if (!isChain(tail)) return null;
     switch (st.node) {
         .sort => if (tail.len > 0 and tail[0].node == .limit and op.TopN.fits(tail[0].node.limit)) return null,
         .window => |wd| {

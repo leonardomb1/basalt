@@ -140,7 +140,7 @@ pub fn runMemLane(env: *Env, m: Morsels, shape: LaneShape, w: ast.Write, opts: R
     return switch (shape) {
         .sink => |x| runParallelAgg(env, &m, null, x, w, opts, stats, lanes_used),
         .distinct => |x| runParallelDistinct(env, &m, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
-        .top_n => |x| runParallelTopN(env, &m, x.prefix, x.srt, x.lim, w, opts, stats, lanes_used),
+        .top_n => |x| runParallelTopN(env, &m, x, w, opts, stats, lanes_used),
         .sort => |x| runParallelSort(env, &m, x, w, opts, stats, lanes_used),
         .map, .map_join => false,
     };
@@ -150,7 +150,7 @@ fn runShape(env: *Env, split: Morsels, head: ast.Stage, shape: LaneShape, w: ast
     return switch (shape) {
         .sink => |x| runParallelAgg(env, &split, head, x, w, opts, stats, lanes_used),
         .distinct => |x| runParallelDistinct(env, &split, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
-        .top_n => |x| runParallelTopN(env, &split, x.prefix, x.srt, x.lim, w, opts, stats, lanes_used),
+        .top_n => |x| runParallelTopN(env, &split, x, w, opts, stats, lanes_used),
         .map => |x| runParallelMap(env, split, head, x, null, w, opts, stats, lanes_used),
         .map_join => |x| runParallelMap(env, split, head, x.prefix, x, w, opts, stats, lanes_used),
         .sort => |x| runParallelSort(env, &split, x, w, opts, stats, lanes_used),

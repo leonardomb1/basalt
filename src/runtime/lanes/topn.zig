@@ -17,7 +17,10 @@ const analyze = @import("../analyze.zig");
 const ast = @import("../../lang/ast.zig");
 const chainAt = @import("../plan.zig").chainAt;
 const op = @import("../../exec/op.zig");
+const OneBatch = @import("../connect.zig").OneBatch;
 const openTailSink = @import("agg.zig").openTailSink;
+const TopNShape = @import("shape.zig").TopNShape;
+const writeTailFrom = @import("agg.zig").writeTailFrom;
 const parallel = @import("../parallel.zig");
 const resolveAt = @import("../plan.zig").resolveAt;
 const SinkGuard = @import("../../exec/guard.zig").SinkGuard;
@@ -169,21 +172,13 @@ const TopNSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
-pub fn runParallelTopN(
-    env: *Env,
-    m: *const Morsels,
-    prefix: []const ast.Stage,
-    srt: ast.Stage,
-    lim: ast.Limit,
-    w: ast.Write,
-    opts: RunOptions,
-    stats: *Stats,
-    lanes_used: *usize,
-) anyerror!bool {
+pub fn runParallelTopN(env: *Env, m: *const Morsels, shape: TopNShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     const arena = env.arena;
-    const pre = try chainAt(env, m.schema().*, prefix);
+    const lim = shape.lim;
+    const pre = try chainAt(env, m.schema().*, shape.prefix);
     const row_schema = pre.out;
-    const ks = (try resolveAt(env, row_schema.*, srt)).plan.sort;
+    const ks = (try resolveAt(env, row_schema.*, shape.srt)).plan.sort;
+    const after = try chainAt(env, row_schema.*, shape.tail);
 
     env.src_name = m.label();
     env.sink_name = sinkLabel(env, w);
@@ -207,10 +202,13 @@ pub fn runParallelTopN(
     if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel top-n, {d} {s}", .{ m.label(), m.count(), m.unitName() });
     const top = g.top;
 
-    const snk = try openTailSink(env, w, row_schema.*);
+    const snk = try openTailSink(env, w, after.out.*);
     var guard = SinkGuard.init(snk);
     defer guard.abort();
-    if (top) |b| {
+    if (shape.tail.len > 0) {
+        var one = OneBatch{ .b = top, .sch = row_schema.* };
+        try writeTailFrom(env, snk, one.source(), after.recs, stats, .top_n);
+    } else if (top) |b| {
         try snk.writeBatch(arena, b);
         stats.rows_out += b.len;
     }
