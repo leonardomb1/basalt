@@ -488,7 +488,7 @@ pub const Stream = struct {
             } else for (self.pending.items) |*p| if (p.owed) p.cursor.skip(p.n) catch |e| return r.named(e);
             self.pending.clearRetainingCapacity();
             try self.pending.ensureTotalCapacity(self.back, r.outputs.len);
-            const leave = r.fit == null and !r.positions and self.turn.gone == null and self.later.len == r.outputs.len;
+            const leave = r.fit == null and self.turn.gone == null and self.later.len == r.outputs.len;
             const n = @min(Batch.max_rows, self.rows - self.at);
             const cols = try arena.alloc(column.Column, r.outputs.len + @intFromBool(r.positions));
             var k: usize = 0;

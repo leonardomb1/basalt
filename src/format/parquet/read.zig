@@ -124,6 +124,7 @@ pub const View = @import("fit.zig").View;
 pub const Deletes = @import("fit.zig").Deletes;
 pub const Ahead = @import("ahead.zig").Ahead;
 pub const Stream = @import("cursor.zig").Stream;
+pub const readRows = @import("rows.zig").read;
 const roaring = @import("../lake/roaring.zig");
 const source_vtable = driver.sourceVTable(Reader);
 const chunkEnd = @import("folder.zig").chunkEnd;
@@ -290,8 +291,17 @@ pub const Reader = struct {
             .boundaries = like.boundaries,
             .path = path,
             .ahead = like.ahead,
+            .positions = like.positions,
+            .firsts = like.firsts,
         };
         return self;
+    }
+
+    /// A reader of `like`'s file, over the footer it parsed, of the columns `want`.
+    pub fn openAgain(arena: std.mem.Allocator, like: *const Reader, want: []const []const u8) !*Reader {
+        const src = try like.src.share(arena) orelse try Bytes.openAs(arena, like.path, like.src.version());
+        errdefer src.close();
+        return openParsed(arena, src, like.md, like.boundaries[like.boundaries.len - 1], like.path, want);
     }
 
     /// A row group to read: its number and rows, and of them those the table deletes,

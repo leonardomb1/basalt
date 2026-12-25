@@ -20,6 +20,7 @@ const op = @import("../../exec/op.zig");
 const OneBatch = @import("../connect.zig").OneBatch;
 const openTailSink = @import("agg.zig").openTailSink;
 const TopNShape = @import("shape.zig").TopNShape;
+const topn_late = @import("topn_late.zig");
 const LaneShape = @import("shape.zig").LaneShape;
 const feed = @import("join.zig").feed;
 const graftBuilds = @import("join.zig").graftBuilds;
@@ -175,6 +176,22 @@ const TopNSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
+/// The best rows of `p` by `keys`, a batch of `schema`, `lim` applied; null for none.
+fn rank(env: *Env, p: Pipeline, schema: *const types.Schema, keys: []const op.Sort.Key, lim: ast.Limit, kept: std.mem.Allocator, opts: RunOptions, lanes: *usize) !?op.Batch {
+    var g = TopNSink{
+        .env = env,
+        .row_schema = schema,
+        .keys = keys,
+        .cap = lim.offset + lim.count,
+        .lim = lim,
+        .kept = .init(env.gpa),
+        .kept_arena = kept,
+    };
+    defer g.kept.deinit();
+    lanes.* = try drive(env.arena, p, g.parallelSink(), opts.lanes());
+    return g.top;
+}
+
 fn keysOf(arena: std.mem.Allocator, keys: []const op.Sort.Key) ![]const usize {
     const out = try arena.alloc(usize, keys.len);
     for (out, keys) |*o, k| o.* = k.idx;
@@ -198,26 +215,28 @@ pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
 
     var kept_arena = std.heap.ArenaAllocator.init(pagecache.process);
     defer kept_arena.deinit();
-    var g = TopNSink{
-        .env = env,
-        .row_schema = row_schema,
-        .keys = ks,
-        .cap = lim.offset + lim.count,
-        .lim = lim,
-        .kept = .init(env.gpa),
-        .kept_arena = kept_arena.allocator(),
-    };
-    defer g.kept.deinit();
-    const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = try keysOf(arena, ks) };
-    const lanes = try drive(arena, p, g.parallelSink(), opts.lanes());
+    var top: ?op.Batch = null;
+    var lanes: usize = 0;
+    var late = if (fed.mapped == null) try topn_late.plan(env, m, shape) else null;
+    if (late) |*l| {
+        const pre = try chainAt(env, l.m.schema().*, l.stages);
+        const keys = (try resolveAt(env, pre.out.*, shape.srt)).plan.sort;
+        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at };
+        const won = try rank(env, p, pre.out, keys, lim, kept_arena.allocator(), opts, &lanes);
+        top = if (won) |b| try topn_late.finish(env, m, fed.recs, b, opts.lanes()) else null;
+        if (won != null and top == null) late = null;
+    }
+    if (late == null) {
+        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = try keysOf(arena, ks) };
+        top = try rank(env, p, row_schema, ks, lim, kept_arena.allocator(), opts, &lanes);
+    }
     lanes_used.* = @max(lanes_used.*, lanes);
     const what = (LaneShape{ .top_n = shape }).name();
     env.log.log(.debug, "parallel {s} {s}: {d} {s} over {d} lanes", .{ m.label(), what, m.count(), m.unitName(), lanes });
     if (env.profile) |pr| {
         try graftBuilds(pr, fed.joins);
-        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel {s}, {d} {s}", .{ m.label(), what, m.count(), m.unitName() });
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel {s}, {d} {s}{s}", .{ m.label(), what, m.count(), m.unitName(), if (late != null) ", then the other columns of the rows kept" else "" });
     }
-    const top = g.top;
 
     const snk = try openTailSink(env, w, after.out.*);
     var guard = SinkGuard.init(snk);
