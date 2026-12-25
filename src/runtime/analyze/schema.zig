@@ -1039,7 +1039,7 @@ pub const JoinResolved = struct {
 };
 
 pub fn resolveJoin(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, j: ast.Join, params: *const ParamMap, diag: *Diag) Error!JoinResolved {
-    const keys = try asofRight(arena, left, right, try orientKeys(arena, left, right, j, diag));
+    const keys = try narrowRight(arena, left, right, try orientKeys(arena, left, right, j, diag));
     const l = try resolveChain(arena, left, keys.left, params, diag);
     const r = try resolveChain(arena, right, keys.right, params, diag);
     const plan = try joinPlan(arena, l.out.*, r.out.*, keys.join, diag);
@@ -1048,12 +1048,13 @@ pub fn resolveJoin(arena: std.mem.Allocator, left: types.Schema, right: types.Sc
     return .{ .keys = keys, .left = l, .right = r, .plan = plan, .residual = try residualPlan(arena, l.out.*, r.out.*, keys.join, params, diag) };
 }
 
-/// An ASOF join's ON conditions on the right side's columns alone, written without
-/// its table (`v <> 'c'`, a `v` the left side lacks), moved out of its residual to
-/// narrow that side before the join, as the parser moves one written with it: the
-/// join picks the nearest of the rows that meet them.
-fn asofRight(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, kp: KeyPrep) Error!KeyPrep {
-    if (kp.join.asof == null) return kp;
+/// The ON conditions of an ASOF or a keyed left join on the right side's columns alone,
+/// written without its table (`v <> 'c'`, a `v` the left side lacks), moved out of its
+/// residual to narrow that side before the join, as the parser moves one written with
+/// it: an ASOF join picks the nearest of the rows that meet them, and a left row whose
+/// matches all fail them has none.
+fn narrowRight(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, kp: KeyPrep) Error!KeyPrep {
+    if (kp.join.asof == null and (kp.join.kind != .left or kp.join.keyless())) return kp;
     const res = kp.join.residual orelse return kp;
     var conj = std.array_list.Managed(*ast.Expr).init(arena);
     try ast.splitAnd(*ast.Expr, res, &conj);
@@ -1434,6 +1435,15 @@ test "orientKeys: each value goes to the side its columns are on; one side's pai
     try std.testing.expectEqual(@as(usize, 1), lp.join.left_keys.len);
     try std.testing.expect(lp.join.residual.?.* == .binary);
     try std.testing.expectEqual(@as(usize, 1), lp.left.len);
+
+    const own = try ast.mk(a, .{ .unary = .{ .op = .not, .e = try fld(a, "code") } });
+    const both_sides = try ast.mk(a, .{ .binary = .{ .op = .lt, .l = try fld(a, "code"), .r = try fld(a, "d") } });
+    var narrowed = ast.Join{ .kind = .left, .binding = "r", .left_keys = lp.join.left_keys, .right_keys = lp.join.right_keys, .residual = try ast.mk(a, .{ .binary = .{ .op = .@"and", .l = own, .r = both_sides } }) };
+    const np = try narrowRight(a, left, right, .{ .join = narrowed });
+    try std.testing.expectEqual(@as(usize, 1), np.right.len);
+    try std.testing.expect(np.join.residual.? == both_sides);
+    narrowed.kind = .right;
+    try std.testing.expectEqual(@as(usize, 0), (try narrowRight(a, left, right, .{ .join = narrowed })).right.len);
 }
 
 test "opOff: an INTERVAL or day offset is exact in microseconds and saturates past any key span" {

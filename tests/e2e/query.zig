@@ -1037,6 +1037,9 @@ test "join: bare column keys take their side from where the columns are, in eith
     const cases = [_]struct { sql: []const u8, want: []const u8 }{
         .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON rk = k AND rt = t ORDER BY k", .want = "k,rv\n1,x\n2,\n3,\n" },
         .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON k = rk AND rt = t ORDER BY k", .want = "k,rv\n1,x\n2,\n3,\n" },
+        .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON rk = k AND rv <> 'x' ORDER BY k", .want = "k,rv\n1,\n2,\n3,y\n" },
+        .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON rk = k AND rv <> 'x' AND rt > t ORDER BY k", .want = "k,rv\n1,\n2,\n3,y\n" },
+        .{ .sql = "SELECT k, rv FROM '{s}/l.csv' l RIGHT JOIN '{s}/r.csv' r ON rk = k AND rv <> 'x' ORDER BY rv", .want = "k,rv\n,x\n3,y\n" },
         .{ .sql = "SELECT v, rv FROM '{s}/l.csv' l JOIN '{s}/r.csv' r ON rk = k ORDER BY v", .want = "v,rv\na,x\nc,y\n" },
         .{ .sql = "SELECT k, gname FROM '{s}/l.csv' l LEFT JOIN '{s}/r.csv' r ON (rk = k), '{s}/g.csv' g WHERE rv = gk", .want = "k,gname\n1,ex\n" },
     };
