@@ -241,6 +241,101 @@ pub fn laneLoop(comptime E: type, comptime op: ast.BinOp, comptime lk: Side, com
     }
 }
 
+/// Every row of `op` over lane operands as whole numbers into `out`, in loops with
+/// nothing to check, when the largest either side comes to shows no result can leave an
+/// i64; false, with `out` as it was, for any other operands. Rows without a value are
+/// worked out like the others.
+pub fn wholeBatch(op: ast.BinOp, lk: Side, rk: Side, a: LaneSrc, b: LaneSrc, out: []i64) bool {
+    if (op != .add and op != .sub and op != .mul) return false;
+    const x = reach(lk, a, out.len) orelse return false;
+    const y = reach(rk, b, out.len) orelse return false;
+    const most = if (op == .mul) x *| y else x +| y;
+    if (most > std.math.maxInt(i64)) return false;
+    switch (op) {
+        inline .add, .sub, .mul => |cop| {
+            if (lk == .one) {
+                wholeRows(cop, @as(i64, @intCast(a.c)), 1, cellsOf(b, out.len), @intCast(b.f), out);
+            } else if (rk == .one) {
+                wholeRows(cop, cellsOf(a, out.len), @intCast(a.f), @as(i64, @intCast(b.c)), 1, out);
+            } else wholeRows(cop, cellsOf(a, out.len), @intCast(a.f), cellsOf(b, out.len), @intCast(b.f), out);
+        },
+        else => unreachable,
+    }
+    return true;
+}
+
+fn cellsOf(s: LaneSrc, n: usize) []const i64 {
+    return @ptrCast(s.narrow[0..n]);
+}
+
+/// A bound on the size of what an operand comes to at the result's scale; null for one
+/// that is not whole numbers at its lane's scale.
+fn reach(k: Side, s: LaneSrc, n: usize) ?u128 {
+    switch (k) {
+        .one => return @abs(s.c),
+        .dec => return null,
+        .d64 => {
+            if (s.nscale != s.scale) return null;
+            var bits: u64 = 0;
+            for (cellsOf(s, n)) |x| bits |= @bitCast(x ^ (x >> 63));
+            return (@as(u128, @as(u64, std.math.maxInt(u64)) >> @intCast(@min(63, @clz(bits)))) + 1) *| @abs(s.f);
+        },
+    }
+}
+
+/// `x` and `y` are a column's cells or one value for every row, `fx` and `fy` what
+/// brings each to the result's scale, 1 for a product's.
+fn wholeRows(comptime op: ast.BinOp, x: anytype, fx: i64, y: anytype, fy: i64, out: []i64) void {
+    const At = struct {
+        inline fn get(v: anytype, i: usize) i64 {
+            return if (@TypeOf(v) == i64) v else v[i];
+        }
+    };
+    if (op == .mul) {
+        for (out, 0..) |*o, i| o.* = At.get(x, i) *% At.get(y, i);
+    } else if (fx == 1 and fy == 1) {
+        for (out, 0..) |*o, i| o.* = if (op == .add) At.get(x, i) +% At.get(y, i) else At.get(x, i) -% At.get(y, i);
+    } else for (out, 0..) |*o, i| {
+        const p = At.get(x, i) *% fx;
+        const q = At.get(y, i) *% fy;
+        o.* = if (op == .add) p +% q else p -% q;
+    }
+}
+
+test "wholeBatch gives what each row's decimalOp does, or nothing" {
+    var prng = std.Random.DefaultPrng.init(3);
+    const r = prng.random();
+    var x: [200]i64 = undefined;
+    var y: [200]i64 = undefined;
+    var out: [200]i64 = undefined;
+    var ran: usize = 0;
+    for (0..3000) |_| {
+        const bx: u6 = r.int(u6);
+        const by: u6 = r.int(u6);
+        for (&x, &y) |*p, *q| {
+            p.* = r.int(i64) >> bx;
+            q.* = r.int(i64) >> by;
+        }
+        const ls = r.uintLessThan(u8, 6);
+        const rs = r.uintLessThan(u8, 6);
+        const op = ([_]ast.BinOp{ .add, .sub, .mul })[r.uintLessThan(usize, 3)];
+        const plan = lanePlan(op, ls, rs).?;
+        const lk: Side = if (r.uintLessThan(u8, 3) == 0) .one else .d64;
+        const rk: Side = if (lk != .one and r.uintLessThan(u8, 3) == 0) .one else .d64;
+        const a = LaneSrc{ .narrow = @ptrCast(&x), .nscale = ls, .scale = ls, .f = plan.fl, .c = @as(i128, x[0]) * plan.fl };
+        const b = LaneSrc{ .narrow = @ptrCast(&y), .nscale = rs, .scale = rs, .f = plan.fr, .c = @as(i128, y[0]) * plan.fr };
+        if (!wholeBatch(op, lk, rk, a, b, &out)) continue;
+        ran += 1;
+        for (out, 0..) |o, i| {
+            const l = Decimal{ .unscaled = x[if (lk == .one) 0 else i], .scale = ls };
+            const q = Decimal{ .unscaled = y[if (rk == .one) 0 else i], .scale = rs };
+            const want = try decimalOp(op, l, q).?;
+            try std.testing.expectEqual(std.math.Order.eq, want.order(.{ .unscaled = o, .scale = plan.s }));
+        }
+    }
+    try std.testing.expect(ran > 500);
+}
+
 /// A row the lane cannot settle, out of line and shared by every lane of a sink.
 noinline fn rowPut(comptime E: type, op: ast.BinOp, ln: anytype, sink: anytype, i: usize) E!void {
     try sink.put(i, try ln.at(op, i));
@@ -319,7 +414,22 @@ noinline fn cmpFull(x: Decimal, op: ast.BinOp, flip: bool, lit: Decimal, comptim
 /// stay under 2^191, far inside i256.
 pub inline fn addAtScale(sum: *align(8) i256, d: Decimal, scale: u8) error{IntOverflow}!void {
     const u = if (d.scale == scale) d.unscaled else (rescaleTo(d, scale) orelse return decimalOverflow()).unscaled;
+    if (std.math.cast(i64, u)) |x| return addWhole(sum, x);
     sum.* += u;
+}
+
+/// `sum` plus `x`: its low word, and the words above only on a carry or borrow, which
+/// few of the values of a sum bring.
+pub inline fn addWhole(sum: *align(8) i256, x: i64) void {
+    if (comptime @import("builtin").cpu.arch.endian() != .little) {
+        sum.* += x;
+        return;
+    }
+    const low: *u64 = @ptrCast(sum);
+    const r = @addWithOverflow(low.*, @as(u64, @bitCast(x)));
+    if (r[1] == @intFromBool(x < 0)) {
+        low.* = r[0];
+    } else sum.* += x;
 }
 
 const div_min_digits = 16;

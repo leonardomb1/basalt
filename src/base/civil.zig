@@ -62,6 +62,54 @@ const ns_shift_days: i64 = 719468 + 146097 * ns_cycles;
 const ns_shift_years: i64 = 400 * ns_cycles;
 const ns_reach: i64 = 1 << 40;
 
+/// `civilFromDays` of eight days at once, each within `eight_reach` of the epoch, in
+/// 32-bit words but for one product.
+pub fn civilFromDays8(z: @Vector(8, i32)) struct { y: @Vector(8, i32), m: @Vector(8, u32), d: @Vector(8, u32) } {
+    const W = @Vector(8, u32);
+    const D = @Vector(8, u64);
+    const S = struct {
+        inline fn of(comptime x: u32) W {
+            return @splat(x);
+        }
+    };
+    const n: W = @intCast(z + @as(@Vector(8, i32), @splat(719468 + 146097 * eight_cycles)));
+    const n1 = n * S.of(4) + S.of(3);
+    const cent = n1 / S.of(146097);
+    const nc = (n1 - cent * S.of(146097)) / S.of(4);
+    const p2 = @as(D, @splat(2939745)) * @as(D, nc * S.of(4) + S.of(3));
+    const yoc: W = @intCast(p2 >> @splat(32));
+    const ny = @as(W, @truncate(p2)) / S.of(2939745 * 4);
+    const n3 = ny * S.of(2141) + S.of(197913);
+    const jan = ny >= S.of(306);
+    const m = n3 >> @splat(16);
+    const y: @Vector(8, i32) = @intCast(cent * S.of(100) + yoc + @as(W, @intFromBool(jan)));
+    return .{
+        .y = y - @as(@Vector(8, i32), @splat(400 * eight_cycles)),
+        .m = @select(u32, jan, m -% S.of(12), m),
+        .d = (n3 & S.of(0xffff)) / S.of(2141) + S.of(1),
+    };
+}
+
+const eight_cycles = 82;
+/// The days either side of the epoch `civilFromDays8` reads: some 32,000 years.
+pub const eight_reach = 146097 * 80;
+
+test "eight days at once are the dates each is alone" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var at: i32 = -eight_reach;
+    while (at < eight_reach - 8 * 40_000) : (at += prng.random().intRangeAtMost(i32, 1, 9000)) {
+        var z: [8]i32 = undefined;
+        for (&z, 0..) |*x, i| x.* = if (at & 1 == 0) at + @as(i32, @intCast(i)) else at + @as(i32, @intCast(i)) * 39_999;
+        const got = civilFromDays8(z);
+        for (z, 0..) |x, i| {
+            const want = civilFromDays(x);
+            try std.testing.expectEqual(want.y, got.y[i]);
+            try std.testing.expectEqual(want.m, got.m[i]);
+            try std.testing.expectEqual(want.d, got.d[i]);
+        }
+    }
+}
+
 /// The date of a day by 400-year eras, for any day `civilFromDays` does not reach.
 fn civilFromDaysByEras(z0: i64) Date {
     const z = z0 + 719468;

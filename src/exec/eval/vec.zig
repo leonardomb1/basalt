@@ -995,6 +995,8 @@ fn decOpVec(arena: std.mem.Allocator, op: ast.BinOp, l: Vec, r: Vec, n: usize) V
     const bm = try bothValid(arena, l, r, n);
     const any = !bm.allSet(n);
     const cells = try arena.alloc(column.Dec64, n);
+    if (!any) if (decLane(op, l, r)) |ln| if (ln.s == ty.scale and decimal_ops.wholeBatch(op, ln.lk, ln.rk, ln.a, ln.b, @ptrCast(cells)))
+        return mkCol(ty.withNull(any), n, bm, column.dataLike(.d64, .{ .tag = .d64, .scale = ty.scale }, cells));
     if (any) @memset(cells, column.Dec64.of(0));
     var sink = NarrowSink{ .arena = arena, .out = cells, .scale = ty.scale };
     try decApply(op, l, r, &sink, bm, any);
@@ -1052,7 +1054,16 @@ fn decFoldVec(arena: std.mem.Allocator, expr: *const ast.Expr, batch: Batch, sin
     const r = try evalVec(arena, b.r, batch);
     if (scalarNull(l) or scalarNull(r)) return true;
     const bm = try bothValid(arena, l, r, batch.len);
-    try decApply(b.op, l, r, sink, bm, !bm.allSet(batch.len));
+    const any = !bm.allSet(batch.len);
+    if (!any) if (decLane(b.op, l, r)) |ln| {
+        const cells = try arena.alloc(i64, batch.len);
+        if (decimal_ops.wholeBatch(b.op, ln.lk, ln.rk, ln.a, ln.b, cells)) {
+            if (comptime std.meta.hasMethod(@TypeOf(sink), "all")) if (sink.all(cells, ln.s)) return true;
+            for (cells, 0..) |x, i| try sink.put(i, .{ .unscaled = x, .scale = ln.s });
+            return true;
+        }
+    };
+    try decApply(b.op, l, r, sink, bm, any);
     return true;
 }
 

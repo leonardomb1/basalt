@@ -110,7 +110,28 @@ fn isoWeekOf(day: i64) IsoWeek {
 
 /// `extractField` of each day's midnight in `days`, every one a midnight a
 /// timestamp holds, the field picked once for the run.
-pub fn extractDays(u: TimeField, days: []const i32, out: []i64) void {
+pub fn extractDays(u: TimeField, days_in: []const i32, out_in: []i64) void {
+    var days = days_in;
+    var out = out_in;
+    switch (u) {
+        inline .year, .month, .day => |f| {
+            const near = @as(@Vector(8, u32), @splat(civil.eight_reach));
+            while (days.len >= 8) {
+                const z: @Vector(8, i32) = days[0..8].*;
+                if (@reduce(.Or, @abs(z) > near)) break;
+                const c = civil.civilFromDays8(z);
+                out[0..8].* = @as(@Vector(8, i64), switch (f) {
+                    .year => c.y,
+                    .month => c.m,
+                    .day => c.d,
+                    else => comptime unreachable,
+                });
+                days = days[8..];
+                out = out[8..];
+            }
+        },
+        else => {},
+    }
     switch (u) {
         inline else => |f| for (days, out) |d, *o| {
             o.* = fieldOf(f, d, 0);

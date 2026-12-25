@@ -170,6 +170,11 @@ pub fn make(comptime Op: type) Kernel {
                 pub inline fn put(self: @This(), _: usize, d: Decimal) eval.EvalError!void {
                     try @call(.always_inline, Op.add, .{ self.s, d, self.cx });
                 }
+                /// Every row's value at once, whole numbers at `scale`; false when they
+                /// are to come one by one.
+                pub fn all(self: @This(), cells: []const i64, scale: u8) bool {
+                    return if (comptime @hasDecl(Op, "addCells")) Op.addCells(self.s, cells, scale, self.cx) else false;
+                }
             };
             return eval.decFold(cx.scratch, e, b, Sink{ .s = st(p), .cx = cx });
         }
