@@ -108,9 +108,37 @@ fn pqTopNOne(ctx: *PqTopNCtx, p: usize) !void {
         var scratch = std.heap.ArenaAllocator.init(pagecache.process);
         defer scratch.deinit();
         const order = try GroupOrder.init(pp.arena.allocator(), ctx.keys, ctx.by_len, &set, &scratch);
-        std.sort.pdq(u32, idx, &order, GroupOrder.less);
+        keepBest(idx, ctx.n, &order);
+        std.sort.pdq(u32, idx[0..ctx.n], &order, GroupOrder.less);
     }
     ctx.sel[p] = idx[0..@min(idx.len, ctx.n)];
+}
+
+/// Moves the best `n` of `idx` to its front, in no order: a heap of them with the worst
+/// on top, which nearly every other group is compared with once and left out by.
+fn keepBest(idx: []u32, n: usize, order: *const GroupOrder) void {
+    const best = idx[0..n];
+    if (n == 0) return;
+    var i = n / 2;
+    while (i > 0) {
+        i -= 1;
+        sift(best, i, order);
+    }
+    for (idx[n..]) |*g| if (order.less(g.*, best[0])) {
+        std.mem.swap(u32, g, &best[0]);
+        sift(best, 0, order);
+    };
+}
+
+fn sift(heap: []u32, from: usize, order: *const GroupOrder) void {
+    var i = from;
+    while (2 * i + 1 < heap.len) {
+        var c = 2 * i + 1;
+        if (c + 1 < heap.len and order.less(heap[c], heap[c + 1])) c += 1;
+        if (!order.less(heap[i], heap[c])) return;
+        std.mem.swap(u32, &heap[i], &heap[c]);
+        i = c;
+    }
 }
 
 /// Top-N as a parallel sink: a worker keeps its best rows over every morsel it claims,
@@ -192,12 +220,6 @@ fn rank(env: *Env, p: Pipeline, schema: *const types.Schema, keys: []const op.So
     return g.top;
 }
 
-fn keysOf(arena: std.mem.Allocator, keys: []const op.Sort.Key) ![]const usize {
-    const out = try arena.alloc(usize, keys.len);
-    for (out, keys) |*o, k| o.* = k.idx;
-    return out;
-}
-
 /// The top-N pipeline `shape` over `m_in`, or over the right side of its first join when
 /// that turns around (`feed`); false sends it to the serial plan.
 pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape: TopNShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
@@ -221,13 +243,13 @@ pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
     if (late) |*l| {
         const pre = try chainAt(env, l.m.schema().*, l.stages);
         const keys = (try resolveAt(env, pre.out.*, shape.srt)).plan.sort;
-        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at };
+        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{keys[0].idx} };
         const won = try rank(env, p, pre.out, keys, lim, kept_arena.allocator(), opts, &lanes);
         top = if (won) |b| try topn_late.finish(env, m, fed.recs, b, opts.lanes()) else null;
         if (won != null and top == null) late = null;
     }
     if (late == null) {
-        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = try keysOf(arena, ks) };
+        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{ks[0].idx} };
         top = try rank(env, p, row_schema, ks, lim, kept_arena.allocator(), opts, &lanes);
     }
     lanes_used.* = @max(lanes_used.*, lanes);

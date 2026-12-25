@@ -127,6 +127,7 @@ pub const TopK = struct {
         var at: usize = 0;
         while (at < n) : (at += self.slice) {
             const end = @min(n, at + self.slice);
+            if (self.part.len == 0) if (self.lastBest()) |t| if (allPast(p.k0.?, t, at, end)) continue;
             const nc = if (self.part.len == 0) try self.prune(false, scratch, &p, at, end) else try self.prune(true, scratch, &p, at, end);
             if (nc == 0) continue;
             const ci = try self.addChunk(b, p.cand[0..nc]);
@@ -136,6 +137,42 @@ pub const TopK = struct {
             }
         }
         if (self.stored > 2 * self.live + self.compact_floor) try self.compact(scratch);
+    }
+
+    /// The first key of the worst row kept, once `k` are: a whole number, or a narrow
+    /// decimal's cell at `scale`. Null for any other key or a NULL.
+    const Best = struct { x: i64, scale: ?u8 };
+
+    fn lastBest(self: *const TopK) ?Best {
+        if (self.keys.len == 0 or self.groups.items.len == 0) return null;
+        const t = self.groups.items[0].bound() orelse return null;
+        const c = self.chunks.items[t.chunk].cols[self.keys[0].idx];
+        if (!c.validity.get(t.row)) return null;
+        return switch (c.data) {
+            .i64 => |v| .{ .x = v[t.row], .scale = null },
+            .i32 => |v| .{ .x = v[t.row], .scale = null },
+            .d64 => blk: {
+                const v = column.decimals(c).narrow;
+                break :blk .{ .x = v.cells[t.row].int(), .scale = v.scale };
+            },
+            else => null,
+        };
+    }
+
+    /// Whether rows `[from, to)` all rank after `t` on the first key alone: read in one
+    /// pass over the cells, as nearly every batch does once the best rows are found.
+    fn allPast(k: KeyArr, t: Best, from: usize, to: usize) bool {
+        const cells = switch (k.data) {
+            .ints => |v| if (t.scale == null) v[from..to] else return false,
+            .d64 => |v| if (t.scale == k.scale) v[from..to] else return false,
+            else => return false,
+        };
+        if (!k.valid.allSet(k.valid.len)) return false;
+        var near: u1 = 0;
+        if (k.desc) {
+            for (cells) |x| near |= @intFromBool(x >= t.x);
+        } else for (cells) |x| near |= @intFromBool(x <= t.x);
+        return near == 0;
     }
 
     const Pass = struct {
@@ -250,10 +287,11 @@ pub const TopK = struct {
         return .{ .table = &self.strs, .cache = &self.str_cache, .alloc = self.state.allocator() };
     }
 
-    /// The order keys after the head, prepared over `cols`.
+    /// The order keys after the head, prepared over `cols`: read for a tie on the head, so
+    /// a scan may leave them undecoded until then.
     fn prepare(self: *const TopK, a: std.mem.Allocator, cols: []const column.Column) ![]KeyArr {
         const out = try a.alloc(KeyArr, self.rest.len);
-        for (self.rest, out) |k, *o| o.* = try KeyArr.prepare(a, cols[k.idx], k);
+        for (self.rest, out) |k, *o| o.* = try KeyArr.prepare(a, try column.decoded(cols[k.idx]), k);
         return out;
     }
 

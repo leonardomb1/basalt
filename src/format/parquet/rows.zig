@@ -42,7 +42,7 @@ pub fn read(arena: std.mem.Allocator, like: *const Reader, positions: []const i6
     if (k != order.len) return Error.CorruptParquetPage;
 
     var job = Job{ .like = like, .groups = groups.items };
-    try par.each(threads, groups.items.len, &job, Job.one);
+    try par.each(threads, @min(threads, groups.items.len), &job, Job.worker);
     if (job.failed) |e| return e;
 
     const back = try arena.alloc(usize, order.len);
@@ -61,23 +61,22 @@ const Job = struct {
     groups: []Group,
     mtx: std.Thread.Mutex = .{},
     failed: ?anyerror = null,
+    next: std.atomic.Value(usize) = .init(0),
 
-    fn one(self: *Job, i: usize) void {
-        self.group(&self.groups[i]) catch |e| {
+    /// Takes row groups until none are left, over one reader and one stream's buffers.
+    fn worker(self: *Job, _: usize) void {
+        self.run() catch |e| {
             self.mtx.lock();
             defer self.mtx.unlock();
             if (self.failed == null) self.failed = e;
         };
     }
 
-    fn group(self: *Job, g: *Group) !void {
-        const a = g.mem.allocator();
+    fn run(self: *Job) !void {
         var work = std.heap.ArenaAllocator.init(pagecache.process);
         defer work.deinit();
         const r = try Reader.openLike(work.allocator(), self.like.path, self.like);
         defer r.close();
-        r.rg = g.gi;
-        r.rg_end = g.gi + 1;
         r.ahead = null;
         const all = try work.allocator().alloc(bool, r.outputs.len);
         @memset(all, true);
@@ -85,6 +84,17 @@ const Job = struct {
         defer st.deinit();
         var batch = std.heap.ArenaAllocator.init(pagecache.process);
         defer batch.deinit();
+        while (par.claim(&self.next, self.groups.len, .monotonic)) |i| {
+            const g = &self.groups[i];
+            r.rg = g.gi;
+            r.rg_end = g.gi + 1;
+            st.drop();
+            try take(r, &st, &batch, g);
+        }
+    }
+
+    fn take(r: *Reader, st: *Stream, batch: *std.heap.ArenaAllocator, g: *Group) !void {
+        const a = g.mem.allocator();
         const parts = try a.alloc(std.array_list.Managed(column.Column), r.outputs.len);
         for (parts) |*p| p.* = .init(a);
         var at: usize = 0;

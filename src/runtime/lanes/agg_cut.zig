@@ -83,6 +83,14 @@ const probe_rows: usize = 1 << 12;
 /// a second read.
 const growth_floor: usize = 2;
 
+/// The entries of a key's dictionary up to which rows fold by its codes for less than a
+/// second read, however many such dictionaries the source has.
+const coded_max: usize = 1 << 13;
+
+/// How often a key must come in the sample to stand out from even keys: of 30,000 even
+/// ones fewer than one in it comes this often, and more of them less.
+const stands_out: u32 = 4;
+
 /// A pick wider than `pick_cells_max` folds the groups of cells holding at most this
 /// share of the rows.
 const fold_share: u64 = 4;
@@ -325,6 +333,10 @@ pub const Tap = struct {
         } else try self.tally(hs);
         if (self.probe.done) return;
         if (self.at.* != 0) return self.judge();
+        if (self.probe.rows == 0) self.probe.coded = for (c.by) |k| {
+            const d = b.columns[k].dict orelse break false;
+            if (d.values.len > coded_max) break false;
+        } else true;
         try self.probe.add(self.gpa, hs);
         if (self.probe.done) self.judge();
     }
@@ -372,11 +384,13 @@ pub const Tap = struct {
 };
 
 /// The first morsel's keys, by their hash, counted over its first `probe_rows` rows,
-/// and how many had come by half of them (`half`).
+/// how many had come by half of them (`half`), and whether every key was a code of a
+/// small dictionary (`coded`).
 const Probe = struct {
     seen: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     rows: usize = 0,
     half: usize = 0,
+    coded: bool = false,
     done: bool = false,
 
     fn add(self: *Probe, a: std.mem.Allocator, hs: []const u64) !void {
@@ -400,14 +414,17 @@ const Probe = struct {
 
     /// Whether the keys seen have the shape a cut holds on: as many as the cells it
     /// folds first (`keep * pick_spread`), still coming (`growing`: few groups fold
-    /// cheaper than a second read), and `keep` of them twice (not near unique). Short
-    /// of any, the cut would give up after its count or not pay.
+    /// cheaper than a second read), not all codes of small dictionaries (`coded_max`),
+    /// and `keep` of them well past what chance repeats of even keys (`stands_out`), as a cut leaves out
+    /// little when no group is much larger than the rest. Short of any, the cut would
+    /// give up after its count or not pay.
     fn cuts(self: *const Probe, keep: usize) bool {
         if (self.seen.count() < keep * pick_spread or !self.growing()) return false;
-        var twice: usize = 0;
+        if (self.coded) return false;
+        var often: usize = 0;
         var it = self.seen.valueIterator();
-        while (it.next()) |v| twice += @intFromBool(v.* >= 2);
-        return twice >= keep;
+        while (it.next()) |v| often += @intFromBool(v.* >= stands_out);
+        return often >= keep;
     }
 };
 
