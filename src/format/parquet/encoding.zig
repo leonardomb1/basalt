@@ -207,6 +207,36 @@ pub fn rleAllEqual(src: []const u8, width: u6, count: usize, want: u32) bool {
     return true;
 }
 
+/// The widest values `eight` unpacks: each must lie within four bytes of the one its
+/// first bit is in.
+const eight_max = 25;
+
+/// Eight `w`-bit values packed from the first bit of `p` on, LSB first. `eightReach(w)`
+/// bytes of `p` are read.
+inline fn eight(comptime w: u6, p: [*]const u8) @Vector(8, u32) {
+    const half = @as(usize, w) / 2;
+    const place = comptime blk: {
+        var at: [32]i32 = undefined;
+        var by: [8]u5 = undefined;
+        for (0..8) |k| {
+            const bit = k * @as(usize, w);
+            const byte: i32 = @intCast(bit / 8 - if (k < 4) 0 else half);
+            for (0..4) |b| at[k * 4 + b] = if (k < 4) byte + b else ~(byte + @as(i32, b));
+            by[k] = bit % 8;
+        }
+        break :blk .{ .at = at, .by = by };
+    };
+    const lo: @Vector(16, u8) = p[0..16].*;
+    const hi: @Vector(16, u8) = (p + half)[0..16].*;
+    const bytes: @Vector(32, u8) = @shuffle(u8, lo, hi, place.at);
+    const words: @Vector(8, u32) = @bitCast(bytes);
+    return (words >> place.by) & @as(@Vector(8, u32), @splat((1 << w) - 1));
+}
+
+fn eightReach(w: usize) usize {
+    return w / 2 + 16;
+}
+
 /// The whole groups of eight `w`-bit values at the start of a bit-packed run, each
 /// group's shifts fixed at compile time; returns how many values it wrote. Stops at
 /// the first group whose last word would read past `run`, which the caller finishes.
@@ -214,6 +244,9 @@ fn unpackGroups(comptime w: u6, run: []const u8, out: []u32) usize {
     const mask: u64 = (@as(u64, 1) << w) - 1;
     const groups = out.len / 8;
     var g: usize = 0;
+    if (w <= eight_max and comptime @import("builtin").cpu.arch.endian() == .little) {
+        while (g < groups and g * w + eightReach(w) <= run.len) : (g += 1) out[g * 8 ..][0..8].* = eight(w, run.ptr + g * w);
+    }
     while (g < groups) : (g += 1) {
         const base = g * @as(usize, w);
         if (base + w + 8 > run.len) break;
@@ -421,24 +454,66 @@ pub const Delta = struct {
     /// and its own distance from it.
     fn sum(self: *Delta, out: []i64) Error!void {
         const w: usize = self.width;
-        const least = self.least;
+        var k: usize = 0;
+        if (w == 0) {
+            for (out, 1..) |*o, i| o.* = self.value +% self.least *% @as(i64, @intCast(i));
+            if (out.len > 0) self.value = out[out.len - 1];
+            return;
+        }
+        if (w <= eight_max and out.len >= 16 and comptime @import("builtin").cpu.arch.endian() == .little) {
+            const lead = (8 - (self.h.per_mini - self.mini) % 8) % 8;
+            try self.sumEach(out[0..lead]);
+            k = lead + switch (self.width) {
+                inline 1...eight_max => |cw| self.sumGroups(cw, out[lead..]),
+                else => unreachable,
+            };
+        }
+        return self.sumEach(out[k..]);
+    }
+
+    /// Whole groups of eight, from a byte's first bit on, while a group's words are all
+    /// in the stream; how many values.
+    fn sumGroups(self: *Delta, comptime w: u6, out: []i64) usize {
+        const V = @Vector(4, i64);
+        const least: V = @splat(self.least);
+        var last: V = @splat(self.value);
+        const from = self.bit / 8;
+        var g: usize = 0;
+        while (g < out.len / 8 and from + g * w + eightReach(w) <= self.r.p.len) : (g += 1) {
+            const raw: [8]u32 = eight(w, self.r.p.ptr + from + g * w);
+            inline for (0..2) |half| {
+                var d = @as(V, @intCast(@as(@Vector(4, u32), raw[half * 4 ..][0..4].*))) +% least;
+                d +%= @shuffle(i64, d, @as(V, @splat(0)), [4]i32{ -1, 0, 1, 2 });
+                d +%= @shuffle(i64, d, @as(V, @splat(0)), [4]i32{ -1, -1, 0, 1 });
+                d +%= last;
+                out[g * 8 + half * 4 ..][0..4].* = d;
+                last = @splat(d[3]);
+            }
+        }
+        self.value = last[3];
+        self.bit += g * 8 * w;
+        return g * 8;
+    }
+
+    fn sumEach(self: *Delta, out: []i64) Error!void {
+        const w: usize = self.width;
         var v = self.value;
         var k: usize = 0;
         if (w <= 56) {
             const mask = (@as(u64, 1) << @intCast(w)) - 1;
-            const last = (self.bit + out.len * w) / 8;
-            const n = if (last + 8 <= self.r.p.len) out.len else 0;
+            const past = (self.bit + out.len * w) / 8;
+            const n = if (past + 8 <= self.r.p.len) out.len else 0;
             for (out[0..n], 0..) |*o, i| {
                 const bit = self.bit + i * w;
                 const raw = std.mem.readInt(u64, self.r.p[bit / 8 ..][0..8], .little) >> @intCast(bit % 8) & mask;
-                v +%= least +% @as(i64, @bitCast(raw));
+                v +%= self.least +% @as(i64, @bitCast(raw));
                 o.* = v;
             }
             k = n;
         }
         var br = BitReader{ .buf = self.r.p, .bit_pos = self.bit + k * w };
         for (out[k..]) |*o| {
-            v +%= least +% @as(i64, @bitCast(try br.read(self.width)));
+            v +%= self.least +% @as(i64, @bitCast(try br.read(self.width)));
             o.* = v;
         }
         self.bit += out.len * w;
@@ -1043,5 +1118,45 @@ test "deltaBinaryPackedLen counts the bytes encodeDeltaBinaryPacked writes, at e
             try encodeDeltaBinaryPacked(T, &out, vals);
             try testing.expectEqual(out.items.len, deltaBinaryPackedLen(T, n, Slice{ .vals = vals }));
         };
+    }
+}
+
+test "every width unpacks and sums the same read whole, in odd pieces, or a value at a time" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(4);
+    const r = prng.random();
+    for (0..65) |w| {
+        const top: u64 = if (w == 0) 0 else @as(u64, std.math.maxInt(u64)) >> @intCast(64 - w);
+        var vals: [777]i64 = undefined;
+        var v: i64 = r.int(i32);
+        for (&vals) |*o| {
+            o.* = v;
+            v +%= -3 +% @as(i64, @bitCast(r.int(u64) & top));
+        }
+        var packed_ = List.init(a);
+        try encodeDeltaBinaryPacked(i64, &packed_, &vals);
+        for ([_]usize{ 777, 1, 7, 33, 256 }) |step| {
+            var d = try Delta.init(packed_.items);
+            try testing.expectEqual(packed_.items.len, try d.end());
+            var got: [777]i64 = undefined;
+            var at: usize = 0;
+            while (at < got.len) : (at += step) try d.fill(got[at..@min(got.len, at + step)]);
+            try testing.expectEqualSlices(i64, &vals, &got);
+        }
+        if (w == 0 or w > 32) continue;
+        var codes: [800]u32 = undefined;
+        for (&codes) |*c| c.* = @truncate(r.int(u64) & top);
+        var run = List.init(a);
+        try varint.write(&run, codes.len / 8 << 1 | 1);
+        try packLsb(u32, &run, &codes, codes.len, @intCast(w));
+        for ([_]usize{ 800, 1, 9, 64 }) |step| {
+            var h = Hybrid.init(run.items, @intCast(w));
+            var got: [800]u32 = undefined;
+            var at: usize = 0;
+            while (at < got.len) : (at += step) try h.fill(got[at..@min(got.len, at + step)]);
+            try testing.expectEqualSlices(u32, &codes, &got);
+        }
     }
 }

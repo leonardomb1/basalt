@@ -159,6 +159,13 @@ pub const SumDecimal = struct {
         try decimal_ops.addAtScale(&s.s, x, cx.out.scale);
         s.n += 1;
     }
+    /// Narrow cells at the sum's own scale, added as whole numbers; false for others.
+    pub fn addCells(s: *State, cells: []const i64, scale: u8, cx: Ctx) bool {
+        if (scale != cx.out.scale) return false;
+        s.s += wideSum(cells);
+        s.n += @intCast(cells.len);
+        return true;
+    }
     pub fn remove(s: *State, x: Decimal, cx: Ctx) !void {
         const u = (decimal.rescaleTo(x, cx.out.scale) orelse return decimal_ops.decimalOverflow()).unscaled;
         s.s = std.math.sub(i256, s.s, u) catch return decimal_ops.decimalOverflow();
@@ -227,6 +234,13 @@ pub const AvgDecimal = struct {
     pub fn add(s: *State, x: Decimal, cx: Ctx) !void {
         s.n += 1;
         _ = decimal.addAvg(&s.s, &s.f, x, cx.ty.scale);
+    }
+    /// Narrow cells at the argument's own scale, added as whole numbers.
+    pub fn addCells(s: *State, cells: []const i64, scale: u8, cx: Ctx) bool {
+        if (scale != cx.ty.scale) return false;
+        s.s += wideSum(cells);
+        s.n += @intCast(cells.len);
+        return true;
     }
     pub fn merge(d: *State, s: *const State, _: Ctx) !void {
         d.s += s.s;

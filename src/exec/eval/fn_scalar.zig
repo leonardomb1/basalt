@@ -89,6 +89,8 @@ pub fn Trim(comptime ends: Ends) type {
 pub fn Length(comptime chars: bool) type {
     return struct {
         pub const args = .{.str};
+        /// ASCII text has a character a byte.
+        pub const ascii_as_bytes = chars;
         pub fn apply(cx: Cx, s: []const u8) EvalError!i64 {
             return @intCast(if (chars and !cx.bytes) charCount(s) else s.len);
         }

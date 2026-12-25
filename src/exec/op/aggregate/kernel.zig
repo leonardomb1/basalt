@@ -110,6 +110,10 @@ pub fn make(comptime Op: type) Kernel {
                 inline else => |l| if (comptime l == .slow) unreachable else if (comptime read.laneKind(Op.In, l)) |kind| {
                     if (comptime read.Phys(kind)) |S| if (comptime S == Op.In and hasAddAll(Op)) if (all) return Op.addAll(s, read.slice(S, c, n), cx);
                     if (comptime kind != .decimal) return foldLoop(kind, .any, s, c, n, all, cx);
+                    if (comptime @hasDecl(Op, "addCells")) if (all and c.data == .d64) {
+                        const v = column.decimals(c).narrow;
+                        if (Op.addCells(s, @ptrCast(v.cells[0..n]), v.scale, cx)) return;
+                    };
                     return switch (read.layoutOf(c)) {
                         inline .wide, .narrow => |lay| foldLoop(kind, lay, s, c, n, all, cx),
                         .any => unreachable,

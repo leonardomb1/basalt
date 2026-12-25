@@ -56,6 +56,7 @@ const numAt = @import("vec.zig").numAt;
 const numValid = @import("vec.zig").numValid;
 const std = @import("std");
 const civil = @import("../../base/civil.zig");
+const utf8 = @import("../../base/utf8.zig");
 const strAt = @import("vec.zig").strAt;
 const toF64 = @import("support.zig").toF64;
 const toI64 = @import("support.zig").toI64;
@@ -518,6 +519,10 @@ pub fn Scalar(comptime F: type) type {
             var kout = try Out(Payload(F), flag(F, "value_scale")).init(arena, n, resultType(F, c, got.arg_ty));
             const out = &kout;
             var cx = Cx{ .arena = arena, .buf = out.buf(), .call = c, .bytes = got.bytes };
+            if (comptime flag(F, "ascii_as_bytes")) if (n > 0) if (ops[0].str) |s| if (s == .col) {
+                const b = s.col.d;
+                cx.bytes = cx.bytes or utf8.ascii(b.values[@intCast(b.offsets[0])..@intCast(b.offsets[n])]);
+            };
             rows: for (0..n) |i| {
                 cx.mark = out.begin();
                 var t: Args(F) = undefined;
