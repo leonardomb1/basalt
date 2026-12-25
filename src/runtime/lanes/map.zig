@@ -59,6 +59,10 @@ pub const OrderedOut = struct {
     snk: driver.Sink,
     writing: bool = false,
     free: ?*Unit = null,
+    /// How many units from `next` on may have begun.
+    ahead: usize,
+    /// Set by the sink once it wants no more rows: no unit begins or is written then.
+    stop: ?*const std.atomic.Value(bool) = null,
 
     const Part = union(enum) { bytes: []const u8, batch: Batch, encoded: driver.UnitEncoder };
     const Unit = struct { arena: std.heap.ArenaAllocator, parts: std.array_list.Managed(Part), next_free: ?*Unit = null };
@@ -69,14 +73,25 @@ pub const OrderedOut = struct {
     pub fn init(arena: std.mem.Allocator, window: usize, snk: driver.Sink) !OrderedOut {
         const done = try arena.alloc(?*Unit, window);
         @memset(done, null);
-        return .{ .window = window, .done = done, .snk = snk };
+        return .{ .window = window, .done = done, .snk = snk, .ahead = window };
     }
 
-    /// Block until unit `i` is within the window, or the run has failed.
+    /// For a sink that may want only the first rows, which it tells by `stop`: one unit
+    /// begins, and with each one written twice as many may be under way.
+    pub fn sparing(self: *OrderedOut, stop: *const std.atomic.Value(bool)) void {
+        self.ahead = 1;
+        self.stop = stop;
+    }
+
+    fn stopped(self: *const OrderedOut) bool {
+        return if (self.stop) |s| s.load(.acquire) else false;
+    }
+
+    /// Block until unit `i` is within the window, or the run has failed or wants no more.
     pub fn waitTurn(self: *OrderedOut, i: usize, failed: *std.atomic.Value(bool)) void {
         self.mtx.lock();
         defer self.mtx.unlock();
-        while (i >= self.next + self.window and !failed.load(.seq_cst)) self.cv.wait(&self.mtx);
+        while (i >= self.next + self.ahead and !failed.load(.seq_cst) and !self.stopped()) self.cv.wait(&self.mtx);
     }
 
     pub fn wake(self: *OrderedOut) void {
@@ -97,15 +112,19 @@ pub const OrderedOut = struct {
         self.writing = true;
         while (true) {
             const slot = &self.done[self.next % self.window];
-            const head = slot.* orelse break;
+            const head = (if (self.stopped()) null else slot.*) orelse break;
             slot.* = null;
             self.next += 1;
             self.cv.broadcast();
             self.mtx.unlock();
-            const r = writeUnit(self.snk, head);
+            const r = self.writeUnit(head);
             _ = head.arena.reset(.retain_capacity);
             head.parts = std.array_list.Managed(Part).init(head.arena.allocator());
             self.mtx.lock();
+            if (self.stop != null) {
+                self.ahead = @min(self.window, self.ahead * 2);
+                self.cv.broadcast();
+            }
             head.next_free = self.free;
             self.free = head;
             r catch |e| {
@@ -118,12 +137,15 @@ pub const OrderedOut = struct {
         self.mtx.unlock();
     }
 
-    fn writeUnit(snk: driver.Sink, u: *Unit) !void {
-        for (u.parts.items) |part| switch (part) {
-            .bytes => |b| try snk.writeRendered(b),
-            .batch => |b| try snk.writeBatch(u.arena.allocator(), b),
-            .encoded => |e| try e.commit(),
-        };
+    fn writeUnit(self: *const OrderedOut, u: *Unit) !void {
+        for (u.parts.items) |part| {
+            if (self.stopped()) return;
+            switch (part) {
+                .bytes => |b| try self.snk.writeRendered(b),
+                .batch => |b| try self.snk.writeBatch(u.arena.allocator(), b),
+                .encoded => |e| try e.commit(),
+            }
+        }
     }
 
     pub fn takeUnit(self: *OrderedOut) !*Unit {
@@ -185,10 +207,11 @@ pub const OrderedOut = struct {
         }
     };
 
-    /// Wait for unit `i`'s turn and take a unit to fill; null once the run has failed.
+    /// Wait for unit `i`'s turn and take a unit to fill; null once the run has failed or
+    /// wants no more rows.
     pub fn begin(self: *OrderedOut, i: usize, failed: *std.atomic.Value(bool)) !?Fill {
         self.waitTurn(i, failed);
-        if (failed.load(.seq_cst)) return null;
+        if (failed.load(.seq_cst) or self.stopped()) return null;
         const unit = try self.takeUnit();
         errdefer freeUnit(unit);
         const enc: ?driver.UnitEncoder = if (self.snk.openUnit(unit.arena.allocator())) |r| try r else null;
@@ -436,6 +459,8 @@ const MapSink = struct {
     ordered: ?*OrderedOut = null,
     join: ?LaneJoin = null,
     threads: usize,
+    /// The most rows the sink may want of one morsel.
+    most: u64 = std.math.maxInt(u64),
 
     fn parallelSink(self: *MapSink) ParallelSink {
         return .{ .ptr = self, .vtable = &vtable };
@@ -443,6 +468,13 @@ const MapSink = struct {
 
     fn initLocal(_: *anyopaque, mem: *LaneMem) anyerror!*anyopaque {
         return mem;
+    }
+
+    fn admit(ptr: *anyopaque, i: usize) bool {
+        const self: *MapSink = @ptrCast(@alignCast(ptr));
+        const o = self.ordered orelse return true;
+        o.waitTurn(i, &self.failed);
+        return !self.failed.load(.seq_cst) and !o.stopped();
     }
 
     fn sink(ptr: *anyopaque, local: *anyopaque, i: usize, chain: op.Op, _: *const usize) anyerror!void {
@@ -461,6 +493,7 @@ const MapSink = struct {
                 if (self.failed.load(.seq_cst)) return f.drop();
                 try f.add(ord.snk, mem.batch.allocator(), b);
                 _ = mem.batch.reset(.retain_capacity);
+                if (f.rows >= self.most) break;
             }
             if (self.env.profile) |p| _ = try p.absorb(chain);
         }
@@ -473,6 +506,7 @@ const MapSink = struct {
     fn finalize(ptr: *anyopaque) anyerror!void {
         const self: *MapSink = @ptrCast(@alignCast(ptr));
         const lj = self.join orelse return;
+        if (self.ordered) |o| if (o.stopped()) return;
         const drained = try writeLaneJoinDrain(self.env, lj, self.sink_mode, &self.sink_mtx, self.threads);
         _ = self.rows_out.fetchAdd(drained, .monotonic);
     }
@@ -483,16 +517,45 @@ const MapSink = struct {
         if (self.ordered) |o| o.wake();
     }
 
-    const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize, .abort = abort };
+    const vtable = ParallelSink.VTable{ .initLocal = initLocal, .admit = admit, .sink = sink, .combine = combine, .finalize = finalize, .abort = abort };
 };
 
-/// A file's map, or map and one join, on lanes. The join runs the other way round
+/// The rows of a `LIMIT` out of those written in file order, passed on to `inner`;
+/// `stop` is set with the last.
+const LimitSink = struct {
+    inner: driver.Sink,
+    skip: u64,
+    left: u64,
+    stop: *std.atomic.Value(bool),
+
+    pub fn writeBatch(self: *LimitSink, arena: std.mem.Allocator, b: Batch) !void {
+        const from: usize = @intCast(@min(self.skip, b.len));
+        const n: usize = @intCast(@min(self.left, b.len - from));
+        self.skip -= from;
+        self.left -= n;
+        if (n > 0) try self.inner.writeBatch(arena, if (n == b.len) b else try op.sliceBatch(arena, b, from, n));
+        if (self.left == 0) self.stop.store(true, .release);
+    }
+
+    pub fn close(self: *LimitSink) !void {
+        return self.inner.close();
+    }
+
+    pub fn abort(self: *LimitSink) void {
+        self.inner.abort();
+    }
+
+    const vtable = driver.sinkVTable(LimitSink);
+};
+
+/// A file's map, or map and one join, on lanes, its rows cut to `lim`. The join runs the other way round
 /// when `joinorder.choose` holds its left side (`flipFirstJoin`): only where nothing
 /// sees the rows' order, so a query's own rows keep their head file's order. Without
 /// `m_in` the head is held in memory (`run/output.zig` `flipLaterJoin`) and the join
-/// must turn; false when it does not.
-pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []const ast.Stage, jshape: ?MapJoinShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
-    if (jshape) |js| {
+/// must turn; false when it does not. Under a limit the rows' order says which they
+/// are, so no join turns or spills there.
+pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []const ast.Stage, jshape: ?MapJoinShape, lim: ?ast.Limit, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
+    if (jshape) |js| if (lim == null) {
         const k = nextJoin(js.suffix);
         const left = try std.mem.concat(env.arena, ast.Stage, &.{ &.{try narrowHead(env, head, try std.mem.concat(env.arena, ast.Stage, &.{ map_stages, &.{js.stage}, js.suffix }))}, map_stages });
         const turn = try flipFirstJoin(env, left, js.stage, js.suffix[0..k], js.suffix, .any, w, opts);
@@ -509,10 +572,10 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
             }
             var turned = f.m;
             try narrowMorsels(env, &turned, f.pre, joins);
-            try mapDrive(env, &turned, f.pre, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, f.read_at);
+            try mapDrive(env, &turned, f.pre, joins, out_schema, null, try resolveUpsertKeys(env, w), opts, stats, lanes_used, f.read_at);
             return true;
         }
-    }
+    };
     var m = m_in orelse return false;
     const map = try chainAt(env, m.schema().*, map_stages);
     env.src_name = m.label();
@@ -521,18 +584,18 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
     var out_schema = map.out.*;
     if (jshape) |js| {
         if (nextJoin(js.suffix) == js.suffix.len) {
-            const lp = (try resolveLaneJoin(env, js.join, js.join_hints, js.suffix, out_schema, m.count())) orelse return false;
+            const lp = (try resolveLaneJoin(env, js.join, js.join_hints, js.suffix, out_schema, if (lim == null) m.count() else 0)) orelse return false;
             joins = try env.arena.dupe(LaneJoin, &.{lp.lane});
             out_schema = lp.out_schema;
         } else {
             const held: ?[]const Batch = if (m == .mem and map.recs.len == 0) m.mem.batches else null;
-            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held, m.count())) orelse return false;
+            const chain = (try resolveLaneJoins(env, try std.mem.concat(env.arena, ast.Stage, &.{ &.{js.stage}, js.suffix }), out_schema, &.{}, held, if (lim == null) m.count() else 0)) orelse return false;
             joins = chain.joins;
             out_schema = chain.out_schema;
         }
         try narrowMorsels(env, &m, map.recs, joins);
     }
-    try mapDrive(env, &m, map.recs, joins, out_schema, try resolveUpsertKeys(env, w), opts, stats, lanes_used, 0);
+    try mapDrive(env, &m, map.recs, joins, out_schema, lim, try resolveUpsertKeys(env, w), opts, stats, lanes_used, 0);
     return true;
 }
 
@@ -548,9 +611,17 @@ fn nextJoin(stages: []const ast.Stage) usize {
 /// ranges of the rows it wants a unit to hold (`perUnit`): a 4 MB CSV range held
 /// under the encoder's half row group, so every unit went to the writer's one thread
 /// to be encoded, and a range cut by bytes alone held a third of the rows in NDJSON.
-fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joins: []const LaneJoin, out_schema: types.Schema, wr: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize, read_at: u64) !void {
+/// Rows cut to `lim`, or shown up to a cap (`Env.stop`), are read a morsel at first and
+/// more at a time while the sink wants them (`OrderedOut.sparing`).
+fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joins: []const LaneJoin, out_schema: types.Schema, lim: ?ast.Limit, wr: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize, read_at: u64) !void {
     const arena = env.arena;
-    const sink_mode = (try buildParallelSink(env, wr, out_schema)) orelse
+    var own_stop = std.atomic.Value(bool).init(lim != null and lim.?.count == 0);
+    const stop = env.stop orelse if (lim != null) &own_stop else null;
+    var cut_to: LimitSink = undefined;
+    const sink_mode = if (lim) |l| blk: {
+        cut_to = .{ .inner = try openSink(env, wr, out_schema), .skip = l.offset, .left = l.count, .stop = stop.? };
+        break :blk parallel.SinkMode{ .shared = .{ .ptr = &cut_to, .vtable = &LimitSink.vtable } };
+    } else (try buildParallelSink(env, wr, out_schema)) orelse
         parallel.SinkMode{ .shared = try openSink(env, wr, out_schema) };
     const unit_rows = if (sink_mode == .shared) sink_mode.shared.unitRows() else 0;
     const cut = if (unit_rows > 0) m_in.perUnit(unit_rows) else m_in.*;
@@ -563,15 +634,20 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
     var ordered: OrderedOut = undefined;
     if (sink_mode == .shared and m.* != .sql) {
         ordered = try OrderedOut.init(arena, 2 * nthreads, sink_mode.shared);
+        if (stop) |s| ordered.sparing(s);
         g.ordered = &ordered;
     }
+    if (stop != null) if (env.max_rows) |n| {
+        g.most = n +| 1;
+    };
+    if (lim) |l| g.most = @min(g.most, l.offset +| l.count);
     defer if (g.ordered) |o| o.freeRest();
 
-    const pl: Pipeline = .{ .m = m, .recs = recs, .joins = joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = g.ordered == null, .read_at = read_at };
+    const pl: Pipeline = .{ .m = m, .recs = recs, .joins = joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = g.ordered == null, .read_at = read_at, .stop = stop };
     const lanes = try drive(arena, pl, g.parallelSink(), opts.lanes());
     lanes_used.* = @max(lanes_used.*, lanes);
     const how = if (m.* == .sql) "split-parallel" else "parallel";
-    const what = if (joins.len > 0) "map+join" else "map";
+    const what = if (lim != null) "limit" else if (joins.len > 0) "map+join" else "map";
     env.log.log(.debug, "{s} {s} {s}: {d} {s} over {d} lanes ({s} sink)", .{ m.label(), how, what, m.count(), m.unitName(), lanes, @tagName(sink_mode) });
     if (env.profile) |p| {
         try graftBuilds(p, joins);
@@ -579,7 +655,7 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
         if (m.* == .sql) try p.sentOnLanes(0, try m.sql.split.sentNote(arena));
     }
 
-    stats.rows_out += g.rows_out.load(.monotonic);
+    stats.rows_out += if (lim) |l| l.count - cut_to.left else g.rows_out.load(.monotonic);
     try guard.close();
 }
 
@@ -658,7 +734,7 @@ pub fn runParallelSqlMapJoin(env: *Env, stages: []const ast.Stage, shape: MapJoi
     const split = try arena.create(SplitCtx);
     split.* = .{ .gpa = env.gpa, .kind = desc.kind, .cfg = desc.cfg, .base_sql = sp.base_sql, .where_extra = where_extra, .report = try connect_mod.readReport(env, @tagName(desc.kind)), .want = src_schema, .reach = sp.reach };
     const m = Morsels{ .sql = .{ .split = split, .predicates = sp.predicates, .schema = src_schema } };
-    try mapDrive(env, &m, pre.recs, try env.arena.dupe(LaneJoin, &.{lp.lane}), lp.out_schema, w, opts, stats, lanes_used, 0);
+    try mapDrive(env, &m, pre.recs, try env.arena.dupe(LaneJoin, &.{lp.lane}), lp.out_schema, null, w, opts, stats, lanes_used, 0);
     return true;
 }
 

@@ -99,7 +99,7 @@ pub fn runCsvLane(env: *Env, stages: []const ast.Stage, shape: LaneShape, w: ast
 fn runHeld(env: *Env, head: ast.Stage, shape: LaneShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     return switch (shape) {
         .sink => |x| x.joins.len > 0 and try runParallelAgg(env, null, head, x, w, opts, stats, lanes_used),
-        .map_join => |x| runParallelMap(env, null, head, x.prefix, x, w, opts, stats, lanes_used),
+        .map_join => |x| runParallelMap(env, null, head, x.prefix, x, null, w, opts, stats, lanes_used),
         else => false,
     };
 }
@@ -117,6 +117,7 @@ fn pushStages(stages: []const ast.Stage, shape: LaneShape) []const ast.Stage {
 pub fn shapeLaneSafe(shape: LaneShape) bool {
     return switch (shape) {
         .map_join => |x| mapJoinKindLaneSafe(x.join.kind),
+        .limit => |x| if (x.join) |j| mapJoinKindLaneSafe(j.join.kind) else true,
         else => true,
     };
 }
@@ -133,7 +134,7 @@ pub fn memLaneShape(shape: LaneShape) bool {
     return switch (shape) {
         .sink, .distinct => true,
         .top_n, .sort => shape.joins().len == 0,
-        .map, .map_join => false,
+        .map, .map_join, .limit => false,
     };
 }
 
@@ -145,7 +146,7 @@ pub fn runMemLane(env: *Env, m: Morsels, shape: LaneShape, w: ast.Write, opts: R
         .distinct => |x| runParallelDistinct(env, &m, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
         .top_n => |x| runParallelTopN(env, &m, null, x, w, opts, stats, lanes_used),
         .sort => |x| runParallelSort(env, &m, null, x, w, opts, stats, lanes_used),
-        .map, .map_join => false,
+        .map, .map_join, .limit => false,
     };
 }
 
@@ -154,8 +155,9 @@ fn runShape(env: *Env, split: Morsels, head: ast.Stage, shape: LaneShape, w: ast
         .sink => |x| runParallelAgg(env, &split, head, x, w, opts, stats, lanes_used),
         .distinct => |x| runParallelDistinct(env, &split, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
         .top_n => |x| runParallelTopN(env, &split, head, x, w, opts, stats, lanes_used),
-        .map => |x| runParallelMap(env, split, head, x, null, w, opts, stats, lanes_used),
-        .map_join => |x| runParallelMap(env, split, head, x.prefix, x, w, opts, stats, lanes_used),
+        .map => |x| runParallelMap(env, split, head, x, null, null, w, opts, stats, lanes_used),
+        .map_join => |x| runParallelMap(env, split, head, x.prefix, x, null, w, opts, stats, lanes_used),
+        .limit => |x| runParallelMap(env, split, head, x.prefix, x.join, x.lim, w, opts, stats, lanes_used),
         .sort => |x| runParallelSort(env, &split, head, x, w, opts, stats, lanes_used),
     };
 }

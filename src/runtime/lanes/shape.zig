@@ -20,12 +20,13 @@ pub const LaneShape = union(enum) {
     map: []const ast.Stage,
     map_join: MapJoinShape,
     sort: SortShape,
+    limit: LimitShape,
 
     /// The joins ahead of its breaker, none for a map.
     pub fn joins(self: LaneShape) []const ast.Stage {
         return switch (self) {
             inline .sink, .top_n, .sort => |x| x.joins,
-            .map, .map_join, .distinct => &.{},
+            .map, .map_join, .distinct, .limit => &.{},
         };
     }
 
@@ -36,6 +37,7 @@ pub const LaneShape = union(enum) {
             .map => "map",
             .map_join => "map+join",
             .distinct => "distinct",
+            .limit => "limit",
             .sink => if (over) "aggregate over joins" else "aggregate",
             .top_n => if (over) "top-n over joins" else "top-n",
             .sort => |x| if (x.srt.node == .window) "window" else if (over) "sort over joins" else "sort",
@@ -55,6 +57,9 @@ pub const TopNShape = struct { prefix: []const ast.Stage, joins: []const ast.Sta
 
 pub const SortShape = struct { prefix: []const ast.Stage, joins: []const ast.Stage = &.{}, srt: ast.Stage, tail: []const ast.Stage };
 
+/// Map stages, and a join when there is one, whose rows a LIMIT ends.
+pub const LimitShape = struct { prefix: []const ast.Stage, join: ?MapJoinShape = null, lim: ast.Limit };
+
 /// The lane shape of `stages` (a read first, its write last), or null when none
 /// fits and the pipeline runs serially.
 pub fn classify(stages: []const ast.Stage) ?LaneShape {
@@ -65,7 +70,8 @@ pub fn classify(stages: []const ast.Stage) ?LaneShape {
     const st = m[i];
     return switch (st.node) {
         .explode => if (allMap(m, true)) .{ .map = m } else null,
-        .join => if (sinkAt(m, i)) |s| .{ .sink = s } else if (sortedJoins(m, i)) |s| s else if (mapJoin(stages, m, i)) |s| .{ .map_join = s } else null,
+        .join => if (sinkAt(m, i)) |s| .{ .sink = s } else if (sortedJoins(m, i)) |s| s else if (mapJoin(m, i)) |s| .{ .map_join = s } else limited(m, i),
+        .limit => limited(m, i),
         .aggregate => if (sinkAt(m, i)) |s| .{ .sink = s } else null,
         .distinct => if (distinctAt(m, i)) |s| .{ .distinct = s } else null,
         .sort => if (topN(m, i)) |s| .{ .top_n = s } else if (sortAt(m, i)) |s| .{ .sort = s } else null,
@@ -126,8 +132,7 @@ fn sortedJoins(m: []const ast.Stage, i: usize) ?LaneShape {
 
 /// One keyed join with filters and selects around it, into a write, or a chain of
 /// them, none right or full: those mark matches only a single join drains.
-fn mapJoin(stages: []const ast.Stage, m: []const ast.Stage, i: usize) ?MapJoinShape {
-    if (stages.len < 3 or stages[stages.len - 1].node != .write) return null;
+fn mapJoin(m: []const ast.Stage, i: usize) ?MapJoinShape {
     var chained = false;
     for (m[i + 1 ..]) |st| {
         if (st.node == .join) {
@@ -140,6 +145,19 @@ fn mapJoin(stages: []const ast.Stage, m: []const ast.Stage, i: usize) ?MapJoinSh
     if (j.node.join.keyless()) return null;
     if (chained and !lanes.joinKindLaneSafe(j.node.join.kind)) return null;
     return .{ .prefix = m[0..i], .join = j.node.join, .join_hints = j.hints, .suffix = m[i + 1 ..], .stage = j };
+}
+
+/// A LIMIT at the end of filters and selects, or of a map and its joins. Without a
+/// filter or a join the first rows read are the ones, which one lane reads as well.
+fn limited(m: []const ast.Stage, i: usize) ?LaneShape {
+    const last = m.len - 1;
+    if (m[last].node != .limit) return null;
+    const lim = m[last].node.limit;
+    if (i < last) return .{ .limit = .{ .prefix = m[0..i], .join = mapJoin(m[0..last], i) orelse return null, .lim = lim } };
+    for (m[0..last]) |st| {
+        if (st.node == .filter) return .{ .limit = .{ .prefix = m[0..last], .lim = lim } };
+    }
+    return null;
 }
 
 /// The DISTINCT, then filters, selects, sorts, limits, aggregates and windows.

@@ -284,6 +284,8 @@ pub const ParallelSink = struct {
         sizeHint: ?*const fn (global: *anyopaque) usize = null,
         /// Called once a worker has failed and the run is marked so, for a sink whose
         /// workers wait on each other (an ordered writer's window) to wake them.
+        /// Waits until morsel `i` may be read; false once no more are wanted.
+        admit: ?*const fn (*anyopaque, usize) bool = null,
         abort: ?*const fn (global: *anyopaque) void = null,
     };
 };
@@ -305,6 +307,8 @@ pub const Pipeline = struct {
     /// each morsel's chain taking its own copy, and what `EXPLAIN ANALYZE` names them by.
     slots: []const op.RuntimeFilter.Slot = &.{},
     slots_note: []const u8 = "",
+    /// Set once the sink wants no more rows: every read ends, and no morsel is taken.
+    stop: ?*const std.atomic.Value(bool) = null,
 };
 
 const Drive = struct { p: Pipeline, snk: ParallelSink, queue: WorkQueue };
@@ -341,6 +345,7 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
         defer st.source().close();
         try vt.sink(ctx.snk.ptr, local, lane, try chainOver(ctx.p, st.source(), mem.work.allocator()), &st.cur_item);
     } else while (ctx.queue.take()) |i| {
+        if (vt.admit) |f| if (!f(ctx.snk.ptr, i)) break;
         const span = trace.begin("morsel", i);
         defer span.end();
         _ = mem.work.reset(.retain_capacity);
@@ -364,6 +369,7 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator) !op.Op {
         cs.* = .{ .inner = src, .count = p.rows_read };
         counted = cs.source();
     }
+    if (p.stop != null) counted.stop = p.stop;
     const scan = try wa.create(op.Scan);
     scan.* = .{ .src = counted, .as = p.m.schema() };
     scan.stats.at = p.read_at;

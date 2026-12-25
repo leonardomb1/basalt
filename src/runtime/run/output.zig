@@ -1061,7 +1061,7 @@ fn flipLaterJoin(env: *Env, stages: []const ast.Stage, shape: Turn, w: ast.Write
     } else {
         const j = joins[0];
         const js = MapJoinShape{ .prefix = &.{}, .join = j.node.join, .join_hints = j.hints, .suffix = joins[1..], .stage = j };
-        if (!try runParallelMap(env, null, head, &.{}, js, w, opts, stats, lanes_used)) return false;
+        if (!try runParallelMap(env, null, head, &.{}, js, null, w, opts, stats, lanes_used)) return false;
     }
     if (env.profile) |p| {
         const what = try msgfmt.allocPrint(env.arena, "{s} `{s}` ({d} rows)", .{ before, side, ms.rows });
