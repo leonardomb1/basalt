@@ -126,10 +126,13 @@ pub fn shapeLaneSafe(shape: LaneShape) bool {
 pub const mem_lane_rows: usize = 1 << 16;
 
 /// Whether `shape` breaks the rows (an aggregate, DISTINCT, top-N, sort or window),
-/// the shapes worth lanes over rows already in memory; a map would only stream them.
+/// the shapes worth lanes over rows already in memory; a map would only stream them. A
+/// sort over joins there is left to the serial plan, whose choice of the first join's
+/// held side it cannot tell.
 pub fn memLaneShape(shape: LaneShape) bool {
     return switch (shape) {
-        .sink, .distinct, .top_n, .sort => true,
+        .sink, .distinct => true,
+        .top_n, .sort => shape.joins().len == 0,
         .map, .map_join => false,
     };
 }
@@ -140,8 +143,8 @@ pub fn runMemLane(env: *Env, m: Morsels, shape: LaneShape, w: ast.Write, opts: R
     return switch (shape) {
         .sink => |x| runParallelAgg(env, &m, null, x, w, opts, stats, lanes_used),
         .distinct => |x| runParallelDistinct(env, &m, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
-        .top_n => |x| runParallelTopN(env, &m, x, w, opts, stats, lanes_used),
-        .sort => |x| runParallelSort(env, &m, x, w, opts, stats, lanes_used),
+        .top_n => |x| runParallelTopN(env, &m, null, x, w, opts, stats, lanes_used),
+        .sort => |x| runParallelSort(env, &m, null, x, w, opts, stats, lanes_used),
         .map, .map_join => false,
     };
 }
@@ -150,10 +153,10 @@ fn runShape(env: *Env, split: Morsels, head: ast.Stage, shape: LaneShape, w: ast
     return switch (shape) {
         .sink => |x| runParallelAgg(env, &split, head, x, w, opts, stats, lanes_used),
         .distinct => |x| runParallelDistinct(env, &split, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
-        .top_n => |x| runParallelTopN(env, &split, x, w, opts, stats, lanes_used),
+        .top_n => |x| runParallelTopN(env, &split, head, x, w, opts, stats, lanes_used),
         .map => |x| runParallelMap(env, split, head, x, null, w, opts, stats, lanes_used),
         .map_join => |x| runParallelMap(env, split, head, x.prefix, x, w, opts, stats, lanes_used),
-        .sort => |x| runParallelSort(env, &split, x, w, opts, stats, lanes_used),
+        .sort => |x| runParallelSort(env, &split, head, x, w, opts, stats, lanes_used),
     };
 }
 

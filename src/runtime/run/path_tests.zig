@@ -52,6 +52,10 @@ const cases = [_]Case{
     .{ .q = "SELECT t.id, k.label FROM '$B/in.csv' t JOIN '$B/k.csv' k ON t.g = k.g", .want = "csv parallel map+join" },
     .{ .q = "SELECT t.id, k.label FROM '$B/in.csv' t RIGHT JOIN '$B/k.csv' k ON t.g = k.g", .want = "csv parallel map+join" },
     .{ .q = "SELECT k.label, COUNT(*) AS n FROM '$B/in.csv' t JOIN '$B/k.csv' k ON t.g = k.g GROUP BY k.label", .want = "csv parallel aggregate over joins" },
+    .{ .q = "SELECT t.id, k.label FROM '$B/in.csv' t JOIN '$B/k.csv' k ON t.g = k.g ORDER BY t.v, t.id LIMIT 5", .want = "csv parallel top-n over joins" },
+    .{ .q = "SELECT t.id FROM '$B/in.csv' t LEFT JOIN '$B/k.csv' k ON t.g = k.g ORDER BY k.label, t.v", .want = "csv parallel sort over joins" },
+    .{ .q = "SELECT t.id FROM '$B/in.csv' t RIGHT JOIN '$B/k.csv' k ON t.g = k.g ORDER BY t.id", .want = "serial" },
+    .{ .q = "SELECT t.id, k.label FROM '$B/in.csv' t JOIN '$B/k.csv' k ON t.g = k.g JOIN '$B/k.csv' l ON l.g = t.g ORDER BY t.id LIMIT 5", .want = "serial" },
     .{ .q = "SELECT k.label, COUNT(*) AS n FROM '$B/in.csv' t RIGHT JOIN '$B/k.csv' k ON t.g = k.g GROUP BY k.label", .want = "serial" },
     .{ .q = "SELECT COUNT(*) AS n FROM (SELECT g, SUM(v) AS s FROM '$B/in.csv' GROUP BY g) d", .want = "__derived1_d read into memory first (csv parallel aggregate)" },
     .{ .q = "WITH c AS (SELECT id, v FROM '$B/in.csv' WHERE v > 1) SELECT id FROM c", .want = "csv parallel map" },
@@ -770,4 +774,36 @@ test "a filtered join turns around alike over local files, the objects of a stor
         if (want) |x| try testing.expectEqualStrings(x, got) else want = got;
     }
     try testing.expectEqual(copies.Counts{ .copy = 2 }, copies.counts().?);
+}
+
+test "a sort or top-N over a join prints the same rows in the same order at every -j, ties included, whichever side is held" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "big.parquet" }), 200_000, 10_000);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "small.parquet" }), 20_000, 1000);
+    const joined = [_]struct { []const u8, []const u8 }{
+        .{ "SELECT b.id, s.id AS sid FROM '$B/big.parquet' b JOIN '$B/small.parquet' s ON s.id = b.id WHERE b.id % 7 > 0 ORDER BY b.v DESC", "sort over joins" },
+        .{ "SELECT b.id, s.id AS sid FROM '$B/big.parquet' b JOIN (SELECT * FROM '$B/small.parquet' WHERE id % 40 = 3) s ON s.v = b.v ORDER BY s.v LIMIT 5000", "top-n over joins" },
+        .{ "SELECT b.id FROM '$B/big.parquet' b LEFT JOIN '$B/small.parquet' s ON s.id = b.id WHERE s.id IS NULL ORDER BY b.v LIMIT 700", "top-n over joins" },
+        .{ "SELECT s.id, b.id AS bid FROM '$B/small.parquet' s JOIN '$B/big.parquet' b ON b.id = s.id ORDER BY s.v LIMIT 900", "with the left side's keys" },
+        .{ "SELECT b.id FROM '$B/big.parquet' b WHERE EXISTS (SELECT 1 FROM '$B/small.parquet' s WHERE s.id = b.id AND s.v = 2) ORDER BY b.v DESC, b.g LIMIT 1000", "top-n over joins" },
+    };
+    for (joined) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const q = try std.mem.replaceOwned(u8, a, c[0], "$B", base);
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q }), 4, true);
+        errdefer std.debug.print("{s}\n", .{printed});
+        try testing.expect(std.mem.indexOf(u8, printed, c[1]) != null);
+        var want: ?[]const u8 = null;
+        for ([_]usize{ 1, 2, 4, 7 }) |threads| {
+            _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q }), threads, false);
+            const got = try tmp.dir.readFileAlloc(a, "out.csv", 16 << 20);
+            if (want) |x| try testing.expect(std.mem.eql(u8, x, got)) else want = got;
+        }
+        try testing.expect(std.mem.count(u8, want.?, "\n") > 500);
+    }
 }

@@ -34,6 +34,9 @@ const writeTailOver = @import("agg.zig").writeTailOver;
 const runWindowBuckets = @import("window.zig").runWindowBuckets;
 
 const SortShape = @import("shape.zig").SortShape;
+const LaneShape = @import("shape.zig").LaneShape;
+const feed = @import("join.zig").feed;
+const graftBuilds = @import("join.zig").graftBuilds;
 
 /// The sort's Global: the shared sort, and every worker's part, freed once the rows
 /// are written. A Local is the worker's part.
@@ -96,10 +99,14 @@ const SortSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
-pub fn runParallelSort(env: *Env, m: *const Morsels, shape: SortShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
+/// The sort or window `shape` over `m_in`, or over the right side of its first join when
+/// that turns around (`feed`); false sends it to the serial plan.
+pub fn runParallelSort(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape: SortShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     const arena = env.arena;
-    const pre = try chainAt(env, m.schema().*, shape.prefix);
-    const row_schema = pre.out;
+    const fed = (try feed(env, m_in, head, shape.prefix, shape.joins, try std.mem.concat(arena, ast.Stage, &.{ &.{shape.srt}, shape.tail }), .ties, w, opts)) orelse return false;
+    defer if (fed.mapped) |mc| mc.close();
+    const m = &fed.m;
+    const row_schema = &fed.out_schema;
     const srt = if (shape.srt.node == .window) (try withoutUnread(arena, shape.srt, row_schema.*)) orelse shape.srt else shape.srt;
     if (srt.node == .window and srt.node.window.funcs.len == 0) return false;
 
@@ -121,7 +128,7 @@ pub fn runParallelSort(env: *Env, m: *const Morsels, shape: SortShape, w: ast.Wr
     if (built.op == .window and built.op.window.part.len > 0) {
         const read0 = env.rows_read.load(.monotonic);
         const wo = built.op.window;
-        if (runWindowBuckets(env, m, pre.recs, wo, opts, lanes_used)) |rows_in| {
+        if (runWindowBuckets(env, m, fed.recs, wo, opts, lanes_used)) |rows_in| {
             var rows = rows_in;
             defer rows.deinit();
             var held = MemSource{ .m = .{ .schema = built.schema, .batches = rows.batches } };
@@ -150,13 +157,16 @@ pub fn runParallelSort(env: *Env, m: *const Morsels, shape: SortShape, w: ast.Wr
     defer shared.sort.release();
     var g = SortSink{ .env = env, .shared = shared, .order = built.op == .sort };
     defer g.deinit();
-    const p: Pipeline = .{ .m = m, .recs = pre.recs, .errctx = env.errctx, .rows_read = if (first != null) &again else env.rows_read };
+    const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = if (first != null) &again else env.rows_read, .read_at = fed.read_at };
     const lanes = try drive(arena, p, g.parallelSink(), opts.lanes());
     if (first) |f| _ = env.rows_read.fetchAdd(again.load(.monotonic) -| f, .monotonic);
     lanes_used.* = @max(lanes_used.*, lanes);
-    const what = if (built.op == .sort) "sort" else "window";
+    const what = (LaneShape{ .sort = shape }).name();
     env.log.log(.debug, "parallel {s} {s}: {d} {s} over {d} lanes, {d} runs", .{ m.label(), what, m.count(), m.unitName(), lanes, shared.sort.runs });
-    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel {s}, {d} {s}", .{ m.label(), what, m.count(), m.unitName() });
+    if (env.profile) |pr| {
+        try graftBuilds(pr, fed.joins);
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel {s}, {d} {s}", .{ m.label(), what, m.count(), m.unitName() });
+    }
 
     var held: MemSource = undefined;
     var held_scan = op.Scan{ .src = undefined };

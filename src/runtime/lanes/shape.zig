@@ -1,7 +1,7 @@
 //! The one rule for which lane pipeline a stage list is: `classify` reads past the
 //! leading filters and selects, and the first other stage decides the shape. A
-//! join heads an aggregate over joins when an aggregate follows, else a single
-//! map and join; an aggregate, a DISTINCT, an ORDER BY with or without its LIMIT
+//! join heads an aggregate over joins when an aggregate follows, a sort over joins
+//! when an ORDER BY does, else a single map and join; an aggregate, a DISTINCT, an ORDER BY with or without its LIMIT
 //! and a window are the breakers of their own shapes; filters, selects and
 //! explodes alone are a map. The shapes' rules on what may follow their breaker
 //! are here too, so no two classifiers can claim one pipeline differently.
@@ -10,6 +10,7 @@ const std = @import("std");
 const analyze = @import("../analyze.zig");
 const ast = @import("../../lang/ast.zig");
 const op = @import("../../exec/op.zig");
+const joinorder = @import("../plan/joinorder.zig");
 const lanes = @import("../lanes.zig");
 
 pub const LaneShape = union(enum) {
@@ -19,6 +20,27 @@ pub const LaneShape = union(enum) {
     map: []const ast.Stage,
     map_join: MapJoinShape,
     sort: SortShape,
+
+    /// The joins ahead of its breaker, none for a map.
+    pub fn joins(self: LaneShape) []const ast.Stage {
+        return switch (self) {
+            inline .sink, .top_n, .sort => |x| x.joins,
+            .map, .map_join, .distinct => &.{},
+        };
+    }
+
+    /// What `EXPLAIN` calls it.
+    pub fn name(self: LaneShape) []const u8 {
+        const over = self.joins().len > 0;
+        return switch (self) {
+            .map => "map",
+            .map_join => "map+join",
+            .distinct => "distinct",
+            .sink => if (over) "aggregate over joins" else "aggregate",
+            .top_n => if (over) "top-n over joins" else "top-n",
+            .sort => |x| if (x.srt.node == .window) "window" else if (over) "sort over joins" else "sort",
+        };
+    }
 };
 
 /// A pipeline whose breaker is a parallel sink, the aggregate: map stages, then
@@ -29,9 +51,9 @@ pub const MapJoinShape = struct { prefix: []const ast.Stage, join: ast.Join, joi
 
 pub const DistinctShape = struct { prefix: []const ast.Stage, dist: ast.Stage, tail: []const ast.Stage };
 
-pub const TopNShape = struct { prefix: []const ast.Stage, srt: ast.Stage, lim: ast.Limit, tail: []const ast.Stage };
+pub const TopNShape = struct { prefix: []const ast.Stage, joins: []const ast.Stage = &.{}, srt: ast.Stage, lim: ast.Limit, tail: []const ast.Stage };
 
-pub const SortShape = struct { prefix: []const ast.Stage, srt: ast.Stage, tail: []const ast.Stage };
+pub const SortShape = struct { prefix: []const ast.Stage, joins: []const ast.Stage = &.{}, srt: ast.Stage, tail: []const ast.Stage };
 
 /// The lane shape of `stages` (a read first, its write last), or null when none
 /// fits and the pipeline runs serially.
@@ -43,7 +65,7 @@ pub fn classify(stages: []const ast.Stage) ?LaneShape {
     const st = m[i];
     return switch (st.node) {
         .explode => if (allMap(m, true)) .{ .map = m } else null,
-        .join => if (sinkAt(m, i)) |s| .{ .sink = s } else if (mapJoin(stages, m, i)) |s| .{ .map_join = s } else null,
+        .join => if (sinkAt(m, i)) |s| .{ .sink = s } else if (sortedJoins(m, i)) |s| s else if (mapJoin(stages, m, i)) |s| .{ .map_join = s } else null,
         .aggregate => if (sinkAt(m, i)) |s| .{ .sink = s } else null,
         .distinct => if (distinctAt(m, i)) |s| .{ .distinct = s } else null,
         .sort => if (topN(m, i)) |s| .{ .top_n = s } else if (sortAt(m, i)) |s| .{ .sort = s } else null,
@@ -81,6 +103,25 @@ fn sinkAt(m: []const ast.Stage, i: usize) ?SinkShape {
     };
     const ai = a orelse return null;
     return .{ .prefix = m[0..i], .joins = m[i..ai], .agg = m[ai], .tail = m[ai + 1 ..] };
+}
+
+/// Lane-safe keyed joins with filters and selects between, then an ORDER BY, with or
+/// without its LIMIT. Not two inner joins in a row, which the serial plan may run in
+/// another order (`joinorder.chainEnd`): rows the sort ranks alike would then come in
+/// an order that depends on `-j`.
+fn sortedJoins(m: []const ast.Stage, i: usize) ?LaneShape {
+    const s = for (m[i..], i..) |st, k| switch (st.node) {
+        .filter, .select => {},
+        .join => |j| {
+            if (!lanes.joinKindLaneSafe(j.kind) or j.keyless()) return null;
+            if (joinorder.chainEnd(m, k) - k > 1) return null;
+        },
+        .sort => break k,
+        else => return null,
+    } else return null;
+    if (topN(m, s)) |t| return .{ .top_n = .{ .prefix = m[0..i], .joins = m[i..s], .srt = t.srt, .lim = t.lim, .tail = t.tail } };
+    if (sortAt(m, s)) |t| return .{ .sort = .{ .prefix = m[0..i], .joins = m[i..s], .srt = t.srt, .tail = t.tail } };
+    return null;
 }
 
 /// One keyed join with filters and selects around it, into a write, or a chain of

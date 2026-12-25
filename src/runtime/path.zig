@@ -217,13 +217,7 @@ pub fn memLaneText(stages: []const ast.Stage, n: usize) []const u8 {
     if (n < 2 or stages.len < 3) return "";
     const shape = lanes.classifyLaneShape(stages) orelse return "";
     if (!lanes.memLaneShape(shape) or !lanes.shapeLaneSafe(shape)) return "";
-    return switch (shape) {
-        .sink => |x| if (x.joins.len > 0) "aggregate over joins" else "aggregate",
-        .distinct => "distinct",
-        .top_n => "top-n",
-        .sort => |x| if (x.srt.node == .window) "window" else "sort",
-        .map, .map_join => "",
-    };
+    return shape.name();
 }
 
 pub const mem_lane_rows = lanes.mem_lane_rows;

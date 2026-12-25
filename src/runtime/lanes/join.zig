@@ -668,6 +668,82 @@ pub const Flip = struct {
     read_at: u64,
 };
 
+/// Shows in `prof` the chains that built the indexes of `joins` as their build sides.
+pub fn graftBuilds(prof: *profile.Profile, joins: []const LaneJoin) !void {
+    for (joins) |lj| if (lj.build_root) |b| try prof.graftBuild(lj.at, b);
+}
+
+/// Which rows a breaker over joins may take in another order: `any`, or `ties` when it
+/// ranks them but for those alike, which come in the same order at every `-j`.
+pub const Order = enum { any, ties };
+
+/// A first join as the lanes take it: as written, turned around, or left to the serial
+/// plan, which alone runs it the way it would have.
+pub const Turn = union(enum) { written, serial, flip: Flip };
+
+/// What a pipeline over joins reads and probes ahead of its breaker: the rows of `m`
+/// through `recs` and `joins`, `flipped` when the first join turned around and `m` is
+/// its right side, read at `read_at`. `mapped` is the caller's to close.
+pub const Feed = struct {
+    m: Morsels,
+    mapped: ?*csv.MappedCsv = null,
+    recs: []const analyze.Resolved,
+    joins: []const LaneJoin = &.{},
+    out_schema: types.Schema,
+    flipped: bool = false,
+    read_at: u64 = 0,
+};
+
+/// The morsels `m_in` through `prefix` and the joins of `span` for the breaker heading
+/// `after`; null sends the pipeline to the serial plan, a join's build side being past
+/// what a lane may hold. Without `m_in` the head is held in memory
+/// (`run/output.zig` `flipLaterJoin`) and the first join must turn around, the lanes
+/// reading its right side; null when it does not. Where ties keep their order the first
+/// join is turned by the rule the serial plan has, and no build side is spilled.
+pub fn feed(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, prefix: []const ast.Stage, span: []const ast.Stage, after: []const ast.Stage, order: Order, w: ast.Write, opts: RunOptions) anyerror!?Feed {
+    const arena = env.arena;
+    var flip: ?Flip = null;
+    var rest = span;
+    if (head) |h| if (span.len > 0) {
+        var k: usize = 1;
+        while (k < span.len and span[k].node != .join) k += 1;
+        const left = try std.mem.concat(arena, ast.Stage, &.{ &.{try narrowHead(env, h, try std.mem.concat(arena, ast.Stage, &.{ prefix, span, after }))}, prefix });
+        switch (try flipFirstJoin(env, left, span[0], span[1..k], try std.mem.concat(arena, ast.Stage, &.{ span[1..], after }), order, w, opts)) {
+            .written => {},
+            .serial => return null,
+            .flip => |f| {
+                flip = f;
+                rest = span[k..];
+            },
+        }
+    };
+    var done = false;
+    defer if (!done) if (flip) |f| if (f.mapped) |mc| mc.close();
+    var out: Feed = if (flip) |f| .{
+        .m = f.m,
+        .mapped = f.mapped,
+        .recs = f.pre,
+        .joins = try arena.dupe(LaneJoin, &.{f.lane}),
+        .out_schema = f.out_schema,
+        .flipped = true,
+        .read_at = f.read_at,
+    } else blk: {
+        const m = m_in orelse return null;
+        const pre = try chainAt(env, m.schema().*, prefix);
+        break :blk .{ .m = m.*, .recs = pre.recs, .out_schema = pre.out.* };
+    };
+    if (flip) |f| env.log.log(.info, "join with `{s}`: the left side is held in memory and the right side read on the lanes, {s}", .{ span[0].node.join.alias, f.note["build: left ".len..] });
+    if (rest.len > 0) {
+        const held: ?[]const Batch = if (flip == null and out.m == .mem and out.recs.len == 0) out.m.mem.batches else null;
+        const chain = (try resolveLaneJoins(env, rest, out.out_schema, after, held, if (order == .any) out.m.coarser().count() else 0)) orelse return null;
+        out.joins = try std.mem.concat(arena, LaneJoin, &.{ out.joins, chain.joins });
+        out.out_schema = chain.out_schema;
+    }
+    if (out.joins.len > 0) try narrowMorsels(env, &out.m, out.recs, out.joins);
+    done = true;
+    return out;
+}
+
 /// The first join of a lane pipeline flipped when `joinorder.choose` holds its left
 /// side (`left`, the head read and the stages before the join) under the lane cap,
 /// the right side's pass rate sampled (`Sample`), and its right side is a local
@@ -677,20 +753,26 @@ pub const Flip = struct {
 /// mirrored, under a projection that gives back the written columns, so the suffix
 /// and everything after see the written join. A left join turned right leaves its
 /// unmatched left rows in the shared match bitset, for `buildLaneJoinDrain` once
-/// every lane is done. Null runs the join as written; nothing it opened stays open.
-/// `rest` is every stage after the join, so the right side reads only what it takes.
-pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: []const ast.Stage, rest: []const ast.Stage, w: ast.Write, opts: RunOptions) anyerror!?Flip {
+/// every lane is done. A join not turned runs as written, or, where ties keep their
+/// `order` and the serial plan turns it, is left to that plan; nothing it opened stays
+/// open. `rest` is every stage after the join, so the right side reads only what it
+/// takes.
+pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: []const ast.Stage, rest: []const ast.Stage, order: Order, w: ast.Write, opts: RunOptions) anyerror!Turn {
     const arena = env.arena;
-    if (!joinorder.flippable(js)) return null;
+    if (!joinorder.flippable(js)) return .written;
     const j = js.node.join;
-    if ((try stampedBinding(env, j.binding)) == null) return null;
+    if ((try stampedBinding(env, j.binding)) == null) return .written;
     const rstages = try rightStagesFor(env, j, rest);
-    if (rstages.len == 0 or rstages[0].node != .read or rstages[0].hints.len > 0) return null;
-    for (rstages[1..]) |st| if (!analyze.isMap(st.node, false)) return null;
-    const cap = try laneJoinCap(env, j, js.hints);
+    const reads = rstages.len > 0 and rstages[0].node == .read and rstages[0].hints.len == 0 and for (rstages[1..]) |st| {
+        if (!analyze.isMap(st.node, false)) break false;
+    } else true;
+    if (!reads and order == .any) return .written;
+    const cap = if (order == .any) try laneJoinCap(env, j, js.hints) else try joinSpillAt(env, js.hints);
     var sample = Sample{ .env = env, .rstages = rstages, .w = w, .opts = opts };
-    const choice = (try joinorder.choose(env, left, js, rstages, rest, cap, sample.sampler())) orelse return null;
-    if (!choice.held_left) return null;
+    const choice = (try joinorder.choose(env, left, js, rstages, rest, cap, if (order == .any) sample.sampler() else null)) orelse return .written;
+    if (!choice.held_left) return .written;
+    const not: Turn = if (order == .any) .written else .serial;
+    if (!reads or (order == .ties and j.kind != .inner)) return not;
 
     const src_base = env.sources.items.len;
     var done = false;
@@ -702,27 +784,27 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
     defer if (!done) if (mapped) |mc| mc.close();
     const rd = rstages[0].node.read;
     const m: Morsels = if (try parquetSplit(env, rd, rstages[0].hints, rstages[1..], w, opts)) |pm| pm else blk: {
-        mapped = (try csvSplitFile(env, rd, rstages[0].hints, w)) orelse return null;
+        mapped = (try csvSplitFile(env, rd, rstages[0].hints, w)) orelse return not;
         break :blk Morsels.ofCsv(mapped.?, &mapped.?.schema, opts.morsel_bytes);
     };
-    if (m.count() < 2) return null;
+    if (m.count() < 2) return not;
     const pre = try chainAt(env, m.schema().*, rstages[1..]);
 
     const lp = try buildPipeline(env, left);
     var ad = analyze.Diag{};
     const jr = analyze.resolveJoin(arena, lp.schema, pre.out.*, j, env.params_expr, &ad) catch |e| return aErr(env, &ad, e);
-    if (jr.keys.join.keyless() or jr.residual != null) return null;
+    if (jr.keys.join.keyless() or jr.residual != null) return not;
     const nl = jr.left.out.fields.len;
     const nr = jr.right.out.fields.len;
     const written = try schemaPtr(arena, jr.plan.schema);
-    if (written.fields.len != nl + nr) return null;
+    if (written.fields.len != nl + nr) return not;
 
     const probe_kinds = try arena.alloc(types.TypeKind, jr.plan.rks.len);
     for (probe_kinds, jr.plan.rks) |*x, k| x.* = jr.right.out.fields[k].ty.kind;
     const build_chain = try chainOps(arena, env.errctx, jr.left.recs, lp.op);
     defer build_chain.release();
     const index = op.JoinIndex.createMeeting(arena, build_chain, jr.left.out, jr.plan.lks, probe_kinds, cap, env.pipe.threads) catch |e| {
-        if (e == error.JoinBuildTooLarge) return null;
+        if (e == error.JoinBuildTooLarge) return not;
         return e;
     };
 
@@ -742,7 +824,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
     } else null;
     const after = try chainAt(env, written.*, suffix);
     done = true;
-    return .{
+    return .{ .flip = .{
         .m = m,
         .mapped = mapped,
         .pre = pre.recs,
@@ -769,7 +851,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
         .out_schema = after.out.*,
         .note = choice.note,
         .read_at = profile.keyOf(rstages[0].pos),
-    };
+    } };
 }
 
 /// The head read asked for only the columns `after` (every stage past it) takes,

@@ -69,10 +69,8 @@ const topNTail = @import("topn.zig").topNTail;
 const types = @import("../../lang/types.zig");
 const agg_spill = @import("agg_spill.zig");
 const agg_cut = @import("agg_cut.zig");
-const Flip = @import("join.zig").Flip;
-const flipFirstJoin = @import("join.zig").flipFirstJoin;
-const narrowHead = @import("join.zig").narrowHead;
-const narrowMorsels = @import("join.zig").narrowMorsels;
+const feed = @import("join.zig").feed;
+const graftBuilds = @import("join.zig").graftBuilds;
 const drainChain = @import("join.zig").drainChain;
 const obs = @import("../../exec/obs.zig");
 
@@ -852,46 +850,19 @@ fn firstFor(env: *Env, la: LaneAgg, tail: []const ast.Stage) !?*op.Aggregate.Fir
 /// must turn around, the lanes reading its right side; false when it does not.
 pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape: SinkShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     const src_base = env.sources.items.len;
-    var flip: ?Flip = null;
-    var rest = shape.joins;
-    if (head) |h| if (shape.joins.len > 0) {
-        var k: usize = 1;
-        while (k < shape.joins.len and shape.joins[k].node != .join) k += 1;
-        const left = try std.mem.concat(env.arena, ast.Stage, &.{ &.{try narrowHead(env, h, try std.mem.concat(env.arena, ast.Stage, &.{ shape.prefix, shape.joins, &.{shape.agg}, shape.tail }))}, shape.prefix });
-        flip = try flipFirstJoin(env, left, shape.joins[0], shape.joins[1..k], try std.mem.concat(env.arena, ast.Stage, &.{ shape.joins[1..], &.{shape.agg}, shape.tail }), w, opts);
-        if (flip != null) rest = shape.joins[k..];
-    };
-    defer if (flip) |f| if (f.mapped) |mc| mc.close();
-    var narrowed = if (flip) |f| f.m else (m_in orelse return false).*;
-    const m: *const Morsels = &narrowed;
-    var pre_recs: []const analyze.Resolved = undefined;
-    var agg_in: types.Schema = undefined;
-    var joins: []const LaneJoin = &.{};
-    if (flip) |f| {
-        pre_recs = f.pre;
-        agg_in = f.out_schema;
-        joins = try env.arena.dupe(LaneJoin, &.{f.lane});
-        env.log.log(.info, "join with `{s}`: the left side is held in memory and the right side read on the lanes, {s}", .{ shape.joins[0].node.join.alias, f.note["build: left ".len..] });
-    } else {
-        const pre = try chainAt(env, m.schema().*, shape.prefix);
-        pre_recs = pre.recs;
-        agg_in = pre.out.*;
-    }
-    if (rest.len > 0) {
-        const held: ?[]const Batch = if (flip == null and m.* == .mem and pre_recs.len == 0) m.mem.batches else null;
-        const chain = (try resolveLaneJoins(env, rest, agg_in, try std.mem.concat(env.arena, ast.Stage, &.{ &.{shape.agg}, shape.tail }), held, m.coarser().count())) orelse return false;
-        joins = try std.mem.concat(env.arena, LaneJoin, &.{ joins, chain.joins });
-        agg_in = chain.out_schema;
-    }
-    if (joins.len > 0) try narrowMorsels(env, &narrowed, pre_recs, joins);
+    const fed = (try feed(env, m_in, head, shape.prefix, shape.joins, try std.mem.concat(env.arena, ast.Stage, &.{ &.{shape.agg}, shape.tail }), .any, w, opts)) orelse return false;
+    defer if (fed.mapped) |mc| mc.close();
+    const m = &fed.m;
+    const pre_recs = fed.recs;
+    const joins = fed.joins;
     var strs = op.Aggregate.StrTable.init(pagecache.process);
     defer strs.deinit();
-    const la = LaneAgg.of(env, try resolveAt(env, agg_in, shape.agg), &strs);
+    const la = LaneAgg.of(env, try resolveAt(env, fed.out_schema, shape.agg), &strs);
     if (m.* != .sql) env.src_name = m.label();
     env.sink_name = sinkLabel(env, w);
 
-    const fold = Fold{ .m = m, .la = la, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = if (flip) |f| f.read_at else 0, .src_base = src_base };
-    const cut = if (flip == null and joins.len == 0) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
+    const fold = Fold{ .m = m, .la = la, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = fed.read_at, .src_base = src_base };
+    const cut = if (joins.len == 0) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
     switch (try foldAll(env, fold, cut, env.rows_read)) {
         .written => return true,
         .serial => return false,
@@ -970,7 +941,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
         return .cut;
     };
     if (env.profile) |pr| {
-        for (f.joins) |lj| if (lj.build_root) |b| try pr.graftBuild(lj.at, b);
+        try graftBuilds(pr, f.joins);
         if (m.* == .sql) {
             pr.path = try msgfmt.allocPrint(env.arena, "{s} split-parallel aggregate, {d} {s}", .{ m.label(), m.count(), m.unitName() });
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));

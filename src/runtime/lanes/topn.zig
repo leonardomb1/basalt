@@ -20,6 +20,9 @@ const op = @import("../../exec/op.zig");
 const OneBatch = @import("../connect.zig").OneBatch;
 const openTailSink = @import("agg.zig").openTailSink;
 const TopNShape = @import("shape.zig").TopNShape;
+const LaneShape = @import("shape.zig").LaneShape;
+const feed = @import("join.zig").feed;
+const graftBuilds = @import("join.zig").graftBuilds;
 const writeTailFrom = @import("agg.zig").writeTailFrom;
 const parallel = @import("../parallel.zig");
 const resolveAt = @import("../plan.zig").resolveAt;
@@ -172,11 +175,15 @@ const TopNSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
-pub fn runParallelTopN(env: *Env, m: *const Morsels, shape: TopNShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
+/// The top-N pipeline `shape` over `m_in`, or over the right side of its first join when
+/// that turns around (`feed`); false sends it to the serial plan.
+pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape: TopNShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     const arena = env.arena;
     const lim = shape.lim;
-    const pre = try chainAt(env, m.schema().*, shape.prefix);
-    const row_schema = pre.out;
+    const fed = (try feed(env, m_in, head, shape.prefix, shape.joins, try std.mem.concat(arena, ast.Stage, &.{ &.{shape.srt}, shape.tail }), .ties, w, opts)) orelse return false;
+    defer if (fed.mapped) |mc| mc.close();
+    const m = &fed.m;
+    const row_schema = &fed.out_schema;
     const ks = (try resolveAt(env, row_schema.*, shape.srt)).plan.sort;
     const after = try chainAt(env, row_schema.*, shape.tail);
 
@@ -195,11 +202,15 @@ pub fn runParallelTopN(env: *Env, m: *const Morsels, shape: TopNShape, w: ast.Wr
         .kept_arena = kept_arena.allocator(),
     };
     defer g.kept.deinit();
-    const p: Pipeline = .{ .m = m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true };
+    const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at };
     const lanes = try drive(arena, p, g.parallelSink(), opts.lanes());
     lanes_used.* = @max(lanes_used.*, lanes);
-    env.log.log(.debug, "parallel {s} top-n: {d} {s} over {d} lanes", .{ m.label(), m.count(), m.unitName(), lanes });
-    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel top-n, {d} {s}", .{ m.label(), m.count(), m.unitName() });
+    const what = (LaneShape{ .top_n = shape }).name();
+    env.log.log(.debug, "parallel {s} {s}: {d} {s} over {d} lanes", .{ m.label(), what, m.count(), m.unitName(), lanes });
+    if (env.profile) |pr| {
+        try graftBuilds(pr, fed.joins);
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel {s}, {d} {s}", .{ m.label(), what, m.count(), m.unitName() });
+    }
     const top = g.top;
 
     const snk = try openTailSink(env, w, after.out.*);

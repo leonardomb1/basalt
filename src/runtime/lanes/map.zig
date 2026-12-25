@@ -33,6 +33,7 @@ const resolveLaneJoin = @import("join.zig").resolveLaneJoin;
 const resolveLaneJoins = @import("join.zig").resolveLaneJoins;
 const MapJoinShape = @import("shape.zig").MapJoinShape;
 const flipFirstJoin = @import("join.zig").flipFirstJoin;
+const graftBuilds = @import("join.zig").graftBuilds;
 const narrowHead = @import("join.zig").narrowHead;
 const narrowMorsels = @import("join.zig").narrowMorsels;
 const keyExprs = @import("../plan.zig").keyExprs;
@@ -494,7 +495,9 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
     if (jshape) |js| {
         const k = nextJoin(js.suffix);
         const left = try std.mem.concat(env.arena, ast.Stage, &.{ &.{try narrowHead(env, head, try std.mem.concat(env.arena, ast.Stage, &.{ map_stages, &.{js.stage}, js.suffix }))}, map_stages });
-        if (try flipFirstJoin(env, left, js.stage, js.suffix[0..k], js.suffix, w, opts)) |f| {
+        const turn = try flipFirstJoin(env, left, js.stage, js.suffix[0..k], js.suffix, .any, w, opts);
+        if (turn == .flip) {
+            const f = turn.flip;
             defer if (f.mapped) |mc| mc.close();
             env.log.log(.info, "join with `{s}`: the left side is held in memory and the right side read on the lanes, {s}", .{ js.join.alias, f.note["build: left ".len..] });
             var joins: []const LaneJoin = try env.arena.dupe(LaneJoin, &.{f.lane});
@@ -571,7 +574,7 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
     const what = if (joins.len > 0) "map+join" else "map";
     env.log.log(.debug, "{s} {s} {s}: {d} {s} over {d} lanes ({s} sink)", .{ m.label(), how, what, m.count(), m.unitName(), lanes, @tagName(sink_mode) });
     if (env.profile) |p| {
-        for (joins) |lj| if (lj.build_root) |b| try p.graftBuild(lj.at, b);
+        try graftBuilds(p, joins);
         p.path = try msgfmt.allocPrint(arena, "{s} {s} {s}, {d} {s}", .{ m.label(), how, what, m.count(), m.unitName() });
         if (m.* == .sql) try p.sentOnLanes(0, try m.sql.split.sentNote(arena));
     }
