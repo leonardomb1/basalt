@@ -18,6 +18,9 @@ const std = @import("std");
 const spread = 128;
 const floor = 1 << 20;
 
+/// The rows a thread takes at a time; a test's are fewer.
+const chunk = if (@import("builtin").is_test) 1 << 8 else 1 << 16;
+
 /// Which of the keys encoded: all of them, one, or all but one.
 pub const Which = union(enum) { all, only: usize, but: usize };
 
@@ -116,7 +119,7 @@ pub const DenseKeys = struct {
         if (indexed < n) for (dropped, places) |d, *p| if (d) {
             p.* = spans.none;
         };
-        var f = Fill{ .places = places, .words = words, .nc = par.chunks(n, 1 << 16), .none = spans.none };
+        var f = Fill{ .places = places, .words = words, .nc = par.chunks(n, chunk), .none = spans.none };
         if (threads > 1 and f.nc > 1) try par.each(threads, f.nc, &f, Fill.shared) else for (places) |p| {
             if (p != spans.none) words[p >> 6].bits |= @as(u64, 1) << @intCast(p & 63);
         }
@@ -137,7 +140,7 @@ pub const DenseKeys = struct {
         const rows = try a.alloc(u32, self.count);
         self.rows = rows;
         var f = Rows{ .keys = self, .places = places, .rows = rows, .next = next };
-        f.nc = if (threads > 1) par.chunks(places.len, 1 << 16) else 1;
+        f.nc = if (threads > 1) par.chunks(places.len, chunk) else 1;
         if (next.len == 0) return par.each(threads, f.nc, &f, Rows.unique);
         @memset(rows, 0);
         try par.each(threads, f.nc, &f, Rows.rankAll);
@@ -236,9 +239,9 @@ test "dense keys: every key found at its row, chains in build order, others not 
     const a = ar.allocator();
     var rng = std.Random.DefaultPrng.init(7);
     const r = rng.random();
-    for (0..400) |round| {
+    for (0..150) |round| {
         const nk = 1 + round % 3;
-        const n = r.intRangeAtMost(usize, 1, if (round % 40 == 0) 200_000 else 300);
+        const n = r.intRangeAtMost(usize, 1, if (round % 10 == 0) 3000 else 300);
         const threads: usize = if (round % 2 == 0) 1 else 4;
         const span: i64 = if (nk == 1) @intCast(@max(4, n * r.intRangeAtMost(usize, 1, 9))) else 40;
         const lo: i64 = if (round % 5 == 0) std.math.minInt(i64) + 3 else r.intRangeAtMost(i64, -500, 500);

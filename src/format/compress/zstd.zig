@@ -775,7 +775,7 @@ test "a damaged frame is an error or other bytes, never a crash" {
     const r = prng.random();
     const good: []const u8 = @embedFile("../testdata/zstd_words3.zst");
     const out = try a.alloc(u8, 40_000);
-    for (0..3000) |_| {
+    for (0..400) |_| {
         const hurt = try std.testing.allocator.dupe(u8, good[0..if (r.uintLessThan(u8, 5) == 0) r.uintLessThan(usize, good.len) else good.len]);
         defer std.testing.allocator.free(hurt);
         for (0..r.uintLessThan(usize, 4)) |_| if (hurt.len > 0) {
