@@ -1200,6 +1200,39 @@ test "asof join: the salary in effect on the admission date, the balance on a da
     try expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ with ++ "SELECT e.name FROM e ASOF JOIN s ON e.emp = s.emp AND e.name >= s.since;", "the ASOF JOIN's inequality compares `name` (string) with `since` (date)");
 }
 
+test "GROUP BY two tables' columns of one name keeps them apart wherever the query names them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "l.csv", .data = "id,s\n1,a\n2,b\n3,b\n4,c\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "r.csv", .data = "id,s\n1,x\n2,y\n3,y\n4,a\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT r.s, l.s, count(*) AS n $F GROUP BY l.s, r.s ORDER BY l.s", .want = "s,s_r,n\nx,a,1\ny,b,2\na,c,1\n" },
+        .{ .q = "SELECT l.s AS a, r.s AS b, count(*) AS n $F GROUP BY l.s, r.s ORDER BY r.s", .want = "a,b,n\nc,a,1\na,x,1\nb,y,2\n" },
+        .{ .q = "SELECT r.s, count(*) AS n $F GROUP BY l.s, r.s HAVING l.s < 'c' ORDER BY 1", .want = "s,n\nx,1\ny,2\n" },
+        .{ .q = "SELECT l.s || r.s AS u, max(l.s) AS m, count(*) AS n $F GROUP BY 1, l.s, r.s ORDER BY l.s DESC", .want = "u,m,n\nca,c,1\nby,b,2\nax,a,1\n" },
+        .{ .q = "SELECT l.s AS a, r.s AS b, rank() OVER (ORDER BY l.s DESC) AS k, count(*) AS n $F GROUP BY l.s, r.s ORDER BY k", .want = "a,b,k,n\nc,a,1,1\nb,y,2,2\na,x,3,1\n" },
+        .{ .q = "SELECT r.s, l.s, grouping(r.s) AS g, count(*) AS n $F WHERE l.s < 'c' GROUP BY ROLLUP (l.s, r.s) ORDER BY g, l.s", .want = "s,s_r,g,n\nx,a,0,1\ny,b,0,2\n,a,1,1\n,b,1,2\n,,1,3\n" },
+        .{ .q = "SELECT DISTINCT r.s, count(*) AS n $F GROUP BY l.s, r.s ORDER BY r.s", .want = "s,n\na,1\nx,1\ny,2\n" },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const from = try std.fmt.allocPrint(alloc, "FROM '{0s}/l.csv' l JOIN '{0s}/r.csv' r ON l.id = r.id", .{base});
+        defer alloc.free(from);
+        const q = try std.mem.replaceOwned(u8, alloc, c.q, "$F", from);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        const out = try runScriptOpts(alloc, &tmp, script, .{ .threads = threads });
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(c.want, out) catch |e| {
+            std.debug.print("query: {s}\n", .{c.q});
+            return e;
+        };
+    };
+}
+
 test "join: an ON with no `=` key runs as a nested-loop or range join, of any kind" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
