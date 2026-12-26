@@ -251,8 +251,9 @@ pub const OrderedOut = struct {
 /// into a unit until it holds the sink's `unitRows`, and a pool of workers encodes the
 /// units on their own threads while the pipeline reads on, `OrderedOut` committing them
 /// in order; one writer thread encoding every row group had held a gzipped CSV's load
-/// to its pace. A map on one lane, whose own work is the lighter, writes each batch
-/// into the unit's encoder itself, uncopied, and leaves the sealing (`fills`). A sink
+/// to its pace. A map on one lane (`fills`) writes each batch into the unit's encoder
+/// itself, uncopied, and leaves the sealing, but for the unit after one that found a
+/// worker with nothing to do (`starved`): the rows are then the slower to come. A sink
 /// that encodes no unit takes the unit's batches one by one instead. A unit begins only
 /// within the window (`workers + 2`), which bounds the rows held.
 pub const UnitPipeline = struct {
@@ -261,6 +262,8 @@ pub const UnitPipeline = struct {
     gpa: std.mem.Allocator,
     unit_rows: usize,
     fills: bool = false,
+    waiting: usize = 0,
+    starved: bool = true,
     threads: []std.Thread = &.{},
     mtx: std.Thread.Mutex = .{},
     cv: std.Thread.Condition = .{},
@@ -289,8 +292,8 @@ pub const UnitPipeline = struct {
         self.threads = threads;
     }
 
-    /// Copies `b` into the unit being filled, or writes it into its encoder with
-    /// `scratch` (`fills`), handing the unit to a worker once it holds `unit_rows`;
+    /// Copies `b` into the unit being filled, or writes it into its encoder, if it has
+    /// one yet, with `scratch`, handing the unit to a worker once it holds `unit_rows`;
     /// waits while the window is full.
     pub fn submit(self: *UnitPipeline, scratch: std.mem.Allocator, b: Batch) !void {
         if (b.len == 0) return;
@@ -300,7 +303,7 @@ pub const UnitPipeline = struct {
             if (self.failed.load(.seq_cst)) return self.failure();
             const unit = try self.ordered.takeUnit();
             errdefer OrderedOut.freeUnit(unit);
-            const enc = if (self.fills) self.snk.openUnit(unit.arena.allocator()) else null;
+            const enc = if (self.fills and !self.starved) self.snk.openUnit(unit.arena.allocator()) else null;
             self.cur = .{ .unit = unit, .enc = if (enc) |e| try e else null };
             self.cur_i = self.next_i;
             self.next_i += 1;
@@ -316,6 +319,7 @@ pub const UnitPipeline = struct {
         self.cur = null;
         self.mtx.lock();
         defer self.mtx.unlock();
+        self.starved = self.waiting > self.queue.items.len;
         self.queue.appendAssumeCapacity(.{ .i = self.cur_i, .fill = f });
         self.cv.signal();
     }
@@ -370,7 +374,9 @@ pub const UnitPipeline = struct {
         defer scratch.deinit();
         while (true) {
             self.mtx.lock();
+            self.waiting += 1;
             while (self.queue.items.len == 0 and !self.stop) self.cv.wait(&self.mtx);
+            self.waiting -= 1;
             if (self.queue.items.len == 0) {
                 self.mtx.unlock();
                 return;
@@ -863,6 +869,7 @@ test "a serial pipeline's units encode on workers, or fill where they are submit
         var up: UnitPipeline = undefined;
         try up.start(a, std.testing.allocator, fu.sink(), 3);
         up.fills = fills;
+        up.starved = !fills;
         defer up.shutdown();
         const r = blk: {
             for (0..40) |k| {
