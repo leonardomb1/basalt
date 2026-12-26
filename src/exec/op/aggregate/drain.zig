@@ -79,8 +79,9 @@ pub fn foldParts(self: *Aggregate, comptime Store: type, layout: *const Layout) 
     var made: usize = 0;
     errdefer for (parts[0..made]) |*p| p.table.deinit();
     if (self.part_state) |ps| {
-        for (parts, ps) |*p, a| {
+        for (parts, ps, 0..) |*p, a, i| {
             p.* = .{ .table = try GroupTable.initBounded(tg, lane_table, lane_table), .store = try newIn(a, Store.init(a, self.by.len, layout)), .alloc = a };
+            p.store.recs.skew = keytable.RecBlocks.skewOf(i);
             made += 1;
         }
     } else if (self.onto) |o| {

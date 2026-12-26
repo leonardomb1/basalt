@@ -495,6 +495,11 @@ pub fn fixedHash(vals: []const i64, mask: u64) u64 {
     return h;
 }
 
+/// Records of one size in blocks that never move. `skew` bytes stand unused ahead of
+/// the first: where many stores of a few records are written in turn, a partition
+/// each, blocks that all began at one offset in their page put the records of
+/// different keys a whole number of pages apart, and a core that tells a load from the
+/// stores before it by the offset alone made each row wait for the last (`skewOf`).
 pub const RecBlocks = struct {
     const first_shift = 4;
     const block_shift = 13;
@@ -504,9 +509,18 @@ pub const RecBlocks = struct {
     alloc: std.mem.Allocator,
     rec_size: usize,
     blocks: std.array_list.Managed([]u8),
+    skew: usize = 0,
 
     pub fn init(alloc: std.mem.Allocator, rec_size: usize) RecBlocks {
         return .{ .alloc = alloc, .rec_size = rec_size, .blocks = .init(alloc) };
+    }
+
+    /// The bytes after which addresses look alike to a core matching a load to a store.
+    const alike = 4096;
+
+    /// The skew of partition `p`'s store: the partitions' lie evenly over `alike`.
+    pub fn skewOf(p: usize) usize {
+        return p * (alike / parts);
     }
 
     const Loc = struct { b: usize, off: usize };
@@ -531,7 +545,9 @@ pub const RecBlocks = struct {
     fn reserve(self: *RecBlocks, i: usize) !void {
         const l = locate(i);
         if (l.b < self.blocks.items.len) return;
-        try self.blocks.append(try self.alloc.alignedAlloc(u8, .of(Value), capOf(l.b) * self.rec_size));
+        const skew = if (l.b == 0) self.skew else 0;
+        const mem = try self.alloc.alignedAlloc(u8, .of(Value), skew + capOf(l.b) * self.rec_size);
+        try self.blocks.append(mem[skew..]);
     }
 };
 
@@ -1542,6 +1558,30 @@ pub const Encoder = struct {
         if (x.id == absent_id and e.absent.len > 0) e.absent[r] = true;
     }
 };
+
+test "the first records of the partitions' stores lie at offsets of their own in a page, and a store's records stay put as it grows past its first block" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var seen = [_]bool{false} ** parts;
+    for (0..parts) |p| {
+        var own = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer own.deinit();
+        var recs = RecBlocks.init(own.allocator(), 40);
+        recs.skew = RecBlocks.skewOf(p);
+        try recs.reserve(0);
+        const at = @intFromPtr(recs.base(0));
+        try std.testing.expect(std.mem.isAligned(at, @alignOf(Value)));
+        const k = (at % RecBlocks.alike) / (RecBlocks.alike / parts);
+        try std.testing.expect(!seen[k]);
+        seen[k] = true;
+        for (0..100) |i| {
+            try recs.reserve(i);
+            @memset(recs.base(i)[0..40], @intCast(i));
+        }
+        for (0..100) |i| for (recs.base(i)[0..40]) |x| try std.testing.expectEqual(@as(u8, @intCast(i)), x);
+        try std.testing.expectEqual(at, @intFromPtr(recs.base(0)));
+    }
+}
 
 test "a row's keys are the same bytes written from its columns or from its words, hash alike, and read back as its values" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
