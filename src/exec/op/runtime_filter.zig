@@ -47,7 +47,7 @@ pub const RuntimeFilter = struct {
         /// The join it stands for, as `EXPLAIN ANALYZE` names it.
         label: []const u8,
         ready: bool = false,
-        enc: ?keytable.Encoder = null,
+        enc: ?JoinIndex.Keyer = null,
         bloom: *const Bloom = undefined,
         checked: u64 = 0,
         dropped: u64 = 0,

@@ -45,6 +45,7 @@ const Picker = picker.Picker;
 const picker = @import("../picker.zig");
 const DenseKeys = @import("dense_keys.zig").DenseKeys;
 const Spans = @import("dense_keys.zig").Spans;
+const TextKeys = @import("text_keys.zig").TextKeys;
 const keyset = @import("keyset.zig");
 const par = @import("../par.zig");
 const keytable = @import("../keytable.zig");
@@ -375,8 +376,8 @@ pub const JoinIndex = struct {
     unique: bool = false,
     kinds: []const keyhash.KeyKind = &.{},
     want: []const types.TypeKind = &.{},
-    strs: ?*keytable.StrTable = null,
-    str_cache: keytable.StrCache = .{},
+    /// For each key that is text, the numbers its strings are keyed by; empty when none is.
+    texts: []const ?TextKeys = &.{},
     /// Each build row's key hash, as `probe` hashes a probe row, and whether its key
     /// has a null: what `filter` is built from.
     hashes: []const u64 = &.{},
@@ -582,9 +583,21 @@ pub const JoinIndex = struct {
         self.kinds = kinds;
         var b = Build{ .ix = self, .n = n, .nulls = try state.alloc(bool, n) };
         if (self.fixed) {
-            var enc = try keytable.Encoder.init(state, right_keys, kinds);
-            enc.want = want;
-            b.enc = try enc.encode(state, batch.columns, n, self.interner(state), false);
+            const cols = try state.alloc(column.Column, right_keys.len);
+            const texts = try state.alloc(?TextKeys, right_keys.len);
+            for (right_keys, cols, texts, want, kinds) |k, *c, *t, *w, *kk| {
+                c.* = batch.columns[k];
+                t.* = null;
+                if (kk.* != .strk) continue;
+                const made = try TextKeys.init(state, try column.spell(state, c.*), n, threads);
+                t.* = made.keys;
+                c.* = numberedText(c.*, made.ids);
+                w.* = .int;
+                kk.* = .i64k;
+            }
+            self.texts = texts;
+            const keyer = (try self.probeEncoder(state, right_keys)).?;
+            b.enc = try keyer.enc.encode(state, cols, n, undefined, false);
         }
         if (!numbered and self.fixed) if (try self.fillDense(&b, asks.held, threads)) return self;
         const chain = try self.chains(if (numbered) 0 else n);
@@ -1018,9 +1031,29 @@ pub const JoinIndex = struct {
         head.* = r;
     }
 
-    fn interner(self: *JoinIndex, a: std.mem.Allocator) keytable.Interner {
-        return .{ .table = &self.strs, .cache = &self.str_cache, .alloc = a };
+    /// A text column as the numbers its strings are keyed by.
+    fn numberedText(c: column.Column, ids: []i64) column.Column {
+        return .{ .ty = if (c.ty.nullable) types.Type.init(.int).asNullable() else types.Type.init(.int), .len = c.len, .validity = c.validity, .data = .{ .i64 = ids } };
     }
+
+    /// What a probing operator keys its batches with, the build's key words its target:
+    /// `keys` are its key columns, handed to `enc` side by side, and `memo` what it learnt
+    /// of each text key's last dictionary, kept in `keep`.
+    pub const Keyer = struct {
+        enc: keytable.Encoder,
+        keys: []const usize,
+        memo: []TextKeys.Memo,
+        keep: std.mem.Allocator,
+
+        fn encode(k: Keyer, ix: *const JoinIndex, a: std.mem.Allocator, b: Batch) !keytable.Encoded {
+            const cols = try a.alloc(column.Column, k.keys.len);
+            for (k.keys, cols, ix.texts, k.memo) |at, *c, t, *m| {
+                c.* = b.columns[at];
+                if (t) |*x| c.* = numberedText(c.*, try x.find(a, k.keep, m, c.*, b.len));
+            }
+            return k.enc.encode(a, cols, b.len, undefined, true);
+        }
+    };
 
     fn partOfHash(self: *const JoinIndex, h: u64) *const Part {
         return &self.parts[if (self.parts.len == 1) 0 else keytable.partOf(h)];
@@ -1030,20 +1063,23 @@ pub const JoinIndex = struct {
         return self.build_batch.len;
     }
 
-    /// The encoder a probing join keys its batches with, the build's key words its
-    /// target; in `a`, as one index of a grace join is freed before the next.
-    pub fn probeEncoder(self: *const JoinIndex, a: std.mem.Allocator, probe_keys: []const usize) !?keytable.Encoder {
+    /// The `Keyer` of a probe whose key columns are `probe_keys`; in `a`, as one index of
+    /// a grace join is freed before the next.
+    pub fn probeEncoder(self: *const JoinIndex, a: std.mem.Allocator, probe_keys: []const usize) !?Keyer {
         if (!self.fixed or self.keys.len == 0) return null;
-        var enc = try keytable.Encoder.init(a, probe_keys, try a.dupe(keyhash.KeyKind, self.kinds));
+        const side = try a.alloc(usize, probe_keys.len);
+        for (side, 0..) |*s, j| s.* = j;
+        var enc = try keytable.Encoder.init(a, side, try a.dupe(keyhash.KeyKind, self.kinds));
         enc.want = try a.dupe(types.TypeKind, self.want);
-        return enc;
+        const memo = try a.alloc(TextKeys.Memo, probe_keys.len);
+        @memset(memo, .{});
+        return .{ .enc = enc, .keys = probe_keys, .memo = memo, .keep = a };
     }
 
     /// `lb`'s keys hashed and encoded as the build's, column at a time.
-    pub fn probe(self: *const JoinIndex, a: std.mem.Allocator, lb: Batch, probe_keys: []const usize, enc: ?keytable.Encoder) !Probe {
+    pub fn probe(self: *const JoinIndex, a: std.mem.Allocator, lb: Batch, probe_keys: []const usize, enc: ?Keyer) !Probe {
         if (self.dense) |*d| {
-            const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
-            const e = try enc.?.encode(a, lb.columns, lb.len, in, true);
+            const e = try enc.?.encode(self, a, lb);
             return .{ .places = try d.spans.places(a, e, lb.len), .rest = if (self.links.len > 0) try self.rest.places(a, e, lb.len) else &.{} };
         }
         const miss = try a.alloc(bool, lb.len);
@@ -1054,8 +1090,7 @@ pub const JoinIndex = struct {
         } else @memset(miss, false);
         if (empty) return .{ .hashes = hashes, .miss = miss };
         if (enc) |en| {
-            const in = keytable.Interner{ .table = @constCast(&self.strs), .cache = @constCast(&self.str_cache), .alloc = a };
-            const e = try en.encode(a, lb.columns, lb.len, in, true);
+            const e = try en.encode(self, a, lb);
             for (hashes, miss, 0..) |*h, *m, r| {
                 if (e.absent.len > 0 and e.absent[r]) m.* = true;
                 h.* = if (m.*) 0 else e.hash(r);
@@ -1178,7 +1213,7 @@ pub const Join = struct {
     index: ?*JoinIndex = null,
     left_keys: []const usize,
     right_keys: []const usize,
-    probe_enc: ?keytable.Encoder = null,
+    probe_enc: ?JoinIndex.Keyer = null,
     probe_keyed: bool = false,
     probe_kinds: ?[]const types.TypeKind = null,
     threads: usize = 1,

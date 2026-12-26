@@ -304,7 +304,7 @@ pub const AsofJoin = struct {
 
     index: ?*Index = null,
     mode: Mode = .boxed,
-    probe_enc: ?keytable.Encoder = null,
+    probe_enc: ?JoinIndex.Keyer = null,
     probe_mem: ?std.heap.ArenaAllocator = null,
     /// The round handed out (`cur`) and the other, joining on the workers (`working`)
     /// or the next to be pulled.
