@@ -386,8 +386,8 @@ fn mixColumn(hs: []u64, c: column.Column) void {
         .f64 => |xs| mixWords(f64, hs, c, xs, floatWord),
         .i32 => |xs| mixWords(i32, hs, c, xs, dateWord),
         .b => |xs| mixWords(bool, hs, c, xs, boolWord),
-        .bytes => |bs| for (hs, 0..) |*h, r| {
-            const s = if (!c.validity.get(r)) null else if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else bs.at(r);
+        .bytes => for (hs, 0..) |*h, r| {
+            const s = if (c.validity.get(r)) c.textAt(r) else null;
             h.* = mix(h.*, if (s) |x| textWord(x) else null_word);
         },
         else => for (hs, 0..) |*h, r| {
@@ -930,7 +930,7 @@ pub const KeyBytes = struct {
             const r = if (rows.len == 0) d else rows[d];
             var len = fixed;
             for (idx) |ci| if (cols[ci].data == .bytes and cols[ci].validity.get(r)) {
-                len += textAt(cols[ci], r).len;
+                len += cols[ci].textAt(r).len;
             };
             offs[d + 1] = offs[d] + @as(u32, @intCast(len));
         }
@@ -953,7 +953,7 @@ pub const KeyBytes = struct {
                     .i32 => |xs| put(out[1..], xs[r]),
                     .b => |xs| put(out[1..], @as(u8, @intFromBool(xs[r]))),
                     .bytes => blk: {
-                        const t = textAt(c, r);
+                        const t = c.textAt(r);
                         _ = put(out[1..], @as(u32, @intCast(t.len)));
                         @memcpy(out[5..][0..t.len], t);
                         break :blk 4 + t.len;
@@ -983,10 +983,6 @@ pub const KeyBytes = struct {
             .b => 1,
             else => unreachable,
         };
-    }
-
-    fn textAt(c: column.Column, r: usize) []const u8 {
-        return if (c.codes_only) c.dict.?.values[c.dict.?.codes[r]] else c.data.bytes.at(r);
     }
 
     fn put(out: []u8, x: anytype) usize {

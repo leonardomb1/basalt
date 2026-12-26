@@ -151,8 +151,8 @@ pub inline fn hashCell(h: *std.hash.Wyhash, col: *const Column, row: usize) void
         .float => hashNum(h, col.data.f64[row]),
         .time => hashTagged(h, .time, std.mem.asBytes(&col.data.i64[row])),
         .timestamp => hashTagged(h, .timestamp, std.mem.asBytes(&col.data.i64[row])),
-        .string => hashTagged(h, .string, col.data.bytes.at(row)),
-        .bytes => hashTagged(h, .bytes, col.data.bytes.at(row)),
+        .string => hashTagged(h, .string, col.textAt(row)),
+        .bytes => hashTagged(h, .bytes, col.textAt(row)),
         .bool, .date, .decimal, .array, .@"struct", .map => hashValue(h, col.getValue(row)),
     }
 }
@@ -385,6 +385,23 @@ test "hashCell: every scalar kind hashes as its boxed value and as the old join 
             const got = h.final();
             try testing.expectEqual(hashOne(col.getValue(r)), got);
             try testing.expectEqual(Orig.pinnedJoinHash(&col, r), got);
+        }
+    }
+}
+
+test "hashCell: text held as dictionary codes hashes as the same text held as bytes" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const column = @import("column.zig");
+    for ([_]types.TypeKind{ .string, .bytes }) |k| {
+        const d = column.Column.Dict{ .values = &.{ "a", "", "longer than eight" }, .codes = @constCast(&[_]u32{ 2, 0, 1, 0 }), .id = column.newDictId() };
+        const offsets = [_]i32{0} ** 5;
+        const col = Column{ .ty = types.Type.init(k), .len = 4, .validity = try column.Bitmap.initFull(a, 4), .data = .{ .bytes = .{ .offsets = @constCast(&offsets), .values = &.{} } }, .dict = &d, .codes_only = true };
+        for (0..4) |r| {
+            var h = std.hash.Wyhash.init(0);
+            hashCell(&h, &col, r);
+            try testing.expectEqual(hashOne(col.getValue(r)), h.final());
         }
     }
 }

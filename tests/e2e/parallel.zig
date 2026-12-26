@@ -1730,6 +1730,29 @@ test "one lane over Parquet writes, on a thread of its own, the rows four lanes 
     try std.testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(a, "out.csv", 1 << 24));
 }
 
+test "past the memory limit, a GROUP BY over text that one file holds as a dictionary and another as plain strings gives the groups it gives in memory" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    var parena = std.heap.ArenaAllocator.init(alloc);
+    defer parena.deinit();
+    const a = parena.allocator();
+    try harness.checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/t/a.parquet' AS SELECT range AS id, 'v' || CAST(range % 50 AS VARCHAR) AS s FROM RANGE(4000);
+        \\LOAD INTO '$B/t/b.parquet' AS SELECT range AS id, IF(range % 9 = 0, 'v' || CAST(range % 50 AS VARCHAR), 'u' || CAST(range AS VARCHAR)) AS s FROM RANGE(4000);
+    , 1, &.{});
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try tmp.dir.makeDir("spill");
+    const spill = try std.fs.path.join(a, &.{ base, "spill" });
+    const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/o.csv' AS SELECT s, COUNT(*) AS n, SUM(id) AS t FROM '{s}/t/*.parquet' GROUP BY s ORDER BY s;", .{ base, base });
+    var diag: Diag = .{};
+    _ = try exec(alloc, script, .{ .threads = 1 }, &diag);
+    const want = try tmp.dir.readFileAlloc(a, "o.csv", 1 << 20);
+    _ = try exec(alloc, script, .{ .threads = 4, .op_memory = 1 << 17, .spill_dir = spill }, &diag);
+    try std.testing.expectEqualStrings(want, try tmp.dir.readFileAlloc(a, "o.csv", 1 << 20));
+}
+
 test "parallel join sides: an IN or NOT IN over a grouped subquery, run on lanes into memory first, gives the serial rows" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -1247,13 +1247,15 @@ pub const Column = struct {
         return b.finish();
     }
 
+    /// The text of valid row `i` of a string or bytes column, held as it is or as codes.
+    pub inline fn textAt(self: *const Column, i: usize) []const u8 {
+        return if (self.codes_only) self.dict.?.values[self.dict.?.codes[i]] else self.data.bytes.at(i);
+    }
+
     pub fn getValue(self: Column, i: usize) Value {
         std.debug.assert(self.later == null);
         if (!self.validity.get(i)) return .null;
-        if (self.codes_only) {
-            const v = self.dict.?.values[self.dict.?.codes[i]];
-            return if (self.ty.kind == .bytes) .{ .bytes = v } else .{ .string = v };
-        }
+        if (self.codes_only) return if (self.ty.kind == .bytes) .{ .bytes = self.textAt(i) } else .{ .string = self.textAt(i) };
         return switch (self.ty.kind) {
             .array, .@"struct", .map => .{ .nested = .{ .node = self.data.nested, .row = i } },
             .decimal => .{ .decimal = decimals(self).at(i) },
