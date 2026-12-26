@@ -633,6 +633,41 @@ test "EXPLAIN ANALYZE on lanes names the path, the in-memory or build-side scan,
     }
 }
 
+test "one lane over a Parquet file takes the lanes' path for an aggregate, a map, a join, a sort and a top-N, and the serial one for a window, a DISTINCT and a LIMIT, which only spread or count rows for lanes that are not there" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "in.parquet", .data = basalt.fixtures.rg2_parquet });
+    try tmp.dir.writeFile(.{ .sub_path = "d.csv", .data = "did\n1\n2\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const lanes = "Path: parquet parallel";
+    const cases = [_]struct { q: []const u8, path: []const u8 }{
+        .{ .q = "SELECT id % 2 AS k, COUNT(*) AS n FROM '$B/in.parquet' GROUP BY id % 2", .path = lanes },
+        .{ .q = "SELECT id FROM '$B/in.parquet' WHERE id > 1", .path = lanes },
+        .{ .q = "SELECT id FROM '$B/in.parquet' JOIN '$B/d.csv' ON id = did", .path = lanes },
+        .{ .q = "SELECT id FROM '$B/in.parquet' ORDER BY id DESC", .path = lanes },
+        .{ .q = "SELECT id FROM '$B/in.parquet' ORDER BY id DESC LIMIT 2", .path = lanes },
+        .{ .q = "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM '$B/in.parquet'", .path = "Path: serial" },
+        .{ .q = "SELECT DISTINCT id FROM '$B/in.parquet'", .path = "Path: serial" },
+        .{ .q = "SELECT id FROM '$B/in.parquet' WHERE id > 1 LIMIT 2", .path = "Path: serial" },
+    };
+    for (cases) |c| {
+        const q = try std.mem.replaceOwned(u8, alloc, c.q, "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LET n = 1;\nEXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        var rdiag: Diag = .{};
+        var cap = try StderrCapture.begin(tmp.dir);
+        const res = exec(alloc, script, .{ .threads = 1, .log = .{ .quiet = true, .summary = .none } }, &rdiag);
+        const prof = try cap.end(alloc);
+        defer alloc.free(prof);
+        _ = try res;
+        errdefer std.debug.print("{s}\n{s}\n", .{ c.q, prof });
+        try std.testing.expect(std.mem.indexOf(u8, prof, c.path) != null);
+    }
+}
+
 test "runtime filters: chains of joins over CSV, star and snowflake, give the same rows, in the same order, with them and without, serial and on lanes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

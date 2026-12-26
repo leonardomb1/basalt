@@ -70,7 +70,7 @@ pub fn choose(arena: std.mem.Allocator, stages: []const ast.Stage, head: []const
         return .union_split;
     if (footerAggregate(head) == .count or foldsInInputOrder(head) or foldsInInputOrder(stages)) return .serial;
     if ((f.head_source == .parquet or f.head_source == .csv) and laneEligible(head, f.lanes)) {
-        if (lanes.classifyLaneShape(head)) |shape| if (lanes.shapeLaneSafe(shape))
+        if (lanes.classifyLaneShape(head)) |shape| if (lanes.shapeLaneSafe(shape) and (f.lanes > 1 or gainsAlone(shape, f.sink)))
             return .{ .lanes = .{ .source = f.head_source, .shape = shape } };
     }
     if (f.source != .sql) return .serial;
@@ -86,6 +86,21 @@ pub fn choose(arena: std.mem.Allocator, stages: []const ast.Stage, head: []const
             .{ .map_join = s }
         else if (streamsOnly(middle)) .map else .none,
     } };
+}
+
+/// Whether one lane has something from `shape`, reading in batches and leaving columns
+/// undecoded: a window, a DISTINCT and a LIMIT would only spread their rows, or count
+/// their morsels, for lanes that are not there. A map into a connection's table is left
+/// to the serial path too, which hands it whole row groups, so fewer statements.
+fn gainsAlone(shape: lanes.LaneShape, w: ast.Write) bool {
+    return switch (shape) {
+        .sink, .top_n => true,
+        .map, .map_join => for ([_][]const u8{ "csv", "stdout", connect.mem_connector }) |c| {
+            if (std.mem.eql(u8, w.connector, c)) break true;
+        } else false,
+        .sort => |x| x.srt.node != .window,
+        .distinct, .limit => false,
+    };
 }
 
 /// A Parquet file read whole into a Parquet file: no filter, hint or writer option,
