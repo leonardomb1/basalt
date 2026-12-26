@@ -291,6 +291,14 @@ fn noteFirst(self: *const Aggregate, parts: anytype) void {
     if (parts[0].table.len >= f.need) f.certain.store(true, .monotonic);
 }
 
+/// Whether a row of `tails` has no record yet. Few groups are soon all in the direct
+/// array, and their rows then need no hash.
+fn unplaced(tails: []const ?[*]u8) bool {
+    var n: usize = 0;
+    for (tails) |t| n += @intFromBool(t == null);
+    return n > 0;
+}
+
 /// Fold with raw fixed-width keys. Floats group by number, not bits, as everywhere
 /// else (-0.0 split from 0.0 before). Below `few_groups` rows go in arrival order;
 /// past it a batch is walked a partition at a time so probes share a table. Rows whose
@@ -343,7 +351,6 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         const first = firstOnly(self);
         const b = if (first) try firstRows(pull, enc, b_in) else b_in;
         const e = try text.encode(self, enc, pull, b, frozen);
-        const hashes = try pull.alloc(u64, b.len);
         const tails = try pull.alloc(?[*]u8, b.len);
         const pidx = try pull.alloc(u8, b.len);
         const dest: []u8 = if (frozen) try pull.alloc(u8, b.len) else &.{};
@@ -355,35 +362,38 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         const near = if (dense) |*d| try d.hits(e, tails, pidx) else true;
         if (dense) |d| opened = opened or d.width > 0;
         if (direct) |*d| if (dense == null or dense.?.width == 0) d.hits(e, tails, pidx);
-        const again = try e.repeats(pull, b.len);
-        if (again.len > 0) {
-            for (hashes, tails, again, 0..) |*h, t, a, r| h.* = if (t != null or a) 0 else e.hash(r);
-        } else for (hashes, tails, 0..) |*h, t, r| h.* = if (t != null) 0 else e.hash(r);
+        if (unplaced(tails)) {
+            const hashes = try pull.alloc(u64, b.len);
+            const again = try e.repeats(pull, b.len);
+            if (again.len > 0) {
+                for (hashes, tails, again, 0..) |*h, t, a, r| h.* = if (t != null or a) 0 else e.hash(r);
+            } else for (hashes, tails, 0..) |*h, t, r| h.* = if (t != null) 0 else e.hash(r);
 
-        var groups: usize = 0;
-        if (self.part_state == null) groups = parts[0].store.len else for (parts) |*pp| {
-            groups += pp.store.len;
+            var groups: usize = 0;
+            if (self.part_state == null) groups = parts[0].store.len else for (parts) |*pp| {
+                groups += pp.store.len;
+            }
+            const live = try pull.alloc(u32, b.len);
+            var m: usize = 0;
+            for (tails, 0..) |t, r| if (t == null and (again.len == 0 or !again[r]) and (!first or partOf(hashes[r]) == 0)) {
+                live[m] = @intCast(r);
+                m += 1;
+            };
+            const by_part = groups >= few_groups and self.onto == null;
+            const pof = try pull.alloc(u8, m);
+            for (pof, live[0..m]) |*p, r| p.* = if (by_part) @intCast(partOf(hashes[r])) else 0;
+            const runs = try keytable.Runs(i64).init(pull, if (by_part) fold_parts else 1, e.nk, pof, live[0..m], hashes, e.keys, e.masks);
+
+            var fold = Fold(FixedStore){ .self = self, .parts = parts, .layout = layout, .tails = tails, .pidx = pidx, .dest = dest, .frozen = frozen, .direct = if (direct) |*d| d else null };
+            try keytable.probe(FixedStore, .alias, &runs, 0, m, &fold);
+            for (again, 0..) |a, r| if (a) {
+                tails[r] = tails[r - 1];
+                pidx[r] = pidx[r - 1];
+                if (dest.len > 0) dest[r] = dest[r - 1];
+            };
+
+            if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         }
-        const live = try pull.alloc(u32, b.len);
-        var m: usize = 0;
-        for (tails, 0..) |t, r| if (t == null and (again.len == 0 or !again[r]) and (!first or partOf(hashes[r]) == 0)) {
-            live[m] = @intCast(r);
-            m += 1;
-        };
-        const by_part = groups >= few_groups and self.onto == null;
-        const pof = try pull.alloc(u8, m);
-        for (pof, live[0..m]) |*p, r| p.* = if (by_part) @intCast(partOf(hashes[r])) else 0;
-        const runs = try keytable.Runs(i64).init(pull, if (by_part) fold_parts else 1, e.nk, pof, live[0..m], hashes, e.keys, e.masks);
-
-        var fold = Fold(FixedStore){ .self = self, .parts = parts, .layout = layout, .tails = tails, .pidx = pidx, .dest = dest, .frozen = frozen, .direct = if (direct) |*d| d else null };
-        try keytable.probe(FixedStore, .alias, &runs, 0, m, &fold);
-        for (again, 0..) |a, r| if (a) {
-            tails[r] = tails[r - 1];
-            pidx[r] = pidx[r - 1];
-            if (dest.len > 0) dest[r] = dest[r - 1];
-        };
-
-        if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         if (counts_only) countRows(tails[0..b.len], self.aggs.len) else try foldRows(self, pull, b, layout, tails[0..b.len], parts, pidx[0..b.len]);
         noteFirst(self, parts);
         if (!near) {
