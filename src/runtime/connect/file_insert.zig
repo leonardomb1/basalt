@@ -297,7 +297,7 @@ const Rewrite = struct {
             try up.start(a, env.gpa, sink, lanes - 1);
             defer up.shutdown();
             while (try src.next(mem.allocator())) |b| {
-                try up.submit(.{ .schema = &file, .columns = b.columns, .len = b.len });
+                try up.submit(mem.allocator(), .{ .schema = &file, .columns = b.columns, .len = b.len });
                 _ = mem.reset(.retain_capacity);
             }
             try up.finish();

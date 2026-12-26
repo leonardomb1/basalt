@@ -1709,7 +1709,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         while (true) {
             if (aborting()) return error.Aborted;
             const b = (try res.op.next(batch_arena.allocator())) orelse break;
-            try up.submit(b);
+            try up.submit(batch_arena.allocator(), b);
             stats.rows_out += b.len;
             _ = batch_arena.reset(.retain_capacity);
         }

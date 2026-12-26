@@ -617,7 +617,7 @@ fn rewriteWhole(env: *Env, w: ast.Write, format: analyze.FileFormat, want: ?anal
             }
         };
         const batch = Batch{ .schema = &data, .columns = out, .len = len };
-        if (piped) try up.submit(batch) else try sink.writeBatch(ma, batch);
+        if (piped) try up.submit(ma, batch) else try sink.writeBatch(ma, batch);
     }
     if (piped and n > 0) try up.finish();
     if (n == 0) return 0;

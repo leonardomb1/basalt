@@ -358,7 +358,7 @@ pub fn writeTailOver(env: *Env, snk: driver.Sink, start: op.Op, tail: []const an
         try up.start(env.arena, env.gpa, snk, env.pipe.threads - 1);
         defer up.shutdown();
         while (try cur.next(pull.allocator())) |outb| {
-            try up.submit(outb);
+            try up.submit(pull.allocator(), outb);
             stats.rows_out += outb.len;
             _ = pull.reset(.retain_capacity);
         }

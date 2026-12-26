@@ -246,17 +246,21 @@ pub const OrderedOut = struct {
     }
 };
 
-/// A unit-encoding sink (Parquet) fed by one serial pipeline: a gzip CSV, stdin, a
-/// serial SQL read. Its batches are copied into a unit until it holds the sink's
-/// `unitRows`, and a pool of workers encodes the units on their own threads while
-/// the pipeline reads on, `OrderedOut` committing them in order; one writer thread
-/// encoding every row group had held a gzipped CSV's load to its pace. A unit
-/// begins only within the window (`workers + 2`), which bounds the rows held.
+/// A sink fed by one serial pipeline: a gzip CSV, stdin, a serial SQL read into a
+/// unit-encoding sink (Parquet), or a map on one lane into any. Its batches are copied
+/// into a unit until it holds the sink's `unitRows`, and a pool of workers encodes the
+/// units on their own threads while the pipeline reads on, `OrderedOut` committing them
+/// in order; one writer thread encoding every row group had held a gzipped CSV's load
+/// to its pace. A map on one lane, whose own work is the lighter, writes each batch
+/// into the unit's encoder itself, uncopied, and leaves the sealing (`fills`). A sink
+/// that encodes no unit takes the unit's batches one by one instead. A unit begins only
+/// within the window (`workers + 2`), which bounds the rows held.
 pub const UnitPipeline = struct {
     ordered: OrderedOut,
     snk: driver.Sink,
     gpa: std.mem.Allocator,
     unit_rows: usize,
+    fills: bool = false,
     threads: []std.Thread = &.{},
     mtx: std.Thread.Mutex = .{},
     cv: std.Thread.Condition = .{},
@@ -269,11 +273,14 @@ pub const UnitPipeline = struct {
     cur_i: usize = 0,
     next_i: usize = 0,
 
-    const Job = struct { i: usize, unit: *OrderedOut.Unit };
+    const Job = struct { i: usize, fill: OrderedOut.Fill };
+
+    /// The rows of a unit for a sink that asks for no number of them.
+    const plain_rows = 16 * Batch.max_rows;
 
     /// The pipeline for `snk` on `workers` encoding threads, ready for `submit`.
     pub fn start(self: *UnitPipeline, arena: std.mem.Allocator, gpa: std.mem.Allocator, snk: driver.Sink, workers: usize) !void {
-        self.* = .{ .ordered = try OrderedOut.init(arena, workers + 2, snk), .snk = snk, .gpa = gpa, .unit_rows = snk.unitRows() };
+        self.* = .{ .ordered = try OrderedOut.init(arena, workers + 2, snk), .snk = snk, .gpa = gpa, .unit_rows = if (snk.unitRows() > 0) snk.unitRows() else plain_rows };
         try self.queue.ensureTotalCapacity(arena, workers + 2);
         const threads = try arena.alloc(std.Thread, workers);
         var n: usize = 0;
@@ -282,21 +289,24 @@ pub const UnitPipeline = struct {
         self.threads = threads;
     }
 
-    /// Copies `b` into the unit being filled, handing the unit to a worker once it
-    /// holds `unit_rows`; waits while the window is full.
-    pub fn submit(self: *UnitPipeline, b: Batch) !void {
+    /// Copies `b` into the unit being filled, or writes it into its encoder with
+    /// `scratch` (`fills`), handing the unit to a worker once it holds `unit_rows`;
+    /// waits while the window is full.
+    pub fn submit(self: *UnitPipeline, scratch: std.mem.Allocator, b: Batch) !void {
         if (b.len == 0) return;
         if (self.failed.load(.seq_cst)) return self.failure();
         if (self.cur == null) {
             self.ordered.waitTurn(self.next_i, &self.failed);
             if (self.failed.load(.seq_cst)) return self.failure();
             const unit = try self.ordered.takeUnit();
-            self.cur = .{ .unit = unit, .enc = null };
+            errdefer OrderedOut.freeUnit(unit);
+            const enc = if (self.fills) self.snk.openUnit(unit.arena.allocator()) else null;
+            self.cur = .{ .unit = unit, .enc = if (enc) |e| try e else null };
             self.cur_i = self.next_i;
             self.next_i += 1;
         }
         const f = &self.cur.?;
-        try f.unit.parts.append(.{ .batch = try b.deepCopy(f.unit.arena.allocator()) });
+        if (f.enc) |e| try e.write(scratch, b) else try f.unit.parts.append(.{ .batch = try b.deepCopy(f.unit.arena.allocator()) });
         f.rows += b.len;
         if (f.rows >= self.unit_rows) try self.hand();
     }
@@ -306,7 +316,7 @@ pub const UnitPipeline = struct {
         self.cur = null;
         self.mtx.lock();
         defer self.mtx.unlock();
-        self.queue.appendAssumeCapacity(.{ .i = self.cur_i, .unit = f.unit });
+        self.queue.appendAssumeCapacity(.{ .i = self.cur_i, .fill = f });
         self.cv.signal();
     }
 
@@ -320,7 +330,7 @@ pub const UnitPipeline = struct {
     /// Stops and joins the workers, whatever is still queued dropped; idempotent.
     pub fn shutdown(self: *UnitPipeline) void {
         if (self.cur) |f| {
-            OrderedOut.freeUnit(f.unit);
+            f.drop();
             self.cur = null;
         }
         self.mtx.lock();
@@ -329,7 +339,7 @@ pub const UnitPipeline = struct {
         self.mtx.unlock();
         self.joinFirst(self.threads);
         self.threads = &.{};
-        for (self.queue.items) |j| OrderedOut.freeUnit(j.unit);
+        for (self.queue.items) |j| j.fill.drop();
         self.queue.clearRetainingCapacity();
         self.ordered.freeRest();
     }
@@ -368,7 +378,7 @@ pub const UnitPipeline = struct {
             const job = self.queue.orderedRemove(0);
             self.mtx.unlock();
             if (self.failed.load(.seq_cst)) {
-                OrderedOut.freeUnit(job.unit);
+                job.fill.drop();
                 continue;
             }
             self.encode(job, &scratch) catch |e| self.fail(e);
@@ -376,11 +386,13 @@ pub const UnitPipeline = struct {
     }
 
     /// The unit's copied batches through an encoder of its own, sealed, then handed
-    /// to `OrderedOut` in place of the batches. The unit is this worker's to drop
+    /// to `OrderedOut` in place of the batches, or as they are to a sink without one. The unit is this worker's to drop
     /// until `hand`, which owns it from there, a failed seal or commit included.
     fn encode(self: *UnitPipeline, job: Job, scratch: *std.heap.ArenaAllocator) !void {
-        const unit = job.unit;
-        const enc = (self.snk.openUnit(unit.arena.allocator()) orelse unreachable) catch |e| {
+        if (job.fill.enc != null) return self.ordered.hand(job.i, job.fill);
+        const unit = job.fill.unit;
+        const opened = self.snk.openUnit(unit.arena.allocator()) orelse return self.ordered.hand(job.i, job.fill);
+        const enc = opened catch |e| {
             OrderedOut.freeUnit(unit);
             return e;
         };
@@ -449,8 +461,9 @@ fn pourLane(mode: parallel.SinkMode, mtx: *std.Thread.Mutex, gpa: std.mem.Alloca
 /// A map, or a map and one join's probe, as a parallel sink. Into a shared sink a
 /// file's morsels go in file order, each formatted (or unit-encoded) on its worker
 /// and handed to `OrderedOut`; otherwise each worker pours the morsels it claims as
-/// they come, into the shared sink or its own. A right or full join's unmatched
-/// build rows go last, once every worker is done.
+/// they come, into the shared sink or its own. One lane hands its rows to a writer's
+/// thread and reads on (`writer`). A right or full join's unmatched build rows go last,
+/// once every worker is done.
 const MapSink = struct {
     env: *Env,
     sink_mode: parallel.SinkMode,
@@ -458,6 +471,7 @@ const MapSink = struct {
     rows_out: platform.Atomic(u64) = .init(0),
     failed: std.atomic.Value(bool) = .init(false),
     ordered: ?*OrderedOut = null,
+    writer: ?*UnitPipeline = null,
     join: ?LaneJoin = null,
     threads: usize,
     /// The most rows the sink may want of one morsel.
@@ -481,6 +495,15 @@ const MapSink = struct {
     fn sink(ptr: *anyopaque, local: *anyopaque, i: usize, chain: op.Op, _: *const usize) anyerror!void {
         const self: *MapSink = @ptrCast(@alignCast(ptr));
         const mem: *LaneMem = @ptrCast(@alignCast(local));
+        if (self.writer) |w| {
+            while (try chain.next(mem.batch.allocator())) |b| {
+                try w.submit(mem.batch.allocator(), b);
+                _ = self.rows_out.fetchAdd(b.len, .monotonic);
+                _ = mem.batch.reset(.retain_capacity);
+            }
+            if (self.env.profile) |p| _ = try p.absorb(chain);
+            return;
+        }
         const ord = self.ordered orelse {
             const out = try pourLane(self.sink_mode, &self.sink_mtx, mem.gpa.allocator(), i, chain, &mem.batch, &self.failed);
             _ = self.rows_out.fetchAdd(out, .monotonic);
@@ -506,6 +529,7 @@ const MapSink = struct {
 
     fn finalize(ptr: *anyopaque) anyerror!void {
         const self: *MapSink = @ptrCast(@alignCast(ptr));
+        if (self.writer) |w| try w.finish();
         const lj = self.join orelse return;
         if (self.ordered) |o| if (o.stopped()) return;
         const drained = try writeLaneJoinDrain(self.env, lj, self.sink_mode, &self.sink_mtx, self.threads);
@@ -613,16 +637,19 @@ fn nextJoin(stages: []const ast.Stage) usize {
 /// under the encoder's half row group, so every unit went to the writer's one thread
 /// to be encoded, and a range cut by bytes alone held a third of the rows in NDJSON.
 /// Rows cut to `lim`, or shown up to a cap (`Env.stop`), are read a morsel at first and
-/// more at a time while the sink wants them (`OrderedOut.sparing`).
+/// more at a time while the sink wants them (`OrderedOut.sparing`). One lane writes all
+/// its rows through a `UnitPipeline` of one worker, as the serial path writes on a
+/// thread of its own, unless the sink must be written on the lane's (`same_thread`).
 fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joins: []const LaneJoin, out_schema: types.Schema, lim: ?ast.Limit, wr: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize, read_at: u64) !void {
     const arena = env.arena;
     var own_stop = std.atomic.Value(bool).init(lim != null and lim.?.count == 0);
     const stop = env.stop orelse if (lim != null) &own_stop else null;
     var cut_to: LimitSink = undefined;
+    const alone = platform.threads and opts.lanes() == 1 and stop == null;
     const sink_mode = if (lim) |l| blk: {
         cut_to = .{ .inner = try openSink(env, wr, out_schema), .skip = l.offset, .left = l.count, .stop = stop.? };
         break :blk parallel.SinkMode{ .shared = .{ .ptr = &cut_to, .vtable = &LimitSink.vtable } };
-    } else (try buildParallelSink(env, wr, out_schema)) orelse
+    } else (if (alone) null else try buildParallelSink(env, wr, out_schema)) orelse
         parallel.SinkMode{ .shared = try openSink(env, wr, out_schema) };
     const unit_rows = if (sink_mode == .shared) sink_mode.shared.unitRows() else 0;
     const cut = if (unit_rows > 0) m_in.perUnit(unit_rows) else m_in.*;
@@ -633,7 +660,12 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
     const nthreads = m.workers(opts.lanes());
     var g = MapSink{ .env = env, .sink_mode = sink_mode, .join = if (joins.len == 1) joins[0] else null, .threads = nthreads };
     var ordered: OrderedOut = undefined;
-    if (sink_mode == .shared and m.* != .sql) {
+    var writer: UnitPipeline = undefined;
+    if (alone and !sink_mode.shared.vtable.same_thread) {
+        try writer.start(arena, env.gpa, sink_mode.shared, 1);
+        writer.fills = true;
+        g.writer = &writer;
+    } else if (sink_mode == .shared and m.* != .sql) {
         ordered = try OrderedOut.init(arena, 2 * nthreads, sink_mode.shared);
         if (stop) |s| ordered.sparing(s);
         g.ordered = &ordered;
@@ -650,8 +682,9 @@ fn mapDrive(env: *Env, m_in: *const Morsels, recs: []const analyze.Resolved, joi
     };
     if (lim) |l| g.most = @min(g.most, l.offset +| l.count);
     defer if (g.ordered) |o| o.freeRest();
+    defer if (g.writer) |w| w.shutdown();
 
-    const pl: Pipeline = .{ .m = m, .recs = recs, .joins = joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = g.ordered == null, .read_at = read_at, .stop = stop };
+    const pl: Pipeline = .{ .m = m, .recs = recs, .joins = joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = g.ordered == null and g.writer == null, .read_at = read_at, .stop = stop };
     const lanes = try drive(arena, pl, g.parallelSink(), opts.lanes());
     lanes_used.* = @max(lanes_used.*, lanes);
     const how = if (m.* == .sql) "split-parallel" else "parallel";
@@ -820,20 +853,21 @@ const FailingUnits = struct {
     };
 };
 
-test "a serial pipeline's units encode on workers, every row committed, and an encoder failing at write, seal or commit is the run's error, each unit freed once" {
+test "a serial pipeline's units encode on workers, or fill where they are submitted, every row committed, and an encoder failing at write, seal or commit is the run's error, each unit freed once" {
     const tu = @import("../../exec/op/testing_util.zig");
-    for ([_]@TypeOf(@as(FailingUnits, undefined).fail_at){ .none, .write, .seal, .commit }) |at| {
+    for ([_]@TypeOf(@as(FailingUnits, undefined).fail_at){ .none, .write, .seal, .commit }) |at| for ([_]bool{ false, true }) |fills| {
         var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer ar.deinit();
         const a = ar.allocator();
         var fu = FailingUnits{ .fail_at = at };
         var up: UnitPipeline = undefined;
         try up.start(a, std.testing.allocator, fu.sink(), 3);
+        up.fills = fills;
         defer up.shutdown();
         const r = blk: {
             for (0..40) |k| {
                 const b = try tu.intBatch(a, &tu.int_schema, &.{ @intCast(k), @intCast(k + 1), @intCast(k + 2) });
-                up.submit(b) catch |e| break :blk e;
+                up.submit(a, b) catch |e| break :blk e;
             }
             break :blk up.finish();
         };
@@ -841,5 +875,39 @@ test "a serial pipeline's units encode on workers, every row committed, and an e
             try r;
             try std.testing.expectEqual(@as(usize, 120), fu.committed.load(.monotonic));
         } else try std.testing.expectError(error.EncodeFailed, r);
+    };
+}
+
+test "a sink that encodes no unit is written its batches in order, on another thread than the one that submits them" {
+    const tu = @import("../../exec/op/testing_util.zig");
+    const Plain = struct {
+        got: std.array_list.Managed(i64),
+        by: ?std.Thread.Id = null,
+
+        pub fn writeBatch(self: *@This(), _: std.mem.Allocator, b: Batch) !void {
+            self.by = std.Thread.getCurrentId();
+            for (0..b.len) |i| try self.got.append(b.columns[0].getValue(i).int);
+        }
+        pub fn close(_: *@This()) !void {}
+        pub fn abort(_: *@This()) void {}
+    };
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var plain = Plain{ .got = .init(a) };
+    const vt = driver.sinkVTable(Plain);
+    var up: UnitPipeline = undefined;
+    try up.start(a, std.testing.allocator, .{ .ptr = &plain, .vtable = &vt }, 1);
+    up.fills = true;
+    defer up.shutdown();
+    var pull = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pull.deinit();
+    for (0..40) |k| {
+        try up.submit(pull.allocator(), try tu.intBatch(pull.allocator(), &tu.int_schema, &.{ @intCast(2 * k), @intCast(2 * k + 1) }));
+        _ = pull.reset(.retain_capacity);
     }
+    try up.finish();
+    try std.testing.expect(plain.by.? != std.Thread.getCurrentId());
+    try std.testing.expectEqual(@as(usize, 80), plain.got.items.len);
+    for (plain.got.items, 0..) |v, i| try std.testing.expectEqual(@as(i64, @intCast(i)), v);
 }

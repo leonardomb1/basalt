@@ -1697,6 +1697,39 @@ test "parallel parquet: string columns sliced from row groups past their first r
     }
 }
 
+test "one lane over Parquet writes, on a thread of its own, the rows four lanes write and in their order, a FULL join's unmatched ones last, into every file writer; a row that fails part way fails the run, its target left as it was" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    var parena = std.heap.ArenaAllocator.init(alloc);
+    defer parena.deinit();
+    const a = parena.allocator();
+    try harness.checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/t.parquet' AS SELECT range AS id, CASE WHEN range % 7 = 0 THEN NULL ELSE 'v' || CAST(range % 900 AS VARCHAR) END AS s FROM RANGE(140000);
+        \\LOAD INTO '$B/l.csv' AS SELECT range * 3 AS k, 'w' || CAST(range AS VARCHAR) AS w FROM RANGE(50000);
+    , 1, &.{});
+    const queries = [_][]const u8{
+        "SELECT id, s FROM '$B/t.parquet' WHERE id % 5 <> 1",
+        "SELECT t.id, t.s, l.w FROM '$B/t.parquet' t FULL JOIN '$B/l.csv' l ON t.id = l.k",
+    };
+    for (queries, [_][]const []const u8{ &.{ "arrow", "parquet", "jsonl", "csv" }, &.{"parquet"} }) |q, exts| for (exts) |ext| {
+        var got: [2][]const u8 = undefined;
+        for ([_]usize{ 1, 4 }, &got) |threads, *g| {
+            try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/out.{s}' AS {s};", .{ ext, q }), threads, &.{});
+            try harness.checkAndRun(alloc, &tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/back.csv' AS SELECT * FROM '$B/out.{s}';", .{ext}), 1, &.{});
+            g.* = try tmp.dir.readFileAlloc(a, "back.csv", 1 << 24);
+        }
+        try std.testing.expectEqualStrings(got[1], got[0]);
+    };
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const before = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 24);
+    const bad = try std.fmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS SELECT CAST(CASE WHEN id = 139000 THEN 'x' ELSE '1' END AS INT) AS n FROM '{s}/t.parquet';", .{ base, base });
+    var diag: Diag = .{};
+    try std.testing.expect(std.meta.isError(exec(alloc, bad, .{ .threads = 1, .log = .{ .quiet = true } }, &diag)));
+    try std.testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(a, "out.csv", 1 << 24));
+}
+
 test "parallel join sides: an IN or NOT IN over a grouped subquery, run on lanes into memory first, gives the serial rows" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
