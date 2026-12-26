@@ -414,7 +414,6 @@ noinline fn cmpFull(x: Decimal, op: ast.BinOp, flip: bool, lit: Decimal, comptim
 /// stay under 2^191, far inside i256.
 pub inline fn addAtScale(sum: *align(8) i256, d: Decimal, scale: u8) error{IntOverflow}!void {
     const u = if (d.scale == scale) d.unscaled else (rescaleTo(d, scale) orelse return decimalOverflow()).unscaled;
-    if (std.math.cast(i64, u)) |x| return addWhole(sum, x);
     sum.* += u;
 }
 
