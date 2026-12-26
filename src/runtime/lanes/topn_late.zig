@@ -33,8 +33,28 @@ const max_rows = 1024;
 /// is the position.
 pub const Pass = struct { m: Morsels, stages: []const ast.Stage };
 
-/// The first pass for `shape` over `m`, null when it is not for this query or would read
-/// half the bytes anyway.
+/// The bytes a second pass is to spare of a file read over the network, whose requests
+/// for the rows that won wait on the first pass and are answered no sooner for being
+/// small: about what comes in while they are.
+const remote_spares = 16 << 20;
+
+/// Whether ranking the rows by `ranked` bytes of a file's columns pays for going back to
+/// it for the others, `whole` bytes with them.
+fn worth(ranked: u64, whole: u64, remote: bool) bool {
+    return ranked *| 2 <= whole and (!remote or whole - ranked >= remote_spares);
+}
+
+test "worth: a second pass spares half the bytes, and over the network enough of them to pay for the wait" {
+    const mb = 1 << 20;
+    try std.testing.expect(worth(1 * mb, 3 * mb, false));
+    try std.testing.expect(!worth(2 * mb, 3 * mb, false));
+    try std.testing.expect(!worth(1 * mb, 3 * mb, true));
+    try std.testing.expect(worth(10 * mb, 40 * mb, true));
+    try std.testing.expect(!worth(30 * mb, 50 * mb, true));
+}
+
+/// The first pass for `shape` over `m`, null when it is not for this query or does not pay
+/// (`worth`).
 pub fn plan(env: *Env, m: *const Morsels, shape: TopNShape) !?Pass {
     if (m.* != .parquet or shape.joins.len > 0 or shape.lim.count +| shape.lim.offset > max_rows) return null;
     const pq = m.parquet;
@@ -84,7 +104,13 @@ pub fn plan(env: *Env, m: *const Morsels, shape: TopNShape) !?Pass {
     for (like.schema.fields) |f| if (names.contains(f.name)) try want.append(f.name);
     if (want.items.len == 0) return null;
     const first = try pqdecode.Reader.openAgain(arena, like, want.items);
-    if (first.groupBytes(0, first.leaves) *| 2 > like.groupBytes(0, like.leaves)) {
+    var ranked: u64 = 0;
+    var whole: u64 = 0;
+    for (0..like.md.row_groups.len) |gi| {
+        ranked +|= first.groupBytes(gi, first.leaves);
+        whole +|= like.groupBytes(gi, like.leaves);
+    }
+    if (!worth(ranked, whole, like.src.coalesces())) {
         first.close();
         return null;
     }
