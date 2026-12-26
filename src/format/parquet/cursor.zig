@@ -476,6 +476,9 @@ pub const Stream = struct {
     /// For each column, whether the operator above takes it undecoded; those of the last
     /// batch that were.
     later: []const bool = &.{},
+    /// For each column, whether its text may be handed on as codes, besides those the
+    /// reader was told of (`Reader.codes_only`).
+    coded: []const bool = &.{},
     pending: std.ArrayListUnmanaged(Pending) = .empty,
     at: usize = 0,
     rows: usize = 0,
@@ -496,7 +499,7 @@ pub const Stream = struct {
             for (r.outputs, self.nested, cols[0..r.outputs.len], 0..) |o, whole, *c, i| switch (o) {
                 .leaf => |li| {
                     const codes = r.codesOnly(r.leaves[li].schema_idx);
-                    var p = Pending{ .cursor = &self.cursors.items[k], .arena = arena, .n = n, .keep_codes = codes != null and codes.?.keep, .reader = r };
+                    var p = Pending{ .cursor = &self.cursors.items[k], .arena = arena, .n = n, .keep_codes = (codes != null and codes.?.keep) or self.asCodes(i), .reader = r };
                     k += 1;
                     if (leave and self.later[i]) {
                         self.pending.appendAssumeCapacity(p);
@@ -510,6 +513,10 @@ pub const Stream = struct {
             const b = try r.finishBatch(arena, cols, self.turn, from, n);
             if (b.len > 0) return b;
         }
+    }
+
+    fn asCodes(self: *const Stream, i: usize) bool {
+        return i < self.coded.len and self.coded[i];
     }
 
     /// Leaves the row group being read, and whatever is held of it.
@@ -526,7 +533,7 @@ pub const Stream = struct {
         const g = r.md.row_groups[self.turn.gi];
         self.nested = try a.alloc(?column.Column, r.outputs.len);
         var k: usize = 0;
-        for (r.outputs, self.nested) |o, *whole| switch (o) {
+        for (r.outputs, self.nested, 0..) |o, *whole, i| switch (o) {
             .leaf => |li| {
                 whole.* = null;
                 if (k == self.cursors.items.len) try self.cursors.append(self.back, .init(self.back));
@@ -534,7 +541,7 @@ pub const Stream = struct {
                 k += 1;
                 const lf = r.leaves[li];
                 const held = try r.chunkOf(c.clear(), g, lf);
-                c.open(held, r.md.schema[lf.schema_idx], lf.max_def, self.turn.rows, r.codesOnly(lf.schema_idx) != null) catch |e| return r.named(e);
+                c.open(held, r.md.schema[lf.schema_idx], lf.max_def, self.turn.rows, r.codesOnly(lf.schema_idx) != null or self.asCodes(i)) catch |e| return r.named(e);
             },
             .nested => |n| whole.* = try r.nestedColumn(a, g, n, self.turn.rows),
         };

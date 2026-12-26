@@ -52,6 +52,32 @@ pub const TextKeys = struct {
         return .{ .keys = .{ .text = col.data.bytes, .parts = f.parts }, .ids = f.ids };
     }
 
+    /// `col` as codes into its distinct strings, which stay where they are, in `a`; null
+    /// when they are more than `most` or hardly fewer than its rows.
+    pub fn coded(a: std.mem.Allocator, col: Column, threads: usize, most: usize) !?Column {
+        var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+        defer scratch.deinit();
+        const plain = try column.spell(a, col);
+        const made = try init(scratch.allocator(), plain, col.len, threads);
+        const codes = try a.alloc(u32, col.len);
+        var values = std.ArrayListUnmanaged([]const u8).empty;
+        for (codes, made.ids, 0..) |*c, first, r| {
+            if (!col.validity.get(r)) {
+                c.* = 0;
+            } else if (first == r) {
+                if (values.items.len == most) return null;
+                c.* = @intCast(values.items.len);
+                try values.append(a, plain.data.bytes.at(r));
+            } else c.* = codes[@intCast(first)];
+        }
+        if (values.items.len == 0 or (col.len > most / 16 and values.items.len * 2 > col.len)) return null;
+        const d = try a.create(Column.Dict);
+        d.* = .{ .values = values.items, .codes = codes, .id = column.newDictId() };
+        const offsets = try a.alloc(i32, col.len + 1);
+        @memset(offsets, 0);
+        return .{ .ty = col.ty, .len = col.len, .validity = col.validity, .data = .{ .bytes = .{ .offsets = offsets, .values = &.{} } }, .dict = d, .codes_only = true, .keep_codes = true };
+    }
+
     const Fill = struct {
         a: std.mem.Allocator,
         col: Column,

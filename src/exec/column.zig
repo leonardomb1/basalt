@@ -29,6 +29,7 @@
 //! typed appends exist because boxing every value into a `Value` measured several
 //! times slower than the typed path, and any single null used to force it.
 
+const platform = @import("../base/platform.zig");
 const std = @import("std");
 const types = @import("../lang/types.zig");
 const value = @import("value.zig");
@@ -448,6 +449,13 @@ fn spellAll(arena: std.mem.Allocator, cols: []const Column) ![]const Column {
         return out;
     };
     return cols;
+}
+
+var dict_ids = platform.Atomic(u64).init(1);
+
+/// The `Dict.id` of a dictionary made now: no other has it, in any thread's hands.
+pub fn newDictId() u64 {
+    return dict_ids.fetchAdd(1, .monotonic);
 }
 
 /// Past this many entries a dictionary view is dropped rather than copied along.

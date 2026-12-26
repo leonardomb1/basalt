@@ -314,6 +314,9 @@ pub const Pipeline = struct {
     /// picks rows of the others or never looks at them (`later.zig`); null when it may
     /// read any.
     reads: ?[]const usize = null,
+    /// Those of `reads` whose values it takes; it only groups by the others, whose text
+    /// may then come as a dictionary's codes. Null when it may take any's.
+    texts: ?[]const usize = null,
     /// The sink's first sort key, when it keeps only the best rows by it: a lane then
     /// skips row groups that hold nothing better than the rows it has. It meets morsels
     /// in order, so a row equal to its bound comes later and loses, but by other keys.
@@ -397,9 +400,10 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader
     var chain = try chainOps(wa, p.errctx, p.recs, read);
     for (p.joins) |lj| chain = try buildLaneJoinChain(wa, p.errctx, lj, chain);
     try runtime_filters.wire(wa, &chain);
-    const undecoded = try later.plan(wa, chain, p.reads);
+    const lazy = try later.plan(wa, chain, p.reads, p.texts);
     if (p.m.* == .parquet) {
-        rd.item.stream.later = undecoded;
+        rd.item.stream.later = lazy.leave;
+        rd.item.stream.coded = lazy.codes;
         if (p.best) |b| if (later.sourceOf(chain, b.key)) |name| {
             rd.top = .{ .column = name, .desc = b.desc, .nulls_first = b.nulls_first, .ties = b.ties };
             rd.item.threshold = &rd.top;

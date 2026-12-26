@@ -917,7 +917,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     if (drains) g.unmatched = f.joins;
     var g_live = true;
     defer if (g_live) g.deinit();
-    const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at, .reads = try readBy(env.arena, la) };
+    const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at, .reads = try readBy(env.arena, la, true), .texts = try readBy(env.arena, la, false) };
     const read0 = rows_read.load(.monotonic);
     const mark = if (env.profile) |pr| pr.mark() else 0;
     const used = drive(env.arena, p, g.parallelSink(), f.opts.lanes()) catch |e| {
@@ -952,11 +952,14 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     return .written;
 }
 
-/// The columns of its input `la` reads: its keys and what its aggregates are over.
-fn readBy(arena: std.mem.Allocator, la: LaneAgg) ![]const usize {
+/// The columns of its input `la` reads: what its aggregates are over, and with `keys`
+/// its keys.
+fn readBy(arena: std.mem.Allocator, la: LaneAgg, keys: bool) ![]const usize {
     const unread = try arena.alloc(bool, la.in_schema.fields.len);
     @memset(unread, true);
-    for (la.by) |i| unread[i] = false;
+    if (keys) for (la.by) |i| {
+        unread[i] = false;
+    };
     for (la.aggs) |a| if (a.arg) |e| try later.unmark(arena, e, la.in_schema.*, unread);
     var out = std.array_list.Managed(usize).init(arena);
     for (unread, 0..) |u, i| if (!u) try out.append(i);
@@ -976,6 +979,7 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     var pp = p;
     pp.rows_read = &again;
     pp.reads = null;
+    pp.texts = null;
     const template = op.Aggregate{
         .child = undefined,
         .in_schema = la.in_schema,
@@ -1053,6 +1057,7 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
     var pp = p;
     pp.rows_read = &again;
     pp.reads = null;
+    pp.texts = null;
     const template = op.Aggregate{
         .child = undefined,
         .in_schema = la.in_schema,

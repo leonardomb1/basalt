@@ -395,6 +395,10 @@ pub const JoinIndex = struct {
     filter_checked: platform.Atomic(u64) = .init(0),
     filter_dropped: platform.Atomic(u64) = .init(0),
     filter_off: std.atomic.Value(bool) = .init(false),
+    threads: usize = 1,
+    /// Each build column as codes (`inCodes`), made under `bloom_mtx` as the Bloom filter
+    /// is; empty until one is asked for.
+    coded: []Coded = &.{},
     /// Made by `createNumbered`: every row a key indexes, part after part and
     /// ascending within a part (part p's at `part_starts[p]..part_starts[p + 1]`),
     /// beside each its key's number within the part (`part_keys`), and each build
@@ -416,6 +420,13 @@ pub const JoinIndex = struct {
     rest: Spans = undefined,
 
     pub const no_place = std.math.maxInt(u32);
+
+    /// A text column's rows handed on so far, and once they were as many as the build's,
+    /// the column as codes, if its strings are few enough.
+    const Coded = struct { rows: usize = 0, tried: bool = false, col: ?column.Column = null };
+
+    /// The strings a build column may have to be handed on as codes.
+    const coded_max = 1 << 14;
 
     /// The next build row with the one key `dense` is over, 1 + it, 0 for none, and where
     /// this row's other keys lie in `rest`.
@@ -565,7 +576,7 @@ pub const JoinIndex = struct {
         const batch = try concatBatches(state, chunks, right_schema, n);
 
         const self = try state.create(JoinIndex);
-        self.* = .{ .build_batch = batch, .keys = right_keys, .state = state };
+        self.* = .{ .build_batch = batch, .keys = right_keys, .state = state, .threads = threads };
         if (right_keys.len == 0) return self;
 
         const want = try state.alloc(types.TypeKind, right_keys.len);
@@ -785,6 +796,27 @@ pub const JoinIndex = struct {
     /// probe key can equal it.
     pub fn indexed(self: *const JoinIndex, r: usize) bool {
         return !self.null_keys[r] and !(self.absent.len > 0 and self.absent[r]);
+    }
+
+    /// Build column `k` as codes into its strings, for `n` more of its rows to be taken as
+    /// they are: null while fewer were taken than it has, which is when finding out what
+    /// strings it has would cost more than it spares, and when it has many or is not text.
+    fn inCodes(self: *JoinIndex, k: usize, n: usize) !?column.Column {
+        const c = self.build_batch.columns[k];
+        if (c.data != .bytes) return null;
+        self.bloom_mtx.lock();
+        defer self.bloom_mtx.unlock();
+        if (self.coded.len == 0) {
+            const all = try self.state.alloc(Coded, self.build_batch.columns.len);
+            @memset(all, .{});
+            self.coded = all;
+        }
+        const it = &self.coded[k];
+        it.rows += n;
+        if (it.tried or it.rows < c.len) return it.col;
+        it.tried = true;
+        it.col = try TextKeys.coded(self.state, c, self.threads, coded_max);
+        return it.col;
     }
 
     /// A Bloom filter of the build side's non-null keys, made on the first call; the
@@ -1233,6 +1265,8 @@ pub const Join = struct {
     /// On a lane, which columns it may hand on undecoded (`runtime/lanes/later.zig`), its
     /// rows then lasting only until it is asked for more.
     leave: ?[]const bool = null,
+    /// With `leave`, which text columns may go on as codes alone.
+    codes: []const bool = &.{},
 
     /// Spilling: with a `space`, a build side past `spill_at` bytes switches the
     /// join to grace mode instead of failing, splitting a partition at most
@@ -2012,7 +2046,10 @@ pub const Join = struct {
             return out;
         }
         var p = Picker{ .arena = arena, .rows = if (same_rows) null else lidx, .len = n };
-        for (lb.columns, cols[0..lb.columns.len], leave[0..lb.columns.len]) |c, *o, l| o.* = try column.spell(arena, try p.take(c, l));
+        for (lb.columns, cols[0..lb.columns.len], leave[0..lb.columns.len]) |c, *o, l| o.* = try p.take(c, l);
+        for (cols[0..lb.columns.len], self.codes[0..lb.columns.len]) |*o, k| if (!k) {
+            o.* = try column.spell(arena, o.*);
+        };
         var rows = ridx;
         if (rnull.len > 0) {
             const r = try arena.alloc(usize, n);
@@ -2020,7 +2057,9 @@ pub const Join = struct {
             rows = r;
         }
         var q = Picker{ .arena = arena, .rows = rows, .len = n, .outer = rnull.len > 0 };
-        for (right, cols[lb.columns.len..], leave[lb.columns.len..]) |c, *o, l| o.* = try q.take(c, l);
+        for (right, cols[lb.columns.len..], leave[lb.columns.len..], self.codes[lb.columns.len..], 0..) |c, *o, l, k, i| {
+            o.* = try q.take(if (k and !l) (try ix.inCodes(i, n)) orelse c else c, l);
+        }
         return out;
     }
 

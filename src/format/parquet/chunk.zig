@@ -27,7 +27,6 @@ const int96Wrapping = @import("encoding.zig").int96Wrapping;
 const civil = @import("../../base/civil.zig");
 const parquet = @import("footer.zig");
 const std = @import("std");
-const platform = @import("../../base/platform.zig");
 const temporalTick = @import("logical.zig").temporalTick;
 const types = @import("../../lang/types.zig");
 const unsignedBits = @import("logical.zig").unsignedBits;
@@ -282,8 +281,6 @@ pub const Dict = struct {
     }
 };
 
-var dict_ids = platform.Atomic(u64).init(1);
-
 /// The dictionary page is PLAIN, so it goes through the same kernel as a data page.
 pub fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.ColumnMetaData, elem: parquet.SchemaElement, cast: Cast) Error!Dict {
     const n = std.math.cast(usize, pg.header.num_values) orelse return Error.CorruptParquetPage;
@@ -291,7 +288,7 @@ pub fn readDict(arena: std.mem.Allocator, pg: parquet.Page, meta: parquet.Column
     var db = try column.Builder.initCapacity(arena, cast.ty, n);
     try pushPlain(arena, Rows{ .arena = arena, .b = &db, .defs = null, .max_def = 0 }, cast, meta.ty, elem.type_length orelse 0, pg.data, n);
     const col = try db.finish();
-    var d = Dict{ .col = col, .entries = &.{}, .id = dict_ids.fetchAdd(1, .monotonic) };
+    var d = Dict{ .col = col, .entries = &.{}, .id = column.newDictId() };
     if (col.data == .bytes) {
         const bs = col.data.bytes;
         const out = try arena.alloc([]const u8, n);

@@ -113,7 +113,10 @@ const Whole = struct {
             n.* = r == no_row;
             a.* = if (n.*) 0 else r;
         }
-        return takeCol(arena, self.c, at, none);
+        if (!self.c.codes_only) return takeCol(arena, self.c, at, none);
+        var out = try column.pick(arena, self.c, at);
+        for (none, 0..) |nul, i| if (nul) out.validity.setValid(i, false);
+        return out;
     }
 
     fn take(p: *anyopaque, arena: std.mem.Allocator, rows: ?[]const usize) anyerror!Column {
