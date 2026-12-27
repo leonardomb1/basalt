@@ -23,6 +23,12 @@
 //! are value ranges, not hashes, so a set that outgrows its bits is turned into
 //! pairs (`toPairs`), and once any lane's set is pairs the merge turns them all
 //! before it unions (`GroupMerge.settleGlobal`).
+//!
+//! A grouped one does too, over INT-like values, BOOLs or interned text: a row of bits
+//! for each group (`grid.zig`), a grid to a partition, while the bits asked for stay
+//! under what the rows seen could have cost as pairs (`Room`). It begins with whichever
+//! of the two the first batch calls for and changes over once each way at most, so
+//! wide or thinly met values, and many groups of few, stay pairs.
 
 const GroupStore = keytable.GroupStore(keytable.NoPayload);
 const FixedStore = keytable.FixedStore(keytable.NoPayload);
@@ -36,6 +42,7 @@ const keyhash = @import("../../keyhash.zig");
 const keytable = @import("../../keytable.zig");
 const ast = @import("../../../lang/ast.zig");
 const Bits = @import("bits.zig").Bits;
+const grid = @import("grid.zig");
 const driver = @import("../../driver.zig");
 const par = @import("../../par.zig");
 const std = @import("std");
@@ -54,7 +61,33 @@ pub const Pairs = struct {
     seen: Seen = .{},
     enc: ?keytable.Encoder = null,
     bits: ?Bits = null,
+    order_free: bool = false,
+    filed: Filed = .group,
+    room: ?Room = null,
+    bounded: bool,
     gpa: std.mem.Allocator,
+
+    /// Which partition a grouped pair is in: its group's, as a lane's sets are; the
+    /// one its group's ordinal falls to in turn, where one store names every group; or
+    /// its value's (`shardOf`).
+    const Filed = enum { group, dealt, value };
+
+    /// Whether grouped values are held as bits (`on`), and what decides it: the words
+    /// they lie in, and the most words to ask for, `least` and `per_row` more for each
+    /// row met. Null once pairs are settled on, or for values no bit can stand for.
+    const Room = struct {
+        on: bool = false,
+        range: grid.Range = .{},
+        may: usize = least,
+
+        /// Words a set may take however few its rows. This and `most` are less in a test,
+        /// so that a small one changes over both ways.
+        const least: usize = if (@import("builtin").is_test) 1 << 6 else 1 << 14;
+        /// Under the five words a pair's record and its slot take.
+        const per_row: usize = 4;
+        /// The most words of a lane's set, past which its rows lie too far apart.
+        const most: usize = if (@import("builtin").is_test) 1 << 12 else 1 << 21;
+    };
 
     const Seen = struct { id: u64 = 0, bits: []u64 = &.{} };
 
@@ -62,6 +95,13 @@ pub const Pairs = struct {
         table: GroupTable,
         store: Store,
         alloc: std.mem.Allocator,
+        grid: grid.Grid = .{},
+        /// The groups met here, whose rows the grid may not all have yet.
+        groups: usize = 0,
+
+        fn rows(self: *const Part) usize {
+            return @min(self.groups, self.grid.rows);
+        }
     };
 
     pub const Store = union(enum) { fixed: *FixedStore, boxed: *GroupStore };
@@ -93,7 +133,7 @@ pub const Pairs = struct {
         errdefer for (parts[0..made]) |*p| p.table.deinit();
         for (parts, 0..) |*p, i| {
             const al = allocs[if (allocs.len == 1) 0 else i];
-            const table = if (bounded) try GroupTable.initBounded(table_alloc, lane_table, lane_table) else try GroupTable.init(table_alloc, GroupTable.capFor(expect));
+            const table = try newTable(table_alloc, bounded, expect);
             p.* = .{ .table = table, .store = try newStore(al, kind, grouped), .alloc = al };
             made += 1;
         }
@@ -103,13 +143,15 @@ pub const Pairs = struct {
             enc = try keytable.Encoder.init(a, &.{0}, kinds);
         }
         const bits: ?Bits = if (!grouped and order_free and (kind == .i64k or kind == .i32k)) .{} else null;
-        return .{ .j = j, .ty = ty, .kind = kind, .grouped = grouped, .parts = parts, .alloc = a, .enc = enc, .bits = bits, .gpa = table_alloc };
+        const room: ?Room = if (grouped and order_free and kind != null and kind != .f64k) .{} else null;
+        const filed: Filed = if (allocs.len == 1 and nparts > 1) .dealt else .group;
+        return .{ .j = j, .ty = ty, .kind = kind, .grouped = grouped, .parts = parts, .alloc = a, .enc = enc, .bits = bits, .order_free = order_free, .filed = filed, .room = room, .bounded = bounded, .gpa = table_alloc };
     }
 
     /// An empty one-partition set like `like`, sized for `expect` pairs, for a merge
     /// to absorb into; bits when `like` holds bits.
     pub fn initLike(a: std.mem.Allocator, like: *const Pairs, table_alloc: std.mem.Allocator, expect: usize) !Pairs {
-        return init(a, like.j, like.ty, like.grouped, 1, &.{a}, table_alloc, false, expect, like.bits != null);
+        return init(a, like.j, like.ty, like.grouped, 1, &.{a}, table_alloc, false, expect, like.order_free);
     }
 
     /// An empty set like the grouped fixed-width `like`, its pairs split over
@@ -118,7 +160,148 @@ pub const Pairs = struct {
     /// allocator, its index in `table_alloc`, which every shard's thread shares.
     pub fn initSharded(a: std.mem.Allocator, like: *const Pairs, table_alloc: std.mem.Allocator, allocs: []const std.mem.Allocator, expect: usize) !Pairs {
         std.debug.assert(like.grouped and like.kind != null and std.math.isPowerOfTwo(allocs.len));
-        return init(a, like.j, like.ty, true, allocs.len, allocs, table_alloc, false, expect / allocs.len, false);
+        var out = try init(a, like.j, like.ty, true, allocs.len, allocs, table_alloc, false, expect / allocs.len, like.order_free);
+        out.filed = .value;
+        return out;
+    }
+
+    /// The partition a pair of group `ord` and value `v` is filed in, `p` its group's.
+    inline fn fileOf(self: *const Pairs, p: usize, ord: usize, v: i64) usize {
+        return switch (self.filed) {
+            .group => p,
+            .dealt => ord % self.parts.len,
+            .value => self.shardOf(v),
+        };
+    }
+
+    /// The row of group `ord` in its partition's grid, and the group of a row.
+    inline fn rowOf(self: *const Pairs, ord: usize) usize {
+        return if (self.filed == .dealt) ord / self.parts.len else ord;
+    }
+
+    inline fn ordAt(self: *const Pairs, p: usize, row: usize) usize {
+        return if (self.filed == .dealt) row * self.parts.len + p else row;
+    }
+
+    /// The words the grids hold, or would, over `r` with `need` rows at least.
+    fn wordsFor(self: *const Pairs, r: grid.Range, need: []const u32) usize {
+        var n: usize = 0;
+        for (self.parts, need) |*p, k| n +|= r.words(@max(p.groups, k));
+        return n;
+    }
+
+    /// `add` as bits: false when these rows are to be pairs, with those before them.
+    fn addBits(self: *Pairs, scratch: std.mem.Allocator, e: keytable.Encoded, n: usize, rs: Rows) !bool {
+        const room = &(self.room orelse return false);
+        const at = try scratch.alloc(u32, n);
+        const pof = try scratch.alloc(u8, n);
+        const vals = try scratch.alloc(i64, n);
+        var need: [keytable.parts]u32 = @splat(0);
+        var range = room.range;
+        var m: usize = 0;
+        for (0..n) |r| {
+            const t = rs.tails[r] orelse continue;
+            if (e.mask(r) != 0) continue;
+            const ord = rs.layout.ordOf(t);
+            const p = self.fileOf(rs.pidx[r], ord, 0);
+            const row: u32 = @intCast(self.rowOf(ord));
+            need[p] = @max(need[p], row + 1);
+            range.take(grid.wordOf(e.keys[r]));
+            at[m] = row;
+            pof[m] = @intCast(p);
+            vals[m] = e.keys[r];
+            m += 1;
+        }
+        if (m == 0) return true;
+        room.range = range;
+        room.may +|= m * Room.per_row;
+        const asked = self.wordsFor(range, need[0..self.parts.len]);
+        for (self.parts, need[0..self.parts.len]) |*p, k| p.groups = @max(p.groups, k);
+        const most = @min(Room.most, if (room.on) room.may *| 2 else room.may);
+        if (asked > most) {
+            if (room.on) try self.toPairs();
+            if (asked > Room.most) self.room = null;
+            return false;
+        }
+        if (!room.on) try self.toBits();
+        for (self.parts, need[0..self.parts.len]) |*p, k| if (k > 0) try p.grid.reach(p.alloc, range, p.groups);
+        for (at[0..m], pof[0..m], vals[0..m]) |g, p, v| self.parts[p].grid.set(g, v);
+        return true;
+    }
+
+    /// The pairs held so far as bits, the records and their indexes let go of.
+    fn toBits(self: *Pairs) !void {
+        const room = &self.room.?;
+        room.on = true;
+        for (self.parts) |*p| {
+            const st = p.store.fixed;
+            if (st.len == 0) continue;
+            try p.grid.reach(p.alloc, room.range, p.groups);
+            for (0..st.len) |i| {
+                const k = st.at(i).keys;
+                p.grid.set(self.rowOf(@intCast(k[0])), k[1]);
+            }
+            p.table.deinit();
+            p.table.entries = &.{};
+            p.table = try newTable(self.gpa, self.bounded, 0);
+            p.store = try newStore(p.alloc, self.kind, true);
+        }
+    }
+
+    /// Partition `sp` of `srcs` added to partition `dp` as bits, each group's row
+    /// through that source's remap; false when the merged rows are to be pairs, for the
+    /// values lie apart from source to source, or a source gave up on bits itself.
+    fn absorbBits(self: *Pairs, dp: usize, srcs: []const *const Pairs, sp: usize, remaps: []const []const u32) !bool {
+        const room = &(self.room orelse return false);
+        var groups = self.parts[dp].groups;
+        const ok = for (srcs, remaps) |src, rm| {
+            const from = src.room orelse break false;
+            room.range = room.range.with(from.range);
+            room.may +|= if (from.on) from.range.words(src.parts[sp].groups) else src.parts[sp].store.fixed.len * Room.per_row;
+            for (rm) |o| groups = @max(groups, o + 1);
+        } else room.range.words(groups) <= room.may;
+        if (!ok) {
+            if (room.on) try self.toPairs();
+            self.room = null;
+            return false;
+        }
+        room.on = true;
+        const d = &self.parts[dp];
+        d.groups = groups;
+        if (room.range.lo > room.range.hi) return true;
+        try d.grid.reach(d.alloc, room.range, groups);
+        for (srcs, remaps) |src, rm| {
+            const s = &src.parts[sp];
+            if (src.room.?.on) {
+                for (rm[0..s.rows()], 0..) |to, g| d.grid.take(to, &s.grid, g);
+            } else for (0..s.store.fixed.len) |i| {
+                const k = s.store.fixed.at(i).keys;
+                d.grid.set(rm[@intCast(k[0])], k[1]);
+            }
+        }
+        return true;
+    }
+
+    /// Row `g` of `bits` put as pairs of group `ord`, `p` its group's partition.
+    fn putRow(self: *Pairs, p: usize, ord: usize, bits: *const grid.Grid, g: usize) !void {
+        if (driver.aborting()) return error.Aborted;
+        const Put = struct {
+            d: *Pairs,
+            p: usize,
+            ord: usize,
+            fn one(c: *const @This(), v: i64) !void {
+                const key = [2]i64{ @intCast(c.ord), v };
+                try put(&c.d.parts[c.d.fileOf(c.p, c.ord, v)], keytable.fixedHash(&key, 0), &key);
+            }
+        };
+        try bits.each(g, &Put{ .d = self, .p = p, .ord = ord }, Put.one);
+    }
+
+    /// Partition `sp` of `src`, held as bits, put as pairs into partition `dp` or the
+    /// partitions their values fall in.
+    fn putBits(self: *Pairs, dp: usize, src: *const Pairs, sp: usize, remap: []const u32) !void {
+        const s = &src.parts[sp];
+        for (0..s.rows()) |g| try self.putRow(dp, remap[g], &s.grid, g);
     }
 
     /// The shard of a sharded set a pair of value word `v` belongs to.
@@ -132,14 +315,31 @@ pub const Pairs = struct {
     /// `threads` threads: each source's pairs first sorted by shard (a thread a
     /// source), then each shard's taken by one thread, every source in order, so a
     /// shard's pairs fall in the same order at any `-j`.
-    pub fn absorbOn(self: *Pairs, srcs: []const *const Pairs, sp: usize, remaps: []const []const u32, threads: usize) !void {
+    pub fn absorbOn(self: *Pairs, all: []const *const Pairs, sp: usize, maps: []const []const u32, threads: usize) !void {
+        if (try self.absorbBits(0, all, sp, maps)) return;
         if (self.parts.len == 1) {
-            for (srcs, remaps) |src, rm| try self.absorb(0, src, sp, rm);
+            for (all, maps) |src, rm| try self.absorb(0, src, sp, rm);
             return;
         }
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        const srcs = try a.dupe(*const Pairs, all);
+        const remaps = try a.dupe([]const u32, maps);
+        var left: usize = 0;
+        for (all, maps) |src, rm| {
+            if (src.room) |x| if (x.on) {
+                try self.putBits(0, src, sp, rm);
+                continue;
+            };
+            srcs[left] = src;
+            remaps[left] = rm;
+            left += 1;
+        }
+        try self.absorbShards(a, srcs[0..left], sp, remaps[0..left], threads);
+    }
+
+    fn absorbShards(self: *Pairs, a: std.mem.Allocator, srcs: []const *const Pairs, sp: usize, remaps: []const []const u32, threads: usize) !void {
         const ns = self.parts.len;
         const order = try a.alloc([]u32, srcs.len);
         const starts = try a.alloc([]usize, srcs.len);
@@ -205,9 +405,31 @@ pub const Pairs = struct {
     /// How many values partition `p` holds.
     pub fn count(self: *const Pairs, p: usize) usize {
         if (self.bits) |*b| return b.count(p);
+        if (self.room) |r| if (r.on) {
+            var n: usize = 0;
+            for (0..self.parts[p].rows()) |g| {
+                n += self.parts[p].grid.count(g);
+            }
+            return n;
+        };
+        return self.records(p);
+    }
+
+    /// How many pairs partition `p` holds as records, none when it holds bits.
+    pub fn records(self: *const Pairs, p: usize) usize {
         return switch (self.parts[p].store) {
             inline else => |st| st.len,
         };
+    }
+
+    /// What a merge of partition `p` reads, in records, a word of bits an eighth of one.
+    pub fn work(self: *const Pairs, p: usize) usize {
+        if (self.bits != null) return self.count(p);
+        return self.records(p) + self.parts[p].grid.words.len / 8;
+    }
+
+    fn newTable(a: std.mem.Allocator, bounded: bool, expect: usize) !GroupTable {
+        return if (bounded) GroupTable.initBounded(a, lane_table, lane_table) else GroupTable.init(a, GroupTable.capFor(expect));
     }
 
     fn newStore(a: std.mem.Allocator, kind: ?keyhash.KeyKind, grouped: bool) !Store {
@@ -256,6 +478,7 @@ pub const Pairs = struct {
         if (self.kind) |kind| {
             const e = try self.enc.?.encode(scratch, &.{col}, n, in, false);
             if (rows) |rs| {
+                if (try self.addBits(scratch, e, n, rs)) return;
                 for (0..n) |r| {
                     const t = rs.tails[r] orelse continue;
                     if (e.mask(r) != 0) continue;
@@ -263,7 +486,7 @@ pub const Pairs = struct {
                     k[0] = @intCast(rs.layout.ordOf(t));
                     k[1] = e.keys[r];
                     hashes[m] = keytable.fixedHash(k, 0);
-                    pof[m] = rs.pidx[r];
+                    pof[m] = @intCast(self.fileOf(rs.pidx[r], @intCast(k[0]), k[1]));
                     m += 1;
                 }
             } else {
@@ -346,8 +569,18 @@ pub const Pairs = struct {
     }
 
     /// The bits as pairs, each value hashed and filed as `add` files it: for a set
-    /// whose values outgrew its bits, or a merge whose other sets hold pairs.
+    /// whose values outgrew its bits, or a merge whose other sets hold pairs. A grouped
+    /// set keeps pairs from then on.
     pub fn toPairs(self: *Pairs) !void {
+        if (self.room) |r| if (r.on) {
+            self.room = null;
+            for (0..self.parts.len) |p| {
+                const s = self.parts[p];
+                self.parts[p].grid = .{};
+                for (0..s.rows()) |g| try self.putRow(p, self.ordAt(p, g), &s.grid, g);
+            }
+            return;
+        };
         var b = self.bits orelse return;
         self.bits = null;
         defer b.deinit(self.gpa);
@@ -413,6 +646,10 @@ pub const Pairs = struct {
     /// ordinal through `remap`.
     pub fn absorb(self: *Pairs, dp: usize, src: *const Pairs, sp: usize, remap: ?[]const u32) !void {
         const part = &self.parts[dp];
+        if (self.grouped) {
+            if (try self.absorbBits(dp, &.{src}, sp, &.{remap.?})) return;
+            if (src.room) |r| if (r.on) return self.putBits(dp, src, sp, remap.?);
+        }
         if (src.bits) |*sb| {
             if (self.bits) |*db| {
                 if (try db.unionPart(self.gpa, sb, sp)) return;
@@ -473,6 +710,14 @@ pub const Pairs = struct {
             } else try b.each(p, &add_one, Add.one);
             return;
         }
+        if (self.room) |r| if (r.on) {
+            const s = &self.parts[p];
+            for (0..s.rows()) |g| {
+                const n = s.grid.count(g);
+                if (n > 0) k.addN.?(into.tail(self.ordAt(p, g)) + off, n);
+            }
+            return;
+        };
         switch (self.parts[p].store) {
             .fixed => |st| {
                 var sl = driver.slices(0, st.len);
@@ -576,4 +821,78 @@ test "pairs: a sharded merge holds the pairs a serial one does, each in its valu
         }
         try std.testing.expectEqual(serial.count(0), total);
     }
+}
+
+test "pairs: grouped values counted alike whether they stay bits, stay pairs or change over, in one lane or merged from several, dealt out or filed by group" {
+    const Case = struct { groups: usize, first: i64, last: i64 };
+    const cases = [_]Case{
+        .{ .groups = 5, .first = 3000, .last = 3000 },
+        .{ .groups = 1, .first = 170_000, .last = 170_000 },
+        .{ .groups = 5, .first = 100, .last = 60_000 },
+        .{ .groups = 5, .first = 60_000, .last = 100 },
+        .{ .groups = 5, .first = 100, .last = 1 << 40 },
+        .{ .groups = 700, .first = 9, .last = 9 },
+        .{ .groups = 6000, .first = 9, .last = 900 },
+        .{ .groups = 900, .first = 9, .last = 1 << 40 },
+    };
+    const lay = Layout{ .kernels = &.{}, .ctxs = &.{}, .offs = &.{}, .size = 8, .empty = &.{0}, .ord = true };
+    var rnd = std.Random.DefaultPrng.init(11);
+    const rand = rnd.random();
+    for (cases) |c| for ([_]usize{ 1, 3 }) |lanes| {
+        var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer ar.deinit();
+        const a = ar.allocator();
+        var want = std.AutoHashMap([2]i64, void).init(a);
+        const allocs: []const std.mem.Allocator = if (lanes == 1) &.{a} else try a.dupe(std.mem.Allocator, &([_]std.mem.Allocator{a} ** 4));
+        const sets = try a.alloc(Pairs, lanes);
+        const ords = try a.alloc(u64, c.groups);
+        for (ords, 0..) |*o, i| o.* = if (lanes == 1) i else i / 4;
+        for (sets, 0..) |*set, l| {
+            set.* = try Pairs.init(a, 0, types.Type.init(.int), true, 4, allocs, std.testing.allocator, lanes > 1, 0, true);
+            const batches = 12;
+            for (0..batches) |b| {
+                const span = if (b * 2 < batches) c.first else c.last;
+                var bd = column.Builder.init(a, types.Type.init(.int).asNullable());
+                const n = 500;
+                const tails = try a.alloc(?[*]u8, n);
+                const pidx = try a.alloc(u8, n);
+                const seen = 1 + (c.groups - 1) * (b + 1) / batches;
+                for (tails, pidx) |*t, *p| {
+                    const g = rand.uintLessThan(usize, seen);
+                    const v = rand.intRangeAtMost(i64, -@divTrunc(span, 3), span) + @as(i64, @intCast(l)) * 700;
+                    const null_row = rand.uintLessThan(usize, 50) == 0;
+                    t.* = if (rand.uintLessThan(usize, 50) == 0) null else @ptrCast(&ords[g]);
+                    p.* = @intCast(g % 4);
+                    try bd.append(if (null_row) .null else .{ .int = v });
+                    if (t.* != null and !null_row) try want.put(.{ @intCast(g), v }, {});
+                }
+                var strs: ?*keytable.StrTable = null;
+                var cache: keytable.StrCache = .{};
+                try set.add(a, try bd.finish(), n, .{ .tails = tails, .pidx = pidx, .layout = &lay }, .{ .table = &strs, .cache = &cache, .alloc = a });
+            }
+        }
+        defer for (sets) |*set| set.deinit();
+        var got: usize = 0;
+        if (lanes == 1) {
+            for (0..4) |p| got += sets[0].count(p);
+        } else for ([_]usize{ 1, 4 }) |shards| {
+            got = 0;
+            for (0..4) |p| {
+                var of: [3]*const Pairs = undefined;
+                var remaps: [3][]const u32 = undefined;
+                const map = try a.alloc(u32, c.groups / 4 + 1);
+                for (map, 0..) |*m, i| m.* = @intCast(map.len - 1 - i);
+                for (sets, &of, &remaps) |*set, *o, *m| {
+                    o.* = set;
+                    m.* = map;
+                }
+                var into = if (shards == 1) try Pairs.initLike(a, &sets[0], std.testing.allocator, 0) else try Pairs.initSharded(a, &sets[0], std.testing.allocator, allocs, 100);
+                defer into.deinit();
+                try into.absorbOn(&of, p, &remaps, 2);
+                for (0..shards) |k| got += into.count(k);
+            }
+            try std.testing.expectEqual(want.count(), got);
+        }
+        try std.testing.expectEqual(want.count(), got);
+    };
 }

@@ -57,6 +57,8 @@ pub const Kernel = struct {
     own: ?*const fn ([*]u8, Ctx) anyerror!void,
     foldExpr: ?*const fn ([*]u8, *const ast.Expr, Batch, Ctx) anyerror!bool = null,
     foldExprRows: ?*const fn ([]const ?[*]u8, usize, *const ast.Expr, Batch, Rows) anyerror!bool = null,
+    /// `n` values at once, for an aggregate that only counts them.
+    addN: ?*const fn ([*]u8, usize) void = null,
 };
 
 fn hasAddAll(comptime Op: type) bool {
@@ -208,6 +210,9 @@ pub fn make(comptime Op: type) Kernel {
             return eval.decFold(rows.cx.scratch, e, b, Sink{ .tails = tails, .off = off, .rows = rows });
         }
 
+        fn addN(p: [*]u8, n: usize) void {
+            Op.addN(st(p), n);
+        }
         fn merge(d: [*]u8, s: [*]const u8, cx: Ctx) anyerror!void {
             return Op.merge(st(d), cst(s), cx);
         }
@@ -234,6 +239,7 @@ pub fn make(comptime Op: type) Kernel {
         .own = if (@hasDecl(Op, "own")) K.own else null,
         .foldExpr = if (foldsExpr(Op)) K.foldExpr else null,
         .foldExprRows = if (foldsExpr(Op)) K.foldExprRows else null,
+        .addN = if (@hasDecl(Op, "addN") and Op.In == void) K.addN else null,
     };
 }
 

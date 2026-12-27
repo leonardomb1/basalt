@@ -680,7 +680,7 @@ const AggSink = struct {
         while (i < self.partials.len and self.done[i].load(.acquire)) : (i += 1) {
             const ls = self.partials[i].?;
             if (ls.sets.len <= p) continue;
-            for (ls.sets[p].pairs, pairs[0..ls.sets[p].pairs.len]) |*pp, *np| np.* += pp.count(p);
+            for (ls.sets[p].pairs, pairs[0..ls.sets[p].pairs.len]) |*pp, *np| np.* += pp.records(p);
         }
         return .{ .groups = groups, .pairs = pairs, .threads = self.threads };
     }
@@ -755,7 +755,7 @@ const AggSink = struct {
             const ls = lp orelse continue;
             if (ls.sets.len <= p) continue;
             n += ls.sets[p].len + ls.cold.count(p);
-            for (ls.sets[p].pairs) |*pairs| n += pairs.count(p);
+            for (ls.sets[p].pairs) |*pairs| n += pairs.work(p);
         };
         return n;
     }
