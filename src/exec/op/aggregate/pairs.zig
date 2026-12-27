@@ -516,11 +516,15 @@ pub const Pairs = struct {
                 }
             } else {
                 if (self.bits) |*b| {
-                    for (0..n) |r| if (e.mask(r) == 0) {
-                        keys[m] = e.keys[r];
-                        m += 1;
-                    };
-                    if (try b.addAll(self.gpa, keys[0..m])) return;
+                    if (e.masks.len == 0) {
+                        if (try b.addAll(self.gpa, e.keys[0..n])) return;
+                    } else {
+                        for (0..n) |r| if (e.mask(r) == 0) {
+                            keys[m] = e.keys[r];
+                            m += 1;
+                        };
+                        if (try b.addAll(self.gpa, keys[0..m])) return;
+                    }
                     try self.toPairs();
                     m = 0;
                 }
