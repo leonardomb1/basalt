@@ -1753,6 +1753,43 @@ test "past the memory limit, a GROUP BY over text that one file holds as a dicti
     try std.testing.expectEqualStrings(want, try tmp.dir.readFileAlloc(a, "o.csv", 1 << 20));
 }
 
+test "ROLLUP, CUBE and GROUPING SETS of what partials cannot combine are the same rolled up on lanes, with a budget that sends them to the rows laid out per set, and over no rows with and without a total owed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const harness = @import("harness.zig");
+    var parena = std.heap.ArenaAllocator.init(alloc);
+    defer parena.deinit();
+    const a = parena.allocator();
+    try harness.checkAndRun(alloc, &tmp,
+        \\LOAD INTO '$B/t.csv' AS SELECT IF(range % 11 = 0, NULL, 'g' || CAST(range % 4 AS VARCHAR)) AS g, IF(range % 7 = 0, NULL, range % 3) AS h, range * 37 % 1009 AS v, 'u' || CAST(range % 700 AS VARCHAR) AS u FROM RANGE(9000);
+    , 1, &.{});
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try tmp.dir.makeDir("spill");
+    const spill = try std.fs.path.join(a, &.{ base, "spill" });
+    const aggs = "COUNT(DISTINCT v) AS d, COUNT(DISTINCT u) AS du, AVG(v) AS m, MEDIAN(v) AS q, COUNT(*) AS n, MIN(u) AS lo";
+    const cases = [_]struct { by: []const u8, where: []const u8 = "", rows: usize }{
+        .{ .by = "ROLLUP (g, h)", .rows = 26 },
+        .{ .by = "CUBE (g, h)", .rows = 30 },
+        .{ .by = "GROUPING SETS ((g), (h), (g))", .rows = 14 },
+        .{ .by = "g, ROLLUP (h)", .rows = 25 },
+        .{ .by = "ROLLUP (g, h)", .where = "WHERE v < 0", .rows = 1 },
+        .{ .by = "g, ROLLUP (h)", .where = "WHERE v < 0", .rows = 0 },
+    };
+    for (cases) |c| {
+        const script = try std.fmt.allocPrint(a, "LOAD INTO '{s}/o.csv' AS SELECT g, h, GROUPING(g) AS gg, GROUPING(h) AS gh, {s} FROM '{s}/t.csv' {s} GROUP BY {s} HAVING COUNT(*) >= 0 ORDER BY gg, gh, g NULLS FIRST, h NULLS FIRST;", .{ base, aggs, base, c.where, c.by });
+        var want: ?[]const u8 = null;
+        for ([_]basalt.env.RunOptions{ .{ .threads = 1 }, .{ .threads = 4, .morsel_bytes = 1 << 12 }, .{ .threads = 4, .morsel_bytes = 1 << 12, .op_memory = 1 << 14, .spill_dir = spill } }) |o| {
+            var diag: Diag = .{};
+            _ = try exec(alloc, script, o, &diag);
+            const got = try tmp.dir.readFileAlloc(a, "o.csv", 1 << 20);
+            try std.testing.expectEqual(c.rows, std.mem.count(u8, got, "\n") - 1);
+            try std.testing.expectEqualStrings(want orelse got, got);
+            want = got;
+        }
+    }
+}
+
 test "parallel join sides: an IN or NOT IN over a grouped subquery, run on lanes into memory first, gives the serial rows" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

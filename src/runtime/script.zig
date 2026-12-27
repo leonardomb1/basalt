@@ -337,7 +337,12 @@ fn renderStage(arena: std.mem.Allocator, src: ast.Stage, lr: LoopRow) anyerror!a
         .aggregate => |ag| {
             const aggs = try arena.alloc(ast.AggItem, ag.aggs.len);
             for (ag.aggs, 0..) |a, i| aggs[i] = .{ .name = a.name, .func = a.func, .arg = if (a.arg) |e| try renderExpr(arena, e, lr) else null, .distinct = a.distinct };
-            dst.node = .{ .aggregate = .{ .aggs = aggs, .by = try renderQuals(arena, ag.by, lr), .by_rest = ag.by_rest, .on_empty = ag.on_empty } };
+            const rolls = if (ag.rolls) |r| blk: {
+                const out = try arena.create(ast.Rolls);
+                out.* = .{ .keys = try renderQuals(arena, r.keys, lr), .sets = r.sets, .bits = r.bits };
+                break :blk out;
+            } else null;
+            dst.node = .{ .aggregate = .{ .aggs = aggs, .by = try renderQuals(arena, ag.by, lr), .by_rest = ag.by_rest, .on_empty = ag.on_empty, .rolls = rolls } };
         },
         .distinct => |d| if (d.on) |on| {
             dst.node = .{ .distinct = .{ .on = try renderQuals(arena, on, lr) } };

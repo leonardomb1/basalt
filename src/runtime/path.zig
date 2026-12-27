@@ -131,12 +131,13 @@ pub fn chunkCopy(stages: []const ast.Stage, f: Facts) bool {
 /// (`string_agg`, `array_agg`, `any_value`, `arg_max`, their ties). One lane reads the
 /// input as it stands, spilling included, so the answer does not depend on `-j`. The
 /// lanes' merge knows nothing of a grand total owed over no rows, so the first
-/// aggregate, the one the lanes fold, may not owe one; a later one runs serially over
-/// the merged groups, as a ROLLUP's sets over its pre-aggregate do.
+/// aggregate, the one the lanes fold, may not owe one unless they roll its groups up
+/// (`ast.Rolls`); a later one runs serially over the merged groups, as a ROLLUP's sets
+/// over its pre-aggregate do.
 pub fn foldsInInputOrder(stages: []const ast.Stage) bool {
     var first = true;
     for (stages) |st| if (st.node == .aggregate) {
-        if (first and st.node.aggregate.on_empty.len > 0) return true;
+        if (first and st.node.aggregate.on_empty.len > 0 and st.node.aggregate.rolls == null) return true;
         first = false;
         for (st.node.aggregate.aggs) |a| if (aggregates.spec(a.func).input_ordered) return true;
     };
@@ -201,11 +202,12 @@ pub fn oneLaneTurn(head: []const ast.Stage, f: Facts) ?lanes.SinkShape {
     return null;
 }
 
-/// A SQL read's aggregate with no join ahead of it, which its key ranges can fold.
+/// A SQL read's aggregate with no join ahead of it, which its key ranges can fold; not
+/// one over grouping sets, whose stages stay serial there.
 fn sqlAgg(stages: []const ast.Stage) ?lanes.SinkShape {
     const shape = lanes.classifyLaneShape(stages) orelse return null;
     if (shape != .sink) return null;
-    return if (shape.sink.joins.len == 0) shape.sink else null;
+    return if (shape.sink.joins.len == 0 and shape.sink.roll == null) shape.sink else null;
 }
 
 /// A SQL read's single map and join, which its key ranges can probe.

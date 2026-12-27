@@ -514,7 +514,14 @@ pub const AggFunc = enum {
     entropy,
 };
 pub const AggItem = struct { name: []const u8, func: AggFunc, arg: ?*Expr, distinct: bool = false };
-pub const Aggregate = struct { aggs: []const AggItem, by: []const QualName, by_rest: ?[]const []const u8 = null, on_empty: []const []const u8 = &.{} };
+pub const Aggregate = struct { aggs: []const AggItem, by: []const QualName, by_rest: ?[]const []const u8 = null, on_empty: []const []const u8 = &.{}, rolls: ?*const Rolls = null };
+
+/// What an aggregate over grouping sets comes to, beside the stages that spell it out:
+/// the groups of all of `keys`, rolled up into each of `sets` (places in `keys`). Those
+/// three stages before it make a row for every set of each row; a run that can merge
+/// groups groups the rows once and merges them instead. Its own `by` is, for each key,
+/// the key and, where `bits` says so, its GROUPING() column, then the set's id.
+pub const Rolls = struct { keys: []const QualName, sets: []const []const usize, bits: []const bool };
 
 /// `asof` and `asof_left` are `ASOF [LEFT] JOIN`: each left row with the one right
 /// row of equal keys nearest it by `Join.asof`'s inequality, or none.

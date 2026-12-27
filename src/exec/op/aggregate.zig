@@ -127,6 +127,7 @@ pub const Aggregate = struct {
     pub const GroupSet = @import("aggregate/groups.zig").GroupSet;
     pub const GroupMerge = @import("aggregate/groups.zig").GroupMerge;
     pub const GroupMap = @import("aggregate/groups.zig").GroupMap;
+    pub const roll = @import("aggregate/roll.zig");
     pub const next = @import("aggregate/drain.zig").next;
     pub const drainSet = @import("aggregate/drain.zig").drainSet;
     pub const drainParts = @import("aggregate/drain.zig").drainParts;

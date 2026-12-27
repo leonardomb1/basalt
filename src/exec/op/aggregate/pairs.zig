@@ -49,6 +49,14 @@ const std = @import("std");
 const types = @import("../../../lang/types.zig");
 
 const no_payload = keytable.NoPayload{};
+
+/// In `absorb`'s remap, a group whose pairs are left out.
+pub const no_group = std.math.maxInt(u32);
+
+/// Whether a value of `kind` is a whole number, or stands for one, that a bit can be.
+fn bitKind(kind: ?keyhash.KeyKind) bool {
+    return kind != null and kind != .f64k;
+}
 const lane_table = @import("drain.zig").lane_table;
 
 pub const Pairs = struct {
@@ -143,7 +151,7 @@ pub const Pairs = struct {
             enc = try keytable.Encoder.init(a, &.{0}, kinds);
         }
         const bits: ?Bits = if (!grouped and order_free and (kind == .i64k or kind == .i32k)) .{} else null;
-        const room: ?Room = if (grouped and order_free and kind != null and kind != .f64k) .{} else null;
+        const room: ?Room = if (grouped and order_free and bitKind(kind)) .{} else null;
         const filed: Filed = if (allocs.len == 1 and nparts > 1) .dealt else .group;
         return .{ .j = j, .ty = ty, .kind = kind, .grouped = grouped, .parts = parts, .alloc = a, .enc = enc, .bits = bits, .order_free = order_free, .filed = filed, .room = room, .bounded = bounded, .gpa = table_alloc };
     }
@@ -248,19 +256,35 @@ pub const Pairs = struct {
         }
     }
 
+    fn holdsBits(self: *const Pairs) bool {
+        return if (self.room) |r| r.on else false;
+    }
+
+    /// The words partition `p`'s values lie in, or more; looked for among its records
+    /// when the set settled on pairs.
+    fn rangeOf(self: *const Pairs, p: usize) grid.Range {
+        if (self.room) |r| return r.range;
+        var out = grid.Range{};
+        const st = self.parts[p].store.fixed;
+        for (0..st.len) |i| out.take(grid.wordOf(st.at(i).keys[1]));
+        return out;
+    }
+
     /// Partition `sp` of `srcs` added to partition `dp` as bits, each group's row
     /// through that source's remap; false when the merged rows are to be pairs, for the
-    /// values lie apart from source to source, or a source gave up on bits itself.
+    /// values lie too far apart. Pairs of many groups may well be bits of a few.
     fn absorbBits(self: *Pairs, dp: usize, srcs: []const *const Pairs, sp: usize, remaps: []const []const u32) !bool {
         const room = &(self.room orelse return false);
         var groups = self.parts[dp].groups;
-        const ok = for (srcs, remaps) |src, rm| {
-            const from = src.room orelse break false;
-            room.range = room.range.with(from.range);
-            room.may +|= if (from.on) from.range.words(src.parts[sp].groups) else src.parts[sp].store.fixed.len * Room.per_row;
-            for (rm) |o| groups = @max(groups, o + 1);
-        } else room.range.words(groups) <= room.may;
-        if (!ok) {
+        for (srcs, remaps) |src, rm| {
+            const range = src.rangeOf(sp);
+            room.range = room.range.with(range);
+            room.may +|= if (src.holdsBits()) range.words(src.parts[sp].groups) else src.parts[sp].store.fixed.len * Room.per_row;
+            for (rm) |o| if (o != no_group) {
+                groups = @max(groups, o + 1);
+            };
+        }
+        if (room.range.words(groups) > room.may) {
             if (room.on) try self.toPairs();
             self.room = null;
             return false;
@@ -272,11 +296,12 @@ pub const Pairs = struct {
         try d.grid.reach(d.alloc, room.range, groups);
         for (srcs, remaps) |src, rm| {
             const s = &src.parts[sp];
-            if (src.room.?.on) {
-                for (rm[0..s.rows()], 0..) |to, g| d.grid.take(to, &s.grid, g);
+            if (src.holdsBits()) {
+                for (rm[0..s.rows()], 0..) |to, g| if (to != no_group) d.grid.take(to, &s.grid, g);
             } else for (0..s.store.fixed.len) |i| {
                 const k = s.store.fixed.at(i).keys;
-                d.grid.set(rm[@intCast(k[0])], k[1]);
+                const to = rm[@intCast(k[0])];
+                if (to != no_group) d.grid.set(to, k[1]);
             }
         }
         return true;
@@ -301,7 +326,7 @@ pub const Pairs = struct {
     /// partitions their values fall in.
     fn putBits(self: *Pairs, dp: usize, src: *const Pairs, sp: usize, remap: []const u32) !void {
         const s = &src.parts[sp];
-        for (0..s.rows()) |g| try self.putRow(dp, remap[g], &s.grid, g);
+        for (0..s.rows()) |g| if (remap[g] != no_group) try self.putRow(dp, remap[g], &s.grid, g);
     }
 
     /// The shard of a sharded set a pair of value word `v` belongs to.
@@ -328,10 +353,10 @@ pub const Pairs = struct {
         const remaps = try a.dupe([]const u32, maps);
         var left: usize = 0;
         for (all, maps) |src, rm| {
-            if (src.room) |x| if (x.on) {
+            if (src.holdsBits()) {
                 try self.putBits(0, src, sp, rm);
                 continue;
-            };
+            }
             srcs[left] = src;
             remaps[left] = rm;
             left += 1;
@@ -643,12 +668,12 @@ pub const Pairs = struct {
     }
 
     /// Source partition `sp` of `src` into partition `dp`, each grouped pair's group
-    /// ordinal through `remap`.
+    /// ordinal through `remap`, or left out where that says `no_group`.
     pub fn absorb(self: *Pairs, dp: usize, src: *const Pairs, sp: usize, remap: ?[]const u32) !void {
         const part = &self.parts[dp];
         if (self.grouped) {
             if (try self.absorbBits(dp, &.{src}, sp, &.{remap.?})) return;
-            if (src.room) |r| if (r.on) return self.putBits(dp, src, sp, remap.?);
+            if (src.holdsBits()) return self.putBits(dp, src, sp, remap.?);
         }
         if (src.bits) |*sb| {
             if (self.bits) |*db| {
@@ -672,7 +697,7 @@ pub const Pairs = struct {
                     const r = st.at(i);
                     if (remap) |rm| {
                         const key = [2]i64{ rm[@intCast(r.keys[0])], r.keys[1] };
-                        try put(part, keytable.fixedHash(&key, 0), &key);
+                        if (key[0] != no_group) try put(part, keytable.fixedHash(&key, 0), &key);
                     } else try put(part, st.hashAt(i), r.keys);
                 };
             },
@@ -682,7 +707,7 @@ pub const Pairs = struct {
                     const r = st.at(i);
                     if (remap) |rm| {
                         const key = [2]Value{ .{ .int = rm[@intCast(r.keys[0].int)] }, r.keys[1] };
-                        try putBoxed(part, keyhash.MultiKeyCtx.hash(.{}, &key), &key);
+                        if (key[0].int != no_group) try putBoxed(part, keyhash.MultiKeyCtx.hash(.{}, &key), &key);
                     } else try putBoxed(part, st.hashAt(i), r.keys);
                 };
             },

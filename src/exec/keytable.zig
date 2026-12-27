@@ -977,12 +977,22 @@ pub const KeyBytes = struct {
     }
 
     fn widthOf(c: column.Column) usize {
-        return switch (c.data) {
+        return widthIn(c.data);
+    }
+
+    /// The bytes of a cell past its first, but for a text's own.
+    inline fn widthIn(t: column.Tag) usize {
+        return switch (t) {
             .i64, .f64 => 8,
             .i32, .bytes => 4,
             .b => 1,
             else => unreachable,
         };
+    }
+
+    /// Appends to `out` what `encode` writes for a NULL of a column of `kind`.
+    pub fn putNull(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, kind: types.TypeKind) !void {
+        try out.appendNTimes(a, 0, 1 + widthIn(column.storageOf(kind)));
     }
 
     fn put(out: []u8, x: anytype) usize {
@@ -998,12 +1008,7 @@ pub const KeyBytes = struct {
         for (kinds, key.vals, 0..) |kind, w, j| {
             const held = key.mask & (@as(u64, 1) << @intCast(j)) == 0;
             const text: []const u8 = if (held and column.storageOf(kind) == .bytes) @constCast(strs.?).atShared(@intCast(w)) else "";
-            const width: usize = switch (column.storageOf(kind)) {
-                .i64, .f64 => 8,
-                .i32, .bytes => 4,
-                .b => 1,
-                else => unreachable,
-            };
+            const width = widthIn(column.storageOf(kind));
             const cell = try out.addManyAsSlice(a, 1 + width + text.len);
             @memset(cell, 0);
             if (!held) continue;
@@ -1029,12 +1034,7 @@ pub const KeyBytes = struct {
         /// its text.
         pub inline fn next(self: *Cells, kind: column.Tag) Cell {
             const r = self.rest;
-            const width: usize = switch (kind) {
-                .i64, .f64 => 8,
-                .i32, .bytes => 4,
-                .b => 1,
-                else => unreachable,
-            };
+            const width = widthIn(kind);
             if (r[0] == 0) {
                 self.rest = r[1 + width ..];
                 return .null;

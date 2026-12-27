@@ -602,6 +602,16 @@ pub const Profile = struct {
         if (!e.found_existing) e.value_ptr.* = try self.gpa.dupe(u8, text);
     }
 
+    /// `describe` over what was said first, for a stage the run took another way.
+    pub fn redescribe(self: *Profile, at: u64, kind: Kind, text: []const u8) !void {
+        {
+            self.mtx.lock();
+            defer self.mtx.unlock();
+            if (self.details.fetchRemove(.{ .at = at, .kind = kind, .scope = self.scope })) |e| self.gpa.free(e.value);
+        }
+        return self.describe(at, kind, text);
+    }
+
     pub fn detail(self: *const Profile, id: Id) []const u8 {
         return self.details.get(.{ .at = id.at, .kind = id.kind, .scope = id.scope }) orelse "";
     }

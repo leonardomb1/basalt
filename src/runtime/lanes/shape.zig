@@ -38,7 +38,7 @@ pub const LaneShape = union(enum) {
             .map_join => "map+join",
             .distinct => "distinct",
             .limit => "limit",
-            .sink => if (over) "aggregate over joins" else "aggregate",
+            .sink => |x| if (x.roll == null) (if (over) "aggregate over joins" else "aggregate") else if (over) "aggregate over joins rolled up" else "aggregate rolled up",
             .top_n => if (over) "top-n over joins" else "top-n",
             .sort => |x| if (x.srt.node == .window) "window" else if (over) "sort over joins" else "sort",
         };
@@ -46,8 +46,11 @@ pub const LaneShape = union(enum) {
 };
 
 /// A pipeline whose breaker is a parallel sink, the aggregate: map stages, then
-/// lane-safe keyed joins, the aggregate, and a tail its finalize writes through.
-pub const SinkShape = struct { prefix: []const ast.Stage, joins: []const ast.Stage, agg: ast.Stage, tail: []const ast.Stage };
+/// lane-safe keyed joins, the aggregate, and a tail its finalize writes through. Of an
+/// aggregate over grouping sets (`ast.Rolls`) `agg` is the one of all its keys, whose
+/// groups are rolled up into the sets', and `roll` the stages that spell it out, itself
+/// last, whose columns the tail reads.
+pub const SinkShape = struct { prefix: []const ast.Stage, joins: []const ast.Stage, agg: ast.Stage, tail: []const ast.Stage, roll: ?[]const ast.Stage = null };
 
 pub const MapJoinShape = struct { prefix: []const ast.Stage, join: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, stage: ast.Stage };
 
@@ -69,7 +72,7 @@ pub fn classify(stages: []const ast.Stage) ?LaneShape {
     if (i == m.len) return .{ .map = m };
     const st = m[i];
     return switch (st.node) {
-        .explode => if (allMap(m, true)) .{ .map = m } else null,
+        .explode => if (allMap(m, true)) .{ .map = m } else if (sinkAt(m, i)) |s| .{ .sink = s } else null,
         .join => if (sinkAt(m, i)) |s| .{ .sink = s } else if (sortedJoins(m, i)) |s| s else if (mapJoin(m, i)) |s| .{ .map_join = s } else limited(m, i),
         .limit => limited(m, i),
         .aggregate => if (sinkAt(m, i)) |s| .{ .sink = s } else null,
@@ -95,20 +98,34 @@ fn allMap(m: []const ast.Stage, explode: bool) bool {
 /// groups, as a ROLLUP's sets over its pre-aggregate are (TPC-H q01's reordering
 /// projection and HAVING ride the tail; refusing them sent it serial, 379 vs 88 ms).
 fn sinkAt(m: []const ast.Stage, i: usize) ?SinkShape {
-    var a: ?usize = null;
-    for (m[i..], i..) |st, k| switch (st.node) {
+    const ai = for (m, 0..) |st, k| {
+        if (st.node == .aggregate) break k;
+    } else return null;
+    const roll = rollAt(m, ai);
+    const from = if (roll) |r| ai + 1 - r.len else ai;
+    const at = @min(i, from);
+    for (m[at..from]) |st| switch (st.node) {
         .filter, .select => {},
-        .join => |j| {
-            if (a != null or !lanes.joinKindLaneSafe(j.kind) or j.keyless()) return null;
-        },
-        .aggregate => if (a == null) {
-            a = k;
-        },
-        .sort, .limit, .distinct, .window, .explode => if (a == null) return null,
+        .join => |j| if (!lanes.joinKindLaneSafe(j.kind) or j.keyless()) return null,
         else => return null,
     };
-    const ai = a orelse return null;
-    return .{ .prefix = m[0..i], .joins = m[i..ai], .agg = m[ai], .tail = m[ai + 1 ..] };
+    for (m[ai + 1 ..]) |st| switch (st.node) {
+        .filter, .select, .aggregate, .sort, .limit, .distinct, .window, .explode => {},
+        else => return null,
+    };
+    var agg = m[ai];
+    if (roll != null) agg.node = .{ .aggregate = .{ .aggs = agg.node.aggregate.aggs, .by = agg.node.aggregate.rolls.?.keys } };
+    return .{ .prefix = m[0..at], .joins = m[at..from], .agg = agg, .tail = m[ai + 1 ..], .roll = roll };
+}
+
+/// The stages of the aggregate at `ai` over grouping sets, itself last, when they stand
+/// as the parser laid them: every column and the sets' ids, a row for each id, and the
+/// keys as that set has them.
+fn rollAt(m: []const ast.Stage, ai: usize) ?[]const ast.Stage {
+    const rolls = m[ai].node.aggregate.rolls orelse return null;
+    if (ai < 3 or rolls.keys.len == 0) return null;
+    if (m[ai - 3].node != .select or m[ai - 2].node != .explode or m[ai - 1].node != .select) return null;
+    return m[ai - 3 .. ai + 1];
 }
 
 /// Lane-safe keyed joins with filters and selects between, then an ORDER BY, with or

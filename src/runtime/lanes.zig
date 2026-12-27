@@ -385,6 +385,28 @@ test "an aggregate's lane shape takes a HAVING tail and a distinct tail, over jo
     try std.testing.expect(has_distinct);
 }
 
+test "an aggregate over grouping sets has the lane shape of one by all its keys, its laid out stages beside it, and none where a filter stands among them" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const testStages = @import("lanes/testing_util.zig").testStages;
+    const stages = try testStages(a, "LOAD INTO 'o.csv' AS SELECT g, h, AVG(v) AS n FROM 'x.parquet' WHERE v > 1 GROUP BY ROLLUP(g, h) HAVING AVG(v) > 2;");
+    const shape = (classifyLaneShape(stages) orelse return error.TestExpectedLanes).sink;
+    const laid = shape.roll.?;
+    try std.testing.expectEqual(@as(usize, 4), laid.len);
+    try std.testing.expect(laid[1].node == .explode and laid[3].node.aggregate.on_empty.len == 1);
+    try std.testing.expectEqual(@as(usize, 2), shape.agg.node.aggregate.by.len);
+    try std.testing.expectEqualStrings("g", shape.agg.node.aggregate.by[0].last());
+    try std.testing.expect(shape.prefix.len > 0 and shape.prefix[0].node == .filter and shape.joins.len == 0);
+    const at = for (stages, 0..) |st, i| {
+        if (st.node == .explode) break i;
+    } else unreachable;
+    const cut = try std.mem.concat(a, ast.Stage, &.{ stages[0 .. at + 1], stages[1..2], stages[at + 1 ..] });
+    try std.testing.expect(classifyLaneShape(cut) == null);
+    const summed = try testStages(a, "LOAD INTO 'o.csv' AS SELECT g, SUM(v) AS n FROM 'x.parquet' GROUP BY ROLLUP(g);");
+    try std.testing.expect(classifyLaneShape(summed).?.sink.roll == null);
+}
+
 test {
     _ = @import("lanes/agg.zig");
     _ = @import("lanes/agg_cut.zig");

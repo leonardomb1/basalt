@@ -2577,10 +2577,15 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var key_names: []const ast.SelectItem.Rename = &.{};
         var on_empty: []const []const u8 = &.{};
         var zero_counts: []const []const u8 = &.{};
+        var rolls: ?*const ast.Rolls = null;
         if (grouping_sets) |sets| {
             if (try preAggregate(self, &stages, real_keys, aggs_out, pos)) |pre| {
                 aggs_out = pre.aggs;
                 zero_counts = pre.counts;
+            } else {
+                const r = try self.arena.create(ast.Rolls);
+                r.* = .{ .keys = real_keys, .sets = sets, .bits = grouping_used };
+                rolls = r;
             }
             const expanded = try expandGroupingSets(self, &stages, real_keys, sets, grouping_used, pos);
             agg_by = expanded.by;
@@ -2589,7 +2594,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             lifted = true;
         }
         try stages.append(.{
-            .node = .{ .aggregate = .{ .aggs = aggs_out, .by = agg_by, .on_empty = on_empty } },
+            .node = .{ .aggregate = .{ .aggs = aggs_out, .by = agg_by, .on_empty = on_empty, .rolls = rolls } },
             .hints = &.{},
             .pos = pos,
         });

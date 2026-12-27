@@ -21,6 +21,7 @@ const Env = @import("../env.zig").Env;
 const Pipe = @import("../env.zig").Pipe;
 const LaneJoin = @import("join.zig").LaneJoin;
 const OneBatch = @import("../connect.zig").OneBatch;
+const MemSource = @import("../env.zig").MemSource;
 const OrderedOut = @import("map.zig").OrderedOut;
 const UnitPipeline = @import("map.zig").UnitPipeline;
 const ParallelSink = @import("morsels.zig").ParallelSink;
@@ -69,6 +70,7 @@ const trace = @import("../../exec/trace.zig");
 const topNTail = @import("topn.zig").topNTail;
 const types = @import("../../lang/types.zig");
 const agg_spill = @import("agg_spill.zig");
+const rollup = @import("rollup.zig");
 const agg_cut = @import("agg_cut.zig");
 const feed = @import("join.zig").feed;
 const graftBuilds = @import("join.zig").graftBuilds;
@@ -245,6 +247,9 @@ pub fn rowwise(tail: []const analyze.Resolved) bool {
     } else true;
 }
 
+/// How groups of grouping sets are laid out: `ids[i]` is the set group set `i` is of.
+const Rolled = struct { roll: rollup.Roll, ids: []const usize };
+
 /// Emit merged groups and write them through `tail`: a partition at a time across lanes
 /// when the tail only filters and projects, else as one batch (which had been a third
 /// of a high-cardinality GROUP BY at -j 8).
@@ -254,16 +259,24 @@ fn writeGroups(
     emitter: op.Aggregate,
     sets: []const op.Aggregate.GroupSet,
     sel: ?[]const []const u32,
+    rolled: ?Rolled,
     tail: []const analyze.Resolved,
     threads: usize,
     stats: *Stats,
 ) !void {
     var total: usize = 0;
     for (sets) |st| total += st.len;
+    const out_schema = if (rolled) |r| r.roll.out.out else emitter.out_schema;
     if (sel != null or emitter.by.len == 0 or threads < 2 or sets.len < 2 or total < agg_combine_parallel_min or !rowwise(tail)) {
         var em = emitter;
+        if (rolled) |r| {
+            const batches = try env.arena.alloc(Batch, sets.len);
+            for (batches, sets, r.ids) |*b, *st, id| b.* = try r.roll.lay(env.arena, try em.emitSets(env.arena, st[0..1], null), id);
+            var ms = MemSource{ .m = .{ .schema = out_schema.*, .batches = batches } };
+            return writeTailFrom(env, snk, ms.source(), tail, stats, .aggregate);
+        }
         const batch = try em.emitSets(env.arena, sets, sel);
-        return writeTail(env, snk, batch, emitter.out_schema.*, tail, stats, .aggregate);
+        return writeTail(env, snk, batch, out_schema.*, tail, stats, .aggregate);
     }
 
     var ord = try OrderedOut.init(env.arena, 2 * threads, snk);
@@ -271,6 +284,7 @@ fn writeGroups(
     var ctx = GroupWriteCtx{
         .emitter = emitter,
         .sets = sets,
+        .rolled = rolled,
         .tail = tail,
         .errctx = env.errctx,
         .queue = .{ .nitems = sets.len },
@@ -286,6 +300,7 @@ fn writeGroups(
 const GroupWriteCtx = struct {
     emitter: op.Aggregate,
     sets: []const op.Aggregate.GroupSet,
+    rolled: ?Rolled,
     tail: []const analyze.Resolved,
     errctx: ?*op.ErrCtx = null,
     queue: WorkQueue,
@@ -302,8 +317,9 @@ fn groupWriteUnit(ctx: *GroupWriteCtx, i: usize, mem: *LaneMem, _: *Reader) !voi
     const wa = mem.work.allocator();
     var em = ctx.emitter;
     em.state = wa;
-    const out_schema = ctx.emitter.out_schema;
-    var ob = OneBatch{ .b = try em.emitSets(wa, ctx.sets[i..][0..1], null), .sch = out_schema.* };
+    var b = try em.emitSets(wa, ctx.sets[i..][0..1], null);
+    if (ctx.rolled) |r| b = try r.roll.lay(wa, b, r.ids[i]);
+    var ob = OneBatch{ .b = b, .sch = b.schema.* };
     var scan = op.Scan{ .src = ob.source() };
     scan.stats.at = profile.merged_at;
     const chain = try chainOps(wa, ctx.errctx, ctx.tail, .{ .scan = &scan });
@@ -397,6 +413,8 @@ const AggSink = struct {
     tail: []const ast.Stage,
     w: ast.Write,
     threads: usize,
+    /// The grouping sets the merged groups are rolled up into, when they are.
+    roll: ?rollup.Roll = null,
     /// One partial per worker, merged only once all are in, its tables sized for them.
     whole: bool = false,
     /// Lane joins whose first keeps its unmatched build rows (`drainChain`): those
@@ -693,6 +711,7 @@ const AggSink = struct {
         try self.drain(p);
         if (self.la.by.len == 0) return;
         try self.foldAside(p);
+        if (self.roll != null) return;
         if (dst.merge) |*m| {
             try m.settle();
             m.deinit();
@@ -716,6 +735,7 @@ const AggSink = struct {
         const t_mrg0 = std.time.Instant.now() catch unreachable;
         try self.merge();
         const t_mrg1 = std.time.Instant.now() catch unreachable;
+        if (self.roll) |r| return self.writeRolled(r, t_mrg0, t_mrg1);
         const sets = try partSets(env.arena, self.parts[0..self.mergedParts()]);
         var groups: usize = 0;
         for (sets) |st| groups += st.len;
@@ -727,12 +747,51 @@ const AggSink = struct {
         var guard = SinkGuard.init(snk);
         defer guard.abort();
         const span = trace.begin("aggregate emit and write", 0);
-        try writeGroups(env, snk, self.la.emitter(env), sets, sel, after.recs, self.threads, self.stats);
+        try writeGroups(env, snk, self.la.emitter(env), sets, sel, null, after.recs, self.threads, self.stats);
         span.end();
         if (env.profile) |p| {
             try p.phase("fold on the lanes", t_mrg0.since(self.t0));
             try p.phase("merge the lanes' groups", t_mrg1.since(t_mrg0));
             try p.phase("emit and write the groups", (std.time.Instant.now() catch unreachable).since(t_mrg1));
+        }
+        try guard.close();
+    }
+
+    /// The merged groups rolled up into the grouping sets of `r`, whose groups go
+    /// through the tail as those of the aggregate that spells the sets out. Past the
+    /// budget with them the run gives up, as it does when its partials pass it.
+    fn writeRolled(self: *AggSink, r: rollup.Roll, fold_end: std.time.Instant, merged: std.time.Instant) !void {
+        const env = self.env;
+        var parts = std.array_list.Managed(*op.Aggregate.GroupMerge).init(env.arena);
+        for (self.parts) |*pp| if (pp.merge) |*m| if (m.set.len > 0) try parts.append(m);
+        var made = try rollup.make(env.arena, r, parts.items, self.la.aggs, self.threads);
+        defer made.deinit();
+        if (self.budget > 0 and self.held.load(.monotonic) + made.bytes() > self.budget) return error.AggregatePastMemory;
+        const rolled = std.time.Instant.now() catch unreachable;
+
+        const after = try chainAt(env, r.out.out.*, self.tail);
+        const snk = if (self.to) |t| t else try openTailSink(env, self.w, after.out.*);
+        var guard = SinkGuard.init(snk);
+        defer guard.abort();
+        const em = self.la.emitter(env);
+        if (parts.items.len == 0) {
+            const owed: []const Batch = if (try r.totals(env.arena, em)) |b| try env.arena.dupe(Batch, &.{b}) else &.{};
+            var ms = MemSource{ .m = .{ .schema = r.out.out.*, .batches = owed } };
+            try writeTailFrom(env, snk, ms.source(), after.recs, self.stats, .aggregate);
+        } else {
+            const sets = try env.arena.alloc(op.Aggregate.GroupSet, made.units.len);
+            const ids = try env.arena.alloc(usize, made.units.len);
+            for (made.units, sets, ids) |u, *s, *id| {
+                s.* = u.groups;
+                id.* = u.set;
+            }
+            try writeGroups(env, snk, em, sets, null, .{ .roll = r, .ids = ids }, after.recs, self.threads, self.stats);
+        }
+        if (env.profile) |p| {
+            try p.phase("fold on the lanes", fold_end.since(self.t0));
+            try p.phase("merge the lanes' groups", merged.since(fold_end));
+            try p.phase(try msgfmt.allocPrint(env.arena, "roll the groups up into {d} grouping sets", .{r.rolls.sets.len}), rolled.since(merged));
+            try p.phase("emit and write the groups", (std.time.Instant.now() catch unreachable).since(rolled));
         }
         try guard.close();
     }
@@ -863,8 +922,9 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
     if (m.* != .sql) env.src_name = m.label();
     env.sink_name = sinkLabel(env, w);
 
-    const fold = Fold{ .m = m, .la = la, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = fed.read_at, .src_base = src_base };
-    const cut = if (joins.len == 0) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
+    const roll = if (shape.roll) |laid| try rollup.Roll.of(env, fed.out_schema, laid) else null;
+    const fold = Fold{ .m = m, .la = la, .roll = roll, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = fed.read_at, .src_base = src_base };
+    const cut = if (joins.len == 0 and roll == null) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
     switch (try foldAll(env, fold, cut, env.rows_read)) {
         .written => return true,
         .serial => return false,
@@ -889,6 +949,7 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
 const Fold = struct {
     m: *const Morsels,
     la: LaneAgg,
+    roll: ?rollup.Roll,
     pre_recs: []const analyze.Resolved,
     joins: []const LaneJoin,
     shape: SinkShape,
@@ -913,7 +974,8 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     var g = try AggSink.init(env, la, slots + @intFromBool(drains), f.shape.tail, f.w, f.opts.lanes(), f.stats);
     g.whole = lane_local;
     g.cut = cut;
-    if (cut == null) g.first = try firstFor(env, la, f.shape.tail);
+    g.roll = f.roll;
+    if (cut == null and f.roll == null) g.first = try firstFor(env, la, f.shape.tail);
     if (drains) g.unmatched = f.joins;
     var g_live = true;
     defer if (g_live) g.deinit();
@@ -922,12 +984,12 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     const mark = if (env.profile) |pr| pr.mark() else 0;
     const used = drive(env.arena, p, g.parallelSink(), f.opts.lanes()) catch |e| {
         if (e != error.AggregatePastMemory) return e;
-        if (la.by.len == 0) if (try agg_spill.globalSplit(env.arena, la.aggs, la.in_schema)) |gs| {
+        if (la.by.len == 0 and f.roll == null) if (try agg_spill.globalSplit(env.arena, la.aggs, la.in_schema)) |gs| {
             g.deinit();
             g_live = false;
             return if (try runSpilledGlobal(env, p, la, gs, f.shape.tail, f.w, f.opts, f.stats, f.lanes_used, rows_read.load(.monotonic) - read0)) .written else .serial;
         };
-        if (la.by.len == 0) {
+        if (la.by.len == 0 or f.roll != null) {
             for (env.sources.items[f.src_base..]) |sc| sc.close();
             env.sources.shrinkRetainingCapacity(f.src_base);
             env.log.log(.info, "the aggregate's partials are past {d} bytes (--op-memory); it runs serially, where it can spill to disk", .{env.op_memory});
@@ -943,11 +1005,12 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
         return .cut;
     };
     if (env.profile) |pr| {
+        if (f.roll != null) try pr.redescribe(profile.keyOf(f.shape.agg.pos), .aggregate, try profile.stageText(env.arena, f.shape.agg));
         try graftBuilds(pr, f.joins);
         if (m.* == .sql) {
             pr.path = try msgfmt.allocPrint(env.arena, "{s} split-parallel aggregate, {d} {s}", .{ m.label(), m.count(), m.unitName() });
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));
-        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", if (g.firstOnly()) ", its LIMIT's groups from the first key hash partition" else "", mm.count(), m.unitName() });
+        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", if (f.roll != null) " rolled up" else if (g.firstOnly()) ", its LIMIT's groups from the first key hash partition" else "", mm.count(), m.unitName() });
     }
     return .written;
 }

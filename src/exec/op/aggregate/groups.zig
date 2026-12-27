@@ -235,10 +235,7 @@ pub const GroupMerge = struct {
     /// them. The slots of the groups a little further on are fetched ahead, then the
     /// records those point to, as both lie anywhere in tables past the cache.
     fn addAll(self: *GroupMerge, src: *const GroupSet, ords: []u32) !void {
-        if (src.store == .bytes and self.set.store == .fixed) {
-            const held = try keytable.byBytes(Layout, self.alloc, self.set.store.fixed, self.set.key_kinds, self.set.strs);
-            self.set.store = .{ .bytes = held };
-        }
+        if (src.store == .bytes) try self.keysAsBytes();
         const ahead = 2 * keytable.prefetch_ahead;
         for (0..src.len) |i| {
             if (i + ahead < src.len) {
@@ -253,6 +250,13 @@ pub const GroupMerge = struct {
         }
     }
 
+    /// The groups held so far keyed by bytes from here on, under the hashes they have.
+    pub fn keysAsBytes(self: *GroupMerge) !void {
+        if (self.set.store != .fixed) return;
+        const held = try keytable.byBytes(Layout, self.alloc, self.set.store.fixed, self.set.key_kinds, self.set.strs);
+        self.set.store = .{ .bytes = held };
+    }
+
     /// Adds group `i` of `src`, returning its ordinal here.
     pub fn add(self: *GroupMerge, src: *const GroupSet, i: usize) !u32 {
         switch (self.set.store) {
@@ -262,20 +266,9 @@ pub const GroupMerge = struct {
             },
             .fixed => |dst| {
                 const sr = src.store.fixed.at(i);
-                const h = src.store.fixed.hashAt(i);
-                const f = try self.find(dst, h, FixedKey{ .vals = sr.keys, .mask = sr.mask.* });
-                if (f.found) {
-                    for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, sr.tail, j);
-                    return f.slot;
-                }
-                const nr = try dst.place(h);
-                for (nr.keys, sr.keys) |*o, w| o.* = w;
-                nr.mask.* = sr.mask.*;
-                try self.adoptTail(dst.payload, nr.tail, sr.tail, f.slot);
-                return f.slot;
+                return self.enter(dst, src.store.fixed.hashAt(i), FixedKey{ .vals = sr.keys, .mask = sr.mask.* }, sr.tail, self.own);
             },
             .bytes => |dst| {
-                const h = src.hashAt(i);
                 const key = switch (src.store) {
                     .bytes => |st| st.at(i).key.*,
                     .fixed => |st| blk: {
@@ -286,32 +279,45 @@ pub const GroupMerge = struct {
                     },
                     else => unreachable,
                 };
-                const f = try self.find(dst, h, key);
-                if (f.found) {
-                    for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, src.tail(i), j);
-                    return f.slot;
-                }
-                const nr = try dst.place(h);
-                nr.key.* = if (self.own or src.store == .fixed) try self.alloc.dupe(u8, key) else key;
-                try self.adoptTail(dst.payload, nr.tail, src.tail(i), f.slot);
-                return f.slot;
+                return self.enter(dst, src.hashAt(i), key, src.tail(i), self.own or src.store == .fixed);
             },
             .boxed => |dst| {
                 const sr = src.store.boxed.at(i);
-                const h = src.store.boxed.hashAt(i);
-                const f = try self.find(dst, h, @as([]const Value, sr.keys));
-                if (f.found) {
-                    for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, sr.tail, j);
-                    return f.slot;
-                }
-                const nr = try dst.place(h);
-                if (self.own) {
-                    for (nr.keys, sr.keys) |*o, v| o.* = try v.own(self.alloc);
-                } else @memcpy(nr.keys, sr.keys);
-                try self.adoptTail(dst.payload, nr.tail, sr.tail, f.slot);
-                return f.slot;
+                return self.enter(dst, src.store.boxed.hashAt(i), @as([]const Value, sr.keys), sr.tail, self.own);
             },
         }
+    }
+
+    /// The slot of the group of `key`, hashed `h`, the state at `tail` merged into it: a
+    /// key of words, of bytes, or boxed, as this merge's store has them, which is copied.
+    pub fn take(self: *GroupMerge, h: u64, key: anytype, tail: [*]u8) !u32 {
+        const dst = switch (@TypeOf(key)) {
+            FixedKey => self.set.store.fixed,
+            []const u8 => self.set.store.bytes,
+            else => self.set.store.boxed,
+        };
+        return self.enter(dst, h, key, tail, true);
+    }
+
+    fn enter(self: *GroupMerge, dst: anytype, h: u64, key: anytype, tail: [*]u8, copy: bool) !u32 {
+        const f = try self.find(dst, h, key);
+        if (f.found) {
+            for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, tail, j);
+            return f.slot;
+        }
+        const nr = try dst.place(h);
+        switch (@TypeOf(key)) {
+            FixedKey => {
+                for (nr.keys, key.vals) |*o, w| o.* = w;
+                nr.mask.* = key.mask;
+            },
+            []const u8 => nr.key.* = if (copy) try self.alloc.dupe(u8, key) else key,
+            else => if (copy) {
+                for (nr.keys, key) |*o, v| o.* = try v.own(self.alloc);
+            } else @memcpy(nr.keys, key),
+        }
+        try self.adoptTail(dst.payload, nr.tail, tail, f.slot);
+        return f.slot;
     }
 
     /// The slot `key` has or, when new, reserves for the record the caller pushes.

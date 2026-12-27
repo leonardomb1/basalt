@@ -1022,7 +1022,7 @@ fn flipLaterJoin(env: *Env, stages: []const ast.Stage, shape: Turn, w: ast.Write
     const side = if (st.node.join.alias.len > 0) st.node.join.alias else st.node.join.binding;
 
     const pre_len = 1 + shape.prefix.len + ji;
-    const keep = (try flipKeeps(env, stages[0..pre_len], stages[pre_len .. stages.len - 1])) orelse return false;
+    const keep = (try flipKeeps(env, stages[0..pre_len], try std.mem.concat(env.arena, ast.Stage, &.{ shape.joins[ji..], try shape.consumer(env.arena) }))) orelse return false;
     const inner = try env.arena.alloc(ast.Stage, pre_len + 2);
     @memcpy(inner[0..pre_len], stages[0..pre_len]);
     const pos = st.pos;
@@ -1056,7 +1056,7 @@ fn flipLaterJoin(env: *Env, stages: []const ast.Stage, shape: Turn, w: ast.Write
     const joins = try env.arena.dupe(ast.Stage, shape.joins[ji..]);
     joins[0].node.join.own_cols = &.{};
     if (shape.agg) |a| {
-        const rest = SinkShape{ .prefix = &.{}, .joins = joins, .agg = a.agg, .tail = a.tail };
+        const rest = SinkShape{ .prefix = &.{}, .joins = joins, .agg = a.agg, .tail = a.tail, .roll = a.roll };
         if (!try runParallelAgg(env, null, head, rest, w, opts, stats, lanes_used)) return false;
     } else {
         const j = joins[0];
@@ -1116,7 +1116,7 @@ fn holdBeforeSemis(env: *Env, stages: []const ast.Stage, shape: SinkShape, w: as
     if (cap < min_flip_rows) return false;
 
     const pre_len = 1 + shape.prefix.len + si;
-    const keep = (try flipKeeps(env, stages[0..pre_len], stages[pre_len .. stages.len - 1])) orelse return false;
+    const keep = (try flipKeeps(env, stages[0..pre_len], try std.mem.concat(env.arena, ast.Stage, &.{ shape.joins[si..], consumer }))) orelse return false;
     const pos = shape.joins[si].pos;
     const inner = try env.arena.alloc(ast.Stage, pre_len + 2);
     @memcpy(inner[0..pre_len], stages[0..pre_len]);
@@ -1154,7 +1154,7 @@ fn holdBeforeSemis(env: *Env, stages: []const ast.Stage, shape: SinkShape, w: as
     for (joins) |*st| if (st.node == .join) {
         st.node.join.own_cols = &.{};
     };
-    const rest = SinkShape{ .prefix = &.{}, .joins = joins, .agg = shape.agg, .tail = shape.tail };
+    const rest = SinkShape{ .prefix = &.{}, .joins = joins, .agg = shape.agg, .tail = shape.tail, .roll = shape.roll };
     if (!try runParallelAgg(env, &m, null, rest, w, opts, stats, lanes_used)) return false;
     if (env.profile) |p| {
         const what = try msgfmt.allocPrint(env.arena, "the joins before the semi and anti joins ({d} rows)", .{ms.rows});
