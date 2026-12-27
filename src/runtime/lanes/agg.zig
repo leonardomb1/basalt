@@ -65,6 +65,7 @@ const sinkLabel = @import("../connect.zig").sinkLabel;
 const std = @import("std");
 const platform = @import("../../base/platform.zig");
 const pagecache = @import("../../exec/pagecache.zig");
+const par = @import("../../exec/par.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const trace = @import("../../exec/trace.zig");
 const topNTail = @import("topn.zig").topNTail;
@@ -250,6 +251,29 @@ pub fn rowwise(tail: []const analyze.Resolved) bool {
 /// How groups of grouping sets are laid out: `ids[i]` is the set group set `i` is of.
 const Rolled = struct { roll: rollup.Roll, ids: []const usize };
 
+/// Each group set emitted into a batch of its own, on several threads where the groups
+/// are slow to finish, as a few large medians are.
+const Finish = struct {
+    emitter: op.Aggregate,
+    sets: []const op.Aggregate.GroupSet,
+    rolled: ?Rolled,
+    out: []Out,
+
+    const Out = struct { mem: std.heap.ArenaAllocator = .init(pagecache.process), batch: anyerror!Batch = error.Aborted };
+
+    fn one(self: *const Finish, i: usize) void {
+        const o = &self.out[i];
+        o.batch = self.emit(o.mem.allocator(), i);
+    }
+
+    fn emit(self: *const Finish, a: std.mem.Allocator, i: usize) !Batch {
+        var em = self.emitter;
+        em.state = a;
+        const b = try em.emitSets(a, self.sets[i..][0..1], null);
+        return if (self.rolled) |r| r.roll.lay(a, b, r.ids[i]) else b;
+    }
+};
+
 /// Emit merged groups and write them through `tail`: a partition at a time across lanes
 /// when the tail only filters and projects, else as one batch (which had been a third
 /// of a high-cardinality GROUP BY at -j 8).
@@ -269,9 +293,14 @@ fn writeGroups(
     const out_schema = if (rolled) |r| r.roll.out.out else emitter.out_schema;
     if (sel != null or emitter.by.len == 0 or threads < 2 or sets.len < 2 or total < agg_combine_parallel_min or !rowwise(tail)) {
         var em = emitter;
-        if (rolled) |r| {
+        const slow = sel == null and emitter.by.len > 0 and threads > 1 and sets.len > 1 and op.Aggregate.finishesSlowly(emitter.aggs);
+        if (rolled != null or slow) {
+            var f = Finish{ .emitter = emitter, .sets = sets, .rolled = rolled, .out = try env.arena.alloc(Finish.Out, sets.len) };
+            for (f.out) |*o| o.* = .{};
+            defer for (f.out) |*o| o.mem.deinit();
+            try par.each(if (slow) threads else 1, sets.len, &f, Finish.one);
             const batches = try env.arena.alloc(Batch, sets.len);
-            for (batches, sets, r.ids) |*b, *st, id| b.* = try r.roll.lay(env.arena, try em.emitSets(env.arena, st[0..1], null), id);
+            for (batches, f.out) |*b, *o| b.* = try o.batch;
             var ms = MemSource{ .m = .{ .schema = out_schema.*, .batches = batches } };
             return writeTailFrom(env, snk, ms.source(), tail, stats, .aggregate);
         }

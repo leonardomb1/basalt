@@ -172,6 +172,15 @@ pub const Aggregate = struct {
         return sel;
     }
 
+    /// Whether one of `aggs` keeps its group's values and works through them only to
+    /// finish, so that a few large groups may take longer to emit than to fold.
+    pub fn finishesSlowly(aggs: []const Agg) bool {
+        return for (aggs) |a| switch (a.func) {
+            .median, .percentile_cont, .percentile_disc, .mode, .entropy => break true,
+            else => {},
+        } else false;
+    }
+
     /// Whether every one of `aggs` finishes without fail, so a group never emitted
     /// could not have failed the query: an integer or decimal `SUM` fails past its
     /// range, and only the accumulators known not to are taken.
