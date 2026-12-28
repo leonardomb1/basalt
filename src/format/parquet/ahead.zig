@@ -767,10 +767,8 @@ test "the files of a folder are opened and read ahead of the lanes that take the
         try testing.expect(many.opened.load(.monotonic) <= sizes.len * (pass + 1));
         try testing.expect(many.ahead.started > 0);
     }
-    many.ahead.mutex.lock();
-    defer many.ahead.mutex.unlock();
-    while (many.ahead.running > 0) many.ahead.changed.wait(&many.ahead.mutex);
-    try testing.expect(many.ahead.waiting == 0 and many.ahead.bytes == 0);
+    many.ahead.join();
+    try testing.expect(many.ahead.running == 0 and many.ahead.waiting == 0 and many.ahead.bytes == 0);
 }
 
 test "a file that does not open ahead is opened by its reader, which fails on it, and no other is opened ahead" {
