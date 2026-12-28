@@ -43,8 +43,8 @@ AS
   in one snapshot; [Writing Iceberg](formats.md#writing-iceberg)).
 - `UPSERT` needs a table to merge into; on a file target it is a plan-time error.
 - `WITH (...)` on a `LOAD INTO` takes `delimiter` (or `delim`) and `format`
-  (a file), `sheet` (an Excel file), `compression` (a Parquet file or a Delta
-  table's data files: `snappy`, `gzip` or `none`; an Avro file's blocks:
+  (a file), `sheet` (an Excel file), `compression` (a Parquet file or a Delta or
+  Iceberg table's data files: `snappy`, `gzip`, `zstd` or `none`; an Avro file's blocks:
   `deflate`, `snappy` or `none`), `encodings` (a Parquet file or a Delta or
   Iceberg table's data files: `auto`, the default, lets a column chunk take a
   DELTA encoding where it is smaller, `plain` keeps PLAIN and dictionary pages,

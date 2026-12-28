@@ -360,7 +360,7 @@ pub const Upsert = struct {
         const cols = try arena.alloc(dw.Col, p.cols.len);
         for (cols, p.cols) |*o, c| o.* = .{ .name = c.name, .delta_type = try c.ty.name(arena), .ty = c.ty, .phys = c.phys, .src = c.src orelse dw.absent };
         const mp = try arena.create(dw.Plan);
-        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = wo.codec, .encodings = wo.encodings, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
+        mp.* = .{ .name = p.name, .root = p.files_root, .mode = .{ .upsert = .{ .keys = keys, .partial = partial } }, .codec = p.codec, .encodings = wo.encodings, .snap = null, .cols = cols, .parts = &.{}, .data = &.{}, .schema_string = "", .in_fields = schema.fields };
         if (t != null and p.format_version == 3) mp.row = .{ .hwm = 0, .mat_id = row_id_column, .mat_version = row_seq_column, .keep = true };
         try dw.upsertCols(mp, arena);
         const none = try arena.create(fit.Layout);

@@ -170,7 +170,7 @@ pub const Writer = struct {
         const st = t.st;
         const base = (try delta.layoutOf(arena, st, t.root, st.files.values())).layout;
         const plan_schema = if (keepsRows(st)) (try delta.withRows(arena, st, base)).schema else base.schema;
-        const p = try write.plan(arena, t.root, .append, false, null, .snappy, plan_schema);
+        const p = try write.plan(arena, t.root, .append, false, null, null, plan_schema);
         p.snap = st;
         p.dml = .{ .op = t.op.verb(), .predicate = predicate };
         const width = plan_schema.fields.len;

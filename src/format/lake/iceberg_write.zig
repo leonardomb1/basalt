@@ -60,12 +60,13 @@ pub const Mode = enum { append, replace };
 /// How a write treats its table: `create` lets it make one (`format = 'iceberg'`),
 /// of `format_version` (2 by default; 3 upgrades an existing version 2 table),
 /// partitioned by `partition_by` and sorted by `sort_by` (an existing table's spec
-/// or order changed to them), `evolve` letting the rows change its schema.
+/// or order changed to them), `evolve` letting the rows change its schema. Without a
+/// `codec` its files take the one its properties name.
 pub const Options = struct {
     create: bool = false,
     partition_by: ?[]const []const u8 = null,
     sort_by: ?[]const []const u8 = null,
-    codec: codecs.Codec = .snappy,
+    codec: ?codecs.Codec = null,
     encodings: pqwrite.Encodings = .auto,
     evolve: Evolve = .keep,
     format_version: ?i64 = null,
@@ -118,6 +119,19 @@ fn propertiesOf(arena: std.mem.Allocator, entries: []const []const u8) ![]const 
         o.* = .{ .key = key, .value = std.mem.trim(u8, e[eq + 1 ..], " \t") };
     }
     return out;
+}
+
+/// The codec a table's Parquet data files are to have, by its name in the format.
+const codec_property = "write.parquet.compression-codec";
+
+/// The codec the properties a write sets name, or else the table's, `meta` its metadata;
+/// Snappy where they name none, or one basalt does not write.
+fn codecOf(set: []const Property, meta: ?std.json.ObjectMap) codecs.Codec {
+    const said = for (set) |p| {
+        if (std.mem.eql(u8, p.key, codec_property)) break p.value;
+    } else property(meta orelse return .snappy, codec_property) orelse return .snappy;
+    for ([_]codecs.Codec{ .zstd, .gzip, .uncompressed }) |c| if (std.ascii.eqlIgnoreCase(said, @tagName(c))) return c;
+    return .snappy;
 }
 
 /// The table property `key` of metadata `m`, as text.
@@ -366,7 +380,6 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
     if (o.format_version) |v| if (v < 2 or v > 3) return refuse("`format_version = {d}`: basalt writes Iceberg tables of format versions 2 and 3", .{v});
     const create = o.create;
     const partition_by = o.partition_by;
-    const codec = o.codec;
     const props = try propertiesOf(arena, o.properties orelse &.{});
     var meta: ?std.json.ObjectMap = null;
     var meta_version: u64 = 0;
@@ -381,7 +394,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             meta = l.metadata;
             meta_location = l.metadata_location;
         } else if (create) {
-            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.sort_by, o.format_version orelse 2, props));
+            const made = try s.createTable(try createBody(arena, s.ref.name, schema_in, partition_by, o.sort_by, o.format_version orelse 2, if (o.codec) |c| try std.mem.concat(arena, Property, &.{ &.{.{ .key = codec_property, .value = @tagName(c) }}, props }) else props));
             meta = made.metadata;
             meta_location = made.metadata_location;
             made_now = true;
@@ -458,7 +471,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
             .cols = cols,
             .parts = parts,
             .mode = mode,
-            .codec = codec,
+            .codec = o.codec orelse codecOf(props, m),
             .encodings = o.encodings,
             .by_catalog = by_catalog,
             .created = made_now,
@@ -494,7 +507,7 @@ pub fn plan(arena: std.mem.Allocator, target: []const u8, mode: Mode, o: Options
         .cols = cols,
         .parts = parts,
         .mode = mode,
-        .codec = codec,
+        .codec = o.codec orelse codecOf(props, null),
         .encodings = o.encodings,
         .by_catalog = false,
     };
@@ -2911,7 +2924,7 @@ fn newMetadata(arena: std.mem.Allocator, p: *const Plan, now: i64) !std.json.Obj
     if (p.order_id != 0) try orders.append(try orderValue(arena, p.order, p.cols, p.order_id));
     try m.put("sort-orders", .{ .array = orders });
     var props = std.json.ObjectMap.init(arena);
-    try props.put("write.parquet.compression-codec", .{ .string = @tagName(p.codec) });
+    try props.put(codec_property, .{ .string = @tagName(p.codec) });
     try m.put("properties", .{ .object = props });
     try setProperties(arena, &m, p.evolution.properties);
     try m.put("snapshots", .{ .array = std.json.Array.init(arena) });

@@ -175,7 +175,7 @@ const impls = struct {
         }
 
         pub fn options(in: targets.WriteOptionsIn) analyze.Error!analyze.WriteOptions {
-            return .{ .parquet = .{ .codec = in.codec, .encodings = in.encodings } };
+            return .{ .parquet = .{ .codec = in.codec orelse .snappy, .encodings = in.encodings } };
         }
     };
 

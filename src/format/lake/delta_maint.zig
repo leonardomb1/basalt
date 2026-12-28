@@ -151,7 +151,7 @@ pub fn optimize(gpa: std.mem.Allocator, arena: std.mem.Allocator, root: []const 
         break :blk if (keeps_rows) try delta.withRows(arena, st, l) else l;
     };
     const plan_schema = if (keeps_rows) (try delta.withRows(arena, st, fl.layout)).schema else fl.layout.schema;
-    const p = try write.plan(arena, root, .append, false, null, .snappy, plan_schema);
+    const p = try write.plan(arena, root, .append, false, null, null, plan_schema);
     p.optimize = true;
     const sink = try write.Sink.open(gpa, arena, p, opts);
     var g = Guard(*write.Sink).init(sink);

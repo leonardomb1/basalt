@@ -1863,3 +1863,51 @@ test "Delta commit: its timestamp and in-commit timestamp are the time it commit
         try testing.expect(try largestNumber(text, "\"inCommitTimestamp\":") >= written);
     }
 }
+
+/// The codecs of the Parquet data files under `root`, one letter a file, sorted.
+fn codecsIn(a: std.mem.Allocator, tmp: *testing.TmpDir, root: []const u8) ![]const u8 {
+    var dir = try tmp.dir.openDir(root, .{ .iterate = true });
+    defer dir.close();
+    var it = try dir.walk(a);
+    var out = std.array_list.Managed(u8).init(a);
+    while (try it.next()) |e| if (std.mem.endsWith(u8, e.basename, ".parquet") and std.mem.indexOf(u8, e.path, "_delta_log") == null) {
+        const r = try basalt.pqdecode.Reader.openProjected(a, try dir.realpathAlloc(a, e.path), null);
+        defer r.close();
+        try out.append(@tagName(r.md.row_groups[0].columns[0].meta.?.compression)[0]);
+    };
+    std.mem.sort(u8, out.items, {}, std.sort.asc(u8));
+    return out.items;
+}
+
+test "a lake write that names no codec keeps the table's: an append, a DELETE, a REPLACE and a compaction of zstd files write zstd" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "delta", "iceberg" }) |fmt| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try load(&tmp, try std.fmt.allocPrint(a, "LOAD INTO '$B/t/' WITH (format = '{s}', compression = 'zstd') AS SELECT id, grp, amt FROM '$B/a.csv';", .{fmt}), 1);
+        try load(&tmp, "LOAD INTO '$B/t/' AS SELECT id + 10 AS id, grp, amt FROM '$B/a.csv';", 1);
+        try testing.expectEqualStrings("zz", try codecsIn(a, &tmp, "t"));
+        try load(&tmp, try std.fmt.allocPrint(a, "CALL {s}_optimize('$B/t/');", .{fmt}), 1);
+        try testing.expectEqualStrings("zzz", try codecsIn(a, &tmp, "t"));
+        try load(&tmp, "LOAD INTO '$B/t/' WITH (compression = 'gzip') AS SELECT id + 20 AS id, grp, amt FROM '$B/a.csv';", 1);
+        try testing.expectEqualStrings("gzzz", try codecsIn(a, &tmp, "t"));
+        try load(&tmp, "DELETE FROM '$B/t/' WHERE id = 1;", 1);
+        try testing.expectEqualStrings("n,s\n8,107\n", try rows(a, &tmp, "SELECT COUNT(*) AS n, SUM(id) AS s FROM '$B/t/'"));
+        try load(&tmp, "LOAD INTO '$B/s/' WITH (format = 'delta') AS SELECT id FROM '$B/a.csv';", 1);
+        try testing.expectEqualStrings("s", try codecsIn(a, &tmp, "s"));
+    }
+}
+
+test "an Iceberg table's `write.parquet.compression-codec` property says how its files are compressed" {
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try load(&tmp, "LOAD INTO '$B/t/' WITH (format = 'iceberg', table_properties = 'write.parquet.compression-codec=ZSTD') AS SELECT id FROM '$B/a.csv';", 1);
+    try testing.expectEqualStrings("z", try codecsIn(a, &tmp, "t"));
+    try load(&tmp, "LOAD INTO '$B/t/' WITH (table_properties = 'write.parquet.compression-codec=brotli') AS SELECT id + 10 AS id FROM '$B/a.csv';", 1);
+    try testing.expectEqualStrings("sz", try codecsIn(a, &tmp, "t"));
+}

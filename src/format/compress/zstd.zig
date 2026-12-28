@@ -14,11 +14,11 @@ const std = @import("std");
 pub const Error = error{CorruptCompressedData} || std.mem.Allocator.Error;
 
 const bad = error.CorruptCompressedData;
-const block_max = 128 << 10;
+pub const block_max = 128 << 10;
 /// Bytes a copy may write past its end.
 const slop = 32;
 
-const magic = 0xFD2FB528;
+pub const magic = 0xFD2FB528;
 const skippable = 0x184D2A50;
 
 pub fn decompress(arena: std.mem.Allocator, src: []const u8, out: []u8) Error!void {
@@ -111,7 +111,7 @@ const Bits = struct {
 /// next state `next` plus `bits` bits.
 const Entry = packed struct(u64) { base: u32, next: u16, extra: u8, bits: u8 };
 
-const max_log = 9;
+pub const max_log = 9;
 
 const Table = struct {
     log: u8 = 0,
@@ -119,9 +119,9 @@ const Table = struct {
 };
 
 const ll_base = [36]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
-const ll_bits = [36]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+pub const ll_bits = [36]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 const ml_base = [53]u32{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539 };
-const ml_bits = [53]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+pub const ml_bits = [53]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 /// The largest offset code read: further back than any buffer decoded here reaches.
 const of_codes = 32;
 const of_base: [of_codes]u32 = blk: {
@@ -137,24 +137,35 @@ const of_bits: [of_codes]u8 = blk: {
 
 /// One of a sequence's three numbers: its codes' values, its largest table and the
 /// distribution it has when a block gives none.
-const Number = struct { base: []const u32, extra: []const u8, log: u4, default: []const i16, default_log: u4 };
+pub const Number = struct { base: []const u32, extra: []const u8, log: u4, default: []const i16, default_log: u4 };
 
-const literal_length = Number{ .base = &ll_base, .extra = &ll_bits, .log = 9, .default_log = 6, .default = &.{ 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1 } };
-const offset_code = Number{ .base = &of_base, .extra = &of_bits, .log = 8, .default_log = 5, .default = &.{ 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1 } };
-const match_length = Number{ .base = &ml_base, .extra = &ml_bits, .log = 9, .default_log = 6, .default = &.{ 1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1 } };
+pub const literal_length = Number{ .base = &ll_base, .extra = &ll_bits, .log = 9, .default_log = 6, .default = &.{ 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1 } };
+pub const offset_code = Number{ .base = &of_base, .extra = &of_bits, .log = 8, .default_log = 5, .default = &.{ 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1 } };
+pub const match_length = Number{ .base = &ml_base, .extra = &ml_bits, .log = 9, .default_log = 6, .default = &.{ 1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1 } };
 
 /// An FSE table's symbols laid out: for each state its symbol, the bits its next state
 /// takes and what they are added to.
 fn spread(norm: []const i16, log: u4, sym: []u8, bits: []u8, next: []u16) void {
     const size = @as(usize, 1) << log;
+    lay(norm, log, sym);
     var seen: [256]u16 = undefined;
+    for (norm, seen[0..norm.len]) |n, *x| x.* = @abs(n);
+    for (sym[0..size], bits[0..size], next[0..size]) |s, *b, *x| {
+        const k = seen[s];
+        seen[s] += 1;
+        const nb: u4 = log - std.math.log2_int(u16, k);
+        b.* = nb;
+        x.* = @intCast((@as(usize, k) << nb) - size);
+    }
+}
+
+/// The symbol of each state of the table `norm` describes.
+pub fn lay(norm: []const i16, log: u4, sym: []u8) void {
+    const size = @as(usize, 1) << log;
     var high = size;
     for (norm, 0..) |n, s| if (n == -1) {
         high -= 1;
         sym[high] = @intCast(s);
-        seen[s] = 1;
-    } else {
-        seen[s] = @intCast(n);
     };
     const step = (size >> 1) + (size >> 3) + 3;
     var at: usize = 0;
@@ -165,13 +176,6 @@ fn spread(norm: []const i16, log: u4, sym: []u8, bits: []u8, next: []u16) void {
             at = (at + step) & (size - 1);
             while (at >= high) at = (at + step) & (size - 1);
         }
-    }
-    for (sym[0..size], bits[0..size], next[0..size]) |s, *b, *x| {
-        const k = seen[s];
-        seen[s] += 1;
-        const nb: u4 = log - std.math.log2_int(u16, k);
-        b.* = nb;
-        x.* = @intCast((@as(usize, k) << nb) - size);
     }
 }
 
@@ -237,7 +241,7 @@ fn distribution(src: []const u8, norm: []i16, max: u4) Error!struct { n: usize, 
     return .{ .n = n, .log = @intCast(log), .len = (pos + 7) / 8 };
 }
 
-const huff_log = 11;
+pub const huff_log = 11;
 const Code = packed struct(u16) { bits: u8, sym: u8 };
 
 const State = struct {
@@ -718,7 +722,7 @@ const State = struct {
 
 /// What the reference library compressed into `testdata/zstd_*.zst`: words, rising
 /// numbers or runs of a byte, from one generator.
-fn sample(a: std.mem.Allocator, kind: enum { words, numbers, runs }, n: usize) ![]u8 {
+pub fn sample(a: std.mem.Allocator, kind: enum { words, numbers, runs }, n: usize) ![]u8 {
     const words = [16][]const u8{ "the", "quick", "final", "deposits", "sleep", "carefully", "é", "", "among", "requests", "packages", "of", "furiously", "0123456789", "ironic", "\n" };
     var out = std.array_list.Managed(u8).init(a);
     var x: u64 = 42;

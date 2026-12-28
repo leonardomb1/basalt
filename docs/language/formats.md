@@ -131,10 +131,13 @@ digits, INT64 to 18, FIXED_LEN_BYTE_ARRAY up to 38; past 38 digits (the engine's
 own ceiling) a value is refused rather than silently truncated.
 
 Pages are compressed with Snappy unless the sink says otherwise:
-`LOAD INTO 'orders.parquet' WITH (compression = 'gzip') AS ...` writes GZIP
-pages, smaller than Snappy's for somewhat more CPU (a fast DEFLATE level), and
-`compression = 'none'` leaves them uncompressed. `compression` is a Parquet
-sink's option only; any other target refuses it at plan time.
+`LOAD INTO 'orders.parquet' WITH (compression = 'zstd') AS ...` writes ZSTD
+pages, much smaller than Snappy's and written and read about as fast, the choice
+for files kept in or read from an object store; `compression = 'gzip'` writes GZIP
+pages, for a reader that knows no ZSTD (a fast DEFLATE level); and
+`compression = 'none'` leaves them uncompressed. `compression` is an option of a
+Parquet file and of a Delta or Iceberg table's data files; any other target but an
+[Avro file](#avro) refuses it at plan time.
 
 Each column chunk (a column's values in one row group) is encoded the way that
 makes it smallest, judged by its encoded size before the codec. A column whose
@@ -409,8 +412,9 @@ existing one's rows or commits would need what basalt does not backfill; and
 property (`delta.logRetentionDuration`, `delta.deletedFileRetentionDuration`, a
 property of your own) is set as given.
 
-Data files are `part-<uuid>.snappy.parquet` (`compression = 'gzip'` or `'none'`
-picks another codec), under Hive-style `col=value/` folders for a partitioned
+Data files are `part-<uuid>.snappy.parquet` (`compression = 'zstd'`, `'gzip'` or
+`'none'` picks another codec; a write that names none, a `DELETE`, an `UPDATE` or
+`delta_optimize` keeps the one the table's latest data file has in its name), under Hive-style `col=value/` folders for a partitioned
 table, escaped as Spark escapes them, NULL as `__HIVE_DEFAULT_PARTITION__`; the
 partition columns are not written into the files, as the log carries them. A
 partition value is written as the protocol serializes it, a `timestamp` in its
@@ -771,6 +775,11 @@ UPDATE 's3://lake/events/' SET kind = 'refund' WHERE amount < 0;
 CALL iceberg_optimize('lake.sales.orders');
 CALL iceberg_expire_snapshots('lake.sales.orders', 72);
 ```
+
+Data files are compressed as `compression` says, or, when a write names none, as the
+table's `write.parquet.compression-codec` property does (`zstd`, `gzip`, `snappy` or
+`uncompressed`; Snappy without it, or for a codec basalt does not write). A write that
+creates the table records its codec there.
 
 Each statement is one snapshot, committed the way the table is kept: a folder's
 table by writing its next `vN.metadata.json` only if none is there (and
@@ -1280,8 +1289,8 @@ append write — reads whole. `.xz` is not supported (std's decoder has the wron
 shape for this reader), nor is bzip2.
 
 `LOAD INTO 'orders.csv.gz'` writes gzip, at about `gzip -6`'s size, and `APPEND`
-adds a member to an existing one. Other codecs are refused at plan time: zstd
-output is not supported, and Parquet and Arrow compress their own pages
+adds a member to an existing one. Other codecs are refused at plan time: a zstd
+CSV file is not written, and Parquet and Arrow compress their own pages
 (`WITH (compression = ...)` picks Parquet's codec; a CSV file's comes from its
 suffix alone). A `.zip`
 is read only: `LOAD INTO 'x.zip'` and `LOAD INTO 'x.zip :: a.csv'` are refused

@@ -730,12 +730,24 @@ pub fn storeProblem(root: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The codec the last of the table's data files says in its name, as every writer names
+/// them, Snappy where it says none: what a write that asks for no codec keeps to.
+fn codecOf(st: *const delta.State) codecs.Codec {
+    const names = st.files.keys();
+    if (names.len == 0) return .snappy;
+    for (file_ends) |e| if (std.mem.endsWith(u8, names[names.len - 1], e[1])) return e[0];
+    return .snappy;
+}
+
+/// How a data file of each codec ends its name.
+const file_ends = [_]struct { codecs.Codec, []const u8 }{ .{ .snappy, ".snappy.parquet" }, .{ .gzip, ".gz.parquet" }, .{ .zstd, ".zstd.parquet" } };
+
 /// The write of `schema` into the table at `root`: the table as it stands, or,
 /// when `create` and there is none, the one this write makes. With no schema
 /// (`check` cannot always know it) only the table itself is judged. A column name
 /// that is not UTF-8 is refused: the log's JSON would hold it repaired while the
 /// Parquet files keep it raw, and the column would read back as all NULL.
-pub fn plan(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema) !*Plan {
+pub fn plan(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: ?codecs.Codec, schema_in: ?types.Schema) !*Plan {
     return planEvolving(arena, root, mode, create, partition_by, codec, schema_in, .keep);
 }
 
@@ -744,7 +756,7 @@ pub fn plan(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool
 /// writes NULL for the table's columns the rows lack; `overwrite`, under a
 /// REPLACE, gives the table the rows' schema whole, and `partition_by` (or the
 /// table's partitioning, if its columns remain) partitions it.
-pub fn planEvolving(arena: std.mem.Allocator, target: []const u8, mode: Mode, create_in: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+pub fn planEvolving(arena: std.mem.Allocator, target: []const u8, mode: Mode, create_in: bool, partition_by: ?[]const []const u8, codec: ?codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const unity = @import("unity_catalog.zig");
     if (unity.isUrl(target)) return planUnity(arena, target, mode, partition_by, codec, schema_in, evolve);
     return planAt(arena, target, mode, create_in, partition_by, codec, schema_in, evolve);
@@ -754,7 +766,7 @@ pub fn planEvolving(arena: std.mem.Allocator, target: []const u8, mode: Mode, cr
 /// through the catalog when it manages it; or, when the catalog has none of that
 /// name, a managed table this write creates at the location a staging table gives,
 /// with the protocol and properties the catalog asks of a managed table.
-fn planUnity(arena: std.mem.Allocator, url: []const u8, mode: Mode, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+fn planUnity(arena: std.mem.Allocator, url: []const u8, mode: Mode, partition_by: ?[]const []const u8, codec: ?codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const unity = @import("unity_catalog.zig");
     if (try unity.locate(arena, url)) |t| {
         const p = try planAt(arena, t.root, mode, false, partition_by, codec, schema_in, evolve);
@@ -783,13 +795,13 @@ fn planUnity(arena: std.mem.Allocator, url: []const u8, mode: Mode, partition_by
 
 /// `planIn`, a table a Unity Catalog manages committed through it, whatever path
 /// the write named it by.
-fn planAt(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+fn planAt(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: ?codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const p = try planIn(arena, root, mode, create, partition_by, codec, schema_in, evolve);
     if (@import("unity_catalog.zig").managedAt(root)) |m| p.unity = .{ .url = m.url, .uuid = m.uuid, .uri = m.uri, .managed = true };
     return p;
 }
 
-fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, codec: codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
+fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, partition_by: ?[]const []const u8, asked: ?codecs.Codec, schema_in: ?types.Schema, evolve: Evolve) !*Plan {
     const name = try msgfmt.allocPrint(arena, "Delta table `{s}`", .{root});
     if (storeProblem(root)) |why| return refuse("cannot write {s}: {s}", .{ name, why });
     if (schema_in) |s| for (s.fields) |f| if (!utf8.valid(f.name))
@@ -800,6 +812,7 @@ fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, 
     const p = try arena.create(Plan);
     if (!delta.hasVersions(listed, log_path)) {
         if (!create) return refuse("folder `{s}` holds no _delta_log/, so it is no Delta table; `WITH (format = 'delta')` creates one there", .{root});
+        const codec = asked orelse .snappy;
         p.* = .{ .name = name, .root = root, .mode = mode, .codec = codec, .snap = null, .cols = &.{}, .parts = &.{}, .data = &.{}, .schema_string = "" };
         if (schema_in) |schema| {
             p.* = try planCreate(arena, name, root, mode, partition_by, codec, schema);
@@ -808,6 +821,7 @@ fn planIn(arena: std.mem.Allocator, root: []const u8, mode: Mode, create: bool, 
     }
     const st = try delta.snapshot(arena, root, .{}, listed);
     try st.checkProtocol();
+    const codec = asked orelse codecOf(st);
     const fields = try tableFields(arena, name, st.schema_string orelse return refuse("{s} has no metaData action in its log", .{name}));
     try writable(st, fields, mode);
     if (evolve == .overwrite) {
@@ -1994,11 +2008,10 @@ pub const Sink = struct {
             if (v) |t| try escapePath(w, t) else try w.writeAll("__HIVE_DEFAULT_PARTITION__");
             try w.writeByte('/');
         }
-        try w.print("{s}-{s}{s}", .{ if (cdc) "cdc" else "part", &dlog.uuid(), switch (self.plan.codec) {
-            .snappy => ".snappy.parquet",
-            .gzip => ".gz.parquet",
-            else => ".parquet",
-        } });
+        const end = for (file_ends) |e| {
+            if (e[0] == self.plan.codec) break e[1];
+        } else ".parquet";
+        try w.print("{s}-{s}{s}", .{ if (cdc) "cdc" else "part", &dlog.uuid(), end });
         const rel = aw.written();
         const full = try std.mem.concat(a, u8, &.{ self.plan.root, rel });
         if (!objstore.isUrl(full)) if (std.fs.path.dirname(full)) |d| try std.fs.cwd().makePath(d);

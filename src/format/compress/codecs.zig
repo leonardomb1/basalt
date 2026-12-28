@@ -15,9 +15,9 @@
 //! LZO is effectively extinct in Parquet (parquet-mr dropped it). Both report
 //! `UnsupportedCodec` up front rather than failing obscurely mid-page.
 //!
-//! Writing is narrower than reading: Snappy, and GZIP through the in-repo DEFLATE
-//! writer at its fast level. std ships no zstd or lz4 compressor, and its flate
-//! `Compress` is unfinished in 0.15.2 (`drain` ends in `@panic("TODO")`); a writer
+//! Writing is narrower than reading: Snappy, ZSTD (`zstdwrite.zig`), and GZIP through
+//! the in-repo DEFLATE writer at its fast level. std ships no zstd compressor, and its
+//! flate `Compress` is unfinished in 0.15.2 (`drain` ends in `@panic("TODO")`); a writer
 //! asked for another codec fails up front instead of emitting an unreadable file.
 
 const std = @import("std");
@@ -26,6 +26,7 @@ const deflate = @import("deflate.zig");
 const inflate_mod = @import("../../base/inflate.zig");
 const varint = @import("../../base/varint.zig");
 const zstd = @import("zstd.zig");
+const zstdwrite = @import("zstdwrite.zig");
 
 pub const Codec = enum(i32) {
     uncompressed = 0,
@@ -483,7 +484,7 @@ test "a real stream decoded with the wrong expected length is corruption" {
 
 pub fn canCompress(c: Codec) bool {
     return switch (c) {
-        .uncompressed, .snappy, .gzip => true,
+        .uncompressed, .snappy, .gzip, .zstd => true,
         else => false,
     };
 }
@@ -494,6 +495,7 @@ pub fn compress(arena: std.mem.Allocator, codec: Codec, src: []const u8) Error![
         .uncompressed => arena.dupe(u8, src),
         .snappy => snappyCompress(arena, src),
         .gzip => gzipCompress(arena, src) catch Error.OutOfMemory,
+        .zstd => zstdwrite.compress(arena, src),
         else => unreachable,
     };
 }
@@ -667,9 +669,9 @@ test "compress refuses codecs without an encoder" {
     defer ar.deinit();
     const a = ar.allocator();
     try t.expect(supported(.gzip) and canCompress(.gzip));
-    try t.expect(supported(.zstd) and !canCompress(.zstd));
+    try t.expect(supported(.zstd) and canCompress(.zstd));
     try t.expect(supported(.lz4_raw) and !canCompress(.lz4_raw));
-    try t.expectError(Error.UnsupportedCodec, compress(a, .zstd, "x"));
+    try t.expectError(Error.UnsupportedCodec, compress(a, .lz4_raw, "x"));
 
     try t.expectEqualStrings("abc", try decompress(a, .uncompressed, try compress(a, .uncompressed, "abc"), 3));
 }

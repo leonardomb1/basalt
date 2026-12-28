@@ -52,6 +52,12 @@ check(
   "id,amount\n96,96\n193,96\n290,96\n",
 );
 
+db.query("LOAD INTO 'data/z.parquet' WITH (compression = 'zstd') AS SELECT range AS id, 'n' || CAST(range % 700 AS VARCHAR) AS s FROM RANGE(50000);");
+check(
+  "zstd parquet read back",
+  db.query("SELECT sum(id) AS t, count(DISTINCT s) AS d FROM 'data/z.parquet';"),
+  "t,d\n1249975000,700\n",
+);
 db.query("LOAD INTO 'data/hot.parquet' AS SELECT * FROM 'data/sales.csv' WHERE amount > 90;");
 check("parquet written", db.files().includes("data/hot.parquet"), true);
 check(

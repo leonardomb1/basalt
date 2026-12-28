@@ -566,7 +566,7 @@ fn runLengths(lens: []const u8, out: anytype) usize {
 /// Minimum-redundancy lengths (Moffat and Katajainen), cut to `max_bits` and made
 /// whole again as miniz does. Fewer than two symbols get two: a one-symbol code is
 /// incomplete and some decoders refuse it.
-fn buildLengths(freq: []u32, lens: []u8, max_bits: u5) void {
+pub fn buildLengths(freq: []u32, lens: []u8, max_bits: u5) void {
     var syms: [286]u16 = undefined;
     var n: usize = 0;
     for (freq, 0..) |f, i| if (f > 0) {

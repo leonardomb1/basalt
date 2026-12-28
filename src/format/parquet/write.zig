@@ -1953,8 +1953,8 @@ test "flba widths and big-endian two's complement match what readers expect" {
     try testing.expectEqual(@as(u8, 0x80), one[0]);
 }
 
-test "written files read back with the values and nulls intact, snappy or gzip" {
-    for ([_]codec.Codec{ .snappy, .gzip }) |cc| try writeReadBack(cc);
+test "written files read back with the values and nulls intact, whatever codec is written" {
+    for ([_]codec.Codec{ .snappy, .gzip, .zstd }) |cc| try writeReadBack(cc);
 }
 
 fn writeReadBack(cc: codec.Codec) !void {
@@ -2222,7 +2222,7 @@ test "a codec without an encoder is refused at open, before any bytes are writte
     const dir = try tmp.dir.realpathAlloc(a, ".");
     const path = try std.fs.path.join(a, &.{ dir, "x.parquet" });
     const schema = types.Schema{ .fields = &.{.{ .name = "a", .ty = types.Type.init(.int) }} };
-    try testing.expectError(codec.Error.UnsupportedCodec, Writer.open(a, path, schema, .zstd, .truncate));
+    try testing.expectError(codec.Error.UnsupportedCodec, Writer.open(a, path, schema, .lz4_raw, .truncate));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile("x.parquet"));
 }
 

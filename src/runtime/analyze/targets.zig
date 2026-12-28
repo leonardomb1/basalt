@@ -222,23 +222,24 @@ pub fn deltaTarget(w: ast.Write, hints: []const ast.Hint) bool {
     return (writeFormat(w, hints, &d) catch return false) == .delta;
 }
 
-/// A Parquet sink's page codec, `compression = 'snappy' | 'gzip' | 'none'`, snappy
-/// when unset; a Delta table's data files take it too, and an Avro file reads the
-/// key as `avroCodecFromHints` does. Any other target refuses it: a CSV file takes
-/// its codec from a `.gz` suffix.
-pub fn parquetCodecFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!pqcodec.Codec {
-    const s = hintText(hints, "compression") orelse return .snappy;
+/// A Parquet sink's page codec, `compression = 'snappy' | 'gzip' | 'zstd' |
+/// 'none'`, null when unset: snappy for a file, and for a Delta or Iceberg table the
+/// codec its data files have. An Avro file reads the key as `avroCodecFromHints` does.
+/// Any other target refuses it: a CSV file takes its codec from a `.gz` suffix.
+pub fn parquetCodecFromHints(w: ast.Write, hints: []const ast.Hint, diag: *Diag) Error!?pqcodec.Codec {
+    const s = hintText(hints, "compression") orelse return null;
     const file = std.mem.eql(u8, w.connector, "csv") and w.target.len > 0;
     const fmt = if (file) try writeFormat(w, hints, diag) else null;
     if (!file)
         return fail(diag, "`compression` applies to a Parquet or Avro file target only; a starrocks or doris load is compressed by the connection's `compression` option", .{});
-    if (fmt == .avro) return .snappy;
+    if (fmt == .avro) return null;
     if (fmt != .parquet and fmt != .delta and fmt != .iceberg)
         return fail(diag, "`compression` applies to a Parquet or Avro file target only; a CSV file is gzipped by a `.gz` suffix", .{});
     if (std.ascii.eqlIgnoreCase(s, "snappy")) return .snappy;
     if (std.ascii.eqlIgnoreCase(s, "gzip")) return .gzip;
+    if (std.ascii.eqlIgnoreCase(s, "zstd")) return .zstd;
     if (std.ascii.eqlIgnoreCase(s, "none")) return .uncompressed;
-    return fail(diag, "unknown Parquet compression `{s}` (snappy, gzip, none)", .{s});
+    return fail(diag, "unknown Parquet compression `{s}` (snappy, gzip, zstd, none)", .{s});
 }
 
 /// A Parquet sink's page encodings, `encodings = 'auto' | 'plain'`, auto when unset:
@@ -424,7 +425,7 @@ pub fn formatVersion(hints: []const ast.Hint, diag: *Diag) Error!?i64 {
 /// A Delta write's data file codec and, for a table it creates, its partition
 /// columns.
 pub const DeltaOptions = struct {
-    codec: pqcodec.Codec = .snappy,
+    codec: ?pqcodec.Codec = null,
     encodings: pqwrite.Encodings = .auto,
     partition_by: ?[]const []const u8 = null,
     evolve: @import("../../format/lake/delta_write.zig").Evolve = .keep,
@@ -481,7 +482,7 @@ pub const WriteOptionsIn = struct {
     arena: std.mem.Allocator,
     hints: []const ast.Hint,
     diag: *Diag,
-    codec: pqcodec.Codec,
+    codec: ?pqcodec.Codec,
     encodings: pqwrite.Encodings,
     shape: jsonwrite.Shape,
     names: xmlwrite.Names,

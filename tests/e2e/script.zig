@@ -2698,7 +2698,7 @@ test "check and run refuse alike: declarations out of place, bad connection opti
         .{ "LOAD INTO '$B/o.csv' UPSERT ON (a) AS SELECT 1 AS a;", "`UPSERT` needs a table to merge into" },
         .{ "LOAD INTO '$B/o.csv' WITH (bogus = 1) AS SELECT 1 AS a;", "unknown `LOAD INTO` option `bogus`" },
         .{ "LOAD INTO '$B/o.csv.gz' WITH (compression = 'gzip') AS SELECT 1 AS a;", "`compression` is an option of a Parquet file" },
-        .{ "LOAD INTO '$B/o.parquet' WITH (compression = 'zstd') AS SELECT 1 AS a;", "unknown Parquet compression `zstd`" },
+        .{ "LOAD INTO '$B/o.parquet' WITH (compression = 'brotli') AS SELECT 1 AS a;", "unknown Parquet compression `brotli` (snappy, gzip, zstd, none)" },
         .{ "LOAD INTO '$B/o.csv' WITH (encodings = 'plain') AS SELECT 1 AS a;", "`encodings` is an option of a Parquet file" },
         .{ "LOAD INTO '$B/o.avro' WITH (encodings = 'plain') AS SELECT 1 AS a;", "option `encodings` does not apply to an Avro file" },
         .{ "LOAD INTO '$B/o.parquet' WITH (encodings = 'delta') AS SELECT 1 AS a;", "unknown Parquet `encodings = 'delta'` ('auto', the default," },
@@ -2929,13 +2929,13 @@ test "a PARAM DEFAULT may be a negative number" {
     try std.testing.expectEqualStrings("n,f\n-5,-2.5\n", got);
 }
 
-test "a Parquet sink's `compression` picks gzip or no codec, and the file reads back whole" {
+test "a Parquet sink's `compression` picks gzip, zstd or no codec, and the file reads back whole" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const base = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(base);
-    for ([_][]const u8{ "'gzip'", "none", "'snappy'" }) |c| {
+    for ([_][]const u8{ "'gzip'", "none", "'snappy'", "'zstd'" }) |c| {
         const script = try std.fmt.allocPrint(alloc,
             \\LOAD INTO '{s}/p.parquet' WITH (compression = {s}) AS SELECT range AS id, 'n' || CAST(range % 7 AS VARCHAR) AS s FROM RANGE(5000);
             \\LOAD INTO '{s}/out.csv' AS SELECT COUNT(*) AS n, SUM(id) AS t, COUNT(DISTINCT s) AS d FROM '{s}/p.parquet';
