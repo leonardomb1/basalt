@@ -353,7 +353,7 @@ test "a file in the order of a key is grouped a row group at a time, keys two of
     }
 }
 
-test "a footer whose statistics do not hold the rows never splits a group: the file is grouped as if it had none, or refused once groups were written" {
+test "a footer whose statistics do not hold the rows never splits a group, one of NULL among them: the file is grouped as if it had none, wherever the groups go" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -391,11 +391,42 @@ test "a footer whose statistics do not hold the rows never splits a group: the f
         const before = by_row_group.load(.monotonic);
         for ([_]usize{ 1, 4 }) |j| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, j, .{}));
         try testing.expectEqual(before, by_row_group.load(.monotonic));
-        const script = try msgfmt.allocPrint(a, "LOAD INTO '{s}/x.csv' AS SELECT k, COUNT(*) AS c FROM {s} GROUP BY k;", .{ base, input });
-        var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
-        var diag = env_mod.Diag{};
-        try testing.expectError(error.KeysPastStatistics, run(testing.allocator, try parser.parseSource(a, script, &pd), .{ .threads = 4, .log = .{ .quiet = true, .summary = .none } }, &diag));
-        try testing.expect(std.mem.indexOf(u8, diag.msg, "footer is wrong") != null);
+        try sameHoweverRead(a, tmp.dir, base, input, want);
+    }
+
+    const text = types.Schema{ .fields = &.{ .{ .name = "k", .ty = types.Type.init(.string).asNullable() }, .{ .name = "v", .ty = types.Type.init(.int) } } };
+    var bs = [_]column.Builder{ column.Builder.init(a, text.fields[0].ty), column.Builder.init(a, text.fields[1].ty) };
+    const nulls = 1234;
+    for (0..3 * 2000) |i| {
+        try bs[0].append(if (i / 2000 < 2 and i % 2000 < nulls) .null else .{ .string = try msgfmt.allocPrint(a, "key {d:0>6}", .{i / 3}) });
+        try bs[1].append(.{ .int = @intCast(i % 10) });
+    }
+    var cols = [_]column.Column{ try bs[0].finish(), try bs[1].finish() };
+    var w = try pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), text, .snappy, .truncate);
+    w.group_rows = 2000;
+    try w.writeBatch(a, .{ .schema = &text, .columns = &cols, .len = 3 * 2000 });
+    try w.close();
+    const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+    const want = try resultOf(a, tmp.dir, base, input, "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM $IN GROUP BY k ORDER BY k", 4, .{});
+    const bytes = try tmp.dir.readFileAlloc(a, "in.parquet", 1 << 24);
+    const footer = bytes[bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little) ..];
+    try testing.expectEqual(2, std.mem.replace(u8, footer, &.{ 0x80 | (2 * nulls & 0x7f), 2 * nulls >> 7 }, &.{ 0x80, 0 }, footer));
+    try tmp.dir.writeFile(.{ .sub_path = "in.parquet", .data = bytes });
+    try sameHoweverRead(a, tmp.dir, base, input, want);
+}
+
+/// The groups of `input`'s column `k`, ordered, written as they come and read by another
+/// query, are those of `want`.
+fn sameHoweverRead(a: std.mem.Allocator, dir: std.fs.Dir, base: []const u8, input: []const u8, want: []const u8) !void {
+    const groups = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM $IN GROUP BY k";
+    const lines = try sortedLines(a, want);
+    for ([_]usize{ 1, 4 }) |j| {
+        try testing.expectEqualStrings(want, try resultOf(a, dir, base, input, groups ++ " ORDER BY k", j, .{}));
+        const got = try sortedLines(a, try resultOf(a, dir, base, input, groups, j, .{}));
+        try testing.expectEqual(lines.len, got.len);
+        for (lines, got) |x, y| try testing.expectEqualStrings(x, y);
+        const count = try resultOf(a, dir, base, input, "SELECT COUNT(*) AS n FROM (" ++ groups ++ ") q", j, .{});
+        try testing.expectEqual(std.mem.count(u8, want, "\n") - 1, try std.fmt.parseInt(usize, std.mem.trim(u8, count["n".len..], "\r\n"), 10));
     }
 }
 

@@ -1433,13 +1433,14 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
 /// `f` folded a row group at a time, its tail run over each one's groups, where the file
 /// is in the order of a key (`grouped.zig`); false for any other, or a tail only one lane
 /// can run, nothing written. A footer found not to hold is known before anything is
-/// written, but where the groups are written as they come; `after` then says how many rows
-/// were read by that time.
+/// written, `after` saying how many rows were read by that time; where the groups are
+/// written as they come it is looked into first.
 fn byRowGroup(env: *Env, f: Fold) !union(enum) { written, not, after: u64 } {
     const over = (try grouped.shapeOver(env.arena, f.shape.agg, f.shape.tail)) orelse return .not;
     const p: Pipeline = .{ .m = f.m, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = env.rows_read, .read_at = f.read_at, .reads = try readBy(env.arena, f.la, true), .texts = try readBy(env.arena, f.la, false) };
     const g = (try grouped.plan(env, p, f.la.serial())) orelse return .not;
     defer g.deinit();
+    if (over == .map and !try g.holds(env, f.opts.lanes())) return .not;
     g.groups.best = try bestOver(env.arena, f.la, f.shape.tail);
     const read0 = env.rows_read.load(.monotonic);
     const mark = if (env.profile) |pr| pr.mark() else 0;

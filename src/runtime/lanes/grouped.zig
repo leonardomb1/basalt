@@ -11,13 +11,16 @@
 //! are kept aside by the unit that has a part of them, put together in the order of the
 //! units, and handed on as one unit more, the last. A footer that says what does not hold
 //! is found out while its rows are folded (`error.KeysPastStatistics`), and the aggregate
-//! then folded as if it had said nothing.
+//! then folded as if it had said nothing. Where the groups are written as they come, which
+//! none of them can be taken back from, the key's column is read by itself first (`holds`).
 
 const std = @import("std");
 const Batch = @import("../../exec/batch.zig").Batch;
 const Env = @import("../env.zig").Env;
 const LaneJoin = @import("join.zig").LaneJoin;
+const LaneMem = @import("../parallel.zig").LaneMem;
 const Morsels = @import("morsels.zig").Morsels;
+const ParallelSink = @import("morsels.zig").ParallelSink;
 const OneBatch = @import("../connect.zig").OneBatch;
 const Pipeline = @import("morsels.zig").Pipeline;
 const Profile = @import("../../exec/profile.zig").Profile;
@@ -28,6 +31,8 @@ const Stats = @import("../env.zig").Stats;
 const Value = @import("../../exec/value.zig").Value;
 const ast = @import("../../lang/ast.zig");
 const chainOver = @import("morsels.zig").chainOver;
+const column = @import("../../exec/column.zig");
+const drive = @import("morsels.zig").drive;
 const driver = @import("../../exec/driver.zig");
 const eval = @import("../../exec/eval.zig");
 const keyhash = @import("../../exec/keyhash.zig");
@@ -44,6 +49,7 @@ const runParallelMap = @import("map.zig").runParallelMap;
 const runParallelSort = @import("sort.zig").runParallelSort;
 const runParallelTopN = @import("topn.zig").runParallelTopN;
 const topn = @import("topn.zig");
+const schemaPtr = @import("../env.zig").schemaPtr;
 const shape_of = @import("shape.zig").classify;
 const types = @import("../../lang/types.zig");
 
@@ -168,6 +174,8 @@ const Ends = struct {
     lo: ?Value = null,
     hi: ?Value = null,
     nulls: bool = false,
+    /// Whether it has a NULL at all, shared or not.
+    has_null: bool = false,
     range: ?pqdecode.MinMax = null,
 
     fn any(self: Ends) bool {
@@ -188,9 +196,69 @@ const Ends = struct {
 
     /// Whether a key may be `v` by the footer.
     fn allows(self: Ends, v: Value) bool {
-        if (v == .null) return true;
+        if (v == .null) return self.has_null;
         const r = self.range orelse return false;
         return (pqdecode.orderOf(v, r.min) orelse return false) != .lt and (pqdecode.orderOf(v, r.max) orelse return false) != .gt;
+    }
+
+    /// `allows` for every row of `c`, a dictionary's entries standing for its rows.
+    fn allowsAll(self: Ends, c: column.Column) bool {
+        const none = c.validity.allSet(c.len);
+        if (!none and !self.has_null) return false;
+        if (c.dict) |d| return self.allowsText([]const []const u8, d.values, d.values.len, null);
+        const r = self.range orelse return for (0..c.len) |i| {
+            if (c.validity.get(i)) break false;
+        } else true;
+        switch (c.data) {
+            inline .i64, .i32 => |xs| {
+                const lo = whole(r.min) orelse return false;
+                const hi = whole(r.max) orelse return false;
+                var past: u1 = 0;
+                for (xs[0..c.len]) |x| past |= @intFromBool(x < lo) | @intFromBool(x > hi);
+                if (past == 0 or none) return past == 0;
+                return for (xs[0..c.len], 0..) |x, i| {
+                    if ((x < lo or x > hi) and c.validity.get(i)) break false;
+                } else true;
+            },
+            .bytes => |t| return self.allowsText(column.Bytes, t, c.len, if (none) null else c.validity),
+            else => return for (0..c.len) |i| {
+                if (!self.allows(c.getValue(i))) break false;
+            } else true,
+        }
+    }
+
+    fn whole(v: Value) ?i64 {
+        return switch (v) {
+            .int, .timestamp, .time => |x| x,
+            .date => |x| x,
+            else => null,
+        };
+    }
+
+    /// Text is told by its first bytes, compared whole only where these are a bound's own.
+    fn allowsText(self: Ends, comptime T: type, texts: T, n: usize, valid: ?column.Bitmap) bool {
+        const r = self.range orelse return n == 0;
+        if (r.min != .string or r.max != .string) return false;
+        const lo = r.min.string;
+        const hi = r.max.string;
+        const first = head(lo);
+        const last = head(hi);
+        for (0..n) |i| {
+            if (valid) |v| if (!v.get(i)) continue;
+            const t = if (T == column.Bytes) texts.at(i) else texts[i];
+            const p = head(t);
+            if (p > first and p < last) continue;
+            if (std.mem.order(u8, t, lo) == .lt or std.mem.order(u8, t, hi) == .gt) return false;
+        }
+        return true;
+    }
+
+    /// The first bytes of `t` as a number that orders as they do, zeros past its end.
+    inline fn head(t: []const u8) u64 {
+        if (t.len >= 8) return std.mem.readInt(u64, t[0..8], .big);
+        var b = [_]u8{0} ** 8;
+        @memcpy(b[0..t.len], t);
+        return std.mem.readInt(u64, &b, .big);
     }
 };
 
@@ -304,6 +372,27 @@ pub const RowGroups = struct {
         return out[0..w];
     }
 
+    /// Whether the key's values lie where the footer says, by a read of its column alone;
+    /// false for a file read over the network, which that would ask for twice.
+    pub fn holds(self: *const RowGroups, env: *Env, lanes: usize) !bool {
+        var pq = self.p.m.parquet;
+        if (pq.max_lanes != std.math.maxInt(usize)) return false;
+        const arena = env.arena;
+        const want = try arena.dupe([]const u8, &.{self.name});
+        const like = try pqdecode.Reader.openAgain(arena, pq.like.?, want);
+        defer like.close();
+        pq.like = like;
+        pq.project = want;
+        pq.src_schema = try schemaPtr(arena, like.schema);
+        pq.codes_only = &.{};
+        pq.tally = null;
+        const m = Morsels{ .parquet = pq };
+        var unseen = obs.RowCounter{};
+        var held = Held{ .ends = self.ends };
+        _ = drive(arena, .{ .m = &m, .recs = &.{}, .errctx = null, .rows_read = &unseen, .reads = &.{0}, .texts = &.{} }, .{ .ptr = &held, .vtable = &Held.vtable }, lanes) catch |e| return if (e == error.KeysPastStatistics) false else e;
+        return true;
+    }
+
     fn pastFooter(self: *const RowGroups) anyerror {
         var text: [512]u8 = undefined;
         return eval.explain(error.KeysPastStatistics, msgfmt.bufPrint(&text, "`{s}` has values past the least or the greatest its row group's statistics give, so the file's footer is wrong: write the file again, or group by an expression over the column", .{self.name}) catch "the file's statistics are wrong");
@@ -361,6 +450,33 @@ pub const RowGroups = struct {
             try u.all();
         }
     }
+};
+
+/// Reads a column of row groups for `RowGroups.holds`.
+const Held = struct {
+    ends: []const Ends,
+
+    const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
+
+    fn initLocal(_: *anyopaque, mem: *LaneMem) anyerror!*anyopaque {
+        return mem;
+    }
+
+    fn sink(ptr: *anyopaque, local: *anyopaque, i: usize, chain: op.Op, _: *const usize) anyerror!void {
+        const self: *const Held = @ptrCast(@alignCast(ptr));
+        const mem: *LaneMem = @ptrCast(@alignCast(local));
+        var told: u64 = 0;
+        while (try chain.next(mem.batch.allocator())) |b| : (_ = mem.batch.reset(.retain_capacity)) {
+            const c = b.columns[0];
+            const id = if (c.dict) |d| d.id else 0;
+            if (id != 0 and id == told and (self.ends[i].has_null or c.validity.allSet(c.len))) continue;
+            if (!self.ends[i].allowsAll(c)) return error.KeysPastStatistics;
+            told = id;
+        }
+    }
+
+    fn combine(_: *anyopaque, _: *anyopaque) anyerror!void {}
+    fn finalize(_: *anyopaque) anyerror!void {}
 };
 
 /// The part of the memory the groups of one row group may take, whatever the lanes, for the
@@ -435,7 +551,7 @@ fn parted(arena: std.mem.Allocator, like: *const pqdecode.Reader, pq: @FieldType
     var with_null: usize = 0;
     for (pq.items, ends, 0..) |it, *e, i| {
         const span = pqdecode.groupsSpan(like, name, it.rg, it.rg_end orelse return null) orelse return null;
-        e.* = .{ .nulls = span.nulls, .range = span.range };
+        e.* = .{ .nulls = span.nulls, .has_null = span.nulls, .range = span.range };
         with_null += @intFromBool(span.nulls);
         const r = span.range orelse continue;
         if (!tells(kind, r.min) or !tells(kind, r.max)) return null;
