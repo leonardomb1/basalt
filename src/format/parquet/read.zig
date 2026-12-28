@@ -161,8 +161,12 @@ pub const Reader = struct {
     path: []const u8 = "",
     /// The current row group's chunks, fetched in a few coalesced ranges.
     held: []const Held = &.{},
-    /// Fetches the row groups after the one read, for every reader of the file.
+    /// Fetches the row groups after the one read, for every reader of the file, which is
+    /// the `nth` of its files; `alone` where this is that file's only reader, which ends
+    /// it there on closing.
     ahead: ?*Ahead = null,
+    nth: usize = 0,
+    alone: bool = false,
     /// Set when the file is one of a table's whose schema governs it (`fit.zig`).
     fit: ?*const Fit = null,
     /// The rows the table deletes from this file, loaded into `deleted` when the
@@ -291,6 +295,7 @@ pub const Reader = struct {
             .boundaries = like.boundaries,
             .path = path,
             .ahead = like.ahead,
+            .nth = like.nth,
             .positions = like.positions,
             .firsts = like.firsts,
         };
@@ -496,6 +501,11 @@ pub const Reader = struct {
         return &self.deleted.?;
     }
 
+    /// Loads the rows the table deletes from this file, for the readers made after it.
+    pub fn loadDeletes(self: *Reader) !void {
+        if (self.deletes) |d| _ = try self.deletedRows(d);
+    }
+
     /// Each row group's first row in the whole file (`firsts`), computed once;
     /// returns the file's row count. Counts that are negative or sum past u64 make
     /// the file corrupt.
@@ -554,13 +564,13 @@ pub const Reader = struct {
             .ruled_out => return null,
             .none => {},
         };
-        return try self.fetchGroup(arena, self.md.row_groups[gi], self.leaves);
+        return try self.fetchGroup(arena, self.md.row_groups[gi], self.leaves, hole_limit);
     }
 
-    /// Fetches the chunks of `g` for `leaves` as a few ranges, adjacent and nearby
-    /// chunks merged into one: each request over a network costs a round trip and
+    /// Fetches the chunks of `g` for `leaves` as a few ranges, chunks no more than `hole`
+    /// bytes apart merged into one: each request over a network costs a round trip and
     /// restarts a cold transfer, so one range per chunk ran several times slower.
-    pub fn fetchGroup(self: *const Reader, arena: std.mem.Allocator, g: parquet.RowGroup, leaves: []const Leaf) ![]const Held {
+    pub fn fetchGroup(self: *const Reader, arena: std.mem.Allocator, g: parquet.RowGroup, leaves: []const Leaf, hole: u64) ![]const Held {
         var spans = std.array_list.Managed([2]u64).init(arena);
         for (leaves) |lf| {
             if (lf.chunk_idx >= g.columns.len) return Error.CorruptParquetPage;
@@ -581,7 +591,7 @@ pub const Reader = struct {
             const lo = spans.items[i][0];
             var hi = spans.items[i][1];
             i += 1;
-            while (i < spans.items.len and spans.items[i][0] <= hi + hole_limit and @max(hi, spans.items[i][1]) - lo <= range_cap) : (i += 1)
+            while (i < spans.items.len and spans.items[i][0] <= hi + hole and @max(hi, spans.items[i][1]) - lo <= range_cap) : (i += 1)
                 hi = @max(hi, spans.items[i][1]);
             try held.append(.{ .start = lo, .bytes = try self.src.range(arena, lo, @intCast(hi - lo)) });
         }
@@ -629,6 +639,7 @@ pub const Reader = struct {
 
     pub fn close(self: *Reader) void {
         self.src.close();
+        if (self.alone) self.ahead.?.done(self.nth);
     }
 
     pub fn source(self: *Reader) driver.Source {

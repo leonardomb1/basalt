@@ -3,6 +3,7 @@
 //! open Parquet reader.
 
 const Env = @import("../env.zig").Env;
+const Lead = @import("morsels.zig").Lead;
 const PqItem = @import("morsels.zig").PqItem;
 const PqMorsels = @import("morsels.zig").PqMorsels;
 const groupRows = @import("morsels.zig").groupRows;
@@ -37,6 +38,7 @@ const recordsOf = @import("../plan/estimate.zig").recordsOf;
 const types = @import("../../lang/types.zig");
 const Threshold = @import("../../exec/value.zig").Threshold;
 const copies = @import("../../store/copies.zig");
+const isRemote = @import("../../format/bytes.zig").isRemote;
 
 /// One open Parquet reader as a lane source, its row groups read in batches of
 /// `Batch.max_rows`. `own` says whether closing the source closes the reader and gives
@@ -157,6 +159,7 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
         .src_schema = try schemaPtr(arena, schema),
         .max_lanes = if (!remote or here) std.math.maxInt(usize) else if (sftp.isUrl(path)) 4 else 8,
         .check_in_lane = remote and root != null,
+        .lead = if (remote and root != null) try leadOf(env, path) else null,
         .like = like,
         .codes_only = try codesOnlyColumns(arena, push_stages),
     } };
@@ -170,6 +173,14 @@ fn readColumns(env: *Env, rd: ast.Read, hints: ?[]const ast.Hint, push_stages: [
         if (try @import("../plan.zig").readProjection(env, rd, h, push_stages)) |p| return p;
     } else if (try projectedColumns(env, push_stages)) |p| return p;
     return if (rd.cols.len > 0) @constCast(rd.cols) else null;
+}
+
+/// What reads the files of `path`, a morsel each, ahead of the lanes over HTTP.
+fn leadOf(env: *Env, path: []const u8) !?*Lead {
+    if (!isRemote(path)) return null;
+    const l = try env.arena.create(Lead);
+    l.* = .{};
+    return if (try pqheld.keepAhead(env, &l.ahead)) l else null;
 }
 
 /// Live files per lane at which a local table splits at files rather than row
@@ -222,6 +233,7 @@ fn tableSplit(env: *Env, layout: *const pqdecode.Layout, path: []const u8, rd: a
         .max_lanes = if (!remote) std.math.maxInt(usize) else if (sftp.isUrl(path)) 4 else 8,
         .layout = layout,
         .view = view,
+        .lead = if (remote) try leadOf(env, path) else null,
         .codes_only = try codesOnlyColumns(arena, push_stages),
     } };
 }

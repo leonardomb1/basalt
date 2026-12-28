@@ -124,6 +124,13 @@ pub fn open(env: *Env, path: []const u8, project: ?[]const []const u8) !*pqdecod
     return pqdecode.Reader.openProjected(env.arena, path, project);
 }
 
+/// Has `a` closed with the files of the statement; false where it keeps none.
+pub fn keepAhead(env: *Env, a: *pqdecode.Ahead) !bool {
+    const files = env.pipe.pq_files orelse return false;
+    try files.aheads.append(env.arena, a);
+    return true;
+}
+
 /// The columns of the Parquet file `path` names over a network, by the footer its read
 /// goes on from; null when it is no such file or could not be read.
 pub fn schema(env: *Env, path: []const u8) ?types.Schema {

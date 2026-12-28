@@ -4,7 +4,10 @@
 const Batch = @import("../../exec/batch.zig").Batch;
 const Bound = @import("stats.zig").Bound;
 const KeyBound = @import("stats.zig").KeyBound;
+const Ahead = @import("ahead.zig").Ahead;
 const Bytes = @import("../bytes.zig").Bytes;
+const copies = @import("../../store/copies.zig");
+const isRemote = @import("../bytes.zig").isRemote;
 const trace = @import("../../base/iotrace.zig");
 const Error = @import("read.zig").Error;
 const Layout = @import("fit.zig").Layout;
@@ -39,6 +42,10 @@ pub const Folder = struct {
     layout: ?*const Layout = null,
     view: ?*const View = null,
     noted: bool = false,
+    /// Opens and reads the files of a folder over HTTP ahead of this one, from the first
+    /// opened by `next` on.
+    ahead: Ahead = .{},
+    led: bool = false,
 
     pub fn open(arena: std.mem.Allocator, root: []const u8, files: []const []const u8, project: ?[]const []const u8) !*Folder {
         if (files.len == 0) return error.EmptyFolder;
@@ -82,8 +89,8 @@ pub const Folder = struct {
             if (self.i >= self.files.len) return null;
             const path = self.files[self.i];
             self.i += 1;
-            if (self.layout) |lay| {
-                self.cur = try lay.open(self.arena, self.view.?, self.i - 1, self.bounds) orelse continue;
+            if (self.layout != null) {
+                self.cur = try self.openNext(self.i - 1) orelse continue;
                 if (!self.noted) if (self.tally) |t| {
                     self.noted = true;
                     driver.ScanTally.add(&t.columns_read, self.cur.?.leaves.len);
@@ -91,13 +98,30 @@ pub const Folder = struct {
                 };
                 continue;
             }
-            const r = try Reader.openProjected(self.arena, path, self.project);
+            const r = (try self.openNext(self.i - 1)).?;
             if (self.mismatch(r.schema)) |why| {
                 r.close();
                 return eval.explain(error.ParquetFolderMismatch, mismatchMessage(self.arena, self.root, path, self.files[0], why));
             }
             self.cur = r;
         }
+    }
+
+    fn openNext(self: *Folder, i: usize) !?*Reader {
+        if (!self.led) {
+            self.led = true;
+            if (self.files.len - i > 1 and isRemote(self.files[i]) and !copies.serves(self.files[i]))
+                try self.ahead.ofFiles(self.files.len, i, .{ .ctx = self, .open = openAt });
+        }
+        return if (self.ahead.files.len > 0) self.ahead.reader(i, self.arena) else openAt(self, self.arena, i);
+    }
+
+    fn openAt(ctx: *const anyopaque, arena: std.mem.Allocator, i: usize) anyerror!?*Reader {
+        const self: *const Folder = @ptrCast(@alignCast(ctx));
+        const r = if (self.layout) |lay| try lay.open(arena, self.view.?, i, self.bounds) orelse return null else try Reader.openProjected(arena, self.files[i], self.project);
+        r.bounds = self.bounds;
+        r.keys = self.keys;
+        return r;
     }
 
     fn mismatch(self: *Folder, got: types.Schema) ?[]const u8 {
@@ -107,6 +131,7 @@ pub const Folder = struct {
     pub fn close(self: *Folder) void {
         if (self.cur) |r| r.close();
         self.cur = null;
+        if (self.ahead.files.len > 0) self.ahead.close();
     }
 
     pub fn source(self: *Folder) driver.Source {

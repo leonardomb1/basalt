@@ -507,7 +507,13 @@ fn initBrief() void {
 fn initShared() void {
     shared_client = initClient(platform.gpa);
     shared_client.io_timeout_s = silent_s;
+    shared_client.connection_pool.free_size = kept_connections;
 }
+
+/// The connections kept open between requests: at least as many as a read-ahead has
+/// under way (`format/parquet/ahead.zig`), as one more is closed when its request ends
+/// and made again for the next.
+const kept_connections = 128;
 
 /// How long a ranged read, a listing or a HEAD waits for a server's next byte.
 pub const silent_s = 30;

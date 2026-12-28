@@ -432,6 +432,53 @@ pub const PqMorsels = struct {
     /// A table's files, each opened fitted to `view`, the table's projected columns.
     layout: ?*const pqdecode.Layout = null,
     view: ?*const pqdecode.View = null,
+    /// Opens and reads the files ahead of the lanes, where they come over HTTP and each
+    /// is a morsel.
+    lead: ?*Lead = null,
+
+    /// The file of item `i` opened on `scratch`, null when its bounds rule it out.
+    fn openFile(m: *const PqMorsels, scratch: std.mem.Allocator, i: usize) !?*pqdecode.Reader {
+        const file = m.items[i].file;
+        if (m.layout) |lay| return lay.open(scratch, m.view.?, file, m.bounds);
+        const path = m.files[file];
+        const r = if (m.like) |l| try pqdecode.Reader.openLike(scratch, path, l) else try pqdecode.Reader.openProjected(scratch, path, m.project);
+        if (m.check_in_lane and file != 0) if (pqdecode.schemaMismatch(scratch, m.src_schema.*, r.schema, m.project)) |why| {
+            r.close();
+            return eval.explain(error.ParquetFolderMismatch, pqdecode.mismatchMessage(scratch, m.root orelse "", path, m.files[0], why));
+        };
+        return r;
+    }
+};
+
+/// The read-ahead of files that are a morsel each, opened as the first lane to ask for
+/// one has them (`m`): a pass that filters otherwise opens its own.
+pub const Lead = struct {
+    ahead: pqdecode.Ahead = .{},
+    lock: std.Thread.Mutex = .{},
+    m: ?PqMorsels = null,
+
+    fn reader(self: *Lead, m: *const PqMorsels, scratch: std.mem.Allocator, i: usize) !?*pqdecode.Reader {
+        const mine = blk: {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.m == null) {
+                self.m = m.*;
+                try self.ahead.ofFiles(m.items.len, 0, .{ .ctx = self, .open = open });
+            }
+            const x = &self.m.?;
+            break :blk x.items.ptr == m.items.ptr and x.bounds.ptr == m.bounds.ptr and x.keys.ptr == m.keys.ptr and x.view == m.view;
+        };
+        return if (mine) self.ahead.reader(i, scratch) else m.openFile(scratch, i);
+    }
+
+    fn open(ctx: *const anyopaque, arena: std.mem.Allocator, i: usize) anyerror!?*pqdecode.Reader {
+        const self: *const Lead = @ptrCast(@alignCast(ctx));
+        const m = &self.m.?;
+        const r = try m.openFile(arena, i) orelse return null;
+        r.bounds = m.bounds;
+        r.keys = m.keys;
+        return r;
+    }
 };
 
 /// A Parquet morsel: row groups `rg` to `rg_end` of a file (the whole file when null),
@@ -450,18 +497,8 @@ pub fn openItem(m: *const PqMorsels, scratch: std.mem.Allocator, held: *?HeldFil
         held.* = null;
     };
     if (held.* == null) {
-        const path = m.files[it.file];
-        if (m.layout) |lay| {
-            const r = try lay.open(scratch, m.view.?, it.file, m.bounds) orelse return null;
-            held.* = .{ .file = it.file, .r = r };
-            return positioned(m, r, it);
-        }
-        const r = if (m.like) |l| try pqdecode.Reader.openLike(scratch, path, l) else try pqdecode.Reader.openProjected(scratch, path, m.project);
-        if (m.check_in_lane and it.file != 0) if (pqdecode.schemaMismatch(scratch, m.src_schema.*, r.schema, m.project)) |why| {
-            r.close();
-            return eval.explain(error.ParquetFolderMismatch, pqdecode.mismatchMessage(scratch, m.root orelse "", path, m.files[0], why));
-        };
-        held.* = .{ .file = it.file, .r = r };
+        const r = try if (m.lead) |l| l.reader(m, scratch, i) else m.openFile(scratch, i);
+        held.* = .{ .file = it.file, .r = r orelse return null };
     }
     return positioned(m, held.*.?.r, it);
 }

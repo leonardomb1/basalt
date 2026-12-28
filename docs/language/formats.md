@@ -110,7 +110,10 @@ always the whole footer, or all of a smaller file, then read with no other. The
 chunks a row group needs are fetched together, nearby ones in one request, and
 under `-j` a file with several row groups is read on lanes, each over its own
 connection, as a local file is. From the second row group read on, those after it
-are asked for while the lanes decode, up to 64 of them or 64 MB. Where the filters
+are asked for while the lanes decode, up to 64 of them or 64 MB. So are those of a
+folder's, a Delta or an Iceberg table's files over HTTP, all its files together: each
+lane reads a file, at any `-j`, and the next files are opened and read before a lane
+comes to them. Where the filters
 compare columns with constants (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`) and the
 other columns hold more than 64 MB, the first of those row groups also tell how many
 hold no row that passes; when enough do, the filters' columns are asked for alone from

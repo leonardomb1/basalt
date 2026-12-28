@@ -213,6 +213,11 @@ pub const Bytes = union(enum) {
         };
     }
 
+    /// The bytes of it kept in memory for its readers.
+    pub fn held(self: Bytes) u64 {
+        return if (self == .remote) self.remote.here.len else 0;
+    }
+
     pub fn size(self: Bytes) u64 {
         return self.version().size;
     }
@@ -265,7 +270,7 @@ pub const Bytes = union(enum) {
 
 /// How much of its end an open asks for when that is what is read first: a Parquet
 /// footer or an archive's directory nearly always, and a small file whole.
-const end_len = 512 << 10;
+pub const end_len = 512 << 10;
 
 pub const Remote = struct {
     arena: std.mem.Allocator,
