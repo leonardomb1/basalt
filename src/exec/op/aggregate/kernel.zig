@@ -236,7 +236,7 @@ pub fn make(comptime Op: type) Kernel {
         .merge = K.merge,
         .finish = K.finish,
         .finishAll = K.finishAll,
-        .own = if (@hasDecl(Op, "own")) K.own else null,
+        .own = if (@hasDecl(Op, "own") and (!@hasDecl(Op, "needs_alloc") or Op.needs_alloc)) K.own else null,
         .foldExpr = if (foldsExpr(Op)) K.foldExpr else null,
         .foldExprRows = if (foldsExpr(Op)) K.foldExprRows else null,
         .addN = if (@hasDecl(Op, "addN") and Op.In == void) K.addN else null,

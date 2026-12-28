@@ -324,11 +324,11 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     errdefer if (!moved) dropPairs(self.pairs);
     var direct: ?Direct = if (Direct.serves(kinds) and self.onto == null) try Direct.init(self.gpa, kinds.len) else null;
     defer if (direct) |d| d.deinit(self.gpa);
-    var dense: ?Dense = if (self.window > 0 and self.first == null and Dense.serves(kinds, layout)) .init(self.gpa, layout, self.window) else null;
+    var dense: ?Dense = if (self.common == null and self.window > 0 and self.first == null and Dense.serves(kinds, layout)) .init(self.gpa, layout, self.window) else null;
     defer if (dense) |*d| d.deinit();
     const enc = try Encoder.init(self.state, self.by, kinds);
     var text = NewText.init(kinds);
-    const aside = if (self.cold) |c| if (text.on and !c.at_once) null else c else null;
+    const aside = if (self.cold) |c| if (self.common != null or (text.on and !c.at_once)) null else c else null;
 
     var opened = false;
     var folded: usize = 0;
@@ -352,7 +352,14 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
             continue;
         };
         const head = if (left == null) text.firstOf(got) else 0;
-        const b_in = if (head > 0) try got.slice(pull, 0, head) else got;
+        const b_in = if (head > 0) try got.slice(pull, 0, head) else if (self.common) |w| blk: {
+            if (!try w.ready(got.len)) break :blk got;
+            const e = try enc.encode(pull, got.columns, got.len, self.interner(), false);
+            break :blk try w.fold(self, pull, e, got, counts_only) orelse {
+                _ = scratch.reset(.retain_capacity);
+                continue;
+            };
+        } else got;
         left = if (head > 0) try got.slice(pull, head, got.len - head) else null;
         const frozen = self.overBudget(parts);
         if (frozen) if (dense) |*d| {

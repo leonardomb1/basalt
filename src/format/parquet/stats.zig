@@ -208,6 +208,29 @@ fn minMaxOf(schema: []const parquet.SchemaElement, leaves: []const Leaf, groups:
     return acc;
 }
 
+/// How far column `name`, of whole numbers or dates, reaches over the file, and in one
+/// row group on average: as far where its values come in any order, and little where they
+/// follow the rows. Null where `fileMinMax` is, or for any other type.
+pub fn fileReach(rdr: *const Reader, name: []const u8) ?Reach {
+    const all = wholes(fileMinMax(rdr, name) orelse return null) orelse return null;
+    var sum: i128 = 0;
+    for (0..rdr.md.row_groups.len) |g| {
+        const one = wholes(minMaxOf(rdr.md.schema, rdr.leaves, rdr.md.row_groups[g..][0..1], name) orelse return null) orelse return null;
+        sum += @as(i128, one[1]) - one[0] + 1;
+    }
+    return .{ .lo = all[0], .hi = all[1], .group = @intCast(@divFloor(sum, @as(i128, @intCast(rdr.md.row_groups.len)))) };
+}
+
+pub const Reach = struct { lo: i64, hi: i64, group: u128 };
+
+fn wholes(m: MinMax) ?[2]i64 {
+    return switch (m.min) {
+        .int => |x| .{ x, m.max.int },
+        .date => |x| .{ x, m.max.date },
+        else => null,
+    };
+}
+
 /// The MIN and MAX of two sets of statistics taken as one: the lesser MIN and the
 /// greater MAX; null when they do not order (`cmp`).
 pub fn mergeMinMax(a: MinMax, b: MinMax) ?MinMax {

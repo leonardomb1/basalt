@@ -64,6 +64,8 @@ pub const Aggregate = struct {
     /// The bytes a lane's window over its key's values may take (`Dense.share`); 0 for
     /// none, as in a serial fold, whose groups come out in the order they were met.
     window: usize = 0,
+    /// The window every lane's fold shares, in place of any of its own.
+    common: ?*Common = null,
     table_gpa: ?std.mem.Allocator = null,
     strs: ?*StrTable = null,
     str_cache: keytable.StrCache = .{},
@@ -146,6 +148,7 @@ pub const Aggregate = struct {
     pub const partOf = @import("aggregate/drain.zig").partOf;
     pub const FoldPart = @import("aggregate/drain.zig").FoldPart;
     pub const Dense = @import("aggregate/dense.zig").Dense;
+    pub const Common = @import("aggregate/common.zig").Common;
     pub const foldParts = @import("aggregate/drain.zig").foldParts;
     pub const newIn = @import("aggregate/drain.zig").newIn;
     pub const foldSets = @import("aggregate/drain.zig").foldSets;

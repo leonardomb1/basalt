@@ -9,6 +9,7 @@ const std = @import("std");
 const column = @import("../../exec/column.zig");
 const env_mod = @import("../env.zig");
 const met = &@import("../lanes/agg.zig").met;
+const shared_windows = &@import("../../exec/op/aggregate/common.zig").opened;
 const msgfmt = @import("../../base/msgfmt.zig");
 const parser = @import("../../lang/sql_parser.zig");
 const pqwrite = @import("../../format/parquet/write.zig");
@@ -274,6 +275,44 @@ test "keys that rise along the file past what a lane's window over them may hold
     const q = "SELECT k, COUNT(*) AS n, SUM(v) AS s, SUM(v * 2) AS t, MAX(v) AS m, AVG(v) AS a, BIT_XOR(v) AS x FROM $IN GROUP BY k ORDER BY k";
     const want = try resultOf(a, tmp.dir, base, input, q, 1, .{});
     for (0..3) |_| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, 4, .{ .op_memory = 6 << 20, .spill_dir = base }));
+}
+
+test "keys in any order over a range as wide as their number, null ones among them, share one window between the lanes and group as on one lane" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const its = types.Schema{ .fields = &.{ .{ .name = "k", .ty = types.Type.init(.int).asNullable() }, .{ .name = "d", .ty = types.Type.init(.date) }, .{ .name = "v", .ty = types.Type.init(.int).asNullable() } } };
+    var bs: [3]column.Builder = undefined;
+    for (&bs, its.fields) |*b, f| b.* = column.Builder.init(a, f.ty);
+    const n = 60_000;
+    var rnd = std.Random.DefaultPrng.init(4);
+    const r = rnd.random();
+    for (0..n) |i| {
+        const k = r.intRangeLessThan(i64, -2000, 6000);
+        try bs[0].append(if (i % 97 == 0) .null else .{ .int = k });
+        try bs[1].append(.{ .date = @intCast(k + 9000) });
+        try bs[2].append(if (i % 31 == 0) .null else .{ .int = r.intRangeLessThan(i64, -500, 500) });
+    }
+    var cols: [3]column.Column = undefined;
+    for (&cols, &bs) |*c, *b| c.* = try b.finish();
+    var w = try pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), its, .snappy, .truncate);
+    w.group_rows = 5000;
+    try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
+    try w.close();
+    const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+    for ([_]struct { q: []const u8, kb: usize }{
+        .{ .q = "SELECT k, COUNT(*) AS n, SUM(v) AS s, MIN(v) AS lo, MAX(v) AS hi, AVG(v) AS a FROM $IN GROUP BY k ORDER BY k", .kb = 4096 },
+        .{ .q = "SELECT d AS day, COUNT(*) AS n, COUNT(v) AS m FROM $IN WHERE v > -400 OR v IS NULL GROUP BY d ORDER BY day DESC", .kb = 1536 },
+        .{ .q = "SELECT k, SUM(v + 1) AS s FROM $IN GROUP BY k ORDER BY s DESC, k LIMIT 40", .kb = 1536 },
+    }) |c| {
+        const before = shared_windows.load(.monotonic);
+        const want = try resultOf(a, tmp.dir, base, input, c.q, 1, .{});
+        try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, c.q, 4, .{ .op_memory = c.kb << 10, .spill_dir = base }));
+        try testing.expect(shared_windows.load(.monotonic) > before);
+    }
 }
 
 /// `text`'s lines in byte order, so results that differ only in row order compare equal.

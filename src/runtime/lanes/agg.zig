@@ -57,6 +57,7 @@ const op = @import("../../exec/op.zig");
 const openSink = @import("../connect.zig").openSink;
 const parallel = @import("../parallel.zig");
 const planSplit = @import("../connect.zig").planSplit;
+const pqdecode = @import("../../format/parquet/read.zig");
 const pqTopNWorker = @import("topn.zig").pqTopNWorker;
 const profile = @import("../../exec/profile.zig");
 const pushdown = @import("../pushdown.zig");
@@ -153,7 +154,7 @@ fn partSets(a: std.mem.Allocator, parts: []PqPart) ![]const op.Aggregate.GroupSe
 /// The radix partitions, owned by the caller so merged groups outlive the sink write.
 /// Free when unused: an arena allocates nothing until used.
 fn allocMergeParts(gpa: std.mem.Allocator) ![]PqPart {
-    const parts = try gpa.alloc(PqPart, pq_parts);
+    const parts = try gpa.alloc(PqPart, pq_parts + op.Aggregate.Common.most_stripes);
     for (parts) |*pp| pp.* = .{ .arena = std.heap.ArenaAllocator.init(pagecache.process) };
     return parts;
 }
@@ -181,7 +182,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, pour: ?op.Aggregate.Pour, window: usize) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, pour: ?op.Aggregate.Pour, window: usize, common: ?*op.Aggregate.Common) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -200,6 +201,7 @@ const LaneAgg = struct {
             .cold = cold,
             .pour = pour,
             .window = window,
+            .common = common,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         const sets = try agg.drainParts();
@@ -556,6 +558,12 @@ const AggSink = struct {
     /// at any time (`Meet`); 0 for no limit.
     pours: usize,
     meet: Meet = .{},
+    /// The morsels, where a window all lanes share may take the groups (`commonOf`), and
+    /// the window, looked for once.
+    m: ?*const Morsels = null,
+    common: ?op.Aggregate.Common = null,
+    sought: bool = false,
+    seek: std.Thread.Mutex = .{},
     /// Where the groups go in place of the write's own sink (`runSpilledGlobal`).
     to: ?driver.Sink = null,
     /// The first read of a top-k cut this fold carries (`agg_cut.Count`): once it
@@ -606,6 +614,7 @@ const AggSink = struct {
         gpa.free(self.partials);
         gpa.free(self.done);
         self.meet.deinit();
+        if (self.common) |*c| c.deinit();
         freeMergeParts(gpa, self.parts);
     }
 
@@ -637,7 +646,7 @@ const AggSink = struct {
         ls.cold.at_once = !self.whole;
         if (loose) self.meet.enter();
         defer if (loose) self.meet.leave();
-        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (cold) &ls.cold else null, if (loose and self.pours > 0) probe.pour() else null, op.Aggregate.Dense.share(self.threads, self.budget)) catch |e| {
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (cold) &ls.cold else null, if (loose and self.pours > 0) probe.pour() else null, op.Aggregate.Dense.share(self.threads, self.budget), if (loose) try self.commonOf(chain) else null) catch |e| {
             if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
             try tap.?.drain(chain, &mem.batch);
             try tap.?.finish();
@@ -730,8 +739,49 @@ const AggSink = struct {
     };
 
     fn mergedParts(self: *const AggSink) usize {
-        return if (self.la.by.len == 0 or self.firstOnly()) 1 else pq_parts;
+        if (self.la.by.len == 0 or self.firstOnly()) return 1;
+        return pq_parts + if (self.shared()) |c| c.stripes else 0;
     }
+
+    /// The window the lanes share, once it opened.
+    fn shared(self: *const AggSink) ?*const op.Aggregate.Common {
+        const c = if (self.common) |*x| x else return null;
+        return if (c.open.load(.acquire)) c else null;
+    }
+
+    /// The window the lanes share, the input's own statistics telling how far the key
+    /// reaches: for one whole-number key read as a file has it, its values in any order, as
+    /// a lane puts those together itself that lie side by side. The most memory it may
+    /// take is a quarter of the budget.
+    fn commonOf(self: *AggSink, chain: op.Op) !?*op.Aggregate.Common {
+        self.seek.lock();
+        defer self.seek.unlock();
+        if (!self.sought) {
+            self.sought = true;
+            self.common = try self.seekCommon(chain);
+            if (self.common) |*c| self.heldGrew(c.bytes());
+        }
+        return if (self.common) |*c| c else null;
+    }
+
+    fn seekCommon(self: *AggSink, chain: op.Op) !?op.Aggregate.Common {
+        const Dense = op.Aggregate.Dense;
+        const m = self.m orelse return null;
+        if (m.* != .parquet or self.la.by.len != 1 or self.partials.len < 2 or self.roll != null) return null;
+        const like = m.parquet.like orelse return null;
+        const kind = op.Aggregate.keyKindOf(self.la.in_schema.fields[self.la.by[0]].ty.kind) orelse return null;
+        const layout = try self.env.arena.create(op.Aggregate.Layout);
+        layout.* = try op.Aggregate.Layout.init(self.env.arena, self.la.aggs);
+        if (!Dense.serves(&.{kind}, layout)) return null;
+        const name = later.sourceOf(chain, self.la.by[0]) orelse return null;
+        const reach = pqdecode.fileReach(like, name) orelse return null;
+        if (reach.group < (@as(i128, reach.hi) - reach.lo) >> 2) return null;
+        const rows = std.math.cast(usize, like.md.num_rows) orelse return null;
+        const most = if (self.budget > 0) @min(self.budget / 4, common_most) else common_most;
+        return .over(layout, reach.lo, reach.hi, rows, Dense.share(self.threads, self.budget), most);
+    }
+
+    const common_most = 512 << 20;
 
     /// The memory the merged groups leave to the lanes between two of their meetings; 0
     /// where they take most of it, each meeting then going over many groups for few rows,
@@ -858,7 +908,11 @@ const AggSink = struct {
                 dst.merge.?.own = true;
             }
             if (st.pairs.len > 0) return self.drainPairs(p);
-            try dst.merge.?.addSet(st);
+            if (self.shared() != null) {
+                for (0..st.len) |i| if (!try self.common.?.adopt(dst.arena.allocator(), st.store.fixed.at(i))) {
+                    _ = try dst.merge.?.add(st, i);
+                };
+            } else try dst.merge.?.addSet(st);
             st.freeTable();
             self.heldFreed(ls.parts.free(p));
         }
@@ -952,6 +1006,13 @@ const AggSink = struct {
         const dst = &self.parts[p];
         dst.mtx.lock();
         defer dst.mtx.unlock();
+        if (p >= pq_parts) {
+            const made = try self.mergeOf(p, &self.partials[0].?.sets[0]);
+            try self.shared().?.give(p - pq_parts, made.set.store.fixed);
+            made.set.len = made.set.store.fixed.len;
+            try made.settle();
+            return made.deinit();
+        }
         try self.drain(p);
         if (self.la.by.len == 0) return;
         if (self.whole) try self.foldAside(p);
@@ -1045,17 +1106,22 @@ const AggSink = struct {
     fn merge(self: *AggSink) !void {
         const span = trace.begin("aggregate merge", 0);
         defer span.end();
-        var ctx = FinishCtx{ .g = self, .queue = .{ .nitems = self.mergedParts() } };
+        const all = self.mergedParts();
+        var ctx = FinishCtx{ .g = self, .queue = .{ .nitems = @min(all, pq_parts) } };
         const lanes = if (self.pending() < agg_combine_parallel_min) 1 else @min(self.threads, ctx.queue.nitems);
         _ = try parallel.spawnJoin(self.env.arena, lanes, finishWorker, &ctx);
         if (ctx.queue.failure()) |e| return e;
+        if (all <= pq_parts) return;
+        var stripes = FinishCtx{ .g = self, .from = pq_parts, .queue = .{ .nitems = all - pq_parts } };
+        _ = try parallel.spawnJoin(self.env.arena, @min(self.threads, all - pq_parts), finishWorker, &stripes);
+        if (stripes.queue.failure()) |e| return e;
     }
 
     /// The group records and DISTINCT pairs the partitions have yet to merge: below
     /// `agg_combine_parallel_min` one thread merges them faster than lanes started for it.
     fn pending(self: *AggSink) usize {
         var n: usize = 0;
-        for (self.parts, 0..) |*pp, p| for (self.partials[pp.next..]) |lp| {
+        for (self.parts[0..pq_parts], 0..) |*pp, p| for (self.partials[pp.next..]) |lp| {
             const ls = lp orelse continue;
             if (ls.sets.len <= p) continue;
             n += ls.sets[p].len + ls.cold.count(p);
@@ -1064,12 +1130,12 @@ const AggSink = struct {
         return n;
     }
 
-    const FinishCtx = struct { g: *AggSink, queue: WorkQueue };
+    const FinishCtx = struct { g: *AggSink, from: usize = 0, queue: WorkQueue };
 
     const finishWorker = dispatchWorker(FinishCtx, finishOne);
 
     fn finishOne(ctx: *FinishCtx, p: usize) !void {
-        return ctx.g.finishPart(p);
+        return ctx.g.finishPart(ctx.from + p);
     }
 
     /// Each partition's best groups when the tail is only ORDER BY and LIMIT, so the
@@ -1088,13 +1154,13 @@ const AggSink = struct {
             .keys = keys.items,
             .by_len = self.la.by.len,
             .n = tn.n,
-            .queue = .{ .nitems = pq_parts },
-            .sel = try arena.alloc([]const u32, pq_parts),
+            .queue = .{ .nitems = self.mergedParts() },
+            .sel = try arena.alloc([]const u32, self.mergedParts()),
         };
-        _ = try parallel.spawnJoin(arena, @min(self.threads, pq_parts), pqTopNWorker, &tctx);
+        _ = try parallel.spawnJoin(arena, @min(self.threads, tctx.queue.nitems), pqTopNWorker, &tctx);
         if (tctx.queue.failure()) |e| return e;
         var kept = std.array_list.Managed([]const u32).init(arena);
-        for (self.parts, tctx.sel) |*pp, sl| {
+        for (self.parts[0..tctx.sel.len], tctx.sel) |*pp, sl| {
             if (pp.merge != null) try kept.append(sl);
         }
         return kept.items;
@@ -1218,6 +1284,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     const slots = if (lane_local) mm.workers(f.opts.lanes()) else mm.count();
     var g = try AggSink.init(env, la, slots + @intFromBool(drains), f.shape.tail, f.w, f.opts.lanes(), f.stats);
     g.whole = lane_local;
+    g.m = &mm;
     g.cut = cut;
     g.roll = f.roll;
     if (cut == null and f.roll == null) g.first = try firstFor(env, la, f.shape.tail);
@@ -1255,7 +1322,7 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
         if (m.* == .sql) {
             pr.path = try msgfmt.allocPrint(env.arena, "{s} split-parallel aggregate, {d} {s}", .{ m.label(), m.count(), m.unitName() });
             try pr.sentOnLanes(p.read_at, try m.sql.split.sentNote(env.arena));
-        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", if (f.roll != null) " rolled up" else if (g.firstOnly()) ", its LIMIT's groups from the first key hash partition" else "", mm.count(), m.unitName() });
+        } else pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate{s}{s}, {d} {s}", .{ m.label(), if (f.joins.len > 0) " over joins" else "", if (f.roll != null) " rolled up" else if (g.firstOnly()) ", its LIMIT's groups from the first key hash partition" else if (g.shared() != null) ", its groups in one window the lanes share" else "", mm.count(), m.unitName() });
     }
     return .written;
 }
