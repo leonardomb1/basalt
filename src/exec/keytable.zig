@@ -169,8 +169,10 @@ pub const Direct = struct {
         }
     }
 
-    /// Notes `key`'s record, when its key falls in the array's range.
+    /// Notes `key`'s record, when its key falls in the array's range: none before the first
+    /// batch `hits` sees sets each key's `base`, by which it would be found for another key.
     pub fn note(self: *Direct, key: FixedKey, tail: [*]u8, part: u8) void {
+        if (!self.primed) return;
         const i = self.slot(key.vals, key.mask) orelse return;
         self.recs[i] = tail;
         self.parts[i] = part;
@@ -563,7 +565,7 @@ pub fn FixedStore(comptime P: type) type {
         recs: RecBlocks,
         len: usize = 0,
 
-        const Rec = struct { keys: []i64, mask: *u64, tail: [*]u8 };
+        pub const Rec = struct { keys: []i64, mask: *u64, tail: [*]u8 };
 
         pub fn init(alloc: std.mem.Allocator, nkeys: usize, payload: *const P) @This() {
             return .{ .nkeys = nkeys, .payload = payload, .recs = .init(alloc, @sizeOf(u64) + nkeys * @sizeOf(i64) + @sizeOf(u64) + payload.size) };
@@ -1559,6 +1561,24 @@ pub const Encoder = struct {
         if (x.id == absent_id and e.absent.len > 0) e.absent[r] = true;
     }
 };
+
+test "direct: a record noted before the first batch seen has set the keys' base answers for no key after" {
+    const a = std.testing.allocator;
+    var d = try Direct.init(a, 1);
+    defer d.deinit(a);
+    d.base = @splat(0);
+    var rec: [8]u8 = undefined;
+    d.note(.{ .vals = &.{50}, .mask = 0 }, &rec, 3);
+    var tails = [_]?[*]u8{null} ** 2;
+    var pidx: [2]u8 = undefined;
+    var keys = [_]i64{ 1000, 1050 };
+    d.hits(.{ .nk = 1, .keys = &keys, .hkeys = &keys, .masks = &.{}, .absent = &.{} }, &tails, &pidx);
+    try std.testing.expectEqual(@as(?[*]u8, null), tails[1]);
+    d.note(.{ .vals = &.{1050}, .mask = 0 }, &rec, 3);
+    d.hits(.{ .nk = 1, .keys = &keys, .hkeys = &keys, .masks = &.{}, .absent = &.{} }, &tails, &pidx);
+    try std.testing.expectEqual(@as(?[*]u8, &rec), tails[1]);
+    try std.testing.expect(tails[0] == null and pidx[1] == 3);
+}
 
 test "the first records of the partitions' stores lie at offsets of their own in a page, and a store's records stay put as it grows past its first block" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);

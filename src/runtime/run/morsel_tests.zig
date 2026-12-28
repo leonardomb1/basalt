@@ -251,6 +251,31 @@ test "groups that hardly repeat among a lane's rows: the lanes put together what
     try testing.expectEqualStrings(sums, try resultOf(a, tmp.dir, base, input, q, 4, tight));
 }
 
+test "keys that rise along the file past what a lane's window over them may hold are grouped as on one lane" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const its = types.Schema{ .fields = &.{ .{ .name = "k", .ty = types.Type.init(.int) }, .{ .name = "v", .ty = types.Type.init(.int) } } };
+    var bs = [_]column.Builder{ column.Builder.init(a, its.fields[0].ty), column.Builder.init(a, its.fields[1].ty) };
+    const n = 120_000;
+    for (0..n) |i| {
+        try bs[0].append(.{ .int = @intCast(i / 6) });
+        try bs[1].append(.{ .int = @intCast(i * 7919 % 1000) });
+    }
+    var cols = [_]column.Column{ try bs[0].finish(), try bs[1].finish() };
+    var w = try pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), its, .snappy, .truncate);
+    w.group_rows = 3000;
+    try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
+    try w.close();
+    const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+    const q = "SELECT k, COUNT(*) AS n, SUM(v) AS s, SUM(v * 2) AS t, MAX(v) AS m, AVG(v) AS a, BIT_XOR(v) AS x FROM $IN GROUP BY k ORDER BY k";
+    const want = try resultOf(a, tmp.dir, base, input, q, 1, .{});
+    for (0..3) |_| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, 4, .{ .op_memory = 6 << 20, .spill_dir = base }));
+}
+
 /// `text`'s lines in byte order, so results that differ only in row order compare equal.
 fn sortedLines(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     var lines = std.array_list.Managed([]const u8).init(a);
