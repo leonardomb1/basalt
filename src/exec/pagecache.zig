@@ -61,6 +61,103 @@ const block_vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize,
 const process_vtable = std.mem.Allocator.VTable{ .alloc = pAlloc, .resize = pResize, .remap = pRemap, .free = pFree };
 const small = platform.gpa;
 
+/// An arena for what is written once and kept in bulk: slabs of one size, of huge pages
+/// where the kernel has them, filled one after another, so that what it holds is what was
+/// put in it and at most a slab more. An arena's blocks grow by half each time, which
+/// serves memory used over and over. A large block freed is kept for the next one of its
+/// size, as working memory asked for again with each batch is.
+pub const Snug = struct {
+    rest: std.heap.ArenaAllocator,
+    slabs: std.ArrayListUnmanaged([]u8) = .empty,
+    at: usize = 0,
+    spare: ?[]u8 = null,
+    /// The bytes of the slabs given out.
+    given: usize = 0,
+
+    const slab = 8 << 20;
+    const line = std.mem.Alignment.fromByteUnits(64);
+
+    pub fn init(child: std.mem.Allocator) Snug {
+        return .{ .rest = .init(child) };
+    }
+
+    pub fn deinit(self: *Snug) void {
+        for (self.slabs.items) |m| huge.rawFree(m, line, @returnAddress());
+        self.rest.deinit();
+    }
+
+    pub fn bytes(self: *const Snug) usize {
+        return self.given + self.rest.queryCapacity();
+    }
+
+    /// The bytes of the large blocks in use.
+    pub fn used(self: *const Snug) usize {
+        return self.given - if (self.spare) |m| line.forward(m.len) else 0;
+    }
+
+    pub fn allocator(self: *Snug) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = snugAlloc, .resize = snugResize, .remap = snugRemap, .free = snugFree } };
+    }
+
+    fn snugAlloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Snug = @ptrCast(@alignCast(ctx));
+        if (len < small_most or al.compare(.gt, line)) return self.rest.allocator().rawAlloc(len, al, ra);
+        if (self.spare) |m| if (m.len == len) {
+            self.spare = null;
+            return m.ptr;
+        };
+        const n = line.forward(len);
+        if (self.slabs.items.len == 0 or self.at + n > self.slabs.items[self.slabs.items.len - 1].len) {
+            self.slabs.ensureUnusedCapacity(self.rest.allocator(), 1) catch return null;
+            const size = @max(n, slab);
+            const m = huge.rawAlloc(size, line, ra) orelse return null;
+            self.slabs.appendAssumeCapacity(m[0..size]);
+            self.at = 0;
+        }
+        const p = self.slabs.items[self.slabs.items.len - 1][self.at..][0..n].ptr;
+        self.at += n;
+        self.given += n;
+        return p;
+    }
+
+    /// What goes with the small ones, as its size says when it is freed.
+    const small_most = 4 << 10;
+
+    fn snugResize(_: *anyopaque, m: []u8, _: std.mem.Alignment, len: usize, _: usize) bool {
+        return len <= m.len and (len >= small_most) == (m.len >= small_most);
+    }
+
+    fn snugRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn snugFree(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, _: usize) void {
+        const self: *Snug = @ptrCast(@alignCast(ctx));
+        if (m.len < small_most or al.compare(.gt, line)) return;
+        if (self.spare == null or self.spare.?.len < m.len) self.spare = m;
+    }
+};
+
+test "a snug arena holds no more than it was asked for and a slab, small blocks apart, and gives a freed large one again" {
+    var s = Snug.init(std.testing.allocator);
+    defer s.deinit();
+    const a = s.allocator();
+    const big = try a.alloc(u64, 100_000);
+    @memset(big, 7);
+    const small_ones = try a.alloc(u8, 100);
+    @memset(small_ones, 1);
+    try std.testing.expect(s.used() >= 800_000 and s.used() < 800_064);
+    try std.testing.expect(s.bytes() >= s.used() + 100);
+    for (0..40) |i| @memset(try a.alloc(u64, 60_000 + i), i);
+    try std.testing.expect(s.slabs.items.len == 3);
+    for (big) |x| try std.testing.expectEqual(@as(u64, 7), x);
+    const held = s.used();
+    a.free(big);
+    try std.testing.expect(s.used() < held);
+    const next = try a.alloc(u64, 100_000);
+    try std.testing.expect(next.ptr == big.ptr and s.used() == held);
+}
+
 const Free = struct { next: ?*Free };
 
 const Cache = struct {

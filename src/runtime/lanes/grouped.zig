@@ -1,0 +1,504 @@
+//! An aggregate whose groups are the morsels of the pipeline over it, a unit of them at a
+//! time: a lane folds a unit, hands its groups to what comes next, and forgets them, so
+//! neither the groups nor their merge ever lie in memory all at once, and a top-N, another
+//! aggregate, a sort or a write over them runs on the lanes as over any morsels.
+//!
+//! A unit is a row group of a Parquet file where its footer tells that no two of them share
+//! a key (`plan`), as in a table written in the order of one: a group's rows then all lie
+//! in one row group, and those of the next one need not be waited for. Two row groups that
+//! follow each other may still share the value one ends and the other begins with; the
+//! groups of such a value (`Ends`), and those of NULL where several row groups hold one,
+//! are kept aside by the unit that has a part of them, put together in the order of the
+//! units, and handed on as one unit more, the last. A footer that says what does not hold
+//! is found out while its rows are folded (`error.KeysPastStatistics`), and the aggregate
+//! then folded as if it had said nothing.
+
+const std = @import("std");
+const Batch = @import("../../exec/batch.zig").Batch;
+const Env = @import("../env.zig").Env;
+const LaneJoin = @import("join.zig").LaneJoin;
+const Morsels = @import("morsels.zig").Morsels;
+const OneBatch = @import("../connect.zig").OneBatch;
+const Pipeline = @import("morsels.zig").Pipeline;
+const Profile = @import("../../exec/profile.zig").Profile;
+const Reader = @import("morsels.zig").Reader;
+const RunOptions = @import("../env.zig").RunOptions;
+const LaneShape = @import("shape.zig").LaneShape;
+const Stats = @import("../env.zig").Stats;
+const Value = @import("../../exec/value.zig").Value;
+const ast = @import("../../lang/ast.zig");
+const chainOver = @import("morsels.zig").chainOver;
+const driver = @import("../../exec/driver.zig");
+const eval = @import("../../exec/eval.zig");
+const keyhash = @import("../../exec/keyhash.zig");
+const later = @import("later.zig");
+const msgfmt = @import("../../base/msgfmt.zig");
+const obs = @import("../../exec/obs.zig");
+const op = @import("../../exec/op.zig");
+const pagecache = @import("../../exec/pagecache.zig");
+const pqdecode = @import("../../format/parquet/read.zig");
+const profile = @import("../../exec/profile.zig");
+const runParallelAgg = @import("agg.zig").runParallelAgg;
+const runParallelDistinct = @import("distinct.zig").runParallelDistinct;
+const runParallelMap = @import("map.zig").runParallelMap;
+const runParallelSort = @import("sort.zig").runParallelSort;
+const runParallelTopN = @import("topn.zig").runParallelTopN;
+const topn = @import("topn.zig");
+const shape_of = @import("shape.zig").classify;
+const types = @import("../../lang/types.zig");
+
+/// The groups of an aggregate as `Morsels` takes them, a unit after another.
+pub const Groups = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+    /// The aggregate the groups are of, for them to be emitted by.
+    agg: op.Aggregate,
+    /// The rows a top-N over the groups keeps, when each unit is to emit its own best alone.
+    best: ?Best = null,
+    count: usize,
+    max_lanes: usize,
+    label: []const u8,
+    unit: []const u8,
+
+    pub const VTable = struct {
+        /// Makes the groups of unit `u.i`: `u.set`, and in `u.left` which of them to emit.
+        fill: *const fn (ptr: *anyopaque, u: *Unit) anyerror!void,
+        /// Unit `u.i` is done with.
+        drop: *const fn (ptr: *anyopaque, u: *Unit) void,
+    };
+
+    pub fn schema(self: *const Groups) *const types.Schema {
+        return self.agg.out_schema;
+    }
+
+    /// Unit `i` as a source, which lives in `rd` until it opens the next.
+    pub fn open(self: *const Groups, i: usize, rd: *Reader) !driver.Source {
+        const l = try Local.of(rd);
+        _ = l.work.reset(.retain_capacity);
+        _ = l.state.reset(.retain_capacity);
+        l.unit = .{ .of = self, .i = i, .rd = rd, .l = l };
+        return .{ .ptr = &l.unit, .vtable = &Unit.vtable };
+    }
+};
+
+/// The best `n` groups by `keys`, columns of the aggregate's output.
+pub const Best = struct { keys: []const op.Sort.Key, n: usize };
+
+/// The aggregates written folded a row group at a time, for a test to see that one was.
+pub var by_row_group: std.atomic.Value(usize) = .init(0);
+
+/// The groups emitted at once: few enough that their batch stays cached in what it goes
+/// through next.
+const piece = Batch.max_rows;
+
+/// What a lane folds its units in, one after another.
+pub const Local = struct {
+    gpa: std.mem.Allocator,
+    work: std.heap.ArenaAllocator,
+    state: std.heap.ArenaAllocator,
+    /// Lent to whoever makes a unit's groups in memory of its own, for that to be used again.
+    lend: std.heap.ArenaAllocator,
+    unit: Unit = undefined,
+
+    fn of(rd: *Reader) !*Local {
+        if (rd.folding) |l| return l;
+        const l = try rd.gpa.create(Local);
+        l.* = .{ .gpa = rd.gpa, .work = .init(rd.gpa), .state = .init(rd.gpa), .lend = .init(pagecache.process) };
+        rd.folding = l;
+        return l;
+    }
+
+    pub fn destroy(self: *Local) void {
+        self.work.deinit();
+        self.state.deinit();
+        self.lend.deinit();
+        self.gpa.destroy(self);
+    }
+};
+
+/// A unit's groups as a source: made on its first pull, then emitted `piece` at a time.
+pub const Unit = struct {
+    of: *const Groups,
+    i: usize,
+    rd: *Reader,
+    l: *Local,
+    made: bool = false,
+    set: op.Aggregate.GroupSet = undefined,
+    /// The groups of `set` still to be emitted, by their place in it.
+    left: []const u32 = &.{},
+
+    const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
+
+    fn schemaFn(ptr: *anyopaque) types.Schema {
+        const self: *Unit = @ptrCast(@alignCast(ptr));
+        return self.of.agg.out_schema.*;
+    }
+
+    fn nextFn(ptr: *anyopaque, arena: std.mem.Allocator) anyerror!?Batch {
+        const self: *Unit = @ptrCast(@alignCast(ptr));
+        if (!self.made) {
+            self.made = true;
+            try self.of.vtable.fill(self.of.ptr, self);
+            if (self.of.best) |b| self.left = try topn.bestOf(self.l.state.allocator(), &self.set, b.keys, self.of.agg.by.len, self.left, b.n);
+        }
+        if (self.left.len == 0) return null;
+        const now = self.left[0..@min(piece, self.left.len)];
+        self.left = self.left[now.len..];
+        var em = self.of.agg;
+        em.state = arena;
+        return try em.emitSets(arena, &.{self.set}, &.{now});
+    }
+
+    fn closeFn(ptr: *anyopaque) void {
+        const self: *Unit = @ptrCast(@alignCast(ptr));
+        self.of.vtable.drop(self.of.ptr, self);
+    }
+
+    /// Every group of the set.
+    pub fn all(self: *Unit) !void {
+        const out = try self.l.state.allocator().alloc(u32, self.set.len);
+        for (out, 0..) |*o, g| o.* = @intCast(g);
+        self.left = out;
+    }
+};
+
+/// The values a row group's groups are not whole for, as another row group may hold more of
+/// their rows, and the least and greatest its keys may have by its footer.
+const Ends = struct {
+    lo: ?Value = null,
+    hi: ?Value = null,
+    nulls: bool = false,
+    range: ?pqdecode.MinMax = null,
+
+    fn any(self: Ends) bool {
+        return self.lo != null or self.hi != null or self.nulls;
+    }
+
+    fn holds(self: Ends, v: Value) bool {
+        if (v == .null) return self.nulls;
+        if (self.lo) |x| if (keyhash.valueEq(v, x)) return true;
+        if (self.hi) |x| if (keyhash.valueEq(v, x)) return true;
+        return false;
+    }
+
+    /// Whether a group of `v` is to be looked at by itself, not passed over with those between.
+    fn apart(self: Ends, v: Value) bool {
+        return v == .null or self.holds(v);
+    }
+
+    /// Whether a key may be `v` by the footer.
+    fn allows(self: Ends, v: Value) bool {
+        if (v == .null) return true;
+        const r = self.range orelse return false;
+        return (pqdecode.orderOf(v, r.min) orelse return false) != .lt and (pqdecode.orderOf(v, r.max) orelse return false) != .gt;
+    }
+};
+
+/// A unit's parts of the groups another has more of.
+const Late = struct {
+    mem: std.heap.ArenaAllocator = .init(pagecache.process),
+    merge: ?op.Aggregate.GroupMerge = null,
+    done: bool = false,
+};
+
+/// An aggregate over a Parquet file whose row groups part its key `lead`.
+pub const RowGroups = struct {
+    p: Pipeline,
+    lead: usize,
+    /// The file's column that is the key.
+    name: []const u8,
+    /// What a group's record holds and its keys are, for the groups that outlive the unit
+    /// they come from.
+    layout: *const op.Aggregate.Layout,
+    kinds: []const types.TypeKind,
+    ends: []const Ends,
+    late: []Late,
+    prof: ?*Profile,
+    groups: Groups,
+    /// What a unit read again counts its rows on.
+    again: obs.RowCounter = .{},
+    mtx: std.Thread.Mutex = .{},
+    changed: std.Thread.Condition = .{},
+    undone: usize,
+
+    const vtable = Groups.VTable{ .fill = fill, .drop = drop };
+
+    pub fn deinit(self: *RowGroups) void {
+        for (self.late) |*l| {
+            if (l.merge) |*m| m.deinit();
+            l.mem.deinit();
+        }
+    }
+
+    fn fill(ptr: *anyopaque, u: *Unit) anyerror!void {
+        const self: *RowGroups = @ptrCast(@alignCast(ptr));
+        return if (u.i < self.ends.len) self.fold(u) else self.rest(u);
+    }
+
+    fn drop(_: *anyopaque, _: *Unit) void {}
+
+    /// Folds the rows of row group `u.i`, whose groups are whole but for those `Ends` tells,
+    /// which are kept for `rest`.
+    fn fold(self: *RowGroups, u: *Unit) !void {
+        const l = u.l;
+        const first = !self.late[u.i].done;
+        if (first) if (self.late[u.i].merge) |*m| {
+            m.deinit();
+            self.late[u.i].merge = null;
+        };
+        var p = self.p;
+        if (!first) p.rows_read = &self.again;
+        const wa = l.work.allocator();
+        var none = OneBatch{ .b = null, .sch = p.m.schema().* };
+        const src = (try p.m.open(u.i, u.rd, wa)) orelse none.source();
+        defer src.close();
+        var agg = self.groups.agg;
+        agg.child = try chainOver(p, src, wa, u.rd);
+        agg.state = l.state.allocator();
+        agg.gpa = l.gpa;
+        const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
+        const got = try agg.drainRuns(self.lead);
+        if (self.prof) |pr| {
+            if (t0) |s| agg.stats.ns = if (std.time.Instant.now()) |now| now.since(s) else |_| 0;
+            agg.stats.rows = got.set.len;
+            agg.stats.calls = 1;
+            _ = try pr.absorbUnder(.{ .aggregate = &agg });
+        }
+        u.set = got.set;
+        u.left = try self.whole(u, got, first);
+        if (first) self.finished(u.i);
+    }
+
+    /// The groups of a unit no other has rows of, the others added to what `rest` puts
+    /// together where `keep`. In the order of their keys these lie at the ends.
+    fn whole(self: *RowGroups, u: *Unit, got: op.Aggregate.RunsFolded, keep: bool) ![]const u32 {
+        const ends = self.ends[u.i];
+        const n = got.set.len;
+        const out = try u.l.state.allocator().alloc(u32, n);
+        var from: usize = 0;
+        var to: usize = n;
+        if (got.in_order) {
+            while (from < n and ends.apart(got.set.keyValue(from, self.lead))) from += 1;
+            while (to > from and ends.apart(got.set.keyValue(to - 1, self.lead))) to -= 1;
+            if (from < to) for ([_]usize{ from, to - 1 }) |g| if (!ends.allows(got.set.keyValue(g, self.lead))) return self.pastFooter();
+        } else from = n;
+        var w: usize = 0;
+        var g: usize = 0;
+        while (g < n) : (g += 1) {
+            if (g == from) {
+                for (out[w..][0 .. to - from], from..) |*o, x| o.* = @intCast(x);
+                w += to - from;
+                g = to;
+                if (g == n) break;
+            }
+            const v = got.set.keyValue(g, self.lead);
+            if (!ends.allows(v)) return self.pastFooter();
+            if (!ends.holds(v)) {
+                out[w] = @intCast(g);
+                w += 1;
+            } else if (keep) {
+                if (got.in_order) try op.Aggregate.hashRecord(&got.set, g);
+                try self.setAside(u.i, &got.set, g);
+            }
+        }
+        return out[0..w];
+    }
+
+    fn pastFooter(self: *const RowGroups) anyerror {
+        var text: [512]u8 = undefined;
+        return eval.explain(error.KeysPastStatistics, msgfmt.bufPrint(&text, "`{s}` has values past the least or the greatest its row group's statistics give, so the file's footer is wrong: write the file again, or group by an expression over the column", .{self.name}) catch "the file's statistics are wrong");
+    }
+
+    fn setAside(self: *RowGroups, i: usize, set: *const op.Aggregate.GroupSet, g: usize) !void {
+        const late = &self.late[i];
+        if (late.merge == null) {
+            late.merge = try op.Aggregate.GroupMerge.init(late.mem.allocator(), set, self.groups.agg.aggs);
+            const m = &late.merge.?;
+            m.own = true;
+            m.set.key_kinds = self.kinds;
+            switch (m.set.store) {
+                .single => unreachable,
+                inline else => |st| st.payload = self.layout,
+            }
+        }
+        _ = try late.merge.?.add(set, g);
+    }
+
+    fn finished(self: *RowGroups, i: usize) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.late[i].done = true;
+        self.undone -= 1;
+        if (self.undone == 0) self.changed.broadcast();
+    }
+
+    /// How long a lane that waits for the others' units goes without looking whether one
+    /// has failed.
+    const look_ns = 2 * std.time.ns_per_ms;
+
+    /// The groups several units have a part of, once every unit is folded, a group's parts
+    /// put together in the order of the units.
+    fn rest(self: *RowGroups, u: *Unit) !void {
+        {
+            self.mtx.lock();
+            defer self.mtx.unlock();
+            while (self.undone > 0) {
+                if (u.rd.failed) |f| if (f.load(.seq_cst)) return;
+                self.changed.timedWait(&self.mtx, look_ns) catch {};
+            }
+        }
+        const a = u.l.state.allocator();
+        var all: ?op.Aggregate.GroupMerge = null;
+        for (self.late) |*late| if (late.merge) |*m| {
+            if (all == null) {
+                all = try op.Aggregate.GroupMerge.init(a, &m.set, self.groups.agg.aggs);
+                all.?.own = true;
+            }
+            try all.?.addSet(&m.set);
+        };
+        if (all) |*m| {
+            u.set = try m.result();
+            try u.all();
+        }
+    }
+};
+
+/// The part of the memory the groups of one row group may take, whatever the lanes, for the
+/// way a sum is added up not to follow their number.
+const unit_share = 16;
+
+/// The aggregate `agg` of `p`'s rows by row group, where the footer of the file they come
+/// from shows that they part one of its keys, and the groups of a row group take little
+/// enough of the memory; null where they do not.
+pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
+    if (p.m.* != .parquet or agg.by.len == 0) return null;
+    const pq = p.m.parquet;
+    const like = pq.like orelse return null;
+    if (pq.layout != null or pq.root != null or pq.items.len < 2) return null;
+    for (p.joins) |j| if (j.spill != null or j.shared_matched != null) return null;
+    const arena = env.arena;
+    var rd = Reader.init(env.gpa);
+    defer rd.deinit();
+    var none = OneBatch{ .b = null, .sch = p.m.schema().* };
+    const chain = try chainOver(p, none.source(), arena, &rd);
+    const lead, const name, const ends = for (agg.by, 0..) |ci, k| {
+        const name = later.sourceOf(chain, ci) orelse continue;
+        break .{ k, name, (try parted(arena, like, pq, name, agg.in_schema.fields[ci].ty.kind)) orelse continue };
+    } else return null;
+    var shared = false;
+    for (ends) |e| shared = shared or e.any();
+    for (agg.aggs) |a| if (a.distinct and shared) return null;
+    const layout = try arena.create(op.Aggregate.Layout);
+    layout.* = try .init(arena, agg.aggs);
+    var most: u64 = 1;
+    for (pq.items) |it| {
+        var rows: u64 = 0;
+        for (like.md.row_groups[it.rg .. it.rg_end orelse return null]) |g| rows += @intCast(@max(g.num_rows, 0));
+        most = @max(most, rows);
+    }
+    most *|= 48 + 16 * agg.by.len + layout.size;
+    if (env.space != null and most > env.op_memory / unit_share) return null;
+    const late = try arena.alloc(Late, ends.len);
+    for (late) |*l| l.* = .{};
+    const kinds = try arena.alloc(types.TypeKind, agg.by.len);
+    for (agg.by, kinds) |ci, *k| k.* = agg.in_schema.fields[ci].ty.kind;
+    const out = try arena.create(RowGroups);
+    out.* = .{
+        .p = p,
+        .lead = lead,
+        .name = name,
+        .layout = layout,
+        .kinds = kinds,
+        .ends = ends,
+        .late = late,
+        .prof = env.profile,
+        .undone = ends.len,
+        .groups = .{
+            .ptr = out,
+            .vtable = &RowGroups.vtable,
+            .agg = agg,
+            .count = ends.len + @intFromBool(shared),
+            .max_lanes = @min(pq.max_lanes, if (env.space != null) @max(env.op_memory / most, unit_share) else pq.max_lanes),
+            .label = p.m.label(),
+            .unit = "row groups",
+        },
+    };
+    return out;
+}
+
+/// What each morsel of `pq` may share with others of column `name`, null unless no two of
+/// them do but for one value at an end.
+fn parted(arena: std.mem.Allocator, like: *const pqdecode.Reader, pq: @FieldType(Morsels, "parquet"), name: []const u8, kind: types.TypeKind) !?[]const Ends {
+    const ends = try arena.alloc(Ends, pq.items.len);
+    const order = try arena.alloc(u32, pq.items.len);
+    var n: usize = 0;
+    var with_null: usize = 0;
+    for (pq.items, ends, 0..) |it, *e, i| {
+        const span = pqdecode.groupsSpan(like, name, it.rg, it.rg_end orelse return null) orelse return null;
+        e.* = .{ .nulls = span.nulls, .range = span.range };
+        with_null += @intFromBool(span.nulls);
+        const r = span.range orelse continue;
+        if (!tells(kind, r.min) or !tells(kind, r.max)) return null;
+        order[n] = @intCast(i);
+        n += 1;
+    }
+    if (with_null < 2) for (ends) |*e| {
+        e.nulls = false;
+    };
+    std.sort.pdq(u32, order[0..n], @as([]const Ends, ends), before);
+    for (order[0..n -| 1], order[@min(n, 1)..n]) |i, j| switch (pqdecode.orderOf(ends[i].range.?.max, ends[j].range.?.min) orelse return null) {
+        .lt => {},
+        .eq => {
+            ends[i].hi = ends[i].range.?.max;
+            ends[j].lo = ends[j].range.?.min;
+        },
+        .gt => return null,
+    };
+    return ends;
+}
+
+fn before(ends: []const Ends, i: u32, j: u32) bool {
+    const a = ends[i].range.?;
+    const b = ends[j].range.?;
+    return switch (pqdecode.orderOf(a.min, b.min) orelse .eq) {
+        .lt => true,
+        .gt => false,
+        .eq => (pqdecode.orderOf(a.max, b.max) orelse .eq) == .lt,
+    };
+}
+
+/// Whether statistic `v` bounds the keys of a column of `kind` as grouped: an exact kind's,
+/// read as that kind.
+fn tells(kind: types.TypeKind, v: Value) bool {
+    return switch (kind) {
+        .int => v == .int,
+        .date => v == .date,
+        .timestamp => v == .timestamp,
+        .time => v == .time,
+        .string => v == .string,
+        else => false,
+    };
+}
+
+/// The shape of the pipeline over the groups of `agg`, `tail` and a write, when the lanes
+/// run it over any morsels.
+pub fn shapeOver(arena: std.mem.Allocator, agg: ast.Stage, tail: []const ast.Stage) !?LaneShape {
+    const shape = shape_of(try std.mem.concat(arena, ast.Stage, &.{ &.{agg}, tail, &.{agg} })) orelse return null;
+    return switch (shape) {
+        .map, .sink, .distinct, .top_n, .sort => shape,
+        .map_join, .limit => null,
+    };
+}
+
+/// Runs `shape` over `g` into `w`; false where it can only run serially, nothing written.
+pub fn write(env: *Env, g: *const Groups, agg: ast.Stage, shape: LaneShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
+    const m = Morsels{ .groups = g };
+    return switch (shape) {
+        .map => |x| runParallelMap(env, m, agg, x, null, null, w, opts, stats, lanes_used),
+        .sink => |x| runParallelAgg(env, &m, null, x, w, opts, stats, lanes_used),
+        .distinct => |x| runParallelDistinct(env, &m, x.prefix, x.dist, x.tail, w, opts, stats, lanes_used),
+        .top_n => |x| runParallelTopN(env, &m, null, x, w, opts, stats, lanes_used),
+        .sort => |x| runParallelSort(env, &m, null, x, w, opts, stats, lanes_used),
+        .map_join, .limit => unreachable,
+    };
+}

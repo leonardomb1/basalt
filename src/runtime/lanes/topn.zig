@@ -102,16 +102,22 @@ fn pqTopNOne(ctx: *PqTopNCtx, p: usize) !void {
         return;
     };
     const set = try m.result();
-    const idx = try pp.arena.allocator().alloc(u32, set.len);
-    for (idx, 0..) |*x, i| x.* = @intCast(i);
-    if (set.len > ctx.n) {
-        var scratch = std.heap.ArenaAllocator.init(pagecache.process);
-        defer scratch.deinit();
-        const order = try GroupOrder.init(pp.arena.allocator(), ctx.keys, ctx.by_len, &set, &scratch);
-        keepBest(idx, ctx.n, &order);
-        std.sort.pdq(u32, idx[0..ctx.n], &order, GroupOrder.less);
-    }
-    ctx.sel[p] = idx[0..@min(idx.len, ctx.n)];
+    const all = try pp.arena.allocator().alloc(u32, set.len);
+    for (all, 0..) |*x, i| x.* = @intCast(i);
+    ctx.sel[p] = try bestOf(pp.arena.allocator(), &set, ctx.keys, ctx.by_len, all, ctx.n);
+}
+
+/// The best `n` groups of `set` out of `of` by the sort `keys`, best first, in place, or
+/// all of them, as they are, when they are no more.
+pub fn bestOf(a: std.mem.Allocator, set: *const op.Aggregate.GroupSet, keys: []const op.Sort.Key, by_len: usize, of: []const u32, n: usize) ![]const u32 {
+    if (of.len <= n) return of;
+    var scratch = std.heap.ArenaAllocator.init(pagecache.process);
+    defer scratch.deinit();
+    const idx = try a.dupe(u32, of);
+    const order = try GroupOrder.init(a, keys, by_len, set, &scratch);
+    keepBest(idx, n, &order);
+    std.sort.pdq(u32, idx[0..n], &order, GroupOrder.less);
+    return idx[0..n];
 }
 
 /// Moves the best `n` of `idx` to its front, in no order: a heap of them with the worst
@@ -205,7 +211,7 @@ const TopNSink = struct {
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 };
 
-fn bestOf(keys: []const op.Sort.Key) @FieldType(Pipeline, "best") {
+fn bound(keys: []const op.Sort.Key) @FieldType(Pipeline, "best") {
     return .{ .key = keys[0].idx, .desc = keys[0].desc, .nulls_first = keys[0].nulls_first, .ties = keys.len > 1 };
 }
 
@@ -248,13 +254,13 @@ pub fn runParallelTopN(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
     if (late) |*l| {
         const pre = try chainAt(env, l.m.schema().*, l.stages);
         const keys = (try resolveAt(env, pre.out.*, shape.srt)).plan.sort;
-        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{keys[0].idx}, .best = bestOf(keys) };
+        const p: Pipeline = .{ .m = &l.m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{keys[0].idx}, .best = bound(keys) };
         const won = try rank(env, p, pre.out, keys, lim, kept_arena.allocator(), opts, &lanes);
         top = if (won) |b| try topn_late.finish(env, m, fed.recs, b, opts.lanes()) else null;
         if (won != null and top == null) late = null;
     }
     if (late == null) {
-        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{ks[0].idx}, .best = bestOf(ks) };
+        const p: Pipeline = .{ .m = m, .recs = fed.recs, .joins = fed.joins, .errctx = env.errctx, .rows_read = env.rows_read, .per_lane = true, .read_at = fed.read_at, .reads = &.{ks[0].idx}, .best = bound(ks) };
         top = try rank(env, p, row_schema, ks, lim, kept_arena.allocator(), opts, &lanes);
     }
     lanes_used.* = @max(lanes_used.*, lanes);

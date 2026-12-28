@@ -11,6 +11,8 @@ const Batch = @import("../../batch.zig").Batch;
 const Encoder = @import("../../keytable.zig").Encoder;
 const GroupMerge = @import("groups.zig").GroupMerge;
 const Ref = @import("../sort.zig").Ref;
+const Sketch = @import("sketch.zig").Sketch;
+const Snug = @import("../../pagecache.zig").Snug;
 const column = @import("../../column.zig");
 const driver = @import("../../driver.zig");
 const keytable = @import("../../keytable.zig");
@@ -23,7 +25,7 @@ pub const Onto = struct { part: usize, merge: *GroupMerge };
 
 pub const Cold = struct {
     /// The blocks, held until every partition has been folded.
-    held: std.heap.ArenaAllocator,
+    held: Snug,
     blocks: std.ArrayListUnmanaged(Block) = .empty,
     /// The batches of the block to come.
     pend: std.heap.ArenaAllocator,
@@ -33,6 +35,8 @@ pub const Cold = struct {
     seen: usize = 0,
     /// Whether all of a fold's rows are set aside or none, as its first tell.
     at_once: bool = false,
+    /// Where the lanes count the keys of the rows they set aside.
+    sketch: ?*Sketch = null,
 
     /// Rows sorted by partition, partition `p`'s from `starts[p]` to `starts[p + 1]`.
     const Block = struct { batch: Batch, starts: [nparts + 1]u32 };
@@ -43,8 +47,7 @@ pub const Cold = struct {
 
     /// The rows folded before a lane may tell that its groups hardly repeat, and the
     /// share of them, in percent, that made a new record for it to say so: most of the
-    /// first, or still many once its tables have held all they can. While none repeats
-    /// each row is a group, whose record is written whichever way.
+    /// first, or still many once its tables have held all they can.
     const judged = [2]Judged{ .{ .rows = 1 << 16, .new = 70 }, .{ .rows = 1 << 18, .new = 40 } };
     const Judged = struct { rows: usize, new: usize };
 
@@ -62,7 +65,7 @@ pub const Cold = struct {
 
     /// Drops the blocks, once their rows are folded.
     pub fn empty(self: *Cold) void {
-        const child = self.held.child_allocator;
+        const child = self.held.rest.child_allocator;
         self.held.deinit();
         self.held = .init(child);
         self.blocks = .empty;
@@ -70,14 +73,14 @@ pub const Cold = struct {
     }
 
     pub fn bytes(self: *const Cold) usize {
-        return self.held.queryCapacity() + self.pend.queryCapacity();
+        return self.held.bytes() + self.pend.queryCapacity();
     }
 
     /// Whether the next batch's rows are set aside, `groups` records made of the rows
     /// folded so far.
     pub fn takes(self: *Cold, groups: usize) bool {
         for (judged) |j| {
-            if (self.seen >= j.rows / scale and groups * 100 >= self.seen * j.new and groups < self.seen) self.on = true;
+            if (self.seen >= j.rows / scale and groups * 100 >= self.seen * j.new) self.on = true;
         }
         return self.on;
     }
@@ -144,6 +147,7 @@ pub const Cold = struct {
             hs.* = try scratch.alloc(u64, b.len);
             try enc.hashes(scratch, b.columns, b.len, hs.*);
             for (hs.*) |h| out.starts[keytable.partOf(h) + 1] += 1;
+            if (self.sketch) |s| s.add(hs.*);
         }
         for (1..nparts + 1) |p| out.starts[p] += out.starts[p - 1];
         var fill: [nparts]u32 = out.starts[0..nparts].*;
@@ -154,6 +158,8 @@ pub const Cold = struct {
             at.* += 1;
         };
         const a = self.held.allocator();
+        const had = self.held.used();
+        defer if (self.sketch) |s| s.took(out.batch.len, self.held.used() - had);
         const first = self.batches.items[0];
         const cols = try a.alloc(column.Column, first.columns.len);
         const per = try scratch.alloc(column.Column, self.batches.items.len);

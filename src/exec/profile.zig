@@ -36,6 +36,7 @@ pub const Id = struct { at: u64, kind: Kind, path: u64 = root_path, scope: u64 =
 
 const root_path: u64 = 1;
 const below_path: u64 = 2;
+const under_path: u64 = 3;
 
 const Said = struct { at: u64, kind: Kind, scope: u64 = 0 };
 
@@ -413,6 +414,35 @@ pub const Profile = struct {
     /// computes a window's arguments before it and projects after it).
     pub fn absorbBelow(self: *Profile, root: op.Op) !Id {
         return self.fold(root, true, below_path);
+    }
+
+    /// `absorb` for a chain whose rows the lanes' own scan of `merged_at` pulls, a unit of
+    /// them at a time (`runtime/lanes/grouped.zig`), kept apart from theirs until
+    /// `graftScan` puts it there.
+    pub fn absorbUnder(self: *Profile, root: op.Op) !Id {
+        return self.fold(root, true, under_path);
+    }
+
+    /// The root folded by `absorbUnder`.
+    pub fn rootUnder(self: *Profile) ?Id {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        for (self.roots.items) |r| if (r.path == under_path and r.scope == self.scope) return r;
+        return null;
+    }
+
+    /// Put the chain rooted at `below` under the lanes' scan that pulled its rows, their
+    /// time inside its own.
+    pub fn graftScan(self: *Profile, below: Id) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        for (self.nodes.values()) |*n| {
+            if (n.id.at != merged_at or n.id.kind != .scan or n.id.scope != self.scope or n.children.len > 0) continue;
+            const kids = try self.gpa.alloc(Child, 1);
+            kids[0] = .{ .id = below, .role = .input, .nested = true };
+            n.children = kids;
+            return self.dropRoot(below);
+        }
     }
 
     /// Register a chain's shape and no figures: for a path that runs the operators'

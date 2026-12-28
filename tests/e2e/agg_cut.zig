@@ -133,6 +133,7 @@ const Case = struct { q: []const u8, path: []const u8 };
 
 const cut_path = "Path: parquet parallel aggregate cut to its top ";
 const whole_path = "Path: parquet parallel aggregate, ";
+const by_row_group_path = "Path: parquet parallel aggregate a row group at a time, as no two hold the same keys, then parallel top-n, ";
 
 test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and writes the whole aggregate's rows: int, text, NULL and composite keys, a filter, an offset, a reordering projection" {
     const alloc = std.testing.allocator;
@@ -150,7 +151,7 @@ test "a top-k by COUNT(*) over skewed keys is cut to the cells of its groups and
         .{ .q = "SELECT count(*) AS c, k FROM '$B/t.parquet' GROUP BY k ORDER BY count(*) DESC LIMIT 5", .path = cut_path ++ "5 by count" },
         .{ .q = "SELECT g, count(*) AS c FROM '$B/t.parquet' GROUP BY g ORDER BY c DESC, g LIMIT 50", .path = whole_path },
         .{ .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC, k LIMIT 1000", .path = whole_path },
-        .{ .q = "SELECT i, count(*) AS c FROM '$B/t.parquet' GROUP BY i ORDER BY c DESC, i LIMIT 5", .path = whole_path },
+        .{ .q = "SELECT i, count(*) AS c FROM '$B/t.parquet' GROUP BY i ORDER BY c DESC, i LIMIT 5", .path = by_row_group_path },
         .{ .q = "SELECT k, count(*) AS c FROM '$B/t.parquet' WHERE f <> 3 GROUP BY k ORDER BY c DESC, k LIMIT 5", .path = whole_path },
         .{ .q = "SELECT k, count(*) AS c, sum(v) AS sv FROM '$B/t.parquet' GROUP BY k ORDER BY c DESC LIMIT 3 OFFSET 2", .path = whole_path },
     }, false);

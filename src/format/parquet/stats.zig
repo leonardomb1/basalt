@@ -223,6 +223,30 @@ pub fn fileReach(rdr: *const Reader, name: []const u8) ?Reach {
 
 pub const Reach = struct { lo: i64, hi: i64, group: u128 };
 
+/// The values column `name` may hold in row groups `from` to `to`: every one that is not
+/// NULL lies in `range`, null where none is, and one may be NULL where `nulls`.
+pub const Span = struct { range: ?MinMax, nulls: bool };
+
+/// The `Span` of row groups `from` to `to`, null where one lacks the statistics, or they
+/// bound nothing. Text's may be bounds no row holds.
+pub fn groupsSpan(rdr: *const Reader, name: []const u8, from: usize, to: usize) ?Span {
+    const lf = findLeaf(rdr.leaves, name) orelse return null;
+    const elem = rdr.md.schema[lf.schema_idx];
+    var out = Span{ .range = null, .nulls = false };
+    for (rdr.md.row_groups[from..to]) |g| {
+        if (g.num_rows == 0) continue;
+        if (lf.chunk_idx >= g.columns.len) return null;
+        const meta = g.columns[lf.chunk_idx].meta orelse return null;
+        const nulls = if (lf.max_def == 0) 0 else meta.stats.null_count;
+        out.nulls = out.nulls or nulls == null or nulls.? > 0;
+        if (nulls != null and nulls.? == g.num_rows) continue;
+        const here = MinMax{ .min = bound(elem, meta, .min) orelse return null, .max = bound(elem, meta, .max) orelse return null };
+        if ((cmp(here.min, here.max) orelse return null) == .gt) return null;
+        out.range = if (out.range) |r| mergeMinMax(r, here) orelse return null else here;
+    }
+    return out;
+}
+
 fn wholes(m: MinMax) ?[2]i64 {
     return switch (m.min) {
         .int => |x| .{ x, m.max.int },

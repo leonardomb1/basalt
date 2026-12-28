@@ -189,7 +189,7 @@ fn rereads(m: *const Morsels) bool {
     return switch (m.*) {
         .parquet => |p| p.max_lanes == std.math.maxInt(usize),
         .csv, .mem => true,
-        .sql, .parts => false,
+        .sql, .parts, .groups => false,
     };
 }
 

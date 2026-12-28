@@ -41,7 +41,8 @@
 //! page-backed arenas per lane cost 12% at -j 8). Merged groups under a tail that
 //! only filters and projects are written a partition at a time across lanes; ORDER
 //! BY + LIMIT in the tail fuse into a per-partition top-N (a full sort of the merged
-//! groups was 3x slower than serial).
+//! groups was 3x slower than serial). The groups of many keys, and those of a file in the
+//! order of a key, are morsels themselves, of the pipeline over them (`lanes/grouped.zig`).
 //!
 //! Descent. `wholeAggStages` and `topNStages` rewrite a SQL read into one grouped
 //! or capped QUERY-form read, dropping hints (a hinted `@[where]` would be reapplied
@@ -51,7 +52,8 @@
 //! key-range morsels, each range on its own connection.
 //!
 //! This file classifies a pipeline's shape; each shape runs in lanes/: `map.zig`,
-//! `agg.zig`, `topn.zig` and `distinct.zig`, with `join.zig` for the joins a lane
+//! `agg.zig`, `topn.zig` and `distinct.zig`, with `grouped.zig` for groups handed on a unit
+//! at a time, `join.zig` for the joins a lane
 //! probes, `sources.zig` for how a file divides and `morsels.zig` for the morsels,
 //! their workers and the parallel sink they drive.
 

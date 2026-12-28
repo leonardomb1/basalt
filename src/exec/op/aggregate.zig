@@ -36,6 +36,8 @@ const testing = std.testing;
 pub const Aggregate = struct {
     stats: Stats = .{},
     child: Op,
+    /// A batch taken from `child` and not folded yet, which `pull` gives first.
+    peeked: ?Batch = null,
     in_schema: *const types.Schema,
     by: []const usize,
     aggs: []const Agg,
@@ -144,10 +146,14 @@ pub const Aggregate = struct {
     pub const next = @import("aggregate/drain.zig").next;
     pub const drainSet = @import("aggregate/drain.zig").drainSet;
     pub const drainParts = @import("aggregate/drain.zig").drainParts;
+    pub const drainRuns = @import("aggregate/runs.zig").drainRuns;
+    pub const RunsFolded = @import("aggregate/runs.zig").Folded;
+    pub const hashRecord = @import("aggregate/runs.zig").hashRecord;
     pub const fold_parts = @import("aggregate/drain.zig").fold_parts;
     pub const partOf = @import("aggregate/drain.zig").partOf;
     pub const FoldPart = @import("aggregate/drain.zig").FoldPart;
     pub const Dense = @import("aggregate/dense.zig").Dense;
+    pub const Sketch = @import("aggregate/sketch.zig").Sketch;
     pub const Common = @import("aggregate/common.zig").Common;
     pub const foldParts = @import("aggregate/drain.zig").foldParts;
     pub const newIn = @import("aggregate/drain.zig").newIn;
@@ -174,6 +180,15 @@ pub const Aggregate = struct {
     pub const emitTotals = @import("aggregate/accumulate.zig").emitTotals;
     pub const Layout = @import("aggregate/kernel.zig").Layout;
     pub const foldSingle = @import("aggregate/accumulate.zig").foldSingle;
+
+    /// The next batch to fold.
+    pub fn pull(self: *Aggregate, a: std.mem.Allocator) anyerror!?Batch {
+        if (self.peeked) |b| {
+            self.peeked = null;
+            return b;
+        }
+        return self.child.next(a);
+    }
 
     /// The first `emit_cap` groups of `set`, null for all of them.
     pub fn capSel(self: *const Aggregate, arena: std.mem.Allocator, set: GroupSet) !?[]const []const u32 {
@@ -218,6 +233,8 @@ test {
     _ = @import("aggregate/pairs.zig");
     _ = @import("aggregate/bits.zig");
     _ = @import("aggregate/linear.zig");
+    _ = @import("aggregate/runs.zig");
+    _ = @import("aggregate/sketch.zig");
     _ = @import("spill_parts.zig");
 }
 

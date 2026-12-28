@@ -12,9 +12,18 @@
 //! each partition takes them, once every earlier morsel's are in. A morsel whose keys
 //! hardly repeat keeps its rows instead (`Aggregate.Cold`), which each partition folds
 //! in that place, so a float sum then adds up as over the input in order. Where any
-//! order does (`exact`), a worker folds all its morsels into one partial, and the
-//! workers put these together early when they fill the memory (`Meet`). With a spill
-//! directory, partials totalling past `--op-memory` send a grouped aggregate to
+//! order does (`exact`), a worker folds all its morsels into one partial, and sets rows
+//! aside once its groups hardly repeat. What becomes of these is told from the rows so far
+//! (`AggSink.judge`): they are all kept where they fit, smaller than their groups; the
+//! workers put what they hold together as it fills the memory where the groups fit
+//! (`Meet`); and where neither does, the run gives up at once.
+//!
+//! The merged groups go to the pipeline over them a partition at a time, each merged as a
+//! lane asks for it and forgotten once it is through (`AggSink.Handed`), so rows kept to the
+//! end never have all their groups beside them. A file in the order of a key is not folded
+//! here at all, but a row group at a time (`grouped.zig`).
+//!
+//! With a spill directory, partials totalling past `--op-memory` send a grouped aggregate to
 //! `agg_spill.zig`, which reads the input again with its rows partitioned to disk by
 //! key, and an ungrouped one to the serial plan: that total follows the input too, so
 //! neither does the choice.
@@ -34,6 +43,7 @@ const Profile = @import("../../exec/profile.zig").Profile;
 const PqTopNCtx = @import("topn.zig").PqTopNCtx;
 const Reader = @import("morsels.zig").Reader;
 const RunOptions = @import("../env.zig").RunOptions;
+const LaneShape = @import("shape.zig").LaneShape;
 const SinkShape = @import("shape.zig").SinkShape;
 const SplitCtx = @import("../connect.zig").SplitCtx;
 const Stats = @import("../env.zig").Stats;
@@ -78,6 +88,7 @@ const types = @import("../../lang/types.zig");
 const agg_spill = @import("agg_spill.zig");
 const rollup = @import("rollup.zig");
 const agg_cut = @import("agg_cut.zig");
+const grouped = @import("grouped.zig");
 const feed = @import("join.zig").feed;
 const graftBuilds = @import("join.zig").graftBuilds;
 const drainChain = @import("join.zig").drainChain;
@@ -554,6 +565,23 @@ const AggSink = struct {
     /// at any time (`Meet`); 0 for no limit.
     pours: usize,
     meet: Meet = .{},
+    /// The keys of the rows set aside, the rows the input holds at most, by which a lane
+    /// tells how far it is (`read`, past `read0`; rows held in memory are not counted
+    /// there), and what the lanes do for it (`judge`).
+    sketch: op.Aggregate.Sketch = .{},
+    bound: ?u64 = null,
+    read: ?*obs.RowCounter = null,
+    read0: u64 = 0,
+    judged: std.atomic.Value(usize) = .init(0),
+    /// The bytes of a group's record past its key.
+    record: usize = 0,
+    course: std.atomic.Value(Course) = .init(.unknown),
+    /// The shape of the pipeline over the groups, when the lanes run it over them a
+    /// partition at a time (`Handed`).
+    over: ?LaneShape = null,
+    agg_stage: ast.Stage = undefined,
+    opts: RunOptions = undefined,
+    lanes_used: *usize = undefined,
     /// The morsels, where a window all lanes share may take the groups (`commonOf`), and
     /// the window, looked for once.
     m: ?*const Morsels = null,
@@ -640,6 +668,7 @@ const AggSink = struct {
         const loose = self.setsAside();
         const cold = loose or self.takesInOrder();
         ls.cold.at_once = !self.whole;
+        if (cold) ls.cold.sketch = &self.sketch;
         if (loose) self.meet.enter();
         defer if (loose) self.meet.leave();
         ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (cold) &ls.cold else null, if (loose and self.pours > 0) probe.pour() else null, op.Aggregate.Dense.share(self.threads, self.budget), if (loose) try self.commonOf(chain) else null) catch |e| {
@@ -657,7 +686,7 @@ const AggSink = struct {
         const kept = ls.bytes();
         if (self.held.fetchAdd(kept, .monotonic) + kept > self.budget and self.budget > 0) return error.AggregatePastMemory;
         self.done[i].store(true, .release);
-        if (self.whole or (ls.cold.on and self.held.load(.monotonic) < self.pours / 4)) return;
+        if (self.whole or (ls.cold.on and (self.course.load(.monotonic) == .keep or self.held.load(.monotonic) < self.pours / 4))) return;
         const n = self.mergedParts();
         for (0..n) |k| {
             const p = (i + k) % n;
@@ -689,7 +718,9 @@ const AggSink = struct {
             const grew = now -| self.told;
             self.told = @max(self.told, now);
             const live = self.g.live.fetchAdd(grew, .monotonic) + grew;
+            if (self.g.course.load(.monotonic) != .disk) self.g.tell();
             if (self.g.budget == 0) return false;
+            if (self.g.course.load(.monotonic) == .disk) return true;
             if (self.g.held.load(.monotonic) + live <= self.g.budget) return false;
             if (self.g.setsAside() and self.g.leaves() > 0) {
                 self.g.meet.called.store(true, .monotonic);
@@ -709,8 +740,10 @@ const AggSink = struct {
             const self: *Probe = @ptrCast(@alignCast(ctx));
             const g = self.g;
             if (g.meet.called.load(.monotonic)) return true;
+            const course = g.course.load(.monotonic);
+            if (course == .keep) return false;
             const left = g.leaves();
-            if (left == 0 or g.live.load(.monotonic) < left - left / 4) return false;
+            if (left == 0 or g.live.load(.monotonic) < if (course == .unknown) left else left - left / 4) return false;
             g.meet.called.store(true, .monotonic);
             return true;
         }
@@ -787,6 +820,52 @@ const AggSink = struct {
         return if (left < self.pours / 2) 0 else left;
     }
 
+    /// What the lanes do with the rows they set aside, once these tell how many keys the
+    /// input has: keep them all until its end, as they fit in memory; put them together
+    /// into groups as they fill it (`Meet`), as the groups do; or give up now, as neither.
+    const Course = enum(u8) { unknown, keep, meet, disk };
+
+    /// Judges the course again as the sketch comes to tell more of the keys.
+    fn tell(self: *AggSink) void {
+        const n = self.sketch.marked.load(.acquire);
+        if (n < 2 or self.judged.load(.monotonic) >= n or self.judged.swap(n, .monotonic) >= n) return;
+        self.course.store(self.judge() orelse return, .monotonic);
+    }
+
+    /// The course by what the rows to come will take, set aside as those so far were and
+    /// bringing the keys the sketch foresees; null where the input does not tell how many
+    /// there are. Keeping them is begun with some memory to spare, and gone on with for as
+    /// long as they fit. Where sums follow the order of the rows only what the lanes hold
+    /// sends them to disk, never a forecast, which follows the lanes' timing.
+    fn judge(self: *const AggSink) ?Course {
+        const s = &self.sketch;
+        const came = s.came.load(.monotonic);
+        const read = if (self.read) |r| r.load(.monotonic) - self.read0 else came;
+        const left = (self.bound orelse return null) -| read;
+        const come = share(left, came, @max(read, 1));
+        const rows: f64 = @floatFromInt(s.rows.load(.monotonic));
+        const live: f64 = @floatFromInt(self.live.load(.monotonic) + self.held.load(.monotonic));
+        const n = s.kept.load(.monotonic);
+        if (n == 0) return null;
+        const kept = live + share(s.bytes.load(.monotonic), 1, n) * come;
+        const groups = (s.among(rows + come) orelse return null) * self.recordBytes();
+        const pours: f64 = @floatFromInt(self.pours);
+        const most = if (self.course.load(.monotonic) == .keep) pours else pours * 0.9;
+        const forgets = if (self.over) |o| !rereads(o) else false;
+        if ((if (forgets) kept else kept + groups) <= most) return .keep;
+        return if (groups <= pours / 2 or !self.whole) .meet else .disk;
+    }
+
+    /// `of` times `a` over `b`.
+    fn share(of: u64, a: u64, b: u64) f64 {
+        return @as(f64, @floatFromInt(of)) * @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(b));
+    }
+
+    /// The bytes a merged group takes, its key's text counted as short.
+    fn recordBytes(self: *const AggSink) f64 {
+        return @floatFromInt(32 + 16 * self.la.by.len + self.record);
+    }
+
     /// Whether a lane may set rows aside: its one partial's groups are then merged
     /// whole, in any order, with nothing else counted or cut from them.
     fn setsAside(self: *const AggSink) bool {
@@ -832,7 +911,7 @@ const AggSink = struct {
         defer self.env.gpa.free(colds);
         var n: usize = 0;
         for (held) |ls| {
-            if (ls.sets[p].len > 0) try (try self.mergeOf(p, &ls.sets[p])).addSet(&ls.sets[p]);
+            if (ls.sets[p].len > 0) try (try self.mergeOf(p, &ls.sets[p], 0)).addSet(&ls.sets[p]);
             if (ls.cold.count(p) == 0) continue;
             colds[n] = &ls.cold;
             n += 1;
@@ -840,19 +919,29 @@ const AggSink = struct {
         if (n > 0) try self.foldRows(p, colds[0..n], &held[0].sets[p]);
     }
 
-    /// Partition `p`'s merged groups, its lock held, begun like `set` when there are none.
-    fn mergeOf(self: *AggSink, p: usize, like: *const op.Aggregate.GroupSet) !*op.Aggregate.GroupMerge {
+    /// Partition `p`'s merged groups, its lock held, begun like `set` for `groups` when there
+    /// are none.
+    fn mergeOf(self: *AggSink, p: usize, like: *const op.Aggregate.GroupSet, groups: usize) !*op.Aggregate.GroupMerge {
         const dst = &self.parts[p];
         if (dst.merge == null) {
-            dst.merge = try op.Aggregate.GroupMerge.init(dst.arena.allocator(), like, self.la.aggs);
+            dst.merge = try op.Aggregate.GroupMerge.initFor(dst.arena.allocator(), like, self.la.aggs, .{ .groups = groups });
             dst.merge.?.own = true;
         }
         return &dst.merge.?;
     }
 
+    /// The groups to expect of a partition's `rows` set aside: its part of all the keys, and
+    /// some more, as the partitions differ.
+    fn foreseen(self: *const AggSink, rows: usize) usize {
+        const all = self.sketch.among(@floatFromInt(self.sketch.rows.load(.monotonic))) orelse return 0;
+        return @min(rows, @as(usize, @intFromFloat(all * 1.1 / @as(f64, pq_parts))));
+    }
+
     /// The rows of partition `p` in `held` folded into its merged groups, its lock held.
     fn foldRows(self: *AggSink, p: usize, held: []const *const op.Aggregate.Cold, like: *const op.Aggregate.GroupSet) !void {
-        const merge_of = try self.mergeOf(p, like);
+        var n: usize = 0;
+        for (held) |c| n += c.count(p);
+        const merge_of = try self.mergeOf(p, like, self.foreseen(n));
         var rows = op.Aggregate.ColdRows{ .schema = self.la.in_schema, .lanes = held, .p = p };
         var scan = op.Scan{ .src = rows.source() };
         var state = std.heap.ArenaAllocator.init(pagecache.process);
@@ -974,16 +1063,19 @@ const AggSink = struct {
         dst.next = end;
     }
 
-    /// What partition `p` will be handed by the partials done from its watermark on:
-    /// all of them at finalize, so its merge's indexes are sized once.
+    /// What partition `p` will be handed by the partials done from its watermark on, and of
+    /// the rows they set aside: all of them at finalize, so its merge's indexes are sized
+    /// once.
     fn expect(self: *AggSink, p: usize) !op.Aggregate.GroupMerge.Expect {
         var groups: usize = 0;
+        var aside: usize = 0;
         var ndistinct: usize = 0;
         var i = self.parts[p].next;
         while (i < self.partials.len and self.done[i].load(.acquire)) : (i += 1) {
             const ls = self.partials[i].?;
             if (ls.sets.len <= p) continue;
             groups += ls.sets[p].len;
+            aside += ls.cold.count(p);
             ndistinct = @max(ndistinct, ls.sets[p].pairs.len);
         }
         const pairs = try self.parts[p].arena.allocator().alloc(usize, ndistinct);
@@ -994,7 +1086,7 @@ const AggSink = struct {
             if (ls.sets.len <= p) continue;
             for (ls.sets[p].pairs, pairs[0..ls.sets[p].pairs.len]) |*pp, *np| np.* += pp.records(p);
         }
-        return .{ .groups = groups, .pairs = pairs, .threads = self.threads };
+        return .{ .groups = groups + self.foreseen(aside), .pairs = pairs, .threads = self.threads };
     }
 
     /// Partition `p`'s last partials, merged and settled once every morsel is done.
@@ -1003,7 +1095,7 @@ const AggSink = struct {
         dst.mtx.lock();
         defer dst.mtx.unlock();
         if (p >= pq_parts) {
-            const made = try self.mergeOf(p, &self.partials[0].?.sets[0]);
+            const made = try self.mergeOf(p, &self.partials[0].?.sets[0], 0);
             try self.shared().?.give(p - pq_parts, made.set.store.fixed);
             made.set.len = made.set.store.fixed.len;
             try made.settle();
@@ -1034,6 +1126,14 @@ const AggSink = struct {
             try sink(ptr, &mem, last, chain, &last);
         }
         const t_mrg0 = std.time.Instant.now() catch unreachable;
+        if (self.over) |over| if (self.shared() == null and !self.firstOnly() and self.pending() >= agg_combine_parallel_min and try self.hand(over)) {
+            if (env.profile) |p| {
+                try p.phase("fold on the lanes", t_mrg0.since(self.t0) -| self.meet.ns);
+                if (self.meet.ended > 0) try p.phase(try msgfmt.allocPrint(env.arena, "merge the groups so far, {d} times, to stay in --op-memory", .{self.meet.ended}), self.meet.ns);
+                try p.phase("merge the groups and hand them on, a partition at a time", (std.time.Instant.now() catch unreachable).since(t_mrg0));
+            }
+            return;
+        };
         try self.merge();
         const t_mrg1 = std.time.Instant.now() catch unreachable;
         if (self.roll) |r| return self.writeRolled(r, t_mrg0, t_mrg1);
@@ -1098,6 +1198,74 @@ const AggSink = struct {
         try guard.close();
     }
 
+    /// The merged groups handed to the pipeline over them a partition at a time, each
+    /// merged as it is asked for; forgotten once it is through, unless it may be asked for
+    /// again (`keep`).
+    const Handed = struct {
+        g: *AggSink,
+        keep: bool,
+        made: []bool,
+        lent: []bool,
+
+        const vtable = grouped.Groups.VTable{ .fill = fill, .drop = drop };
+
+        fn fill(ptr: *anyopaque, u: *grouped.Unit) anyerror!void {
+            const self: *Handed = @ptrCast(@alignCast(ptr));
+            const pp = &self.g.parts[u.i];
+            if (!self.made[u.i]) {
+                self.lent[u.i] = !self.keep and pp.merge == null;
+                if (self.lent[u.i]) std.mem.swap(std.heap.ArenaAllocator, &pp.arena, &u.l.lend);
+                try self.g.finishPart(u.i);
+                self.made[u.i] = true;
+            }
+            const m = if (pp.merge) |*x| x else return;
+            u.set = try m.result();
+            try u.all();
+        }
+
+        fn drop(ptr: *anyopaque, u: *grouped.Unit) void {
+            const self: *Handed = @ptrCast(@alignCast(ptr));
+            if (self.keep) return;
+            const pp = &self.g.parts[u.i];
+            if (pp.merge) |*m| m.deinit();
+            pp.merge = null;
+            _ = pp.arena.reset(if (self.lent[u.i]) .retain_capacity else .free_all);
+            if (self.lent[u.i]) std.mem.swap(std.heap.ArenaAllocator, &pp.arena, &u.l.lend);
+            self.lent[u.i] = false;
+        }
+    };
+
+    /// The groups run through the pipeline over them, `over`, a partition at a time; false
+    /// where it turns out not to be one for the lanes, no group merged yet.
+    fn hand(self: *AggSink, over: LaneShape) !bool {
+        const env = self.env;
+        const keep = rereads(over);
+        if (keep and self.budget > 0 and self.course.load(.monotonic) == .disk) return error.AggregatePastMemory;
+        const n = self.mergedParts();
+        const flags = try env.arena.alloc(bool, 2 * n);
+        @memset(flags, false);
+        var h = Handed{ .g = self, .keep = keep, .made = flags[0..n], .lent = flags[n..] };
+        const groups = grouped.Groups{ .ptr = &h, .vtable = &Handed.vtable, .agg = self.la.emitter(env), .best = try bestOver(env.arena, self.la, self.tail), .count = n, .max_lanes = std.math.maxInt(usize), .label = self.m.?.label(), .unit = "partitions" };
+        if (!try grouped.write(env, &groups, self.agg_stage, over, self.w, self.opts, self.stats, self.lanes_used)) {
+            return if (std.mem.indexOfScalar(bool, h.made, true) == null) false else error.AggregatePastMemory;
+        }
+        if (env.profile) |p| if (p.rootOf(.aggregate)) |a| try p.graftScan(a);
+        return true;
+    }
+
+    /// Whether the pipeline `over` may come back for groups it has had: one that keeps
+    /// more the more it is given may outgrow the memory, and then begins again.
+    fn rereads(over: LaneShape) bool {
+        return switch (over) {
+            .map, .top_n => false,
+            .sort => |x| x.srt.node == .window,
+            .sink => |x| x.agg.node.aggregate.by.len > 0 or for (x.agg.node.aggregate.aggs) |a| {
+                if (a.distinct or a.func == .median or a.func == .percentile_cont or a.func == .percentile_disc or a.func == .mode or a.func == .entropy) break true;
+            } else false,
+            else => true,
+        };
+    }
+
     /// What the workers left unmerged, a partition per task.
     fn merge(self: *AggSink) !void {
         const span = trace.begin("aggregate merge", 0);
@@ -1138,18 +1306,12 @@ const AggSink = struct {
     /// emit skips the rest (a full sort of the merged groups was 3x slower than serial).
     fn topN(self: *AggSink) !?[]const []const u32 {
         const arena = self.env.arena;
-        const tn = topNTail(self.tail) orelse return null;
-        var keys = std.array_list.Managed(op.Sort.Key).init(arena);
-        for (tn.keys) |k| {
-            if (k.position != 0) return null;
-            const idx = self.la.out_schema.resolve(k.field.parts) orelse return null;
-            try keys.append(.{ .idx = idx, .desc = k.desc, .nulls_first = k.nulls_first });
-        }
+        const b = (try bestOver(arena, self.la, self.tail)) orelse return null;
         var tctx = PqTopNCtx{
             .parts = self.parts,
-            .keys = keys.items,
+            .keys = b.keys,
             .by_len = self.la.by.len,
-            .n = tn.n,
+            .n = b.n,
             .queue = .{ .nitems = self.mergedParts() },
             .sel = try arena.alloc([]const u32, self.mergedParts()),
         };
@@ -1162,6 +1324,17 @@ const AggSink = struct {
         return kept.items;
     }
 };
+
+/// The groups of `la` that `tail` keeps, when it is only ORDER BY and LIMIT.
+fn bestOver(arena: std.mem.Allocator, la: LaneAgg, tail: []const ast.Stage) !?grouped.Best {
+    const tn = topNTail(tail) orelse return null;
+    const keys = try arena.alloc(op.Sort.Key, tn.keys.len);
+    for (tn.keys, keys) |k, *o| {
+        if (k.position != 0) return null;
+        o.* = .{ .idx = la.out_schema.resolve(k.field.parts) orelse return null, .desc = k.desc, .nulls_first = k.nulls_first };
+    }
+    return .{ .keys = keys, .n = tn.n };
+}
 
 /// The first groups, in the order they are written, that a tail which only passes
 /// columns through and then limits keeps, when every result finishes without fail
@@ -1231,6 +1404,16 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
 
     const roll = if (shape.roll) |laid| try rollup.Roll.of(env, fed.out_schema, laid) else null;
     const fold = Fold{ .m = m, .la = la, .roll = roll, .pre_recs = pre_recs, .joins = joins, .shape = shape, .w = w, .opts = opts, .stats = stats, .lanes_used = lanes_used, .read_at = fed.read_at, .src_base = src_base };
+    if (roll == null) switch (try byRowGroup(env, fold)) {
+        .written => return true,
+        .not => {},
+        .after => |first| {
+            var again = obs.RowCounter{};
+            const got = try foldAll(env, fold.reread(try env.arena.create(Morsels)), null, &again);
+            _ = env.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
+            return got == .written;
+        },
+    };
     const cut = if (joins.len == 0 and roll == null) try agg_cut.prepare(env, m, pre_recs, la.serial(), shape.tail, opts) else null;
     switch (try foldAll(env, fold, cut, env.rows_read)) {
         .written => return true,
@@ -1239,16 +1422,44 @@ pub fn runParallelAgg(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, shape:
     }
     if (try agg_cut.finish(env, cut.?, m, pre_recs, la.serial(), shape.tail, w, opts, stats, lanes_used)) return true;
     if (env.profile) |p| if (std.time.Instant.now()) |now| try p.phase("count the rows of each key hash cell, the cut then given up", now.since(cut.?.t0)) else |_| {};
-    var again = fold;
-    var plain = m.*;
-    if (plain == .parquet) plain.parquet.tally = null;
-    again.m = &plain;
     var unseen = obs.RowCounter{};
-    return switch (try foldAll(env, again, null, &unseen)) {
+    return switch (try foldAll(env, fold.reread(try env.arena.create(Morsels)), null, &unseen)) {
         .written => true,
         .serial => false,
         .cut => unreachable,
     };
+}
+
+/// `f` folded a row group at a time, its tail run over each one's groups, where the file
+/// is in the order of a key (`grouped.zig`); false for any other, or a tail only one lane
+/// can run, nothing written. A footer found not to hold is known before anything is
+/// written, but where the groups are written as they come; `after` then says how many rows
+/// were read by that time.
+fn byRowGroup(env: *Env, f: Fold) !union(enum) { written, not, after: u64 } {
+    const over = (try grouped.shapeOver(env.arena, f.shape.agg, f.shape.tail)) orelse return .not;
+    const p: Pipeline = .{ .m = f.m, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = env.rows_read, .read_at = f.read_at, .reads = try readBy(env.arena, f.la, true), .texts = try readBy(env.arena, f.la, false) };
+    const g = (try grouped.plan(env, p, f.la.serial())) orelse return .not;
+    defer g.deinit();
+    g.groups.best = try bestOver(env.arena, f.la, f.shape.tail);
+    const read0 = env.rows_read.load(.monotonic);
+    const mark = if (env.profile) |pr| pr.mark() else 0;
+    const written = grouped.write(env, &g.groups, f.shape.agg, over, f.w, f.opts, f.stats, f.lanes_used) catch |e| blk: {
+        if (e != error.KeysPastStatistics or over == .map) return e;
+        break :blk false;
+    };
+    if (@import("builtin").is_test and written) _ = grouped.by_row_group.fetchAdd(1, .monotonic);
+    if (!written) {
+        if (env.profile) |pr| pr.dropSince(mark);
+        return .{ .after = env.rows_read.load(.monotonic) - read0 };
+    }
+    if (env.profile) |pr| {
+        try graftBuilds(pr, f.joins);
+        if (pr.rootUnder()) |u| try pr.graftScan(u);
+        const units = try msgfmt.allocPrint(env.arena, ", {d} {s}", .{ g.groups.count, g.groups.unit });
+        const next = pr.path[f.m.label().len .. std.mem.lastIndexOf(u8, pr.path, units) orelse pr.path.len];
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate a row group at a time, as no two hold the same keys, then{s}, {d} {s}", .{ f.m.label(), next, f.m.count(), f.m.unitName() });
+    }
+    return .written;
 }
 
 /// What `foldAll` folds: the aggregate `la` over `m`'s morsels through `pre_recs` and
@@ -1266,6 +1477,15 @@ const Fold = struct {
     lanes_used: *usize,
     read_at: u64,
     src_base: usize,
+
+    /// As `self`, its input read once more, which its scans' tally then does not count.
+    fn reread(self: Fold, m: *Morsels) Fold {
+        m.* = self.m.*;
+        if (m.* == .parquet) m.parquet.tally = null;
+        var f = self;
+        f.m = m;
+        return f;
+    }
 };
 
 /// `f` folded on the lanes and written (`written`), or handed to the serial plan
@@ -1285,6 +1505,16 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     g.roll = f.roll;
     if (cut == null and f.roll == null) g.first = try firstFor(env, la, f.shape.tail);
     if (drains) g.unmatched = f.joins;
+    g.agg_stage = f.shape.agg;
+    g.opts = f.opts;
+    g.lanes_used = f.lanes_used;
+    if (f.roll == null and la.by.len > 0) g.over = try grouped.shapeOver(env.arena, f.shape.agg, f.shape.tail);
+    if (la.by.len > 0) {
+        g.bound = mm.rowsTold();
+        g.record = (try op.Aggregate.Layout.init(env.arena, la.aggs)).size;
+        if (mm != .mem) g.read = rows_read;
+        g.read0 = rows_read.load(.monotonic);
+    }
     var g_live = true;
     defer if (g_live) g.deinit();
     const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at, .reads = try readBy(env.arena, la, true), .texts = try readBy(env.arena, la, false) };

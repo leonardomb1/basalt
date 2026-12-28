@@ -224,17 +224,30 @@ COUNT(x)` over a DECIMAL one (an exact decimal quotient, see
 [division](../reference/expressions.md)). `SUM(x) / COUNT(x)` over an INT
 column is integer division and truncates, as in PostgreSQL.
 
+**A Parquet file in the order of a key is grouped a row group at a time.** Where the
+file's statistics show that its row groups have no key in common, but for a value one ends
+and the next begins with, each row group's groups are finished as it is read and passed on
+to the `ORDER BY`, `HAVING`, outer aggregate or write that follows. Only the groups of a
+row group for each lane are ever held, so nothing spills however many there are, and it is
+several times as fast. A table often grouped by one column is worth loading with an `ORDER
+BY` on it. Of several keys one is enough, in any order of the row groups. `EXPLAIN ANALYZE`
+says so in its path.
+
 **Past `--op-memory`, a `GROUP BY` spills to disk** (see
 [Spilling to disk](../tools/cli.md#spilling-to-disk)): groups it already holds keep
 folding in memory, and rows of new groups go to disk by a hash of their key, to be
 aggregated once the input ends. Every result is exact — a float `SUM` included,
 since each group still sees its rows in input order — but the groups come out in
 another order, so add `ORDER BY` if the order matters. The disk it may use is
-bounded by `--spill-cap`. On parallel lanes only the groups have to fit: the lanes put
-theirs together as what they hold fills the memory, however many rows are still to
-come (for aggregates that any order adds up alike, so not a float `SUM` or `AVG`,
-whose groups are put together as the input goes). A `GROUP BY` whose groups pass
-`--op-memory` reads its input again with each row sent to one of 16 files by its
+bounded by `--spill-cap`. On parallel lanes a `GROUP BY` stays in memory where it can.
+Rows whose keys hardly repeat are kept as they are, which takes less than their groups
+would, and grouped at the end a sixty-fourth of the keys at a time, each part's groups
+passed on to what follows before the next is made. Where keys do repeat, the lanes put
+their groups together as what they hold fills the memory, however many rows are still to
+come (for aggregates that any order adds up alike, so not a float `SUM` or `AVG`, whose
+groups are put together as the input goes). The rows read so far tell which, and how many
+keys to expect: a `GROUP BY` that will not fit either way soon starts over, reading its
+input again with each row sent to one of 16 files by its
 key, and the lanes aggregate the files side by side, each with a sixteenth of
 `--op-memory`: the result is the one `-j 1` gives, and the same at every `-j`. An
 aggregate with no `GROUP BY` whose `COUNT(DISTINCT x)` values outgrow memory, every

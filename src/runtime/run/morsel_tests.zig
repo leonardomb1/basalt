@@ -9,6 +9,7 @@ const std = @import("std");
 const column = @import("../../exec/column.zig");
 const env_mod = @import("../env.zig");
 const met = &@import("../lanes/agg.zig").met;
+const by_row_group = &@import("../lanes/grouped.zig").by_row_group;
 const shared_windows = &@import("../../exec/op/aggregate/common.zig").opened;
 const msgfmt = @import("../../base/msgfmt.zig");
 const parser = @import("../../lang/sql_parser.zig");
@@ -272,9 +273,130 @@ test "keys that rise along the file past what a lane's window over them may hold
     try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
     try w.close();
     const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
-    const q = "SELECT k, COUNT(*) AS n, SUM(v) AS s, SUM(v * 2) AS t, MAX(v) AS m, AVG(v) AS a, BIT_XOR(v) AS x FROM $IN GROUP BY k ORDER BY k";
+    const q = "SELECT k + 0 AS k, COUNT(*) AS n, SUM(v) AS s, SUM(v * 2) AS t, MAX(v) AS m, AVG(v) AS a, BIT_XOR(v) AS x FROM $IN GROUP BY k + 0 ORDER BY k";
     const want = try resultOf(a, tmp.dir, base, input, q, 1, .{});
     for (0..3) |_| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, 4, .{ .op_memory = 6 << 20, .spill_dir = base }));
+}
+
+test "a file in the order of a key is grouped a row group at a time, keys two of them share put together, whatever its order and whatever breaks it" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const int = types.Type.init(.int).asNullable();
+    const text = types.Type.init(.string).asNullable();
+    const its = types.Schema{ .fields = &.{
+        .{ .name = "up", .ty = int },
+        .{ .name = "down", .ty = types.Type.init(.date).asNullable() },
+        .{ .name = "txt", .ty = text },
+        .{ .name = "first", .ty = int },
+        .{ .name = "last", .ty = text },
+        .{ .name = "lot", .ty = int },
+        .{ .name = "mixed", .ty = int },
+        .{ .name = "broken", .ty = int },
+        .{ .name = "s", .ty = int },
+        .{ .name = "f", .ty = types.Type.init(.float).asNullable() },
+        .{ .name = "v", .ty = int },
+    } };
+    const n = 4_000;
+    const per = 200;
+    var bs: [11]column.Builder = undefined;
+    for (&bs, its.fields) |*b, f| b.* = column.Builder.init(a, f.ty);
+    var rnd = std.Random.DefaultPrng.init(3);
+    const r = rnd.random();
+    var k: i64 = -500;
+    for (0..n) |i| {
+        if (r.uintLessThan(u8, 4) == 0) k += r.intRangeAtMost(i64, 1, 3);
+        const rg: i64 = @intCast(i / per);
+        try bs[0].append(.{ .int = k });
+        try bs[1].append(.{ .date = @intCast(30_000 - k) });
+        try bs[2].append(.{ .string = try msgfmt.allocPrint(a, "a key with a long beginning, longer than any bound a footer keeps whole, {d:0>8}", .{@as(u64, @intCast(k + 500))}) });
+        try bs[3].append(if (i < 2 * per + 50) .null else .{ .int = k * 3 });
+        try bs[4].append(if (i > n - 3 * per - 7) .null else .{ .string = try msgfmt.allocPrint(a, "{d:0>6}", .{@as(u64, @intCast(k + 500))}) });
+        try bs[5].append(.{ .int = if (rg < 5) 1 else if (rg < 12) 2 else @divTrunc(k, 20) + 1000 });
+        try bs[6].append(.{ .int = rg * 100 + if (rg & 1 == 0) @as(i64, @intCast(i % per / 2)) + @intFromBool(i % per > 197) else if (i % per < 2) 0 else r.intRangeAtMost(i64, 0, 100) });
+        try bs[7].append(.{ .int = rg * 1000 + if (i % per < 140) @as(i64, @intCast(i % per)) else r.intRangeLessThan(i64, 0, 200) });
+        try bs[8].append(if (i % 13 == 0) .null else .{ .int = @intCast(i % 5) });
+        try bs[9].append(if (i % 17 == 0) .null else .{ .float = r.float(f64) * 1e6 });
+        try bs[10].append(.{ .int = r.intRangeLessThan(i64, 0, 50) });
+    }
+    var cols: [11]column.Column = undefined;
+    for (&cols, &bs) |*c, *b| c.* = try b.finish();
+    for ([_][]const u8{ "in.parquet", "one.parquet" }, [_]usize{ per, n }) |name, each| {
+        var w = try pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, name }), its, .snappy, .truncate);
+        w.group_rows = each;
+        try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
+        try w.close();
+    }
+    const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+    const one = try msgfmt.allocPrint(a, "'{s}/one.parquet'", .{base});
+
+    const whole = "COUNT(*) AS n, SUM(v) AS sv, MIN(txt) AS lo, MAX(f) AS hi, MEDIAN(v) AS md, ROUND(SUM(f), 1) AS sf";
+    for ([_][]const u8{ "up", "down", "txt", "first", "last", "lot", "mixed", "broken", "s, up", "first, last", "mixed, s" }) |by| {
+        const asked = [_][]const u8{
+            try msgfmt.allocPrint(a, "SELECT {s}, {s} FROM $IN GROUP BY {s} ORDER BY {s}", .{ by, whole, by, by }),
+            try msgfmt.allocPrint(a, "SELECT {s}, COUNT(*) AS n, MAX(v) AS m FROM $IN WHERE v <> 3 GROUP BY {s} HAVING COUNT(*) > 2 ORDER BY n DESC, {s} LIMIT 40", .{ by, by, by }),
+            try msgfmt.allocPrint(a, "SELECT COUNT(*) AS g, SUM(n) AS t, MIN(d) AS lo, SUM(d) AS sd FROM (SELECT {s}, COUNT(*) AS n, COUNT(DISTINCT v) AS d FROM $IN GROUP BY {s}) q", .{ by, by }),
+        };
+        for (asked, 0..) |q, i| {
+            errdefer std.debug.print("{s}\n", .{q});
+            const before = by_row_group.load(.monotonic);
+            const want = try resultOf(a, tmp.dir, base, one, q, 1, .{});
+            try testing.expectEqual(before, by_row_group.load(.monotonic));
+            for ([_]usize{ 1, 4 }) |j| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, j, .{}));
+            if (i < 2) try testing.expectEqual(before + 2, by_row_group.load(.monotonic));
+        }
+        const q = try msgfmt.allocPrint(a, "SELECT {s}, SUM(f) AS x, STDDEV(f) AS y FROM $IN GROUP BY {s} ORDER BY {s}", .{ by, by, by });
+        try testing.expectEqualStrings(try resultOf(a, tmp.dir, base, input, q, 1, .{}), try resultOf(a, tmp.dir, base, input, q, 4, .{}));
+    }
+}
+
+test "a footer whose statistics do not hold the rows never splits a group: the file is grouped as if it had none, or refused once groups were written" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const its = types.Schema{ .fields = &.{ .{ .name = "k", .ty = types.Type.init(.int) }, .{ .name = "v", .ty = types.Type.init(.int) } } };
+    const first = 0x1122334455667788;
+    const n = 4000;
+    const per = 400;
+    for ([_]bool{ true, false }) |in_order| {
+        var bs = [_]column.Builder{ column.Builder.init(a, its.fields[0].ty), column.Builder.init(a, its.fields[1].ty) };
+        for (0..n) |i| {
+            const at = if (in_order or i % per == 0) i else i / per * per + (i * 7) % per;
+            try bs[0].append(.{ .int = first + 2 * @as(i64, @intCast(at / 2)) });
+            try bs[1].append(.{ .int = @intCast(i % 10) });
+        }
+        var cols = [_]column.Column{ try bs[0].finish(), try bs[1].finish() };
+        const path = try std.fs.path.join(a, &.{ base, "in.parquet" });
+        var w = try pqwrite.Writer.open(a, path, its, .snappy, .truncate);
+        w.group_rows = per;
+        try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
+        try w.close();
+        const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+        const q = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM $IN GROUP BY k ORDER BY k";
+        const want = try resultOf(a, tmp.dir, base, input, q, 4, .{});
+        try testing.expectEqual(1 + n / 2, std.mem.count(u8, want, "\n"));
+
+        const bytes = try tmp.dir.readFileAlloc(a, "in.parquet", 1 << 24);
+        const footer = bytes[bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little) ..];
+        const most: i64 = first + 2 * per - 2;
+        const wrong: i64 = most - 6;
+        try testing.expect(std.mem.replace(u8, footer, std.mem.asBytes(&most), std.mem.asBytes(&wrong), footer) > 0);
+        try tmp.dir.writeFile(.{ .sub_path = "in.parquet", .data = bytes });
+        const before = by_row_group.load(.monotonic);
+        for ([_]usize{ 1, 4 }) |j| try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, q, j, .{}));
+        try testing.expectEqual(before, by_row_group.load(.monotonic));
+        const script = try msgfmt.allocPrint(a, "LOAD INTO '{s}/x.csv' AS SELECT k, COUNT(*) AS c FROM {s} GROUP BY k;", .{ base, input });
+        var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+        var diag = env_mod.Diag{};
+        try testing.expectError(error.KeysPastStatistics, run(testing.allocator, try parser.parseSource(a, script, &pd), .{ .threads = 4, .log = .{ .quiet = true, .summary = .none } }, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.msg, "footer is wrong") != null);
+    }
 }
 
 test "keys in any order over a range as wide as their number, null ones among them, share one window between the lanes and group as on one lane" {

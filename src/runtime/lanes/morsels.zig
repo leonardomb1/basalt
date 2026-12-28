@@ -28,12 +28,14 @@ const driver = @import("../../exec/driver.zig");
 const eval = @import("../../exec/eval.zig");
 const openSqlQuery = @import("../connect.zig").openSqlQuery;
 const pqdecode = @import("../../format/parquet/read.zig");
+const profile = @import("../../exec/profile.zig");
 const trace = @import("../../exec/trace.zig");
 const types = @import("../../lang/types.zig");
 const runtime_filters = @import("../plan/runtime_filters.zig");
 const join_spill = @import("join_spill.zig");
 const later = @import("later.zig");
 const Threshold = @import("../../exec/value.zig").Threshold;
+const grouped = @import("grouped.zig");
 
 const max_csv_morsels: usize = 1 << 16;
 
@@ -50,6 +52,8 @@ pub const Morsels = union(enum) {
     mem: struct { batches: []const Batch, schema: *const types.Schema },
     /// A spilled lane join's partitions, each its join's output (`join_spill.zig`).
     parts: struct { parts: *const join_spill.Parts, schema: *const types.Schema },
+    /// The groups of an aggregate, for the pipeline over it (`grouped.zig`).
+    groups: *const grouped.Groups,
 
     /// A mapped file cut into ranges of about `bytes`.
     pub fn ofCsv(mapped: *csv.MappedCsv, sch: *const types.Schema, bytes: usize) Morsels {
@@ -83,33 +87,39 @@ pub const Morsels = union(enum) {
     /// past the row groups its bounds rule out, a CSV's judged by the bytes a row takes
     /// in its first `head_bytes`; null for a source that cannot tell without reading.
     pub fn rowsBound(self: *const Morsels, scratch: std.mem.Allocator) !?u64 {
+        if (self.* != .parquet) return self.rowsTold();
+        const m = &self.parquet;
+        var held: ?HeldFile = null;
+        defer if (held) |h| h.r.close();
+        var n: u64 = 0;
+        for (m.items, 0..) |it, i| {
+            if (it.rows) |k| {
+                n +|= k;
+                continue;
+            }
+            const r = (try openItem(m, scratch, &held, i)) orelse continue;
+            n +|= itemRows(r, it, m.bounds);
+        }
+        return n;
+    }
+
+    /// `rowsBound` as far as no file has to be opened for it, null past that.
+    pub fn rowsTold(self: *const Morsels) ?u64 {
+        var n: u64 = 0;
         switch (self.*) {
-            .parquet => |*m| {
-                var held: ?HeldFile = null;
-                defer if (held) |h| h.r.close();
-                var n: u64 = 0;
-                for (m.items, 0..) |it, i| {
-                    if (it.rows) |k| {
-                        n +|= k;
-                        continue;
-                    }
-                    const r = (try openItem(m, scratch, &held, i)) orelse continue;
-                    const end = it.rg_end orelse r.md.row_groups.len;
-                    for (r.md.row_groups[it.rg..end]) |g| n +|= groupRows(r, g, m.bounds);
-                }
-                return n;
+            .parquet => |*m| for (m.items) |it| {
+                n +|= it.rows orelse itemRows(m.like orelse return null, it, m.bounds);
             },
             .csv => |c| {
                 const row_bytes = headRowBytes(c.mapped.body) orelse return 0;
                 return c.mapped.body.len / @max(row_bytes, 1);
             },
-            .mem => |x| {
-                var n: u64 = 0;
-                for (x.batches) |b| n += b.len;
-                return n;
+            .mem => |x| for (x.batches) |b| {
+                n += b.len;
             },
-            .sql, .parts => return null,
+            .sql, .parts, .groups => return null,
         }
+        return n;
     }
 
     pub fn count(self: *const Morsels) usize {
@@ -119,13 +129,18 @@ pub const Morsels = union(enum) {
             .sql => |s| s.predicates.len,
             .mem => |x| x.batches.len,
             .parts => |x| x.parts.count,
+            .groups => |g| g.count,
         };
     }
 
     /// The workers for `lanes`: no more than morsels (a lane past them only idled),
     /// nor than a remote source serves at once.
     pub fn workers(self: *const Morsels, lanes: usize) usize {
-        const cap = if (self.* == .parquet) self.parquet.max_lanes else std.math.maxInt(usize);
+        const cap = switch (self.*) {
+            .parquet => |m| m.max_lanes,
+            .groups => |g| g.max_lanes,
+            else => std.math.maxInt(usize),
+        };
         return @max(1, @min(lanes, cap, self.count()));
     }
 
@@ -136,6 +151,7 @@ pub const Morsels = union(enum) {
             .sql => |s| s.schema,
             .mem => |x| x.schema,
             .parts => |x| x.schema,
+            .groups => |g| g.schema(),
         };
     }
 
@@ -146,6 +162,7 @@ pub const Morsels = union(enum) {
             .sql => |s| @tagName(s.split.kind),
             .mem => "memory",
             .parts => "join partitions",
+            .groups => |g| g.label,
         };
     }
 
@@ -156,6 +173,7 @@ pub const Morsels = union(enum) {
             .sql => |s| if (s.split.reach.inner) "page ranges" else "key ranges",
             .mem => "batches",
             .parts => "partitions",
+            .groups => |g| g.unit,
         };
     }
 
@@ -181,9 +199,17 @@ pub const Morsels = union(enum) {
                 return src.source();
             },
             .parts => |x| return x.parts.open(i, scratch),
+            .groups => |g| return try g.open(i, rd),
         }
     }
 };
+
+fn itemRows(r: *const pqdecode.Reader, it: PqItem, bounds: []const pqdecode.Bound) u64 {
+    const groups = r.md.row_groups;
+    var n: u64 = 0;
+    for (groups[@min(it.rg, groups.len)..@min(it.rg_end orelse groups.len, groups.len)]) |g| n +|= groupRows(r, g, bounds);
+    return n;
+}
 
 /// The rows row group `g` of `r` holds, none when `bounds` rule it out.
 pub fn groupRows(r: *const pqdecode.Reader, g: anytype, bounds: []const pqdecode.Bound) u64 {
@@ -208,12 +234,18 @@ pub const Reader = struct {
     held: ?HeldFile = null,
     item: ReaderSource = .{ .r = undefined, .schema_ = undefined, .own = false },
     top: Threshold = .{},
+    /// What the worker folds groups in, kept from one unit of them to the next.
+    folding: ?*grouped.Local = null,
+    /// Set once a worker of the run failed, for one waiting on the others to give up.
+    failed: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(gpa: std.mem.Allocator) Reader {
         return .{ .gpa = gpa, .keep = .init(gpa) };
     }
 
     pub fn deinit(self: *Reader) void {
+        if (self.folding) |l| l.destroy();
+        self.folding = null;
         if (self.held) |h| h.r.close();
         self.held = null;
         self.item.stream.deinit();
@@ -351,6 +383,7 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
     mem.init();
     defer mem.deinit();
     var rd = Reader.init(mem.gpa.allocator());
+    rd.failed = &ctx.queue.failed;
     defer rd.deinit();
     const vt = ctx.snk.vtable;
     const local = try vt.initLocal(ctx.snk.ptr, &mem);
@@ -376,11 +409,12 @@ fn driveRun(ctx: *Drive, lane: usize) !void {
 }
 
 /// `src` counted, then through `p`'s map stages and join probes, on `wa`, with the
-/// runtime filters the probes own, `rd` told which columns to leave undecoded. Rows held in memory were counted where they were
-/// read, and are not again.
-fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader) !op.Op {
+/// runtime filters the probes own, `rd` told which columns to leave undecoded. Rows held in
+/// memory, and those an aggregate's groups are made of, were counted where they were read,
+/// and are not again.
+pub fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader) !op.Op {
     var counted = src;
-    if (p.m.* != .mem and p.m.* != .parts) {
+    if (p.m.* != .mem and p.m.* != .parts and p.m.* != .groups) {
         const cs = try wa.create(obs.CountingSource);
         cs.* = .{ .inner = src, .count = p.rows_read };
         counted = cs.source();
@@ -388,7 +422,7 @@ fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Reader
     if (p.stop != null) counted.stop = p.stop;
     const scan = try wa.create(op.Scan);
     scan.* = .{ .src = counted, .as = p.m.schema() };
-    scan.stats.at = p.read_at;
+    scan.stats.at = if (p.m.* == .groups) profile.merged_at else p.read_at;
     var read: op.Op = .{ .scan = scan };
     if (p.slots.len > 0) {
         const rf = try wa.create(op.RuntimeFilter);

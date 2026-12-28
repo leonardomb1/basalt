@@ -425,6 +425,7 @@ pub fn orderedWorker(comptime Ctx: type, comptime unitFn: anytype) fn (*Ctx, usi
             mem.init();
             defer mem.deinit();
             var rd = Reader.init(mem.gpa.allocator());
+            rd.failed = &ctx.queue.failed;
             defer rd.deinit();
             while (ctx.queue.take()) |i| {
                 const span = trace.begin(comptime trace.short(Ctx), i);

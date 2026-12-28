@@ -575,6 +575,10 @@ pub fn FixedStore(comptime P: type) type {
             return @as(*const u64, @ptrCast(@alignCast(self.recs.base(i)))).*;
         }
 
+        pub fn setHash(self: *@This(), i: usize, h: u64) void {
+            @as(*u64, @ptrCast(@alignCast(self.recs.base(i)))).* = h;
+        }
+
         pub fn at(self: @This(), i: usize) Rec {
             const base = self.recs.base(i) + @sizeOf(u64);
             const ksz = self.nkeys * @sizeOf(i64);
@@ -1097,6 +1101,10 @@ pub fn BytesStore(comptime P: type) type {
 
         pub fn hashAt(self: *const @This(), i: usize) u64 {
             return @as(*const u64, @ptrCast(@alignCast(self.recs.base(i)))).*;
+        }
+
+        pub fn setHash(self: *@This(), i: usize, h: u64) void {
+            @as(*u64, @ptrCast(@alignCast(self.recs.base(i)))).* = h;
         }
 
         pub fn at(self: @This(), i: usize) Rec {
