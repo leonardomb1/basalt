@@ -518,11 +518,7 @@ const Meet = struct {
     }
 
     fn work(self: *Meet, g: *AggSink) !void {
-        while (true) {
-            const p = self.next.fetchAdd(1, .monotonic);
-            if (p >= pq_parts) return;
-            try g.join(p, self.here.items);
-        }
+        while (par.claim(&self.next, pq_parts, .monotonic)) |p| try g.join(p, self.here.items);
     }
 
     fn deinit(self: *Meet) void {
