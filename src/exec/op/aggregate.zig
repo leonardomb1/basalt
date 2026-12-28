@@ -59,6 +59,7 @@ pub const Aggregate = struct {
     /// Where a lane's fold sets rows aside once its groups hardly repeat, their
     /// partitions then folded into its merge's groups by an aggregate with `onto`.
     cold: ?*Cold = null,
+    pour: ?Pour = null,
     onto: ?@import("aggregate/cold.zig").Onto = null,
     /// The bytes a lane's window over its key's values may take (`Dense.share`); 0 for
     /// none, as in a serial fold, whose groups come out in the order they were met.
@@ -98,6 +99,16 @@ pub const Aggregate = struct {
         pub fn check(self: Past) error{AggregatePastMemory}!void {
             if (self.f(self.ctx)) return error.AggregatePastMemory;
         }
+    };
+    /// Who takes the groups a lane's fold holds, and the rows it set aside, once the lanes
+    /// hold much together: asked before each batch, and handed them it frees the memory
+    /// they lie in, the fold going on with none. A group met again is put together with
+    /// what was taken of it there, so a lane may hand its groups over at any time where
+    /// the order rows add in does not matter.
+    pub const Pour = struct {
+        ctx: *anyopaque,
+        due: *const fn (*anyopaque) bool,
+        f: *const fn (*anyopaque, []const GroupSet) anyerror!void,
     };
     pub const Seen = struct {
         ctx: *anyopaque,

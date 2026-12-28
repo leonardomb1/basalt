@@ -9,7 +9,11 @@
 //! cut follows the input, not `-j`, a float sum is the same at every `-j` of 2 or
 //! more (one lane runs the serial aggregate, whose last bits may differ). A
 //! morsel's fold tables go as it is sealed; its stores and DISTINCT pairs stay until
-//! each partition takes them, once every earlier morsel's are in. With a spill
+//! each partition takes them, once every earlier morsel's are in. A morsel whose keys
+//! hardly repeat keeps its rows instead (`Aggregate.Cold`), which each partition folds
+//! in that place, so a float sum then adds up as over the input in order. Where any
+//! order does (`exact`), a worker folds all its morsels into one partial, and the
+//! workers put these together early when they fill the memory (`Meet`). With a spill
 //! directory, partials totalling past `--op-memory` send a grouped aggregate to
 //! `agg_spill.zig`, which reads the input again with its rows partitioned to disk by
 //! key, and an ungrouped one to the serial plan: that total follows the input too, so
@@ -126,8 +130,10 @@ const Partial = struct {
     state: std.heap.ArenaAllocator,
     parts: LaneParts = undefined,
     sets: []op.Aggregate.GroupSet = &.{},
-    /// The rows it set aside, for each partition's merge to fold.
+    /// The rows it set aside, for each partition's merge to fold, and the partitions that
+    /// have yet to where they do as they come to it (`AggSink.drain`).
     cold: op.Aggregate.Cold,
+    cold_for: std.atomic.Value(usize) = .init(pq_parts),
 
     fn bytes(self: *const Partial) usize {
         var n = self.state.queryCapacity() + self.cold.bytes();
@@ -175,7 +181,7 @@ const LaneAgg = struct {
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
-    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, window: usize) ![]op.Aggregate.GroupSet {
+    fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, pour: ?op.Aggregate.Pour, window: usize) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
             .strs = self.strs,
             .child = child,
@@ -192,6 +198,7 @@ const LaneAgg = struct {
             .seen = seen,
             .first = first,
             .cold = cold,
+            .pour = pour,
             .window = window,
         };
         const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
@@ -429,6 +436,98 @@ pub fn writeTailOver(env: *Env, snk: driver.Sink, start: op.Op, tail: []const an
     }
 }
 
+/// The meetings of every `Meet`, for a test to see that there were some.
+pub var met: std.atomic.Value(usize) = .init(0);
+
+/// The lanes of an aggregate that adds up the same in any order, met to put what they hold
+/// together, a partition after another as at the end of their input, once it has grown
+/// past what they may hold: so only the groups themselves have to fit in memory. A lane
+/// comes at its next batch, and one whose input ends is not waited for.
+const Meet = struct {
+    mtx: std.Thread.Mutex = .{},
+    changed: std.Thread.Condition = .{},
+    called: std.atomic.Value(bool) = .init(false),
+    /// The lanes folding, and those of them here.
+    lanes: usize = 0,
+    here: std.ArrayListUnmanaged(*Partial) = .empty,
+    /// Meetings begun and ended, the partitions of this one taken, and who has left it.
+    begun: usize = 0,
+    ended: usize = 0,
+    next: std.atomic.Value(usize) = .init(0),
+    gone: usize = 0,
+    /// The bytes the lanes here brought, when this meeting began, and what all took.
+    brought: usize = 0,
+    since: ?std.time.Instant = null,
+    ns: u64 = 0,
+    failure: ?anyerror = null,
+
+    fn enter(self: *Meet) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.lanes += 1;
+    }
+
+    fn leave(self: *Meet) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.lanes -= 1;
+        self.begin();
+    }
+
+    /// Begins once every lane is here.
+    fn begin(self: *Meet) void {
+        if (self.begun != self.ended or self.here.items.len == 0 or self.here.items.len < self.lanes) return;
+        self.begun += 1;
+        self.since = std.time.Instant.now() catch null;
+        if (@import("builtin").is_test) _ = met.fetchAdd(1, .monotonic);
+        self.next.store(0, .monotonic);
+        self.changed.broadcast();
+    }
+
+    /// `ls`, of `bytes`, merged with what the other lanes bring, on this lane and theirs.
+    fn put(self: *Meet, g: *AggSink, ls: *Partial, bytes: usize) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        while (self.begun != self.ended) self.changed.wait(&self.mtx);
+        if (self.failure) |e| return e;
+        const round = self.begun;
+        try self.here.append(pagecache.process, ls);
+        self.brought += bytes;
+        self.begin();
+        while (self.begun == round) self.changed.wait(&self.mtx);
+        self.mtx.unlock();
+        const got = self.work(g);
+        self.mtx.lock();
+        got catch |e| {
+            self.failure = e;
+        };
+        self.gone += 1;
+        if (self.gone == self.here.items.len) {
+            self.gone = 0;
+            _ = g.live.fetchSub(self.brought, .monotonic);
+            self.brought = 0;
+            if (self.since) |t| self.ns += (std.time.Instant.now() catch t).since(t);
+            self.here.clearRetainingCapacity();
+            self.called.store(false, .monotonic);
+            self.ended += 1;
+            self.changed.broadcast();
+        } else while (self.ended == round) self.changed.wait(&self.mtx);
+        if (self.failure) |e| return e;
+    }
+
+    fn work(self: *Meet, g: *AggSink) !void {
+        while (true) {
+            const p = self.next.fetchAdd(1, .monotonic);
+            if (p >= pq_parts) return;
+            try g.join(p, self.here.items);
+        }
+    }
+
+    fn deinit(self: *Meet) void {
+        self.here.deinit(pagecache.process);
+    }
+};
+
 /// The aggregate's Global: a partial per morsel (per worker when `exact`), the
 /// merged radix partitions, and what `finalize` writes them through. A Local is the worker's `LaneMem`. Each
 /// partition merges the partials in morsel order as they are done, so what is held
@@ -453,6 +552,10 @@ const AggSink = struct {
     stats: *Stats,
     /// Bytes of partials past which the sink gives up; 0 never does.
     budget: usize,
+    /// The memory the lanes' rows and groups are to stay in where they may be put together
+    /// at any time (`Meet`); 0 for no limit.
+    pours: usize,
+    meet: Meet = .{},
     /// Where the groups go in place of the write's own sink (`runSpilledGlobal`).
     to: ?driver.Sink = null,
     /// The first read of a top-k cut this fold carries (`agg_cut.Count`): once it
@@ -486,6 +589,7 @@ const AggSink = struct {
             .threads = threads,
             .stats = stats,
             .budget = if (env.space != null) env.op_memory else 0,
+            .pours = env.op_memory,
             .t0 = std.time.Instant.now() catch unreachable,
         };
     }
@@ -501,6 +605,7 @@ const AggSink = struct {
         };
         gpa.free(self.partials);
         gpa.free(self.done);
+        self.meet.deinit();
         freeMergeParts(gpa, self.parts);
     }
 
@@ -526,8 +631,13 @@ const AggSink = struct {
         defer probe.sealed();
         var tap: ?agg_cut.Tap = if (self.cut) |c| try c.tap(mem.gpa.allocator(), at) else null;
         defer if (tap) |*t| t.deinit();
-        const past = if (self.budget > 0 or self.cut != null) probe.past() else null;
-        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (self.setsAside()) &ls.cold else null, op.Aggregate.Dense.share(self.threads, self.budget)) catch |e| {
+        const past = if (self.budget > 0 or self.cut != null or self.pours > 0) probe.past() else null;
+        const loose = self.setsAside();
+        const cold = loose or self.takesInOrder();
+        ls.cold.at_once = !self.whole;
+        if (loose) self.meet.enter();
+        defer if (loose) self.meet.leave();
+        ls.sets = self.la.fold(chain, ls.state.allocator(), mem.gpa.allocator(), &ls.parts, past, if (tap) |*t| t.seen() else null, self.first, if (cold) &ls.cold else null, if (loose and self.pours > 0) probe.pour() else null, op.Aggregate.Dense.share(self.threads, self.budget)) catch |e| {
             if (e != error.AggregatePastMemory or !(if (self.cut) |c| c.cutting() else false)) return e;
             try tap.?.drain(chain, &mem.batch);
             try tap.?.finish();
@@ -539,12 +649,10 @@ const AggSink = struct {
             st.table = null;
         };
         if (self.cut) |c| if (c.cutting()) return;
-        if (self.budget > 0) {
-            const n = ls.bytes();
-            if (self.held.fetchAdd(n, .monotonic) + n > self.budget) return error.AggregatePastMemory;
-        }
+        const kept = ls.bytes();
+        if (self.held.fetchAdd(kept, .monotonic) + kept > self.budget and self.budget > 0) return error.AggregatePastMemory;
         self.done[i].store(true, .release);
-        if (self.whole) return;
+        if (self.whole or (ls.cold.on and self.held.load(.monotonic) < self.pours / 4)) return;
         const n = self.mergedParts();
         for (0..n) |k| {
             const p = (i + k) % n;
@@ -561,7 +669,7 @@ const AggSink = struct {
     /// alone, until they sealed at the end of the input.
     const Probe = struct {
         g: *AggSink,
-        ls: *const Partial,
+        ls: *Partial,
         told: usize = 0,
 
         fn past(self: *Probe) op.Aggregate.Past {
@@ -571,14 +679,47 @@ const AggSink = struct {
         fn f(ctx: *anyopaque) bool {
             const self: *Probe = @ptrCast(@alignCast(ctx));
             if (self.g.cut) |c| if (c.cutting()) return true;
-            if (self.g.budget == 0) return false;
+            if (self.g.budget == 0 and self.g.pours == 0) return false;
             const now = self.ls.bytes();
             const grew = now -| self.told;
             self.told = @max(self.told, now);
             const live = self.g.live.fetchAdd(grew, .monotonic) + grew;
+            if (self.g.budget == 0) return false;
             if (self.g.held.load(.monotonic) + live <= self.g.budget) return false;
+            if (self.g.setsAside() and self.g.leaves() > 0) {
+                self.g.meet.called.store(true, .monotonic);
+                return false;
+            }
             if (self.g.cut) |c| c.pressed();
             return true;
+        }
+
+        fn pour(self: *Probe) op.Aggregate.Pour {
+            return .{ .ctx = self, .due = due, .f = give };
+        }
+
+        /// Whether the lanes are to meet: one asked them to, or together they hold most of
+        /// the memory their merged groups leave.
+        fn due(ctx: *anyopaque) bool {
+            const self: *Probe = @ptrCast(@alignCast(ctx));
+            const g = self.g;
+            if (g.meet.called.load(.monotonic)) return true;
+            const left = g.leaves();
+            if (left == 0 or g.live.load(.monotonic) < left - left / 4) return false;
+            g.meet.called.store(true, .monotonic);
+            return true;
+        }
+
+        /// What the lane holds put together with what the others do, and its memory freed.
+        fn give(ctx: *anyopaque, sets: []const op.Aggregate.GroupSet) anyerror!void {
+            const self: *Probe = @ptrCast(@alignCast(ctx));
+            const g = self.g;
+            self.ls.sets = try self.ls.state.allocator().dupe(op.Aggregate.GroupSet, sets);
+            try g.meet.put(g, self.ls, self.told);
+            self.ls.sets = &.{};
+            for (0..pq_parts) |p| _ = self.ls.parts.free(p);
+            self.ls.cold.empty();
+            self.told = 0;
         }
 
         /// The partial sealed: what it told `live` moves to `held`.
@@ -592,10 +733,27 @@ const AggSink = struct {
         return if (self.la.by.len == 0 or self.firstOnly()) 1 else pq_parts;
     }
 
+    /// The memory the merged groups leave to the lanes between two of their meetings; 0
+    /// where they take most of it, each meeting then going over many groups for few rows,
+    /// and the run is given up once the lanes have filled the rest.
+    fn leaves(self: *const AggSink) usize {
+        const left = self.pours -| self.held.load(.monotonic);
+        return if (left < self.pours / 2) 0 else left;
+    }
+
     /// Whether a lane may set rows aside: its one partial's groups are then merged
     /// whole, in any order, with nothing else counted or cut from them.
     fn setsAside(self: *const AggSink) bool {
         if (!self.whole or self.la.by.len == 0 or self.cut != null or self.first != null) return false;
+        return for (self.la.aggs) |a| {
+            if (a.distinct) break false;
+        } else true;
+    }
+
+    /// Whether a morsel may set all its rows aside, for each partition's merge to fold them
+    /// in the place its groups would have: the same groups then add up the same at any `-j`.
+    fn takesInOrder(self: *const AggSink) bool {
+        if (self.whole or self.la.by.len == 0 or self.cut != null or self.first != null) return false;
         return for (self.la.aggs) |a| {
             if (a.distinct) break false;
         } else true;
@@ -614,20 +772,50 @@ const AggSink = struct {
             held[n] = &ls.cold;
             n += 1;
         };
-        if (n == 0) return;
+        if (n > 0) try self.foldRows(p, held[0..n], like.?);
+    }
+
+    /// Partition `p` of what `held` hold, their groups and the rows they set aside, put
+    /// together with its merged groups, the run given up where these alone pass the budget.
+    fn join(self: *AggSink, p: usize, held: []const *Partial) !void {
+        if (self.budget > 0 and self.held.load(.monotonic) > self.budget) return error.AggregatePastMemory;
         const dst = &self.parts[p];
-        const a = dst.arena.allocator();
+        const grown = dst.arena.queryCapacity();
+        defer self.heldGrew(dst.arena.queryCapacity() -| grown);
+        const colds = try self.env.gpa.alloc(*const op.Aggregate.Cold, held.len);
+        defer self.env.gpa.free(colds);
+        var n: usize = 0;
+        for (held) |ls| {
+            if (ls.sets[p].len > 0) try (try self.mergeOf(p, &ls.sets[p])).addSet(&ls.sets[p]);
+            if (ls.cold.count(p) == 0) continue;
+            colds[n] = &ls.cold;
+            n += 1;
+        }
+        if (n > 0) try self.foldRows(p, colds[0..n], &held[0].sets[p]);
+    }
+
+    /// Partition `p`'s merged groups, its lock held, begun like `set` when there are none.
+    fn mergeOf(self: *AggSink, p: usize, like: *const op.Aggregate.GroupSet) !*op.Aggregate.GroupMerge {
+        const dst = &self.parts[p];
         if (dst.merge == null) {
-            dst.merge = try op.Aggregate.GroupMerge.init(a, like.?, self.la.aggs);
+            dst.merge = try op.Aggregate.GroupMerge.init(dst.arena.allocator(), like, self.la.aggs);
             dst.merge.?.own = true;
         }
-        var rows = op.Aggregate.ColdRows{ .schema = self.la.in_schema, .lanes = held[0..n], .p = p };
+        return &dst.merge.?;
+    }
+
+    /// The rows of partition `p` in `held` folded into its merged groups, its lock held.
+    fn foldRows(self: *AggSink, p: usize, held: []const *const op.Aggregate.Cold, like: *const op.Aggregate.GroupSet) !void {
+        const merge_of = try self.mergeOf(p, like);
+        var rows = op.Aggregate.ColdRows{ .schema = self.la.in_schema, .lanes = held, .p = p };
         var scan = op.Scan{ .src = rows.source() };
+        var state = std.heap.ArenaAllocator.init(pagecache.process);
+        defer state.deinit();
         var agg = self.la.serial();
         agg.child = .{ .scan = &scan };
-        agg.state = a;
+        agg.state = state.allocator();
         agg.gpa = pagecache.process;
-        agg.onto = .{ .part = p, .merge = &dst.merge.? };
+        agg.onto = .{ .part = p, .merge = merge_of };
         _ = try agg.drainSet();
     }
 
@@ -648,6 +836,11 @@ const AggSink = struct {
         defer self.heldGrew(dst.arena.queryCapacity() -| grown);
         while (dst.next < self.partials.len and self.done[dst.next].load(.acquire)) : (dst.next += 1) {
             const ls = self.partials[dst.next].?;
+            if (ls.cold.on and !self.whole) {
+                try self.drainRows(p);
+                dst.next -= 1;
+                continue;
+            }
             if (self.la.by.len == 0) {
                 for (ls.sets) |*st| {
                     if (dst.merge == null) {
@@ -671,17 +864,39 @@ const AggSink = struct {
         }
     }
 
+    /// `drain` for the partials from the watermark on that are done and set all their rows
+    /// aside: partition `p`'s folded in one go, and the rows freed with the last partition.
+    fn drainRows(self: *AggSink, p: usize) !void {
+        const dst = &self.parts[p];
+        var colds: std.ArrayListUnmanaged(*const op.Aggregate.Cold) = .empty;
+        defer colds.deinit(pagecache.process);
+        const like = &self.partials[dst.next].?.sets[p];
+        var end = dst.next;
+        while (end < self.partials.len and self.done[end].load(.acquire) and self.partials[end].?.cold.on) : (end += 1) {
+            const c = &self.partials[end].?.cold;
+            if (c.count(p) > 0) try colds.append(pagecache.process, c);
+        }
+        if (colds.items.len > 0) try self.foldRows(p, colds.items, like);
+        for (self.partials[dst.next..end]) |lp| {
+            const ls = lp.?;
+            if (ls.cold_for.fetchSub(1, .acq_rel) != 1) continue;
+            self.heldFreed(ls.cold.bytes());
+            ls.cold.empty();
+        }
+        dst.next = end;
+    }
+
     /// What `held` counts is what the lanes hold: each sealed partial's bytes until
     /// its partitions are merged and freed, and the merged partitions as they grow.
     /// Counting the sealed partials alone, and never the ones merged away, summed
     /// every morsel's groups: a million groups over fifty row groups passed a 2 GiB
     /// budget holding under one, and the aggregate went to disk.
     fn heldGrew(self: *AggSink, n: usize) void {
-        if (self.budget > 0 and n > 0) _ = self.held.fetchAdd(n, .monotonic);
+        if (n > 0) _ = self.held.fetchAdd(n, .monotonic);
     }
 
     fn heldFreed(self: *AggSink, n: usize) void {
-        if (self.budget == 0 or n == 0) return;
+        if (n == 0) return;
         var cur = self.held.load(.monotonic);
         while (self.held.cmpxchgWeak(cur, cur -| n, .monotonic, .monotonic)) |seen| cur = seen;
     }
@@ -739,7 +954,7 @@ const AggSink = struct {
         defer dst.mtx.unlock();
         try self.drain(p);
         if (self.la.by.len == 0) return;
-        try self.foldAside(p);
+        if (self.whole) try self.foldAside(p);
         if (self.roll != null) return;
         if (dst.merge) |*m| {
             try m.settle();
@@ -779,7 +994,8 @@ const AggSink = struct {
         try writeGroups(env, snk, self.la.emitter(env), sets, sel, null, after.recs, self.threads, self.stats);
         span.end();
         if (env.profile) |p| {
-            try p.phase("fold on the lanes", t_mrg0.since(self.t0));
+            try p.phase("fold on the lanes", t_mrg0.since(self.t0) -| self.meet.ns);
+            if (self.meet.ended > 0) try p.phase(try msgfmt.allocPrint(env.arena, "merge the groups so far, {d} times, to stay in --op-memory", .{self.meet.ended}), self.meet.ns);
             try p.phase("merge the lanes' groups", t_mrg1.since(t_mrg0));
             try p.phase("emit and write the groups", (std.time.Instant.now() catch unreachable).since(t_mrg1));
         }

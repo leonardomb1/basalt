@@ -87,7 +87,7 @@ pub fn foldParts(self: *Aggregate, comptime Store: type, layout: *const Layout) 
     } else if (self.onto) |o| {
         const st = @field(o.merge.set.store, if (Store == FixedStore) "fixed" else "boxed");
         for (parts) |*p| {
-            p.* = .{ .table = try GroupTable.init(tg, 16), .store = st, .alloc = self.state };
+            p.* = .{ .table = try GroupTable.init(tg, 16), .store = st, .alloc = o.merge.alloc };
             made += 1;
         }
         std.mem.swap(GroupTable, &parts[o.part].table, &o.merge.table);
@@ -186,7 +186,7 @@ fn foldRows(self: *Aggregate, pull: std.mem.Allocator, b: Batch, layout: *const 
             try self.pairsOf(j).add(pull, try self.argColumn(pull, agg, agg.arg.?, b), b.len, .{ .tails = tails, .pidx = pidx, .layout = layout }, self.interner());
             continue;
         }
-        var cx = layout.ctx(j, self.state);
+        var cx = layout.ctx(j, if (self.onto) |o| o.merge.alloc else self.state);
         cx.scratch = pull;
         const rows = Rows{ .cx = cx, .allocs = if (per_part) &allocs else &.{}, .pidx = pidx };
         if (agg.arg) |e| if (k.foldExprRows) |fx| if (fx(tails, layout.offs[j], e, b, rows) catch |err| return inAggregate(self, err)) continue;
@@ -311,6 +311,12 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     const pull = scratch.allocator();
 
     const layout = try newIn(self.state, try Layout.init(self.state, self.aggs));
+    if (self.onto) |o| if (std.mem.indexOfScalar(KeyKind, kinds, .strk) != null) {
+        const enc = try Encoder.init(self.state, self.by, kinds);
+        try o.merge.keysAsBytes();
+        const b = try self.child.next(pull) orelse return &.{};
+        return drainBytes(self, enc, layout, try partsOnto(self, o), &scratch, b, counts_only);
+    };
     const parts = try self.foldParts(FixedStore, layout);
     var moved = false;
     errdefer if (!moved) dropTables(parts);
@@ -322,15 +328,25 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     defer if (dense) |*d| d.deinit();
     const enc = try Encoder.init(self.state, self.by, kinds);
     var text = NewText.init(kinds);
-    const aside = if (text.on) null else self.cold;
+    const aside = if (self.cold) |c| if (text.on and !c.at_once) null else c else null;
 
     var opened = false;
+    var folded: usize = 0;
     var left: ?Batch = null;
     while (left orelse try self.child.next(pull)) |got| {
         if (left == null) {
             if (self.seen) |sn| try sn.f(sn.ctx, got);
             if (self.past) |p| try p.check();
+            if (self.pour) |p| if (p.due(p.ctx)) {
+                if (dense) |*d| try d.spread(parts);
+                dense = null;
+                opened = false;
+                if (aside) |c| try c.close(pull, enc);
+                try handOver(self, .fixed, parts);
+                if (direct) |*d| d.forget();
+            };
         }
+        if (aside) |c| if (c.at_once and folded == 0 and !c.on and left == null) try c.judge(pull, enc, got);
         if (aside) |c| if (!opened) if (try setAside(c, parts, pull, enc, got)) {
             _ = scratch.reset(.retain_capacity);
             continue;
@@ -346,6 +362,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         if (!frozen and text.most(self)) {
             const held = try partsByBytes(self, parts);
             moved = true;
+            if (self.cold) |c| c.seen += folded;
             return drainBytes(self, enc, layout, held, &scratch, got, counts_only);
         }
         const first = firstOnly(self);
@@ -395,6 +412,7 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
             if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         }
         if (counts_only) countRows(tails[0..b.len], self.aggs.len) else try foldRows(self, pull, b, layout, tails[0..b.len], parts, pidx[0..b.len]);
+        folded += b_in.len;
         noteFirst(self, parts);
         if (!near) {
             try dense.?.spread(parts);
@@ -403,8 +421,29 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
         if (left == null) _ = scratch.reset(.retain_capacity);
     }
     if (dense) |*d| try d.spread(parts);
-    if (aside) |c| try c.close(pull, enc);
+    if (aside) |c| try c.finish(pull, enc);
     return self.foldSets(.fixed, parts);
+}
+
+/// Gives what a lane's fold holds to its `pour`, and starts `parts` again from nothing.
+fn handOver(self: *Aggregate, comptime tag: std.meta.Tag(GroupSet.Store), parts: anytype) !void {
+    const p = self.pour.?;
+    var sets: [fold_parts]GroupSet = undefined;
+    const kinds = try self.keyKinds();
+    for (&sets, parts, 0..) |*s, *o, pi| s.* = .{
+        .store = @unionInit(GroupSet.Store, @tagName(tag), o.store),
+        .len = o.store.len,
+        .key_kinds = kinds,
+        .strs = self.strs,
+        .part = @intCast(pi),
+    };
+    const layout = layoutOf(parts);
+    try p.f(p.ctx, &sets);
+    for (parts, 0..) |*o, pi| {
+        if (o.table.lazy == 0) o.table.clear();
+        o.store = try newIn(o.alloc, if (tag == .fixed) FixedStore.init(o.alloc, self.by.len, layout) else BytesStore.init(o.alloc, layout));
+        o.store.recs.skew = keytable.RecBlocks.skewOf(pi);
+    }
 }
 
 /// The plain text a fold interned lately, and the strings among it met first: past
@@ -472,9 +511,23 @@ fn partsByBytes(self: *Aggregate, parts: []const FoldPart(FixedStore)) ![]FoldPa
     return out;
 }
 
-/// Whether the rows of `b` went to `c`.
-fn setAside(c: *Aggregate.Cold, parts: []const FoldPart(FixedStore), pull: std.mem.Allocator, enc: Encoder, b: Batch) !bool {
+/// The partitions of a fold into the groups `o` holds by bytes, which has its table.
+fn partsOnto(self: *Aggregate, o: @import("cold.zig").Onto) ![]FoldPart(BytesStore) {
+    const parts = try self.state.alloc(FoldPart(BytesStore), fold_parts);
     var made: usize = 0;
+    errdefer dropTables(parts[0..made]);
+    for (parts) |*p| {
+        p.* = .{ .table = try GroupTable.init(self.gpa, 16), .store = o.merge.set.store.bytes, .alloc = o.merge.alloc };
+        made += 1;
+    }
+    std.mem.swap(GroupTable, &parts[o.part].table, &o.merge.table);
+    return parts;
+}
+
+/// Whether the rows of `b` went to `c`, which where it takes all or none was told before.
+fn setAside(c: *Aggregate.Cold, parts: anytype, pull: std.mem.Allocator, enc: Encoder, b: Batch) !bool {
+    var made: usize = 0;
+    if (c.at_once and !c.on) return false;
     if (!c.on) for (parts) |*p| {
         made += p.store.len;
     };
@@ -493,7 +546,12 @@ fn drainBytes(self: *Aggregate, enc: Encoder, layout: *const Layout, parts: []Fo
     errdefer dropPairs(self.pairs);
     const pull = scratch.allocator();
     var at: ?Batch = b0;
-    while (at) |b| {
+    while (at) |b| : (at = try nextOf(self, scratch)) {
+        if (self.pour) |p| if (p.due(p.ctx)) {
+            if (self.cold) |c| try c.close(pull, enc);
+            try handOver(self, .bytes, parts);
+        };
+        if (self.cold) |c| if (try setAside(c, parts, pull, enc, b)) continue;
         const frozen = self.overBudget(parts);
         const first = firstOnly(self);
         const hashes = try pull.alloc(u64, b.len);
@@ -522,14 +580,18 @@ fn drainBytes(self: *Aggregate, enc: Encoder, layout: *const Layout, parts: []Fo
         if (fold.nspill > 0) try self.spill.?.route(self, pull, b, dest);
         if (counts_only) countRows(tails, self.aggs.len) else try foldRows(self, pull, b, layout, tails, parts, pidx);
         noteFirst(self, parts);
-        _ = scratch.reset(.retain_capacity);
-        at = try self.child.next(pull);
-        if (at) |nb| {
-            if (self.seen) |sn| try sn.f(sn.ctx, nb);
-            if (self.past) |p| try p.check();
-        }
     }
+    if (self.cold) |c| try c.finish(pull, enc);
     return self.foldSets(.bytes, parts);
+}
+
+/// The child's next batch, on a `scratch` the last one is done with.
+fn nextOf(self: *Aggregate, scratch: *std.heap.ArenaAllocator) !?Batch {
+    _ = scratch.reset(.retain_capacity);
+    const b = try self.child.next(scratch.allocator()) orelse return null;
+    if (self.seen) |sn| try sn.f(sn.ctx, b);
+    if (self.past) |p| try p.check();
+    return b;
 }
 
 /// A row counted in each of its group's `n` counts, all its accumulators are.

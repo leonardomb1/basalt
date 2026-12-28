@@ -8,6 +8,7 @@
 const std = @import("std");
 const column = @import("../../exec/column.zig");
 const env_mod = @import("../env.zig");
+const met = &@import("../lanes/agg.zig").met;
 const msgfmt = @import("../../base/msgfmt.zig");
 const parser = @import("../../lang/sql_parser.zig");
 const pqwrite = @import("../../format/parquet/write.zig");
@@ -197,6 +198,57 @@ test "a grouped aggregate past --op-memory partitions its rows to disk and gives
     const lanes_fit = try resultOf(a, tmp.dir, base, "", whole, 4, fits);
     try testing.expectEqualStrings(lanes_fit, try resultOf(a, tmp.dir, base, "", whole, 4, opts));
     try testing.expectEqualStrings(lanes_fit, try resultOf(a, tmp.dir, base, "", whole, 8, opts));
+}
+
+test "groups that hardly repeat among a lane's rows: the lanes put together what they hold as it fills their memory, so only the groups have to fit, and float sums add up alike at every -j and limit" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const n = 160_000;
+    const its = types.Schema{ .fields = &.{
+        .{ .name = "k", .ty = types.Type.init(.int).asNullable() },
+        .{ .name = "s", .ty = types.Type.init(.string).asNullable() },
+        .{ .name = "t", .ty = types.Type.init(.string).asNullable() },
+        .{ .name = "f", .ty = types.Type.init(.float) },
+        .{ .name = "u", .ty = types.Type.init(.int) },
+    } };
+    var bs: [5]column.Builder = undefined;
+    for (&bs, its.fields) |*b, f| b.* = column.Builder.init(a, f.ty);
+    var rnd = std.Random.DefaultPrng.init(9);
+    const r = rnd.random();
+    for (0..n) |i| {
+        const k = r.intRangeLessThan(i64, 0, 4000);
+        try bs[0].append(if (k == 7) .null else .{ .int = k * 1_000_003 });
+        try bs[1].append(.{ .string = try msgfmt.allocPrint(a, "key {d}", .{k}) });
+        try bs[2].append(if (i % 11 == 0) .null else .{ .string = ([_][]const u8{ "x", "yy", "zzz" })[i % 3] });
+        try bs[3].append(.{ .float = r.float(f64) * 1000 });
+        try bs[4].append(.{ .int = r.intRangeLessThan(i64, 0, 100_000) * 977 });
+    }
+    var cols: [5]column.Column = undefined;
+    for (&cols, &bs) |*c, *b| c.* = try b.finish();
+    var w = try pqwrite.Writer.open(a, try std.fs.path.join(a, &.{ base, "in.parquet" }), its, .snappy, .truncate);
+    w.group_rows = 16_000;
+    try w.writeBatch(a, .{ .schema = &its, .columns = &cols, .len = n });
+    try w.close();
+
+    const input = try msgfmt.allocPrint(a, "'{s}/in.parquet'", .{base});
+    const nowhere = env_mod.RunOptions{ .op_memory = 7 << 20, .spill_dir = try std.fs.path.join(a, &.{ base, "in.parquet" }) };
+    const counts = "SELECT k, COUNT(*) AS n, MIN(s) AS lo, MAX(t) AS hi FROM $IN GROUP BY k ORDER BY k";
+    const want = try resultOf(a, tmp.dir, base, input, counts, 1, .{});
+    try testing.expect(std.mem.count(u8, want, "\n") > 3999);
+    for ([_]usize{ 2, 4 }) |j| {
+        const before = met.load(.monotonic);
+        try testing.expectEqualStrings(want, try resultOf(a, tmp.dir, base, input, counts, j, nowhere));
+        try testing.expect(met.load(.monotonic) > before);
+    }
+    const tight = env_mod.RunOptions{ .op_memory = 4 << 20, .spill_dir = base };
+    const q = "SELECT s, t, u, SUM(f) AS x, AVG(f) AS y, MIN(s) AS lo FROM $IN WHERE f < 200 GROUP BY s, t, u ORDER BY s, t, u";
+    const sums = try resultOf(a, tmp.dir, base, input, q, 1, .{});
+    try testing.expectEqualStrings(sums, try resultOf(a, tmp.dir, base, input, q, 2, .{}));
+    try testing.expectEqualStrings(sums, try resultOf(a, tmp.dir, base, input, q, 4, tight));
 }
 
 /// `text`'s lines in byte order, so results that differ only in row order compare equal.

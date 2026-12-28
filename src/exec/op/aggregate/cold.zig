@@ -3,7 +3,8 @@
 //! to read it again and write it into a larger table. The rows are kept instead as
 //! they came, a block at a time with those of one hash partition together, and each
 //! partition's are folded once, over every lane's, into the groups the lanes had made
-//! by then (`Onto`).
+//! by then (`Onto`). A fold whose groups are to come in the order of its input sets all
+//! its rows aside or none, told by its first (`judge`).
 
 const std = @import("std");
 const Batch = @import("../../batch.zig").Batch;
@@ -30,6 +31,8 @@ pub const Cold = struct {
     rows: usize = 0,
     on: bool = false,
     seen: usize = 0,
+    /// Whether all of a fold's rows are set aside or none, as its first tell.
+    at_once: bool = false,
 
     /// Rows sorted by partition, partition `p`'s from `starts[p]` to `starts[p + 1]`.
     const Block = struct { batch: Batch, starts: [nparts + 1]u32 };
@@ -57,6 +60,15 @@ pub const Cold = struct {
         self.pend.deinit();
     }
 
+    /// Drops the blocks, once their rows are folded.
+    pub fn empty(self: *Cold) void {
+        const child = self.held.child_allocator;
+        self.held.deinit();
+        self.held = .init(child);
+        self.blocks = .empty;
+        self.seen = 0;
+    }
+
     pub fn bytes(self: *const Cold) usize {
         return self.held.queryCapacity() + self.pend.queryCapacity();
     }
@@ -70,12 +82,57 @@ pub const Cold = struct {
         return self.on;
     }
 
+    /// Whether every row of a fold is set aside, `b` being its first batch, as told by the
+    /// share of its first rows whose key none before had: one that hardly drops over so
+    /// few says there are more keys than the fold will see rows.
+    pub fn judge(self: *Cold, scratch: std.mem.Allocator, enc: Encoder, b: Batch) !void {
+        const n: usize = @min(b.len, sample);
+        if (n < sample / 8) return;
+        const hs = try scratch.alloc(u64, n);
+        const cols = try scratch.alloc(column.Column, b.columns.len);
+        for (cols, b.columns) |*o, c| o.* = if (c.later != null) c else try column.slice(scratch, c, 0, n);
+        try enc.hashes(scratch, cols, n, hs);
+        const met = try scratch.alloc(u64, 1 << (met_bits - 6));
+        @memset(met, 0);
+        var new: usize = 0;
+        for (hs) |h| {
+            const at = h >> (64 - met_bits);
+            const bit = @as(u64, 1) << @truncate(at);
+            new += @intFromBool(met[@intCast(at >> 6)] & bit == 0);
+            met[@intCast(at >> 6)] |= bit;
+        }
+        self.on = new * 100 >= n * hardly;
+    }
+
+    /// The rows `judge` looks at, the bits it marks their hashes in, and the share of them,
+    /// in percent, that have to be new.
+    const sample = 1 << 13;
+    const met_bits = 20;
+    const hardly = 94;
+
     pub fn add(self: *Cold, scratch: std.mem.Allocator, enc: Encoder, b: Batch) !void {
         if (b.len == 0) return;
         const a = self.pend.allocator();
-        try self.batches.append(a, try b.deepCopy(a));
+        try self.batches.append(a, try (try written(scratch, b)).deepCopy(a));
         self.rows += b.len;
         if (self.rows >= block_rows) try self.close(scratch, enc);
+    }
+
+    /// `b` with the text of its dictionary columns written out: a dictionary is the read's,
+    /// gone with the row group it came with.
+    fn written(a: std.mem.Allocator, b: Batch) !Batch {
+        const cols = try a.dupe(column.Column, b.columns);
+        for (cols) |*c| if (c.dict != null) {
+            c.* = try column.spell(a, c.*);
+            c.dict = null;
+        };
+        return .{ .schema = b.schema, .columns = cols, .len = b.len };
+    }
+
+    /// Ends the last block, no more rows coming.
+    pub fn finish(self: *Cold, scratch: std.mem.Allocator, enc: Encoder) !void {
+        try self.close(scratch, enc);
+        _ = self.pend.reset(.free_all);
     }
 
     /// Ends the block the pending batches are.

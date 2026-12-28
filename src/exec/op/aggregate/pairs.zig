@@ -915,7 +915,11 @@ test "pairs: grouped values counted alike whether they stay bits, stay pairs or 
                     o.* = set;
                     m.* = map;
                 }
-                var into = if (shards == 1) try Pairs.initLike(a, &sets[0], std.testing.allocator, 0) else try Pairs.initSharded(a, &sets[0], std.testing.allocator, allocs, 100);
+                var own: [4]std.heap.ArenaAllocator = @splat(.init(std.testing.allocator));
+                defer for (&own) |*x| x.deinit();
+                var each: [4]std.mem.Allocator = undefined;
+                for (&each, &own) |*x, *o| x.* = o.allocator();
+                var into = if (shards == 1) try Pairs.initLike(a, &sets[0], std.testing.allocator, 0) else try Pairs.initSharded(a, &sets[0], std.testing.allocator, &each, 100);
                 defer into.deinit();
                 try into.absorbOn(&of, p, &remaps, 2);
                 for (0..shards) |k| got += into.count(k);

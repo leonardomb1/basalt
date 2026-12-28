@@ -85,6 +85,11 @@ pub const Direct = struct {
         gpa.free(self.parts);
     }
 
+    /// Forgets every record, as their memory goes, keeping each key's `base`.
+    pub fn forget(self: *Direct) void {
+        @memset(self.recs, null);
+    }
+
     /// Whether `keys` (one word a row a key, of kinds this array serves) can use one.
     /// A float's word is its bits, never a small range; a lone BOOLEAN has two groups.
     pub fn serves(kinds: []const keyhash.KeyKind) bool {
