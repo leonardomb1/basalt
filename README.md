@@ -104,15 +104,17 @@ best of five. Lower is better, and bold is the best of each row.
 | | basalt 0.20.2 | DuckDB 2.0 | ClickHouse 26.12 | Polars 2.2 | DataFusion 56 |
 |---|---|---|---|---|---|
 | All 22 TPC-H queries | 5.8 s | 5.6 s | 9.4 s | **4.8 s** | 11.2 s |
-| 10 other queries | **2.8 s** | 3.2 s | 3.6 s | 4.8 s | 5.5 s |
-| Peak memory of a query¹ | **203 MB** | 457 MB | 1267 MB | 461 MB | 1073 MB |
+| 10 analytics queries¹ | **2.8 s** | 3.2 s | 3.6 s | 4.8 s | 5.5 s |
+| Peak memory of a query² | **203 MB** | 457 MB | 1267 MB | 461 MB | 1073 MB |
 | CSV → Parquet | 11.1 s | 10.6 s | **8.5 s** | **8.5 s** | 11.7 s |
 | Parquet → CSV | 15.3 s | 17.3 s | **5.5 s** | 13.6 s | 6.2 s |
 | NDJSON → Parquet | **9.7 s** | 13.0 s | 16.1 s | 15.5 s | 16.9 s |
-| Parquet → PostgreSQL² | **0.77 s** | 1.44 s | 2.71 s | 2.36 s | — |
-| MySQL → Parquet² | **0.77 s** | 3.83 s | 0.88 s | 0.93 s | — |
+| Parquet → PostgreSQL³ | **0.77 s** | 1.44 s | 2.71 s | 2.36 s | — |
+| MySQL → Parquet³ | **0.77 s** | 3.83 s | 0.88 s | 0.93 s | — |
 
-¹ The median of the 32 queries. ² 1.5 million `orders` rows.
+¹ What TPC-H leaves out: an exact median, `PIVOT`, `ROLLUP`, `count(DISTINCT)`, `LIKE`
+over long text, grouping by text, a star join, a top-N and two window functions.
+² The median of the 32 queries above. ³ 1.5 million `orders` rows.
 
 [Every query and engine version](bench/results/2026-12-29-amd-ryzen-7-pro-8700ge-w-radeon-780m-gra.md), and [how to run it yourself](bench/README.md).
 
