@@ -917,3 +917,40 @@ test "a join written with bare names, its keys in the WHERE or not, holds the si
         }
     }
 }
+
+test "a comma join of database tables, or of one and a store's file, whose columns are named bare joins on its WHERE and sends each side its own conditions" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const Col = @import("../../testing/postgres_fake.zig").Col;
+    const tables = [_]Table{
+        .{ .name = "ord", .cols = &[_]Col{ .{ .name = "o_id", .oid = 20 }, .{ .name = "o_cust", .oid = 20 } }, .rows = &.{ &.{ "1", "7" }, &.{ "2", "8" }, &.{ "3", "7" } } },
+        .{ .name = "cust", .cols = &[_]Col{ .{ .name = "c_id", .oid = 20 }, .{ .name = "c_name" } }, .rows = &.{ &.{ "7", "x" }, &.{ "8", "y" } } },
+    };
+    const srv = try FakePg.start(testing.allocator, &tables);
+    defer srv.finish();
+    var store: @import("../../testing/http_fake.zig").BucketServer = undefined;
+    try store.start(testing.allocator);
+    defer store.stop();
+    try store.use(a);
+    try store.put("tags.csv", "t_id,t_tag\n1,p\n3,q\n");
+    const conn = try msgfmt.allocPrint(a, "CREATE CONNECTION pg TYPE postgres OPTIONS (host = '127.0.0.1', port = {d}, database = 'd', user = 'u', password = 'p');\n", .{srv.port()});
+    const cases_ = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT o_id, c_name FROM pg.public.ord, pg.public.cust WHERE o_cust = c_id AND o_id > 1 ORDER BY o_id", .want = "o_id,c_name\n2,y\n3,x\n" },
+        .{ .q = "SELECT o_id, t_tag, c_name FROM pg.public.ord, 's3://buck/tags.csv', pg.public.cust WHERE t_id = o_id AND c_id = o_cust ORDER BY o_id", .want = "o_id,t_tag,c_name\n1,p,x\n3,q,x\n" },
+        .{ .q = "SELECT n FROM (SELECT COUNT(*) AS n FROM pg.public.ord, pg.public.cust WHERE o_cust = c_id) x", .want = "n\n3\n" },
+        .{ .q = "SELECT COUNT(*) AS n FROM pg.public.ord, pg.public.cust WHERE o_cust < c_id", .want = "n\n2\n" },
+    };
+    for (cases_, 0..) |c, i| {
+        const load = try msgfmt.allocPrint(a, "{s}LOAD INTO '{s}/out.csv' AS {s};", .{ conn, base, c.q });
+        _ = try printedBy(a, tmp.dir, load, 1, false);
+        try testing.expectEqualStrings(c.want, try tmp.dir.readFileAlloc(a, "out.csv", 1 << 16));
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "{s}EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ conn, base, c.q }), 1, true);
+        errdefer std.debug.print("{s}\n{s}\n", .{ c.q, printed });
+        try testing.expectEqual(i == 3, std.mem.indexOf(u8, printed, "cross") != null);
+        if (i == 0) try testing.expect(std.mem.indexOf(u8, printed, "WHERE (\"o_id\" > 1)") != null);
+    }
+}

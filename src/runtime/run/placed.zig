@@ -11,14 +11,117 @@
 //! becomes a plain key, a left join's condition on the right side alone a filter of that
 //! side. A key to be computed, or one the plan would refuse, stays as it was, for the plan
 //! to do or to say so.
+//!
+//! A comma join has no key but in the WHERE after it, which a filter hoisted to where its
+//! columns are becomes (`pushdown/hoist.zig`). Where a side's columns cannot be told
+//! offline, a file's over a network or a database table's, `tell` asks for them first:
+//! left to the plan, the join paired every row with every row for the filter to drop.
 
 const std = @import("std");
+const connect = @import("../connect.zig");
+const changes = @import("../connect/changes.zig");
+const dupeSchema = connect.dupeSchema;
+const folder = @import("../../store/folder.zig");
+const ftp = @import("../../store/ftp.zig");
+const offlineSchema = @import("../analyze/targets.zig").offlineSchema;
+const pqheld = @import("../connect/pqheld.zig");
+const pqread = @import("../../format/parquet/read.zig");
+const sql_read = @import("../connect/sql_read.zig");
 const Env = @import("../env.zig").Env;
 const analyze = @import("../analyze.zig");
 const ast = @import("../../lang/ast.zig");
 const columnsOf = @import("output.zig").columnsOf;
 const rightStagesFor = @import("../plan.zig").rightStagesFor;
 const types = @import("../../lang/types.zig");
+
+/// `stages`, and in place the bindings they read, their old pipelines in `swapped`, with
+/// the columns of each source that a comma join's WHERE waits for and that could not be
+/// told offline (`ast.Read.names`). A source that cannot be asked is left as it is, for
+/// its read to say why. In a session that keeps what it reads this comes after the scan
+/// cache has said which reads it holds, as those are not to be asked.
+pub fn tell(env: *Env, stages: []const ast.Stage, swapped: anytype) anyerror![]const ast.Stage {
+    return tellAt(env, stages, swapped, false, 0);
+}
+
+fn tellAt(env: *Env, stages: []const ast.Stage, swapped: anytype, wanted: bool, depth: usize) anyerror![]const ast.Stage {
+    if (stages.len == 0 or depth > 16) return stages;
+    const here = commas(stages);
+    var out = stages;
+    switch (stages[0].node) {
+        .read => |rd| if (wanted or here) if (try namesOf(env, rd, stages[0].hints)) |ns| {
+            const copy = try env.arena.dupe(ast.Stage, stages);
+            copy[0].node.read.names = ns;
+            out = copy;
+        },
+        .ref => |name| try tellBinding(env, name, swapped, wanted or here, depth),
+        else => {},
+    }
+    for (stages[1..]) |st| if (st.node == .join) try tellBinding(env, st.node.join.binding, swapped, here, depth);
+    return out;
+}
+
+fn tellBinding(env: *Env, name: []const u8, swapped: anytype, wanted: bool, depth: usize) anyerror!void {
+    if (env.materialized.contains(name)) return;
+    const was = (env.bindings.getPtr(name) orelse return).*;
+    const now = try tellAt(env, was.stages, swapped, wanted, depth + 1);
+    if (now.ptr == was.stages.ptr) return;
+    try swapped.append(.{ .name = name, .was = was });
+    env.bindings.getPtr(name).?.stages = now;
+}
+
+/// Whether a comma or CROSS join is followed by a filter that names a column bare.
+fn commas(stages: []const ast.Stage) bool {
+    var crossed = false;
+    for (stages) |st| switch (st.node) {
+        .join => |j| crossed = crossed or j.kind == .cross,
+        .filter => |e| if (crossed and ast.anyExpr(e, {}, bare)) return true,
+        .select => {},
+        else => if (crossed) return false,
+    };
+    return false;
+}
+
+fn bare(_: void, e: *const ast.Expr) ?bool {
+    return if (e.* == .field and e.field.parts.len == 1) true else null;
+}
+
+/// The names of the columns of `rd`, asked of its source; null when they are known already
+/// or the source is not one that is read for them.
+fn namesOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) !?[]const []const u8 {
+    if (rd.names != null or changes.asked(hints)) return null;
+    if (offlineSchema(env.arena, rd, hints, env.tables) != null) return null;
+    const saved = env.diag.*;
+    const sch = (askSchema(env, rd, hints) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        env.diag.* = saved;
+        return null;
+    }) orelse return null;
+    const out = try env.arena.alloc([]const u8, sch.fields.len);
+    for (out, sch.fields) |*o, f| o.* = try env.arena.dupe(u8, f.name);
+    return out;
+}
+
+/// A database table's columns by the zero-row probe its plan sends anyway, a Parquet
+/// file's by the footer its read goes on from, a lake table's by its log, any other file's
+/// by opening it.
+fn askSchema(env: *Env, rd: ast.Read, hints: []const ast.Hint) !?types.Schema {
+    if (env.connections.get(rd.connector)) |conn| {
+        if (rd.form != .table or connect.sqlConnInfo(conn) == null) return null;
+        var probe = rd;
+        probe.where = "1 = 0";
+        probe.cols = &.{};
+        return try sql_read.probedSchema(env, probe, hints);
+    }
+    if (rd.form != .path or !std.mem.eql(u8, rd.connector, "csv") or ftp.isUrl(rd.form.path)) return null;
+    const path = rd.form.path;
+    if (try connect.resolveFolder(env, path, hints)) |f| {
+        if (f.table) |t| return t.layout.schema;
+        if (f.kind == .parquet and f.files.len > 0) return pqheld.schema(env, f.files[0]);
+    } else if (pqread.Reader.isPath(path)) return pqheld.schema(env, path);
+    const src = try connect.openSource(env, rd, hints);
+    defer src.close();
+    return try dupeSchema(env.arena, src.schema());
+}
 
 /// `stages` with the joins that can be settled so, or as they are when none is.
 pub fn settle(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {

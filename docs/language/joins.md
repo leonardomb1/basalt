@@ -16,8 +16,10 @@ before it, every column written with its table (`FROM a CROSS JOIN b WHERE a.k =
 b.k AND lower(a.n) = lower(b.n)`), takes each such equality as a key, as `JOIN b ON
 a.k = b.k AND lower(a.n) = lower(b.n)` would, since SQL reads the two alike; two
 values the hash cannot compare, a `DATE` and a `TIMESTAMP`, are tested over each
-pair instead. A bare name, or a `RIGHT` or `FULL` join after it, leaves the
-equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
+pair instead. A name written bare is told by the columns of the two sides: a file's, a
+lake table's or a database table's, asked of the source before the run where only it
+knows them. One that both sides or neither may have, or a `RIGHT` or `FULL` join after
+it, leaves the equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
 WHERE a.k = b.k` is that keyed join too. `USING (k, d)` joins on the columns of those names on both sides,
 and `SELECT *` lists each once, first, as SQL does; under a right or full join
 that column is the first non-null of the two. Each side keeps its own copy too:

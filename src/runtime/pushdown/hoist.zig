@@ -116,6 +116,10 @@ fn stageNames(
                 return true;
             },
             .read => |rd| {
+                if (rd.names) |ns| {
+                    try out.appendSlice(ns);
+                    return true;
+                }
                 const sch = offlineSchema(out.allocator, rd, stages[i].hints, tables) orelse return false;
                 for (sch.fields) |f| try out.append(f.name);
                 return true;
@@ -146,7 +150,7 @@ pub fn sourcesKnown(arena: std.mem.Allocator, bindings: *const std.StringHashMap
 fn sourcesKnownAt(arena: std.mem.Allocator, bindings: *const std.StringHashMap(ast.Pipeline), stages: []const ast.Stage, depth: usize, tables: ?*Tables) bool {
     if (depth > 16 or stages.len == 0) return false;
     switch (stages[0].node) {
-        .read => |rd| if (offlineSchema(arena, rd, stages[0].hints, tables) == null) return false,
+        .read => |rd| if (rd.names == null and offlineSchema(arena, rd, stages[0].hints, tables) == null) return false,
         .ref => |r| {
             const pipe = bindings.get(r) orelse return false;
             if (!sourcesKnownAt(arena, bindings, pipe.stages, depth + 1, tables)) return false;

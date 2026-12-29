@@ -1410,6 +1410,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
             if (env.bindings.getPtr(swapped.items[k].name)) |b| b.* = swapped.items[k].was;
         }
     }
+    if (env.scan_cache == null) stages = try placed.tell(env, stages, &swapped);
     stages = try reduceJoinSides(env, stages, &cut_sides);
     try reduceNestedSides(env, stages, &cut_sides, &swapped, 0);
     if (try unionToMemory(env, opts, stages, lanes_used, batch_arena, &run_first)) |s| stages = s;
@@ -1418,6 +1419,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     try materializeJoinSides(env, opts, stages, lanes_used, batch_arena, &run_first);
     stages = try settle(env, try inlineHeadBindings(env, stages), try namedBindings(env));
     stages = try scan_cache.apply(env, opts, stages, lanes_used, batch_arena, &run_first, &swapped);
+    if (env.scan_cache != null) stages = try placed.tell(env, stages, &swapped);
     const wtk = try windowTopKLanes(env, opts, stages, lanes_used);
     defer if (wtk != null) {
         _ = env.materialized.remove(window_topk);

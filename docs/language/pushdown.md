@@ -81,7 +81,8 @@ aggregate, a top-N — so less crosses the wire. The answer never changes, only 
   columns, each by its alias (`WHERE i.valor > 0`), joins that read too — and
   descends with it. So does one of bare names (`WHERE n_name = 'BRAZIL'`) that
   only that side has, where every other table of the query has known columns
-  (a local file's header or footer, a select list) and none of them. After a
+  (a local file's header or footer, a select list; for a comma or `CROSS JOIN`, any
+  file's, lake table's or database table's) and none of them. After a
   `LEFT`, `RIGHT` or `FULL` join it stays above the join, since there it also
   decides the unmatched rows; so does a condition naming both sides, or a bare
   column name whose side cannot be told. An `OR` whose every branch holds a

@@ -408,6 +408,9 @@ pub const Read = struct {
     /// now runs (a join, an aggregate over one): the schema those stages would have
     /// output, which the read's rows take in place of the source's own.
     shape: ?*const ReadShape = null,
+    /// Set by the runtime on a read whose columns no plan could tell offline, once it knows
+    /// them: their names, by which a bare name in a condition is told to be this side's.
+    names: ?[]const []const u8 = null,
 };
 
 /// The columns a pushed-down SQL read hands on: `schema` as the engine stages it stands
