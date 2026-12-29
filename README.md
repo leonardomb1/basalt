@@ -66,6 +66,14 @@ JOIN sales.public.customers c ON c.id = o.customer_id
 WHERE o.status = 'paid';
 ```
 
+## Interactive session
+
+`basalt repl` explores and moves data by hand, with completion asked of the database
+itself, a full-screen viewer for results and a form for new connections
+([more](https://leonardomb1.github.io/basalt/tools/repl.html)).
+
+![A REPL session: a query completes a table name with Tab, a loop exports one Parquet file per country to S3 with live progress, and a large join opens in the full-screen viewer, sorted, filtered and searched](.github/assets/repl.gif)
+
 ## Install
 
 basalt runs on Linux. Pick the binary for your CPU:
@@ -95,6 +103,34 @@ There is also a [container image](https://leonardomb1.github.io/basalt/getting-s
 | **Storage:** S3, Azure | ✓ | ✓ |
 | **File servers:** SFTP, Windows shares (SMB) | ✓ | ✓ |
 | **REST APIs, FTP** | ✓ | |
+
+## Inside other programs
+
+`basalt kernel` keeps a session open for another program: SQL goes in as JSON lines,
+and results come out as Arrow, JSON, CSV or Parquet. It completes and checks SQL for
+editors, limits the time, memory and data each query may use, and can hold SQL that
+others write to the tables you name
+([more](https://leonardomb1.github.io/basalt/tools/kernel.html)). Two projects run on it:
+
+**[vent](https://github.com/leonardomb1/vent)** turns a folder of SQL files into an HTTP
+API, and into tools for AI assistants (MCP). This file, `queries/survival.sql`, reads what
+the first example wrote:
+
+```sql ignore
+PARAM class INT;
+
+SELECT sex, passengers, survived_pct FROM '../survival.parquet' WHERE class = $class;
+```
+
+```console
+$ vent http queries/
+$ curl 'http://127.0.0.1:8080/v1/q/survival?class=1'
+{"rows":[{"sex":"female","passengers":94,"survived_pct":96.8},{"sex":"male","passengers":122,"survived_pct":36.9}], ...}
+```
+
+**[querier](https://github.com/leonardomb1/querier)** is a notebook of SQL and Python
+cells over the same tables: a Python cell gets a query's result as a DataFrame, a query
+reads a DataFrame as a table, and the notebook doubles as a report.
 
 ## Performance
 
