@@ -25,6 +25,7 @@ const folder = @import("../../store/folder.zig");
 const ftp = @import("../../store/ftp.zig");
 const offlineSchema = @import("../analyze/targets.zig").offlineSchema;
 const pqheld = @import("../connect/pqheld.zig");
+const pushdown = @import("../pushdown.zig");
 const pqread = @import("../../format/parquet/read.zig");
 const sql_read = @import("../connect/sql_read.zig");
 const Env = @import("../env.zig").Env;
@@ -43,6 +44,46 @@ pub fn tell(env: *Env, stages: []const ast.Stage, swapped: anytype) anyerror![]c
     return tellAt(env, stages, swapped, false, 0);
 }
 
+/// A binding as it was before a run changed it.
+pub const Swap = struct { name: []const u8, was: ast.Pipeline };
+
+/// Puts the bindings of `swapped` back, the last changed first.
+pub fn restore(env: *Env, swapped: []const Swap) void {
+    var k = swapped.len;
+    while (k > 0) {
+        k -= 1;
+        if (env.bindings.getPtr(swapped[k].name)) |b| b.* = swapped[k].was;
+    }
+}
+
+/// What a query run by `buildPipeline` alone needs around it, outside the path a
+/// statement's output takes: the files its footers are read from, and the bindings told
+/// their columns. `close` it after the pipeline.
+pub const Alone = struct {
+    env: *Env,
+    outer: @FieldType(Env, "pipe"),
+    files: pqheld.Files = .{},
+    swapped: std.array_list.Managed(Swap),
+
+    pub fn init(env: *Env) Alone {
+        return .{ .env = env, .outer = env.pipe, .swapped = .init(env.arena) };
+    }
+
+    /// `stages_in` with its conditions where they hold, a comma join's keys among them.
+    pub fn hoisted(self: *Alone, stages_in: []const ast.Stage) ![]const ast.Stage {
+        const env = self.env;
+        if (env.pipe.pq_files == null) env.pipe.pq_files = &self.files;
+        const stages = try tell(env, stages_in, &self.swapped);
+        return (try pushdown.hoistFilters(env.arena, env.gpa, stages, env.bindings, env.tables)) orelse stages;
+    }
+
+    pub fn close(self: *Alone) void {
+        restore(self.env, self.swapped.items);
+        self.env.pipe = self.outer;
+        self.files.close();
+    }
+};
+
 fn tellAt(env: *Env, stages: []const ast.Stage, swapped: anytype, wanted: bool, depth: usize) anyerror![]const ast.Stage {
     if (stages.len == 0 or depth > 16) return stages;
     const here = commas(stages);
@@ -54,6 +95,17 @@ fn tellAt(env: *Env, stages: []const ast.Stage, swapped: anytype, wanted: bool, 
             out = copy;
         },
         .ref => |name| try tellBinding(env, name, swapped, wanted or here, depth),
+        .union_ => |u| for (u.branches, 0..) |b, i| {
+            const pipe = b.pipeline orelse continue;
+            const now = try tellAt(env, pipe.stages, swapped, false, depth + 1);
+            if (now.ptr == pipe.stages.ptr) continue;
+            if (out.ptr == stages.ptr) {
+                const copy = try env.arena.dupe(ast.Stage, stages);
+                copy[0].node.union_.branches = try env.arena.dupe(@TypeOf(u.branches[0]), u.branches);
+                out = copy;
+            }
+            @constCast(out[0].node.union_.branches)[i].pipeline.?.stages = now;
+        },
         else => {},
     }
     for (stages[1..]) |st| if (st.node == .join) try tellBinding(env, st.node.join.binding, swapped, here, depth);

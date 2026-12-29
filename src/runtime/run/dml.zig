@@ -30,6 +30,7 @@ const analyze = @import("../analyze.zig");
 const file_dml = @import("file_dml.zig");
 const folder = @import("../../store/folder.zig");
 const update_rules = @import("../analyze/update.zig");
+const placed = @import("placed.zig");
 const plan = @import("../plan.zig");
 const op = @import("../../exec/op.zig");
 const obs = @import("../../exec/obs.zig");
@@ -571,7 +572,9 @@ fn warnNullKeyEngine(env: *Env, what: []const u8, done: []const u8, j: ast.Join)
     const key = try ast.mk(env.arena, .{ .field = .{ .parts = try env.arena.dupe([]const u8, &.{rk.last()}), .span = rk.span } });
     const test_null = try ast.mk(env.arena, .{ .is_null = .{ .e = key, .negated = false } });
     const stages = try std.mem.concat(env.arena, ast.Stage, &.{ b.stages, &.{.{ .node = .{ .filter = test_null }, .pos = b.pos }} });
-    const pipe = try plan.buildPipeline(env, stages);
+    var alone = placed.Alone.init(env);
+    defer alone.close();
+    const pipe = try plan.buildPipeline(env, try alone.hoisted(stages));
     defer pipe.op.release();
     var scratch = std.heap.ArenaAllocator.init(env.gpa);
     defer scratch.deinit();

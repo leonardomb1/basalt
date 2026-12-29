@@ -364,7 +364,7 @@ fn reduceJoinSides(env: *Env, stages: []const ast.Stage, added: *std.array_list.
 
 const keys_tag = "__keys_";
 
-const Swap = struct { name: []const u8, was: ast.Pipeline };
+const Swap = placed.Swap;
 
 /// `reduceJoinSides` for the bindings `stages` join and the ones those join, each
 /// reduced binding put in place of its own until the caller restores `swapped`.
@@ -1404,13 +1404,7 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
         _ = env.bindings.remove(name);
     };
     var swapped = std.array_list.Managed(Swap).init(env.arena);
-    defer {
-        var k = swapped.items.len;
-        while (k > 0) {
-            k -= 1;
-            if (env.bindings.getPtr(swapped.items[k].name)) |b| b.* = swapped.items[k].was;
-        }
-    }
+    defer placed.restore(env, swapped.items);
     if (env.scan_cache == null) stages = try placed.tell(env, stages, &swapped);
     stages = try reduceJoinSides(env, stages, &cut_sides);
     try reduceNestedSides(env, stages, &cut_sides, &swapped, 0);

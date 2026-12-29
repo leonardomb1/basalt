@@ -64,6 +64,7 @@ const driver = @import("../exec/driver.zig");
 const analyze = @import("analyze.zig");
 const lake = @import("../format/lake/table.zig");
 const obs = @import("../exec/obs.zig");
+const placed = @import("run/placed.zig");
 const Value = @import("../exec/value.zig").Value;
 
 pub const aborting = @import("env.zig").aborting;
@@ -623,7 +624,9 @@ fn scalarCell(env: *Env, l: ast.LetConst, stages: []const ast.Stage, of_explain:
         if (n > 1) return planErr(env.diag, try msgfmt.allocPrint(env.arena, "{s}: returned more than one row", .{what}));
         return cell;
     }
-    const pipe = try buildPipeline(env, stages);
+    var alone = placed.Alone.init(env);
+    defer alone.close();
+    const pipe = try buildPipeline(env, try alone.hoisted(stages));
     defer pipe.op.release();
     if (try analyze.queryLetColumnsProblem(env.arena, l.name, pipe.schema.fields.len)) |why| {
         const e = planErr(env.diag, why);

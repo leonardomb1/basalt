@@ -1018,3 +1018,39 @@ test "a comma join of database tables, or of one and a store's file, whose colum
         if (i == 0) try testing.expect(std.mem.indexOf(u8, printed, "WHERE (\"o_id\" > 1)") != null);
     }
 }
+
+test "a comma join whose columns are named bare joins on its WHERE wherever its query stands, on one lane and four, local or on a store" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    var srv: @import("../../testing/http_fake.zig").BucketServer = undefined;
+    try srv.start(testing.allocator);
+    defer srv.stop();
+    try srv.use(a);
+    for ([_][]const u8{ "a", "c" }) |n| {
+        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
+        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
+        const name = try msgfmt.allocPrint(a, "{s}.parquet", .{n});
+        try writeParquetAs(a, try std.fs.path.join(a, &.{ base, name }), &.{ .fields = fields }, 2_000, 1_000);
+        try srv.put(name, try tmp.dir.readFileAlloc(a, name, 1 << 20));
+    }
+    const join = "FROM '$P/a.parquet', '$P/c.parquet' WHERE a_id = c_id AND a_v = 3";
+    const places = [_][]const u8{
+        "LOAD INTO '$O' AS SELECT COUNT(*) AS n FROM '$P/a.parquet' WHERE a_id < (SELECT COUNT(*) " ++ join ++ ");",
+        "LET v = (SELECT COUNT(*) " ++ join ++ "); LOAD INTO '$O' AS SELECT $v AS n;",
+        "FOR EACH ROW OF (SELECT a_id + 197 AS k " ++ join ++ " ORDER BY k LIMIT 1) AS (k) LOAD INTO '$O' AS SELECT CAST($k AS INT) AS n; END FOR;",
+        "LOAD INTO '$O' AS SELECT COUNT(DISTINCT a_id) AS n FROM (SELECT a_id " ++ join ++ " UNION ALL SELECT a_id " ++ join ++ ") x;",
+    };
+    for (places) |c| for ([_][]const u8{ base, "s3://buck" }) |from| for ([_]usize{ 1, 4 }) |threads| {
+        const here = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, c, "$P", from), "$O", try std.fs.path.join(a, &.{ base, "out.csv" }));
+        _ = try printedBy(a, tmp.dir, here, threads, false);
+        const wrote = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10);
+        const printed = try printedBy(a, tmp.dir, here, threads, true);
+        errdefer std.debug.print("{s}\n{s}\n{s}\n", .{ here, wrote, printed });
+        try testing.expectEqualStrings("n\n200\n", wrote);
+        for ([_][]const u8{ "(400000)", "(4000000)" }) |pairs| try testing.expect(std.mem.indexOf(u8, printed, pairs) == null);
+    };
+}
