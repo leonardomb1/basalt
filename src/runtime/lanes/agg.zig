@@ -1460,7 +1460,8 @@ fn byRowGroup(env: *Env, f: Fold) !union(enum) { written, not, after: u64 } {
         if (pr.rootUnder()) |u| try pr.graftScan(u);
         const units = try msgfmt.allocPrint(env.arena, ", {d} {s}", .{ g.groups.count, g.groups.unit });
         const next = pr.path[f.m.label().len .. std.mem.lastIndexOf(u8, pr.path, units) orelse pr.path.len];
-        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate a row group at a time, as no two hold the same keys, then{s}, {d} {s}", .{ f.m.label(), next, f.m.count(), f.m.unitName() });
+        const unit = if (f.m.* == .mem) "part of the rows" else "row group";
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate a {s} at a time, as no two hold the same keys, then{s}, {d} {s}", .{ f.m.label(), unit, next, f.m.count(), f.m.unitName() });
     }
     return .written;
 }

@@ -1338,6 +1338,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
 /// The columns of the file `rd` reads, a remote Parquet file's by the footer its read
 /// goes on from; null when only the read tells.
 pub fn columnsOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) ?types.Schema {
+    if (rd.held) |name| if (env.materialized.get(name)) |m| return m.schema;
     if (offlineSchema(env.arena, rd, hints, env.tables)) |s| return s;
     return if (rd.form == .path and hints.len == 0 and std.mem.eql(u8, rd.connector, "csv")) pqheld.schema(env, rd.form.path) else null;
 }

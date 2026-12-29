@@ -88,7 +88,7 @@ fn bare(_: void, e: *const ast.Expr) ?bool {
 /// The names of the columns of `rd`, asked of its source; null when they are known already
 /// or the source is not one that is read for them.
 fn namesOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) !?[]const []const u8 {
-    if (rd.names != null or changes.asked(hints)) return null;
+    if (rd.names != null or rd.held != null or changes.asked(hints)) return null;
     if (offlineSchema(env.arena, rd, hints, env.tables) != null) return null;
     const saved = env.diag.*;
     const sch = (askSchema(env, rd, hints) catch |e| {

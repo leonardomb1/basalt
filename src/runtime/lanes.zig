@@ -84,6 +84,7 @@ pub fn runParquetLane(env: *Env, stages: []const ast.Stage, shape: LaneShape, w:
 
 pub fn runCsvLane(env: *Env, stages: []const ast.Stage, shape: LaneShape, w: ast.Write, opts: RunOptions, stats: *Stats, lanes_used: *usize) anyerror!bool {
     var rd = stages[0].node.read;
+    if (rd.held != null) return runParquetLane(env, stages, shape, w, opts, stats, lanes_used);
     if (try readProjection(env, rd, stages[0].hints, pushStages(stages, shape))) |cols| {
         rd.cols = cols;
         rd.projected = true;

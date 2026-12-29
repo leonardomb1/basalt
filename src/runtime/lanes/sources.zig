@@ -10,6 +10,9 @@ const groupRows = @import("morsels.zig").groupRows;
 const Morsels = @import("morsels.zig").Morsels;
 const Batch = @import("../../exec/batch.zig").Batch;
 const RunOptions = @import("../env.zig").RunOptions;
+const env_mod = @import("../env.zig");
+const heldRows = @import("../run/scan_cache.zig").heldRows;
+const mem_lane_rows = @import("../lanes.zig").mem_lane_rows;
 const analyze = @import("../analyze.zig");
 const ast = @import("../../lang/ast.zig");
 const connect_mod = @import("../connect.zig");
@@ -88,6 +91,7 @@ pub fn parquetSplit(env: *Env, rd: ast.Read, hints: []const ast.Hint, push_stage
         else => return null,
     };
     if (w.mode == .upsert and w.mode.upsert.keys.len == 0) return null;
+    if (try heldRows(env, rd, if (rd.held != null) try readColumns(env, rd, hints, push_stages) else null)) |m| return heldSplit(env, m);
 
     var files: []const []const u8 = &.{};
     var root: ?[]const u8 = null;
@@ -175,6 +179,16 @@ fn readColumns(env: *Env, rd: ast.Read, hints: ?[]const ast.Hint, push_stages: [
     return if (rd.cols.len > 0) @constCast(rd.cols) else null;
 }
 
+/// Rows in memory as morsels of about half `mem_lane_rows`, for the last ones not to keep lanes waiting;
+/// null for too few to be worth lanes.
+fn heldSplit(env: *Env, m: env_mod.Materialized) !?Morsels {
+    var rows: usize = 0;
+    for (m.batches) |b| rows += b.len;
+    if (rows < mem_lane_rows) return null;
+    const held = try Morsels.Held.cut(env.arena, m.batches, try schemaPtr(env.arena, m.schema), mem_lane_rows / 2);
+    return if (held.cuts.len < 3) null else .{ .mem = held };
+}
+
 /// What reads the files of `path`, a morsel each, ahead of the lanes over HTTP.
 fn leadOf(env: *Env, path: []const u8) !?*Lead {
     if (!isRemote(path)) return null;
@@ -248,6 +262,7 @@ pub fn csvSplitFile(env: *Env, rd: ast.Read, hints: []const ast.Hint, w: ast.Wri
         .builtin => |b| return recordSplitFile(env, b, w),
         else => return null,
     };
+    if (rd.held != null) return null;
     if (w.mode == .upsert and w.mode.upsert.keys.len == 0) return null;
     switch (analyze.readFormat(path, env.fmt_in)) {
         .csv => {},

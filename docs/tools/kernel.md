@@ -122,7 +122,9 @@ store: `"store":{"copy":2,"source":1}`.
 lake table in memory, so a later script that reads the same source is served
 from there, as if it had held the read in a table LET itself. Every stage after
 the read still runs: a `WHERE` over a `PARAM` applies to the held rows, so a
-script run again with other values reads nothing.
+script run again with other values reads nothing. The plan is the one the query has
+over the files: which side of a join is held, and what is read first, do not depend
+on whether the rows come from the cache.
 
 - **What is held:** a read of a local, S3 or Azure file, a local folder of files,
   or a Delta or Iceberg table (pinned to a version or not), whose `WITH` options

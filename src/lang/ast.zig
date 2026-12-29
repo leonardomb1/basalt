@@ -408,6 +408,10 @@ pub const Read = struct {
     /// now runs (a join, an aggregate over one): the schema those stages would have
     /// output, which the read's rows take in place of the source's own.
     shape: ?*const ReadShape = null,
+    /// Set by the runtime on a file's read whose rows are in memory already, as the scan
+    /// cache's are: their name there (`Env.materialized`). The plan is the file's, and
+    /// what opens the read takes those rows instead.
+    held: ?[]const u8 = null,
     /// Set by the runtime on a read whose columns no plan could tell offline, once it knows
     /// them: their names, by which a bare name in a condition is told to be this side's.
     names: ?[]const []const u8 = null,

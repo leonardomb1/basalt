@@ -13,6 +13,10 @@
 //! is found out while its rows are folded (`error.KeysPastStatistics`), and the aggregate
 //! then folded as if it had said nothing. Where the groups are written as they come, which
 //! none of them can be taken back from, the key's column is read by itself first (`holds`).
+//!
+//! Rows in memory (`Morsels.mem`), a file's that a session keeps, have no footer: the
+//! least and the greatest key of each morsel are found in its column, given up at the
+//! first two morsels that overlap (`partedHeld`), which rows in no order do at once.
 
 const std = @import("std");
 const Batch = @import("../../exec/batch.zig").Batch;
@@ -373,8 +377,10 @@ pub const RowGroups = struct {
     }
 
     /// Whether the key's values lie where the footer says, by a read of its column alone;
-    /// false for a file read over the network, which that would ask for twice.
+    /// false for a file read over the network, which that would ask for twice. Rows in
+    /// memory were looked at themselves.
     pub fn holds(self: *const RowGroups, env: *Env, lanes: usize) !bool {
+        if (self.p.m.* == .mem) return true;
         var pq = self.p.m.parquet;
         if (pq.max_lanes != std.math.maxInt(usize)) return false;
         const arena = env.arena;
@@ -487,10 +493,12 @@ const unit_share = 16;
 /// from shows that they part one of its keys, and the groups of a row group take little
 /// enough of the memory; null where they do not.
 pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
-    if (p.m.* != .parquet or agg.by.len == 0) return null;
-    const pq = p.m.parquet;
-    const like = pq.like orelse return null;
-    if (pq.layout != null or pq.root != null or pq.items.len < 2) return null;
+    if (agg.by.len == 0) return null;
+    switch (p.m.*) {
+        .parquet => |pq| if (pq.like == null or pq.layout != null or pq.root != null or pq.items.len < 2) return null,
+        .mem => |h| if (h.count() < 2) return null,
+        else => return null,
+    }
     for (p.joins) |j| if (j.spill != null or j.shared_matched != null) return null;
     const arena = env.arena;
     var rd = Reader.init(env.gpa);
@@ -499,7 +507,12 @@ pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
     const chain = try chainOver(p, none.source(), arena, &rd);
     const lead, const name, const ends = for (agg.by, 0..) |ci, k| {
         const name = later.sourceOf(chain, ci) orelse continue;
-        break .{ k, name, (try parted(arena, like, pq, name, agg.in_schema.fields[ci].ty.kind)) orelse continue };
+        const kind = agg.in_schema.fields[ci].ty.kind;
+        const ends = switch (p.m.*) {
+            .mem => |h| try partedHeld(arena, h, name, kind),
+            else => try parted(arena, p.m.parquet.like.?, p.m.parquet, name, kind),
+        };
+        break .{ k, name, ends orelse continue };
     } else return null;
     var shared = false;
     for (ends) |e| shared = shared or e.any();
@@ -507,10 +520,17 @@ pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
     const layout = try arena.create(op.Aggregate.Layout);
     layout.* = try .init(arena, agg.aggs);
     var most: u64 = 1;
-    for (pq.items) |it| {
-        var rows: u64 = 0;
-        for (like.md.row_groups[it.rg .. it.rg_end orelse return null]) |g| rows += @intCast(@max(g.num_rows, 0));
-        most = @max(most, rows);
+    switch (p.m.*) {
+        .mem => |h| for (0..h.count()) |i| {
+            var rows: u64 = 0;
+            for (h.at(i)) |b| rows += b.len;
+            most = @max(most, rows);
+        },
+        else => for (p.m.parquet.items) |it| {
+            var rows: u64 = 0;
+            for (p.m.parquet.like.?.md.row_groups[it.rg .. it.rg_end orelse return null]) |g| rows += @intCast(@max(g.num_rows, 0));
+            most = @max(most, rows);
+        },
     }
     most *|= 48 + 16 * agg.by.len + layout.size;
     if (env.space != null and most > env.op_memory / unit_share) return null;
@@ -518,6 +538,7 @@ pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
     for (late) |*l| l.* = .{};
     const kinds = try arena.alloc(types.TypeKind, agg.by.len);
     for (agg.by, kinds) |ci, *k| k.* = agg.in_schema.fields[ci].ty.kind;
+    const lanes = if (p.m.* == .parquet) p.m.parquet.max_lanes else std.math.maxInt(usize);
     const out = try arena.create(RowGroups);
     out.* = .{
         .p = p,
@@ -534,7 +555,7 @@ pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
             .vtable = &RowGroups.vtable,
             .agg = agg,
             .count = ends.len + @intFromBool(shared),
-            .max_lanes = @min(pq.max_lanes, if (env.space != null) @max(env.op_memory / most, unit_share) else pq.max_lanes),
+            .max_lanes = @min(lanes, if (env.space != null) @max(env.op_memory / most, unit_share) else lanes),
             .label = p.m.label(),
             .unit = "row groups",
         },
@@ -546,15 +567,139 @@ pub fn plan(env: *Env, p: Pipeline, agg: op.Aggregate) !?*RowGroups {
 /// them do but for one value at an end.
 fn parted(arena: std.mem.Allocator, like: *const pqdecode.Reader, pq: @FieldType(Morsels, "parquet"), name: []const u8, kind: types.TypeKind) !?[]const Ends {
     const ends = try arena.alloc(Ends, pq.items.len);
-    const order = try arena.alloc(u32, pq.items.len);
-    var n: usize = 0;
-    var with_null: usize = 0;
-    for (pq.items, ends, 0..) |it, *e, i| {
+    for (pq.items, ends) |it, *e| {
         const span = pqdecode.groupsSpan(like, name, it.rg, it.rg_end orelse return null) orelse return null;
         e.* = .{ .nulls = span.nulls, .has_null = span.nulls, .range = span.range };
-        with_null += @intFromBool(span.nulls);
-        const r = span.range orelse continue;
-        if (!tells(kind, r.min) or !tells(kind, r.max)) return null;
+    }
+    return if (try tellApart(arena, ends, kind)) ends else null;
+}
+
+/// `parted` of the morsels `h`, whose column `name` is looked through for what a footer
+/// would say of it.
+fn partedHeld(arena: std.mem.Allocator, h: Morsels.Held, name: []const u8, kind: types.TypeKind) !?[]const Ends {
+    const ci = h.schema.indexOf(name) orelse return null;
+    if (mixed(h.at(0), h.at(1), ci)) return null;
+    const ends = try arena.alloc(Ends, h.count());
+    var last: ?pqdecode.MinMax = null;
+    for (ends, 0..) |*e, i| {
+        e.* = .{};
+        for (h.at(i)) |b| {
+            const c = b.columns[ci];
+            const nulls = !c.validity.allSet(c.len);
+            e.nulls = e.nulls or nulls;
+            const r = rangeOf(c, kind, nulls) orelse if (nulls) continue else return null;
+            const was = e.range orelse {
+                e.range = r;
+                continue;
+            };
+            e.range = .{
+                .min = if ((pqdecode.orderOf(r.min, was.min) orelse return null) == .lt) r.min else was.min,
+                .max = if ((pqdecode.orderOf(r.max, was.max) orelse return null) == .gt) r.max else was.max,
+            };
+        }
+        e.has_null = e.nulls;
+        const r = e.range orelse continue;
+        defer last = r;
+        const l = last orelse continue;
+        const after = (pqdecode.orderOf(l.max, r.min) orelse return null) != .gt;
+        const ahead = (pqdecode.orderOf(r.max, l.min) orelse return null) != .gt;
+        if (!after and !ahead) return null;
+    }
+    return if (try tellApart(arena, ends, kind)) ends else null;
+}
+
+/// Whether a few values of column `ci` of two morsels already show that neither's all come
+/// before the other's: for rows in no order, it saves looking through any whole morsel.
+fn mixed(a: []const Batch, b: []const Batch, ci: usize) bool {
+    var less = false;
+    var more = false;
+    for (0..looks) |i| for (0..looks) |j| {
+        const x = lookAt(a, ci, i) orelse continue;
+        const y = lookAt(b, ci, j) orelse continue;
+        switch (pqdecode.orderOf(x, y) orelse return true) {
+            .lt => less = true,
+            .gt => more = true,
+            .eq => {},
+        }
+    };
+    return less and more;
+}
+
+/// The values of a morsel `mixed` looks at.
+const looks = 8;
+
+/// The `i`th of `looks` values spread over the first batch of `m`; null for a NULL.
+fn lookAt(m: []const Batch, ci: usize, i: usize) ?Value {
+    const c = m[0].columns[ci];
+    if (c.len == 0) return null;
+    const v = c.getValue(i * (c.len - 1) / (looks - 1));
+    return if (v == .null) null else v;
+}
+
+/// The least and the greatest value of `c`, a column of `kind`; null when every one is
+/// NULL, or for a kind no footer is read for (`tells`).
+fn rangeOf(c: column.Column, kind: types.TypeKind, nulls: bool) ?pqdecode.MinMax {
+    switch (c.data) {
+        inline .i64, .i32 => |xs| {
+            const T = @TypeOf(xs[0]);
+            var lo: T = std.math.maxInt(T);
+            var hi: T = std.math.minInt(T);
+            var any = false;
+            if (nulls) {
+                for (xs[0..c.len], 0..) |x, i| if (c.validity.get(i)) {
+                    lo = @min(lo, x);
+                    hi = @max(hi, x);
+                    any = true;
+                };
+            } else {
+                for (xs[0..c.len]) |x| {
+                    lo = @min(lo, x);
+                    hi = @max(hi, x);
+                }
+                any = c.len > 0;
+            }
+            return if (any) .{ .min = asKind(kind, lo) orelse return null, .max = asKind(kind, hi) orelse return null } else null;
+        },
+        .bytes => |t| {
+            if (kind != .string) return null;
+            var lo: ?[]const u8 = null;
+            var hi: []const u8 = "";
+            for (0..c.len) |i| {
+                if (nulls and !c.validity.get(i)) continue;
+                const x = t.at(i);
+                if (lo == null) {
+                    lo = x;
+                    hi = x;
+                } else if (std.mem.order(u8, x, hi) == .gt) {
+                    hi = x;
+                } else if (std.mem.order(u8, x, lo.?) == .lt) lo = x;
+            }
+            return .{ .min = .{ .string = lo orelse return null }, .max = .{ .string = hi } };
+        },
+        else => return null,
+    }
+}
+
+fn asKind(kind: types.TypeKind, x: i64) ?Value {
+    return switch (kind) {
+        .int => .{ .int = x },
+        .date => .{ .date = @intCast(x) },
+        .timestamp => .{ .timestamp = x },
+        .time => .{ .time = x },
+        else => null,
+    };
+}
+
+/// Whether no two of `ends` share a value but the one that one ends and the next begins
+/// with, which is then marked in both, or NULL, marked where two or more have it.
+fn tellApart(arena: std.mem.Allocator, ends: []Ends, kind: types.TypeKind) !bool {
+    const order = try arena.alloc(u32, ends.len);
+    var n: usize = 0;
+    var with_null: usize = 0;
+    for (ends, 0..) |*e, i| {
+        with_null += @intFromBool(e.nulls);
+        const r = e.range orelse continue;
+        if (!tells(kind, r.min) or !tells(kind, r.max)) return false;
         order[n] = @intCast(i);
         n += 1;
     }
@@ -562,15 +707,15 @@ fn parted(arena: std.mem.Allocator, like: *const pqdecode.Reader, pq: @FieldType
         e.nulls = false;
     };
     std.sort.pdq(u32, order[0..n], @as([]const Ends, ends), before);
-    for (order[0..n -| 1], order[@min(n, 1)..n]) |i, j| switch (pqdecode.orderOf(ends[i].range.?.max, ends[j].range.?.min) orelse return null) {
+    for (order[0..n -| 1], order[@min(n, 1)..n]) |i, j| switch (pqdecode.orderOf(ends[i].range.?.max, ends[j].range.?.min) orelse return false) {
         .lt => {},
         .eq => {
             ends[i].hi = ends[i].range.?.max;
             ends[j].lo = ends[j].range.?.min;
         },
-        .gt => return null,
+        .gt => return false,
     };
-    return ends;
+    return true;
 }
 
 fn before(ends: []const Ends, i: u32, j: u32) bool {
@@ -617,4 +762,77 @@ pub fn write(env: *Env, g: *const Groups, agg: ast.Stage, shape: LaneShape, w: a
         .sort => |x| runParallelSort(env, &m, null, x, w, opts, stats, lanes_used),
         .map_join, .limit => unreachable,
     };
+}
+
+test "held morsels part a key as a look at every value says, NULLs, shared ends, either order and text among them" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var rnd = std.Random.DefaultPrng.init(0x9a47);
+    const rand = rnd.random();
+    var parted_n: usize = 0;
+    for (0..400) |round| {
+        _ = ar.reset(.retain_capacity);
+        const a = ar.allocator();
+        const kind = ([_]types.TypeKind{ .int, .date, .timestamp, .string })[round % 4];
+        const sch = types.Schema{ .fields = &.{.{ .name = "k", .ty = types.Type.init(kind).asNullable() }} };
+        const nulls = rand.uintLessThan(u8, 3);
+        const down = rand.boolean();
+        const mixing = rand.uintLessThan(u8, 4) == 0;
+        var at: i64 = -500;
+        const batches = try a.alloc(Batch, 6 + rand.uintLessThan(usize, 6));
+        for (batches) |*b| {
+            const n = 1 + rand.uintLessThan(usize, 40);
+            var bd = column.Builder.init(a, sch.fields[0].ty);
+            for (0..n) |_| {
+                at += rand.uintLessThan(u8, 3);
+                const x = (if (mixing) rand.intRangeAtMost(i64, -500, 500) else at) * @as(i64, if (down) -1 else 1);
+                if (nulls > 0 and rand.uintLessThan(u8, if (nulls == 1) 60 else 2) == 0) {
+                    try bd.append(.null);
+                } else try bd.append(if (kind == .string) .{ .string = try std.fmt.allocPrint(a, "{d:0>5}", .{@as(u64, @intCast(x + 50_000))}) } else asKind(kind, x).?);
+            }
+            const cols = try a.alloc(column.Column, 1);
+            cols[0] = try bd.finish();
+            b.* = .{ .schema = &sch, .columns = cols, .len = n };
+        }
+        const h = try Morsels.Held.cut(a, batches, &sch, 30);
+        if (h.count() < 2) continue;
+
+        const Seen = struct { min: ?Value = null, max: ?Value = null, null_: bool = false };
+        const seen = try a.alloc(Seen, h.count());
+        for (seen, 0..) |*s, i| {
+            s.* = .{};
+            for (h.at(i)) |b| for (0..b.len) |r| {
+                const v = b.columns[0].getValue(r);
+                if (v == .null) {
+                    s.null_ = true;
+                    continue;
+                }
+                if (s.min == null or pqdecode.orderOf(v, s.min.?).? == .lt) s.min = v;
+                if (s.max == null or pqdecode.orderOf(v, s.max.?).? == .gt) s.max = v;
+            };
+        }
+        var apart = true;
+        for (seen, 0..) |x, i| for (seen[i + 1 ..]) |y| {
+            if (x.min == null or y.min == null) continue;
+            if (pqdecode.orderOf(x.max.?, y.min.?).? == .gt and pqdecode.orderOf(y.max.?, x.min.?).? == .gt) apart = false;
+        };
+        const got = (try partedHeld(a, h, "k", kind)) orelse {
+            if (mixing) continue;
+            try std.testing.expect(!apart);
+            continue;
+        };
+        parted_n += 1;
+        try std.testing.expect(apart);
+        for (got, seen, 0..) |e, s, i| {
+            try std.testing.expectEqual(s.null_, e.has_null);
+            try std.testing.expectEqual(s.min == null, e.range == null);
+            if (e.range) |r| {
+                try std.testing.expect(keyhash.valueEq(r.min, s.min.?) and keyhash.valueEq(r.max, s.max.?));
+            }
+            for (seen, 0..) |o, j| if (i != j) {
+                if (s.max != null and o.min != null and keyhash.valueEq(s.max.?, o.min.?)) try std.testing.expect(e.holds(s.max.?));
+            };
+        }
+    }
+    try std.testing.expect(parted_n > 150);
 }

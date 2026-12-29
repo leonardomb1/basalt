@@ -49,11 +49,41 @@ pub const Morsels = union(enum) {
     sql: struct { split: *const SplitCtx, predicates: []const []const u8, schema: *const types.Schema },
     /// Rows held in memory, a batch a morsel: what a run read into memory first, the
     /// joins before a semi or anti join's (`run/output.zig`).
-    mem: struct { batches: []const Batch, schema: *const types.Schema },
+    mem: Held,
     /// A spilled lane join's partitions, each its join's output (`join_spill.zig`).
     parts: struct { parts: *const join_spill.Parts, schema: *const types.Schema },
     /// The groups of an aggregate, for the pipeline over it (`grouped.zig`).
     groups: *const grouped.Groups,
+
+    pub const Held = struct {
+        batches: []const Batch,
+        schema: *const types.Schema,
+        /// Where each morsel's batches start, and the end of the last's, when a morsel is
+        /// more than one.
+        cuts: []const usize = &.{},
+
+        pub fn count(self: Held) usize {
+            return if (self.cuts.len > 0) self.cuts.len - 1 else self.batches.len;
+        }
+
+        pub fn at(self: Held, i: usize) []const Batch {
+            return if (self.cuts.len > 0) self.batches[self.cuts[i]..self.cuts[i + 1]] else self.batches[i..][0..1];
+        }
+
+        /// `batches` cut into morsels of `rows` rows or a little more, whole batches each.
+        pub fn cut(arena: std.mem.Allocator, batches: []const Batch, sch: *const types.Schema, rows: usize) !Held {
+            var cuts = std.array_list.Managed(usize).init(arena);
+            try cuts.append(0);
+            var n: usize = 0;
+            for (batches, 1..) |b, i| {
+                n += b.len;
+                if (n < rows and i < batches.len) continue;
+                try cuts.append(i);
+                n = 0;
+            }
+            return .{ .batches = batches, .schema = sch, .cuts = cuts.items };
+        }
+    };
 
     /// A mapped file cut into ranges of about `bytes`.
     pub fn ofCsv(mapped: *csv.MappedCsv, sch: *const types.Schema, bytes: usize) Morsels {
@@ -127,7 +157,7 @@ pub const Morsels = union(enum) {
             .csv => |c| c.count,
             .parquet => |m| m.items.len,
             .sql => |s| s.predicates.len,
-            .mem => |x| x.batches.len,
+            .mem => |x| x.count(),
             .parts => |x| x.parts.count,
             .groups => |g| g.count,
         };
@@ -195,7 +225,7 @@ pub const Morsels = union(enum) {
             },
             .mem => |x| {
                 const src = try scratch.create(MemSource);
-                src.* = .{ .m = .{ .schema = x.schema.*, .batches = x.batches[i..][0..1] } };
+                src.* = .{ .m = .{ .schema = x.schema.*, .batches = x.at(i) } };
                 return src.source();
             },
             .parts => |x| return x.parts.open(i, scratch),

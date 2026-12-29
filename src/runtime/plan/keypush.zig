@@ -156,7 +156,7 @@ pub fn takerFor(env: *Env, stages: []const ast.Stage) !?Want {
 pub fn parquetSide(env: *Env, stages: []const ast.Stage) !bool {
     if (stages.len == 0 or stages[0].node != .read) return false;
     const rd = stages[0].node.read;
-    if (!std.mem.eql(u8, rd.connector, "csv") or rd.form != .path) return false;
+    if (!std.mem.eql(u8, rd.connector, "csv") or rd.form != .path or rd.held != null) return false;
     for (stages[1..]) |st| switch (st.node) {
         .filter, .select => {},
         else => return false,

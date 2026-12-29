@@ -58,6 +58,7 @@ const Value = @import("../exec/value.zig").Value;
 const Env = @import("env.zig").Env;
 const FooterAnswer = @import("env.zig").FooterAnswer;
 const MemSource = @import("env.zig").MemSource;
+const heldRows = @import("run/scan_cache.zig").heldRows;
 const options = @import("analyze/options.zig");
 const PipeRes = @import("env.zig").PipeRes;
 const aErr = @import("env.zig").aErr;
@@ -835,7 +836,7 @@ fn footerPath(stages: []const ast.Stage) ?[]const u8 {
     if (stages.len < 2 or !path_mod.takesRow(stages[2..])) return null;
     if (stages[0].node != .read or stages[1].node != .aggregate) return null;
     const rd = stages[0].node.read;
-    if (!std.mem.eql(u8, rd.connector, "csv")) return null;
+    if (!std.mem.eql(u8, rd.connector, "csv") or rd.held != null) return null;
     const path = switch (rd.form) {
         .path => |p| p,
         else => return null,
@@ -1060,7 +1061,14 @@ fn buildPipelineWith(env: *Env, stages_in: []const ast.Stage, late_req: ?LateReq
         current = r.op;
         schema = r.schema;
     } else switch (stages[0].node) {
-        .read => |rd| {
+        .read => |rd| if (try heldRows(env, rd, if (rd.held != null) try readProjection(env, rd, stages[0].hints, stages[1..]) orelse if (rd.projected or rd.cols.len > 0) rd.cols else null else null)) |m| {
+            const ms = try env.arena.create(MemSource);
+            ms.* = .{ .m = m };
+            const scan = try env.arena.create(op.Scan);
+            scan.* = .{ .src = ms.source() };
+            current = .{ .scan = scan };
+            schema = m.schema;
+        } else {
             const raw = if (late_req) |lr| blk: {
                 const t = try openTaker(env, stages, lr.want);
                 lr.out.* = t.taker;

@@ -185,12 +185,18 @@ const Capture = struct {
 
 /// What `script` prints on stderr, run with `threads` lanes.
 fn printedBy(a: std.mem.Allocator, dir: std.fs.Dir, script: []const u8, threads: usize, explain: bool) ![]const u8 {
+    return printedOver(a, dir, script, threads, explain, null);
+}
+
+/// `printedBy` as a request of a session that keeps what it reads in `cache`, when given.
+fn printedOver(a: std.mem.Allocator, dir: std.fs.Dir, script: []const u8, threads: usize, explain: bool, cache: ?*env_mod.ScanCache) ![]const u8 {
+    if (cache) |c| c.beginRequest();
     var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
     const prog = try parser.parseSource(a, script, &pd);
     var diag = env_mod.Diag{};
     var out = try Capture.begin(dir, std.posix.STDOUT_FILENO, "stdout.txt");
     var err = try Capture.begin(dir, std.posix.STDERR_FILENO, "stderr.txt");
-    const res = run(testing.allocator, prog, .{ .threads = threads, .explain = explain, .log = .{ .quiet = true, .summary = .none } }, &diag);
+    const res = run(testing.allocator, prog, .{ .threads = threads, .explain = explain, .log = .{ .quiet = true, .summary = .none }, .scan_cache = cache }, &diag);
     const printed = try err.end(a);
     _ = try out.end(a);
     _ = res catch |e| {
@@ -914,6 +920,64 @@ test "a join written with bare names, its keys in the WHERE or not, holds the si
                 const got = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20);
                 if (want) |w| try testing.expectEqualStrings(w, got) else want = got;
             }
+        }
+    }
+}
+
+test "a query over files a session keeps in memory runs the plan it has over the files themselves, local or on a store, and gives its rows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    var srv: @import("../../testing/http_fake.zig").BucketServer = undefined;
+    try srv.start(testing.allocator);
+    defer srv.stop();
+    try srv.use(a);
+    const sizes = [_]usize{ 140_000, 140_000, 3_000 };
+    for ([_][]const u8{ "a", "c", "d" }, sizes) |n, rows| {
+        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
+        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
+        const name = try msgfmt.allocPrint(a, "{s}.parquet", .{n});
+        try writeParquetAs(a, try std.fs.path.join(a, &.{ base, name }), &.{ .fields = fields }, rows, 10_000);
+        try srv.put(name, try tmp.dir.readFileAlloc(a, name, 64 << 20));
+    }
+    const queries = [_]struct { q: []const u8, held: []const u8 = "", says: []const u8 = "" }{
+        .{ .q = "SELECT d_g, COUNT(*) AS n, SUM(a_v) AS s FROM '$P/d.parquet' JOIN '$P/a.parquet' ON d_id = a_id WHERE a_v > 3 GROUP BY d_g ORDER BY d_g", .held = "3.0K " },
+        .{ .q = "SELECT d_g, COUNT(a_id) AS n FROM '$P/d.parquet' LEFT JOIN '$P/a.parquet' ON d_id = a_id AND a_v = 3 GROUP BY d_g ORDER BY d_g", .held = "3.0K " },
+        .{ .q = "SELECT a_g, COUNT(*) AS n FROM '$P/d.parquet', '$P/a.parquet', '$P/c.parquet' WHERE d_id = a_id AND c_id = a_id AND d_v < 5 GROUP BY a_g ORDER BY a_g" },
+        .{ .q = "SELECT a_id, SUM(a_v) AS s FROM '$P/a.parquet' GROUP BY a_id HAVING SUM(a_v) > 8 ORDER BY a_id LIMIT 50", .says = "at a time, as no two hold the same keys" },
+        .{ .q = "SELECT a_g, SUM(a_v) AS s FROM '$P/a.parquet' GROUP BY a_g ORDER BY a_g" },
+        .{ .q = "SELECT * FROM (SELECT a_g, a_id, ROW_NUMBER() OVER (PARTITION BY a_g ORDER BY a_v DESC, a_id) AS r FROM '$P/a.parquet') x WHERE r <= 2 ORDER BY a_g, r" },
+    };
+    for ([_][]const u8{ base, "s3://buck" }) |from| {
+        var cache = env_mod.ScanCache.init(testing.allocator, 1 << 30);
+        defer cache.deinit();
+        for (queries) |c| {
+            errdefer std.debug.print("{s} over {s}\n", .{ c.q, from });
+            const q = try std.mem.replaceOwned(u8, a, c.q, "$P", from);
+            const load = try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+            const explain = try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q });
+            _ = try printedBy(a, tmp.dir, load, 4, false);
+            const want = try tmp.dir.readFileAlloc(a, "out.csv", 16 << 20);
+            const plan = try printedBy(a, tmp.dir, explain, 4, true);
+            try testing.expect(std.mem.indexOf(u8, plan, "cross") == null);
+            var gets: usize = 0;
+            for ([_]usize{ 4, 4, 1 }, 0..) |threads, i| {
+                _ = try printedOver(a, tmp.dir, load, threads, false, &cache);
+                if (i == 0) gets = srv.gets.load(.monotonic);
+                try testing.expectEqualStrings(want, try tmp.dir.readFileAlloc(a, "out.csv", 16 << 20));
+            }
+            const kept = try printedOver(a, tmp.dir, explain, 4, true, &cache);
+            try testing.expectEqual(gets, srv.gets.load(.monotonic));
+            errdefer std.debug.print("{s}\n{s}\n", .{ plan, kept });
+            try testing.expectEqual(0, cache.stats().misses);
+            try testing.expect(cache.stats().hits > 0);
+            try testing.expect(std.mem.indexOf(u8, kept, "cross") == null);
+            if (from.ptr == base.ptr) try testing.expectEqualStrings(try heldBy(a, plan), try heldBy(a, kept));
+            if (c.held.len > 0) try testing.expectEqualStrings(c.held, try heldBy(a, kept));
+            try testing.expect(std.mem.indexOf(u8, kept, c.says) != null);
         }
     }
 }

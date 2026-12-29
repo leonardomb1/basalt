@@ -94,6 +94,11 @@ pub fn ofSide(env: *Env, stages_in: []const ast.Stage) Estimate {
 }
 
 pub fn ofRead(env: *Env, rd: ast.Read, hints: []const ast.Hint) Estimate {
+    if (rd.held) |name| if (env.materialized.get(name)) |m| {
+        var n: u64 = 0;
+        for (m.batches) |b| n += b.len;
+        return .{ .rows = n };
+    };
     return switch (rd.form) {
         .path => |p| if (!std.mem.eql(u8, rd.connector, "csv")) .{} else if (lake.isTablePath(p)) ofTable(env, p, hints) else if (pqheld.counts(env, p)) |c| .{ .rows = c.rows, .bytes = c.bytes } else ofFile(p),
         .table => .{ .rows = sqlRows(env, rd) },

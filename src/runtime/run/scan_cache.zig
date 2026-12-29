@@ -52,6 +52,7 @@ const Env = env_mod.Env;
 const RunOptions = env_mod.RunOptions;
 const HeldTable = @import("../held.zig").HeldTable;
 const analyze = @import("../analyze.zig");
+const connect = @import("../connect.zig");
 const Bound = pqread.Bound;
 const filterBounds = @import("../plan.zig").filterBounds;
 const footerAnswers = @import("../plan.zig").footerAnswers;
@@ -322,7 +323,10 @@ fn applyAt(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *
     if (stages[0].node == .read) if (try serve(env, opts, stages[0], stages[1..], at, lanes_used, batch_arena)) |name| {
         try held.append(name);
         const copy = try env.arena.dupe(ast.Stage, stages);
-        copy[0] = .{ .node = .{ .ref = name }, .pos = stages[0].pos };
+        if (planned(stages[0].node.read)) {
+            copy[0].node.read.held = name;
+            copy[0].node.read.names = try namesOf(env.arena, env.materialized.get(name).?.schema);
+        } else copy[0] = .{ .node = .{ .ref = name }, .pos = stages[0].pos };
         out = copy;
     };
     for (out) |st| switch (st.node) {
@@ -332,6 +336,35 @@ fn applyAt(env: *Env, opts: RunOptions, stages: []const ast.Stage, lanes_used: *
         else => {},
     };
     return out;
+}
+
+/// Whether a read is one the lanes take from its file, whose plan its held rows then
+/// keep (`ast.Read.held`): which side of a join is held, what runs into memory first and
+/// what filters a join's keys make are all chosen for a file, and over rows bound to a
+/// name the joins ran as written. Any other read becomes a reference to its rows.
+fn planned(rd: ast.Read) bool {
+    return connect.isParquetFileRead(rd) or connect.isFolderRead(rd) or connect.isLocalCsvRead(rd);
+}
+
+/// The rows of read `rd` that are in memory already, cut to the columns `project` names
+/// (all for null); null for a read that is to be opened.
+pub fn heldRows(env: *Env, rd: ast.Read, project: ?[]const []const u8) !?env_mod.Materialized {
+    const m = env.materialized.get(rd.held orelse return null) orelse return null;
+    const p = project orelse return m;
+    const tops = try env.arena.alloc([]const u8, p.len);
+    for (tops, p) |*t, name| t.* = topOf(name);
+    return try view(env.arena, m.schema, m.batches, tops);
+}
+
+fn namesOf(arena: std.mem.Allocator, sch: types.Schema) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, sch.fields.len);
+    for (out, sch.fields) |*o, f| o.* = f.name;
+    return out;
+}
+
+/// The top-level column a dotted name is in.
+fn topOf(name: []const u8) []const u8 {
+    return name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
 }
 
 fn applyBinding(env: *Env, opts: RunOptions, name: []const u8, lanes_used: *usize, batch_arena: *std.heap.ArenaAllocator, held: *std.array_list.Managed([]const u8), swapped: anytype, at: Around, depth: usize) anyerror!void {
@@ -351,7 +384,7 @@ fn serve(env: *Env, opts: RunOptions, st: ast.Stage, after: []const ast.Stage, a
     const cache = env.scan_cache.?;
     const rd = st.node.read;
     if (!std.mem.eql(u8, rd.connector, "csv") or rd.form != .path) return null;
-    if (rd.where.len > 0 or rd.shape != null) return null;
+    if (rd.where.len > 0 or rd.shape != null or rd.held != null) return null;
     const key = (try keyOf(env.arena, rd.form.path, st.hints)) orelse return null;
     const need = try needed(env, rd, st.hints, after);
     if (need) |n| if (n.len == 0) return null;
@@ -415,7 +448,7 @@ fn needed(env: *Env, rd: ast.Read, hints: []const ast.Hint, after: []const ast.S
     if (driver.leftOut(p) != null) return null;
     var out = std.array_list.Managed([]const u8).init(env.arena);
     for (p) |name| {
-        const top = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+        const top = topOf(name);
         if (!ast.nameIn(out.items, top)) try out.append(top);
     }
     return out.items;
