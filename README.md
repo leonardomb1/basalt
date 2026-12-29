@@ -128,9 +128,6 @@ $ curl 'http://127.0.0.1:8080/v1/q/survival?class=1'
 {"rows":[{"sex":"female","passengers":94,"survived_pct":96.8},{"sex":"male","passengers":122,"survived_pct":36.9}], ...}
 ```
 
-**[querier](https://github.com/leonardomb1/querier)** is a notebook of SQL and Python
-cells over the same tables: a Python cell gets a query's result as a DataFrame, a query
-reads a DataFrame as a table, and the notebook doubles as a report.
 
 ## Performance
 
