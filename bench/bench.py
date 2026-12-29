@@ -25,6 +25,7 @@ import csv
 import datetime
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -40,7 +41,7 @@ TABLES = ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nat
 ENGINES = ["basalt", "duckdb", "clickhouse", "polars", "datafusion"]
 # The lake suite: these analytical queries again, over the tables as Iceberg and as
 # Delta tables `gen` writes beside the Parquet files.
-LAKE_QUERIES = ["q01_agg", "q03_join_topn", "q05_join_chain", "q06_filter", "q18_in_having"]
+LAKE_QUERIES = ["tpch_q01", "tpch_q03", "tpch_q05", "tpch_q06", "tpch_q18"]
 LAKE_FORMATS = ["iceberg", "delta"]
 
 # The database suite's servers, by default the integration tests' containers
@@ -66,6 +67,8 @@ def db_settings():
         "CREATE CONNECTION ms TYPE sqlserver OPTIONS (host = '{ms_host}', port = {ms_port}, user = '{ms_user}', password = '{ms_password}', database = '{ms_db}', tls = 'insecure'); "
     ).format(**out)
     return out
+# The scale factor of the data, for TPC-H Q11, whose threshold is 0.0001 divided by it.
+SCALE = 1.0
 PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
 
 
@@ -123,6 +126,8 @@ def render(engine, text, data, out, fmt=None):
             return data
         if key == "out":
             return out
+        if key == "fraction":
+            return f"{0.0001 / SCALE:.10f}"
         if key in TABLES:
             return table_ref(engine, key, data, fmt)
         return dbs.get(key, m.group(0))
@@ -224,11 +229,12 @@ def child(engine, data, threads, check, text):
             p = os.path.join(data, "parquet", f"{t}.parquet")
             if os.path.exists(p):
                 ctx.register_parquet(t, p)
-    batches = ctx.sql(text.rstrip().rstrip(";")).collect()
+    df = ctx.sql(text.rstrip().rstrip(";"))
+    batches = df.collect()
     if check:
         import pyarrow as pa
         import pyarrow.csv as pcsv
-        table = pa.Table.from_batches(batches)
+        table = pa.Table.from_batches(batches, schema=df.schema())
         cols = [c.cast(pa.string()) if str(c.type) == "string_view" else c for c in table.columns]
         pcsv.write_csv(pa.table(cols, names=table.column_names), sys.stdout.buffer)
 
@@ -244,9 +250,10 @@ class Run:
         self.code, self.out, self.err = code, out, err
 
 
-def measure(cmd, env, capture, sample=True):
+def measure(cmd, env, capture, sample=True, limit=0):
     """Runs `cmd`, sampling its resident memory every millisecond until it exits;
-    without `sample` it only waits, so the measuring wakes nothing beside it.
+    without `sample` it only waits, so the measuring wakes nothing beside it. A
+    sampled run is killed past `limit` seconds, 0 for none.
     ClickHouse runs in `/`: it reads a lake table only below its user_files_path,
     which is its working directory."""
     so = tempfile.TemporaryFile() if capture else subprocess.DEVNULL
@@ -256,6 +263,7 @@ def measure(cmd, env, capture, sample=True):
     statm = f"/proc/{p.pid}/statm"
     total = 0
     n = 0
+    late = False
     while True:
         pid, status, ru = os.wait4(p.pid, 0 if not sample else os.WNOHANG)
         if pid != 0:
@@ -266,6 +274,9 @@ def measure(cmd, env, capture, sample=True):
                 n += 1
         except (OSError, ValueError, IndexError):
             pass
+        if limit and not late and time.perf_counter() - t0 > limit:
+            late = True
+            p.kill()
         time.sleep(0.001)
     wall = time.perf_counter() - t0
     p.returncode = os.waitstatus_to_exitcode(status)
@@ -274,7 +285,7 @@ def measure(cmd, env, capture, sample=True):
         so.seek(0)
         out = so.read()
     se.seek(0)
-    err = se.read().decode(errors="replace")
+    err = f"stopped after {limit} s" if late else se.read().decode(errors="replace")
     cpu = ru.ru_utime + ru.ru_stime
     return Run(wall, cpu, ru.ru_minflt, ru.ru_maxrss / 1024, (total / n / 1024) if n else ru.ru_maxrss / 1024, n, p.returncode, out, err)
 
@@ -309,6 +320,11 @@ def find_tools(args):
 
 def data_dir(args, sf):
     return args.data or os.path.join(HOME, "data", f"sf{sf:g}")
+
+
+def data_of(args, t, d):
+    """The data task `t` runs on: `d`, or for a database task `--db-data` when given."""
+    return args.db_data if t["suite"] == "database" and args.db_data else d
 
 
 def gen(args):
@@ -354,11 +370,11 @@ def gen(args):
 def canon(text):
     """CSV text as rows of cells, the header row dropped: a number as a float,
     a NULL as each engine spells it (`NULL`, `\\N` or nothing) as nothing, the rest
-    trimmed text."""
+    trimmed text. A blank line is a row of one NULL."""
     out = []
     for r in list(csv.reader(io.StringIO(text)))[1:]:
         cells = []
-        for c in r:
+        for c in r or [""]:
             c = c.strip()
             if c in ("NULL", "\\N"):
                 c = ""
@@ -390,11 +406,22 @@ def same(a, b):
     return True
 
 
+def tied(a, b):
+    """Whether two answers hold the same rows, each that is out of place put with a row
+    it has a value in common with: ties the query's ORDER BY leaves open."""
+    if not isinstance(a, list) or not isinstance(b, list) or len(a) != len(b):
+        return False
+    key = lambda row: [f"{c:.6g}" if isinstance(c, float) else c for c in row]
+    return same(sorted(a, key=key), sorted(b, key=key)) and all(any(same([[x]], [[y]]) for x, y in zip(ra, rb)) for ra, rb in zip(a, b))
+
+
 def check(args):
     """Every engine's answer to every analytical query, at `--sf` (default 0.01),
     against DuckDB's, and every movement task's output row count against its
     source's."""
+    global SCALE
     sf = args.sf if args.sf != 1 else 0.01
+    SCALE = sf
     d = data_dir(args, sf)
     if not os.path.exists(os.path.join(d, "parquet", "lineitem.parquet")):
         sys.exit(f"no data in {d}: run `gen --sf {sf:g}` first")
@@ -434,8 +461,9 @@ def check(args):
                 want = got
                 continue
             ok = same(got, want)
-            bad += 0 if ok else 1
-            print(f"{t['name']} {e}: {'ok' if ok else 'DIFFERS'}")
+            ties = not ok and tied(got, want)
+            bad += 0 if ok or ties else 1
+            print(f"{t['name']} {e}: {'ok' if ok else 'ok, ties in another order' if ties else 'DIFFERS'}")
             if not ok and args.verbose:
                 print("  want", want[:5] if isinstance(want, list) else want)
                 print("  got ", got[:5] if isinstance(got, list) else got)
@@ -445,7 +473,8 @@ def check(args):
 
 def run(args):
     """Startup, then every task on every engine, `-n` times each, engines taking
-    turns; the best wall time, its memory, and a table in bench/results/ unless
+    turns, one that fails or passes `--timeout` tried no more; the best wall time, its
+    memory, and a table in bench/results/ unless
     the run was narrowed, so a probe of one task never overwrites the day's run."""
     d = data_dir(args, args.sf)
     if not os.path.exists(os.path.join(d, "parquet", "lineitem.parquet")):
@@ -469,19 +498,21 @@ def run(args):
         if not wanted(args, t):
             continue
         best = {}
+        on = data_of(args, t, d)
         for _ in range(args.n):
             for e in engines:
                 text = t["per"].get(e, "")
-                if not text:
+                if not text or (e in best and best[e].code != 0):
                     continue
                 shutil.rmtree(out, ignore_errors=True)
                 os.makedirs(out)
-                prepare(t, tools, d, out)
-                cmd, env = command(e, render(e, text, d, out, t.get("fmt")), d, out, threads, tools, False)
+                prepare(t, tools, on, out)
+                cmd, env = command(e, render(e, text, on, out, t.get("fmt")), on, out, threads, tools, False)
                 env["BENCH_OUT"] = out
                 env["BENCH_FMT"] = t.get("fmt") or ""
-                r = measure(cmd, env, False)
+                r = measure(cmd, env, False, limit=args.timeout)
                 if r.code != 0:
+                    print(f"{t['name']} {e} failed: {(r.err.strip().splitlines() or [r.code])[-1]}"[:300], flush=True)
                     best[e] = r
                     continue
                 if e not in best or best[e].code != 0 or r.wall < best[e].wall:
@@ -501,6 +532,20 @@ def fmt_time(r, s):
         return "failed"
     q = max(r.wall - s.wall, 0)
     return f"{q * 1000:.0f} ms" if q < 10 else f"{q:.1f} s"
+
+
+def overall(rows, engines, startup):
+    """For each engine, over the tasks of `rows` all of `engines` finished: how many it
+    was fastest at, the geometric mean of its time over the fastest one's, and its
+    times added up in seconds. A query under a millisecond counts as one."""
+    def took(b, e):
+        return max(b[e].wall - startup[e].wall, 0.001)
+    done = [b for _, b in rows if all(e in b and b[e].code == 0 for e in engines)]
+    out = {}
+    for e in engines:
+        ratios = [took(b, e) / min(took(b, x) for x in engines) for b in done]
+        out[e] = (sum(x == 1 for x in ratios), math.exp(sum(map(math.log, ratios)) / max(len(ratios), 1)), sum(took(b, e) for b in done))
+    return len(done), out
 
 
 def fmt_mem(r):
@@ -524,7 +569,8 @@ def write_results(args, d, threads, tools, engines, startup, results):
     lines = [
         f"# {now}: SF{args.sf:g}, {threads} threads, best of {args.n}",
         "",
-        f"Machine: {cpu}, {platform.system()} {platform.release()}. Data: TPC-H SF{args.sf:g} as Parquet (`bench.py gen`).",
+        f"Machine: {cpu}, {platform.system()} {platform.release()}. Data: TPC-H SF{args.sf:g} as Parquet (`bench.py gen`)"
+        + (f", the database suite's from {os.path.basename(args.db_data.rstrip('/'))}." if args.db_data else "."),
         "",
         "Versions: " + ", ".join(f"{e} {version(e, tools)}" for e in engines) + ".",
         "",
@@ -539,6 +585,17 @@ def write_results(args, d, threads, tools, engines, startup, results):
     ]
     for e in engines:
         lines.append(f"| {e} | {startup[e].wall * 1000:.0f} ms | {startup[e].peak:.0f} |")
+    parts = {
+        "The 22 TPC-H queries": [(t, b) for t, b in results if t["suite"] == "analytics" and t["name"].startswith("tpch_")],
+        "The other analytical queries": [(t, b) for t, b in results if t["suite"] == "analytics" and not t["name"].startswith("tpch_")],
+    }
+    lines += ["", "## Overall", "", "Over the queries every engine finished: the geometric mean of an engine's time over the", "fastest engine's on each, how many it was the fastest at, and its times added up.", ""]
+    for title, rows in parts.items():
+        n, of = overall(rows, engines, startup)
+        lines += [f"{title} ({n} of {len(rows)} finished by all):", "", "| | " + " | ".join(engines) + " |", "|---|" + "---|" * len(engines)]
+        lines.append("| times the fastest | " + " | ".join(f"{of[e][1]:.2f}" for e in engines) + " |")
+        lines.append("| fastest at | " + " | ".join(str(of[e][0]) for e in engines) + " |")
+        lines += ["| in all | " + " | ".join(f"{of[e][2]:.2f} s" for e in engines) + " |", ""]
     for suite in ["analytics", "lake", "movement", "database"]:
         rows = [(t, b) for t, b in results if t["suite"] == suite]
         if not rows:
@@ -659,6 +716,8 @@ def main():
     ap.add_argument("--sf", type=float, default=1)
     ap.add_argument("--big", action="store_true", help="allow SF10 and above")
     ap.add_argument("--data", default="", help="the data folder (default ~/.local/share/basalt-bench/data/sf<N>)")
+    ap.add_argument("--db-data", default="", help="run: the data folder of the database suite, when not --data's")
+    ap.add_argument("--timeout", type=int, default=600, help="run: the seconds past which a process is stopped")
     ap.add_argument("-n", type=int, default=3, help="repetitions; the best counts")
     ap.add_argument("--threads", type=int, default=0, help="threads for every engine (default: all cores)")
     ap.add_argument("--engine", action="append", default=[], choices=ENGINES)
@@ -674,6 +733,8 @@ def main():
     ap.add_argument("--db", action="store_true", help="gen: load the database suite's source into its servers; check and run: take the database suite too")
     ap.add_argument("--threads-list", default="1,2,4,8,16", help="scale: the thread counts")
     args = ap.parse_args()
+    global SCALE
+    SCALE = args.sf
     {"gen": gen, "check": check, "run": run, "ab": ab, "scale": scale}[args.cmd](args)
 
 
