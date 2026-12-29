@@ -106,6 +106,7 @@ const types = @import("../../lang/types.zig");
 const sql_read = @import("../connect/sql_read.zig");
 const lake = @import("../../format/lake/table.zig");
 const feed = @import("feed.zig");
+const placed = @import("placed.zig");
 const changes_pg = @import("../connect/changes_pg.zig");
 const delta = @import("../../format/lake/delta.zig");
 const delta_write = @import("../../format/lake/delta_write.zig");
@@ -325,7 +326,7 @@ fn reduceJoinSides(env: *Env, stages: []const ast.Stage, added: *std.array_list.
         for (j.left_keys, j.right_keys) |lk, rk| {
             const by = (try groupKey(env.arena, b.stages[ai].node.aggregate, b.stages[ai + 1 ..], rk)) orelse continue;
             const sv = seen orelse blk: {
-                seen = (try pushdown.hoistFilters(env.arena, env.arena, stages, env.bindings, env.tables)) orelse stages;
+                seen = try placed.settle(env, (try pushdown.hoistFilters(env.arena, env.arena, stages, env.bindings, env.tables)) orelse stages);
                 break :blk seen.?;
             };
             const src = (try keySource(env, sv, j.binding, lk)) orelse continue;
@@ -1336,7 +1337,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
 
 /// The columns of the file `rd` reads, a remote Parquet file's by the footer its read
 /// goes on from; null when only the read tells.
-fn columnsOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) ?types.Schema {
+pub fn columnsOf(env: *Env, rd: ast.Read, hints: []const ast.Hint) ?types.Schema {
     if (offlineSchema(env.arena, rd, hints, env.tables)) |s| return s;
     return if (rd.form == .path and hints.len == 0 and std.mem.eql(u8, rd.connector, "csv")) pqheld.schema(env, rd.form.path) else null;
 }
@@ -1409,10 +1410,8 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
             if (env.bindings.getPtr(swapped.items[k].name)) |b| b.* = swapped.items[k].was;
         }
     }
-    if (opts.lanes() > 1) {
-        stages = try reduceJoinSides(env, stages, &cut_sides);
-        try reduceNestedSides(env, stages, &cut_sides, &swapped, 0);
-    }
+    stages = try reduceJoinSides(env, stages, &cut_sides);
+    try reduceNestedSides(env, stages, &cut_sides, &swapped, 0);
     if (try unionToMemory(env, opts, stages, lanes_used, batch_arena, &run_first)) |s| stages = s;
     _ = try materializeBinding(env, opts, stages, lanes_used, batch_arena, &run_first);
     try sizeLeftSide(env, opts, stages, lanes_used, batch_arena, &run_first);
@@ -1474,7 +1473,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         env.log.log(.debug, "filter hoisted through a projection or join: {d} -> {d} stages", .{ stages.len, hoisted.len });
         stages = hoisted;
     }
-    stages = try pruneKnown(env, stages);
+    stages = try placed.settle(env, try pruneKnown(env, stages));
 
     if (stages[0].node == .read or stages[0].node == .union_) {
         var extra = std.array_list.Managed(ast.Hint).init(arena);

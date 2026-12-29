@@ -139,7 +139,12 @@ const pq_schema = types.Schema{ .fields = &.{
 
 /// A Parquet file of `rows` rows cut into row groups of `group` rows.
 fn writeParquet(a: std.mem.Allocator, path: []const u8, rows: usize, group: usize) !void {
-    var w = try pqwrite.Writer.open(a, path, pq_schema, .snappy, .truncate);
+    return writeParquetAs(a, path, &pq_schema, rows, group);
+}
+
+/// `writeParquet` with the names `schema` gives its columns.
+fn writeParquetAs(a: std.mem.Allocator, path: []const u8, schema: *const types.Schema, rows: usize, group: usize) !void {
+    var w = try pqwrite.Writer.open(a, path, schema.*, .snappy, .truncate);
     w.group_rows = group;
     var ids = column.Builder.init(a, pq_schema.fields[0].ty);
     var gs = column.Builder.init(a, pq_schema.fields[1].ty);
@@ -150,7 +155,7 @@ fn writeParquet(a: std.mem.Allocator, path: []const u8, rows: usize, group: usiz
         try vs.append(.{ .int = @intCast(i % 10) });
     }
     var cols = [_]column.Column{ try ids.finish(), try gs.finish(), try vs.finish() };
-    try w.writeBatch(a, .{ .schema = &pq_schema, .columns = &cols, .len = rows });
+    try w.writeBatch(a, .{ .schema = schema, .columns = &cols, .len = rows });
     try w.close();
 }
 
@@ -844,5 +849,71 @@ test "a chain of joins reads each large file for the few rows the joins before i
             if (want) |w| try testing.expect(std.mem.eql(u8, w, got)) else want = got;
         }
         try testing.expect(std.mem.count(u8, want.?, "\n") > 500);
+    }
+}
+
+/// The rows each join of a printed plan held, in the order it prints them.
+fn heldBy(a: std.mem.Allocator, printed: []const u8) ![]const u8 {
+    var out = std.array_list.Managed(u8).init(a);
+    var it = std.mem.splitSequence(u8, printed, "build rows: ");
+    _ = it.next();
+    while (it.next()) |x| {
+        try out.appendSlice(x[0..std.mem.indexOfAny(u8, x, " \n").?]);
+        try out.append(' ');
+    }
+    return out.items;
+}
+
+test "a join written with bare names, its keys in the WHERE or not, holds the sides the one with every name written out does and gives its rows" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    const sizes = [_]usize{ 100_000, 100_000, 3_000, 10 };
+    for ([_][]const u8{ "a", "c", "d", "e" }, sizes) |n, rows| {
+        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
+        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
+        const file = try msgfmt.allocPrint(a, "{s}/{s}.parquet", .{ base, n });
+        try writeParquetAs(a, file, &.{ .fields = fields }, rows, 10_000);
+    }
+    const Pair = struct { bare: []const u8, full: []const u8, held: []const u8 };
+    const pairs = [_]Pair{
+        .{
+            .bare = "SELECT d_g, COUNT(a_id) AS n FROM '$B/d.parquet' LEFT JOIN '$B/a.parquet' ON d_id = a_id AND a_v = 3 GROUP BY d_g ORDER BY d_g",
+            .full = "SELECT d.d_g, COUNT(a.a_id) AS n FROM '$B/d.parquet' d LEFT JOIN '$B/a.parquet' a ON d.d_id = a.a_id AND a.a_v = 3 GROUP BY d.d_g ORDER BY d.d_g",
+            .held = "3.0K ",
+        },
+        .{
+            .bare = "SELECT SUM(a_id) AS s FROM '$B/a.parquet', '$B/d.parquet' d WHERE a_id = d_id AND d_v = 3 AND a_v >= (SELECT AVG(c_v) FROM '$B/c.parquet' WHERE c_id = d.d_id)",
+            .full = "SELECT SUM(a.a_id) AS s FROM '$B/a.parquet' a JOIN '$B/d.parquet' d ON a.a_id = d.d_id WHERE d.d_v = 3 AND a.a_v >= (SELECT AVG(c.c_v) FROM '$B/c.parquet' c WHERE c.c_id = d.d_id)",
+            .held = "300 300 300 ",
+        },
+        .{
+            .bare = "SELECT e_g, COUNT(*) AS n FROM '$B/d.parquet', '$B/a.parquet', '$B/c.parquet', '$B/e.parquet' WHERE d_id = a_id AND c_id = a_id AND c_v = e_id AND d_v = e_id AND a_v < 5 GROUP BY e_g ORDER BY e_g",
+            .full = "SELECT e.e_g, COUNT(*) AS n FROM '$B/d.parquet' d JOIN '$B/a.parquet' a ON d.d_id = a.a_id JOIN '$B/c.parquet' c ON c.c_id = a.a_id JOIN '$B/e.parquet' e ON c.c_v = e.e_id AND d.d_v = e.e_id WHERE a.a_v < 5 GROUP BY e.e_g ORDER BY e.e_g",
+            .held = "10 100.0K 3.0K ",
+        },
+        .{
+            .bare = "WITH x AS (SELECT * FROM '$B/d.parquet' LEFT JOIN '$B/a.parquet' ON d_id = a_id AND a_v = 3) SELECT d_g, COUNT(a_id) AS n FROM x WHERE d_id > 5 GROUP BY d_g ORDER BY d_g",
+            .full = "WITH x AS (SELECT * FROM '$B/d.parquet' d LEFT JOIN '$B/a.parquet' a ON d.d_id = a.a_id AND a.a_v = 3) SELECT d_g, COUNT(a_id) AS n FROM x WHERE d_id > 5 GROUP BY d_g ORDER BY d_g",
+            .held = "3.0K ",
+        },
+    };
+    for (pairs) |p| {
+        errdefer std.debug.print("{s}\n", .{p.bare});
+        var want: ?[]const u8 = null;
+        for ([_][]const u8{ p.full, p.bare }) |given| {
+            const q = try std.mem.replaceOwned(u8, a, given, "$B", base);
+            const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q }), 4, true);
+            errdefer std.debug.print("{s}\n", .{printed});
+            try testing.expectEqualStrings(p.held, try heldBy(a, printed));
+            for ([_]usize{ 1, 4 }) |threads| {
+                _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q }), threads, false);
+                const got = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 20);
+                if (want) |w| try testing.expectEqualStrings(w, got) else want = got;
+            }
+        }
     }
 }
