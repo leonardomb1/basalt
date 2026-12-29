@@ -3,6 +3,8 @@
 `basalt repl` is an interactive session: type a statement, see its result, and
 keep the session's connections and functions from one entry to the next.
 
+![A REPL session: a query completes a table name with Tab, a loop exports one Parquet file per country to S3 with live progress, and a large join opens in the full-screen viewer, sorted, filtered and searched](https://raw.githubusercontent.com/leonardomb1/basalt/main/.github/assets/repl.gif)
+
 ## Results
 
 The REPL is where a person looks at data, so there the table is fitted to the

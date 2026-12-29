@@ -1,4 +1,4 @@
-# The README's lake demo, recorded by tools/demo/record.sh in VHS's image: a Delta
+# The book's lake demo, recorded by tools/demo/record.sh in VHS's image: a Delta
 # table created from the tutorial's orders.csv, merged into, deleted from, its
 # history and an earlier version read, then copied into an Iceberg table
 # partitioned by month and queried.

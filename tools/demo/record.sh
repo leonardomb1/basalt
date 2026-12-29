@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Records the README's demos into .github/assets: demo.gif (demo.tape), where
+# Records the demos of the README and the book into .github/assets: demo.gif (demo.tape), where
 # revenue.sql joins orders in PostgreSQL with a catalog as Parquet in S3 and a rate
 # from a public web API, repl.gif (repl.tape), a REPL session over the same data,
 # and lake.gif (lake.tape), Delta and Iceberg tables made from the tutorial's

@@ -1,7 +1,26 @@
 # Contributing
 
-How to build and test is in the README's [Development](README.md#development)
-section. This file is how changes are named and how releases are numbered.
+## Build and test
+
+basalt is built with [Zig 0.15.2](https://ziglang.org/download/):
+
+```console
+zig build -Doptimize=ReleaseFast        # zig-out/bin/basalt
+zig build test                          # unit, end-to-end and documentation tests
+zig build coverage                      # line coverage of src/ (needs kcov)
+zig build fuzz -Doptimize=ReleaseSafe   # every fuzz harness, 200000 mutations or 60 s each
+zig build wasm && node tests/wasm/smoke.mjs   # basalt.wasm and its smoke test
+zig fmt --check src tests tools build.zig
+```
+
+`tests/integration/run.sh` runs the connectors against real services in Docker.
+The documentation is an [mdBook](https://rust-lang.github.io/mdBook/) in
+[`docs/`](docs/); `zig build test-docs` checks every SQL example in it and in
+the README.
+
+`tools/demo/record.sh` records the terminal demos of the README and the
+documentation again, from a release binary, and `tools/demo/playground.sh` the
+playground's, from the latest release's `basalt.wasm`.
 
 ## Commit subjects
 

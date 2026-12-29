@@ -6,6 +6,8 @@ take updates and deletes, and still be read as it was yesterday. basalt reads an
 writes the two common formats, **Delta Lake** and **Apache Iceberg**, the same way,
 as Spark writes them, so other engines read what it writes.
 
+![A Delta table created from a CSV, merged into and deleted from, its history listed and two earlier versions counted, then copied into an Iceberg table partitioned by month and queried](https://raw.githubusercontent.com/leonardomb1/basalt/main/.github/assets/lake.gif)
+
 ## Create a table
 
 A target folder with a `format` is a table. The first load creates it:

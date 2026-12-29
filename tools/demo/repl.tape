@@ -1,4 +1,4 @@
-# The README's REPL demo, recorded by tools/demo/record.sh after demo.tape:
+# The book's REPL demo, recorded by tools/demo/record.sh after demo.tape:
 # completion, a result, an export loop's progress, and \view's sort, filter and find.
 Output out/repl.gif
 

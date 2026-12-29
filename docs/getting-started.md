@@ -2,13 +2,31 @@
 
 Download the binary for Linux from the latest release (`basalt-x86_64-linux`
 for x86-64 with AVX2; `-baseline` without AVX2, `-avx512` with AVX-512, and
-`basalt-aarch64-linux` for ARM), or build it from source with Zig 0.15.2 (see the
-[README](https://github.com/leonardomb1/basalt#install)):
+`basalt-aarch64-linux` for ARM):
 
 ```console
 $ curl -fsSL -o basalt https://github.com/leonardomb1/basalt/releases/latest/download/basalt-x86_64-linux
 $ chmod +x basalt
 ```
+
+Or build it from a copy of the repository with
+[Zig 0.15.2](https://ziglang.org/download/); the binary is `zig-out/bin/basalt`:
+
+```console
+$ zig build -Doptimize=ReleaseFast
+```
+
+### As a container
+
+The image runs on amd64 and arm64. Mount the folder with your scripts:
+
+```console
+$ docker run --rm -v "$PWD:/scripts:ro" -w /scripts ghcr.io/leonardomb1/basalt run pipeline.sql
+```
+
+A script that writes into that folder needs it mounted without `:ro`, and
+`-u "$(id -u):$(id -g)"` before the image's name, as the image's own user cannot
+write there.
 
 ## A first query
 
