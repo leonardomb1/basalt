@@ -16,7 +16,7 @@ const std = @import("std");
 
 /// The range at most, as many times the rows, and the range taken whatever they are.
 const spread = 128;
-const floor = 1 << 20;
+const floor = 1 << 22;
 
 /// The rows a thread takes at a time; a test's are fewer.
 const chunk = if (@import("builtin").is_test) 1 << 8 else 1 << 16;

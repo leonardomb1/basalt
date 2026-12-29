@@ -1123,7 +1123,9 @@ pub const JoinIndex = struct {
         if (empty) return .{ .hashes = hashes, .miss = miss };
         if (enc) |en| {
             const e = try en.encode(self, a, lb);
-            for (hashes, miss, 0..) |*h, *m, r| {
+            if (e.nk == 1 and e.masks.len == 0 and e.absent.len == 0 and std.mem.allEqual(bool, miss, false)) {
+                for (hashes, e.hkeys[0..lb.len]) |*h, k| h.* = keytable.fixedHash(&.{k}, 0);
+            } else for (hashes, miss, 0..) |*h, *m, r| {
                 if (e.absent.len > 0 and e.absent[r]) m.* = true;
                 h.* = if (m.*) 0 else e.hash(r);
             }
@@ -1188,6 +1190,60 @@ pub const JoinIndex = struct {
         const slot = pt.table.find(h, @as([]const Value, p.boxed[r * nk ..][0..nk]), pt.boxed) orelse return null;
         return @intCast(Head.of(pt.boxed.at(slot).tail).*);
     }
+
+    /// Whether `firstOfAll` serves `p`: one key of a fixed width, hashed. A probe of an
+    /// index over no rows has no keys to look up.
+    fn oneWord(self: *const JoinIndex, p: Probe) bool {
+        return p.enc != null and self.dense == null and self.fixed and self.keys.len == 1 and self.parts.len > 0;
+    }
+
+    /// `first` of every probe row at once, for `oneWord`: 1 + the build row, 0 for none. The
+    /// first slot of each row is read without a branch on what it holds, and only the rows
+    /// whose slot is another key's go on to the next one, round after round: a join that
+    /// drops most rows, which `first` tells one at a time, mispredicts none of them.
+    /// `who` is scratch as long as the batch, as `out` is.
+    fn firstOfAll(self: *const JoinIndex, p: Probe, who: []u32, at: []u32, out: []u32) []const u32 {
+        const keys = p.enc.?.keys;
+        const one = self.parts.len == 1;
+        var size: usize = 0;
+        for (self.parts) |*pt| size += pt.ints.len;
+        const far = size > far_slots;
+        const ahead_by = 16;
+        var left: usize = 0;
+        for (p.hashes, p.miss, keys[0..out.len], out, 0..) |h, miss, k, *o, r| {
+            if (far and r + ahead_by < out.len) {
+                const x = p.hashes[r + ahead_by];
+                const to = self.parts[if (one) 0 else keytable.partOf(x)].ints;
+                @prefetch(&to[@intCast(x & (to.len - 1))], .{ .rw = .read, .locality = 3 });
+            }
+            const t = self.parts[if (one) 0 else keytable.partOf(h)].ints;
+            const i: usize = @intCast(h & (t.len - 1));
+            const sl = t[i];
+            const same = sl.key == k and !miss;
+            o.* = if (same) sl.row else 0;
+            who[left] = @intCast(r);
+            at[left] = @intCast(i + 1);
+            left += @intFromBool(!same and !miss and sl.row != 0);
+        }
+        while (left > 0) {
+            var n: usize = 0;
+            for (who[0..left], at[0..left]) |r, j| {
+                const t = self.parts[if (one) 0 else keytable.partOf(p.hashes[r])].ints;
+                const i = j & (t.len - 1);
+                const sl = t[i];
+                const same = sl.key == keys[r];
+                out[r] = if (same) sl.row else 0;
+                who[n] = r;
+                at[n] = @intCast(i + 1);
+                n += @intFromBool(!same and sl.row != 0);
+            }
+            left = n;
+        }
+        return out;
+    }
+
+    /// The slots past which a table lies outside the nearer caches.
+    const far_slots = 1 << 15;
 
     /// The number of probe row `r`'s key among a numbered index's keys (as
     /// `numberedPart` numbers them), or null where no build row holds it. It repeats
@@ -1863,17 +1919,23 @@ pub const Join = struct {
         const from = p.r;
         var n: usize = 0;
         var r = p.r;
-        if (ix.dense) |*d| {
-            if (ix.links.len > 0) {
-                const rows = ix.agreeingAll(p.probe, try arena.alloc(usize, lb.len), try arena.alloc(usize, lb.len), try arena.alloc(u32, lb.len));
-                for (rows[from..], from..) |row, i| {
-                    const held = row != 0;
-                    lidx[n] = i;
-                    if (!one_side) ridx[n] = row -| 1;
-                    if (left) rnull[n] = !held;
-                    n += if (left) 1 else @intFromBool(held != (self.kind == .anti));
-                }
-            } else n = switch (self.kind) {
+        const all: ?[]const u32 = if (ix.links.len > 0)
+            ix.agreeingAll(p.probe, try arena.alloc(usize, lb.len), try arena.alloc(usize, lb.len), try arena.alloc(u32, lb.len))
+        else if (ix.oneWord(p.probe))
+            ix.firstOfAll(p.probe, try arena.alloc(u32, lb.len), try arena.alloc(u32, lb.len), try arena.alloc(u32, lb.len))
+        else
+            null;
+        if (all) |rows| {
+            for (rows[from..], from..) |row, i| {
+                const held = row != 0;
+                lidx[n] = i;
+                if (!one_side) ridx[n] = row -| 1;
+                if (left) rnull[n] = !held;
+                n += if (left) 1 else @intFromBool(held != (self.kind == .anti));
+            }
+            r = lb.len;
+        } else if (ix.dense) |*d| {
+            n = switch (self.kind) {
                 inline .inner, .left, .semi, .anti => |k| lookUp(k, d, p.probe.places[from..], from, lidx, ridx, rnull),
                 else => unreachable,
             };
@@ -3382,6 +3444,56 @@ test "join: an int key meets a float key as a float, whichever side is built" {
     try expectSameRows(&.{ "7|i1", "9007199254740993|i0" }, float_built.rows);
     const int_int = try runJoin(a, .{ .kind = .semi, .left = &exact, .right = &ints });
     try expectSameRows(&.{"7|e1"}, int_int.rows);
+}
+
+test "join: a batch looked up at once in a table of single keys finds the row each key finds alone, one part or many, whatever keys share a slot" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var rnd = std.Random.DefaultPrng.init(0xba7c);
+    const rand = rnd.random();
+    const Shape = struct { held: usize, step: i64, threads: usize };
+    for ([_]Shape{
+        .{ .held = 2, .step = 1 << 40, .threads = 1 },
+        .{ .held = 700, .step = 1 << 33, .threads = 1 },
+        .{ .held = 70_000, .step = 1 << 20, .threads = 4 },
+    }) |sh| {
+        const held = try a.alloc(?i64, sh.held);
+        for (held, 0..) |*k, i| k.* = (@as(i64, @intCast(i)) - 7) * sh.step;
+        rand.shuffle(?i64, held);
+        const asked = try a.alloc(?i64, 5000);
+        for (asked) |*k| k.* = switch (rand.uintLessThan(u8, 8)) {
+            0 => null,
+            1, 2 => rand.int(i64),
+            else => held[rand.uintLessThan(usize, held.len)],
+        };
+        const text = try a.alloc(?[]const u8, @max(held.len, asked.len));
+        @memset(text, "t");
+        const build = try kvBatch(a, &join_right_schema, held, text[0..held.len]);
+        const batch = try kvBatch(a, &join_left_schema, asked, text[0..asked.len]);
+        const keys = [_]usize{0};
+        const ix = try JoinIndex.fromBatchesWith(a, &.{build}, &join_right_schema, &keys, .{}, 0, std.math.maxInt(usize), sh.threads, false);
+        try testing.expectEqual(sh.threads > 1, ix.parts.len > 1);
+        var pr = try ix.probe(a, batch, &keys, try ix.probeEncoder(a, &keys));
+        const miss = try a.dupe(bool, pr.miss);
+        for (miss, 0..) |*m, r| m.* = m.* or r % 9 == 0;
+        pr.miss = miss;
+        try testing.expect(ix.oneWord(pr));
+        const got = ix.firstOfAll(pr, try a.alloc(u32, asked.len), try a.alloc(u32, asked.len), try a.alloc(u32, asked.len));
+        var found: usize = 0;
+        for (asked, got, 0..) |k, row, r| {
+            try testing.expectEqual(ix.first(pr, r), if (row == 0) null else @as(usize, row - 1));
+            if (row == 0) continue;
+            found += 1;
+            try testing.expectEqual(k.?, held[row - 1].?);
+        }
+        try testing.expect(found > asked.len / 2);
+
+        const none = try JoinIndex.fromBatchesWith(a, &.{}, &join_right_schema, &keys, .{}, 0, std.math.maxInt(usize), sh.threads, false);
+        const missed = try none.probe(a, batch, &keys, try none.probeEncoder(a, &keys));
+        try testing.expect(!none.oneWord(missed));
+        try testing.expectEqual(null, none.first(missed, 1));
+    }
 }
 
 test "join: a numbered index gives equal keys one number and different keys another, holds each part's rows in order, and numbers a probe row's key alike" {
