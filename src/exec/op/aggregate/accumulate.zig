@@ -21,12 +21,15 @@ const types = @import("../../../lang/types.zig");
 /// One batch into the global aggregate's single record, each argument evaluated
 /// once as a column, or straight from its operands where the kernel has `foldExpr`, or
 /// from its column's own sum (`linear.zig`).
-pub fn foldSingle(self: *Aggregate, arena: std.mem.Allocator, b: Batch, layout: *const Layout, tail: [*]u8) anyerror!void {
+pub fn foldSingle(self: *Aggregate, arena: std.mem.Allocator, whole: Batch, layout: *const Layout, tail: [*]u8) anyerror!void {
     var sums = linear.Sums{};
-    for (self.aggs, 0..) |agg, j| {
+    for (self.aggs, 0..) |given, j| {
         const p = tail + layout.offs[j];
         var cx = layout.ctx(j, self.state);
         cx.scratch = arena;
+        const t = (try Taken.of(arena, given, whole)) orelse Taken{ .agg = given, .batch = whole, .sel = null };
+        const agg = t.agg;
+        const b = t.batch;
         const e = agg.arg orelse {
             try layout.kernels[j].fold(p, null, b.len, cx);
             continue;
@@ -40,6 +43,44 @@ pub fn foldSingle(self: *Aggregate, arena: std.mem.Allocator, b: Batch, layout: 
         try layout.kernels[j].fold(p, try self.argColumn(arena, agg, e, b), b.len, cx);
     }
 }
+
+/// The rows an aggregate reads anything in, when that is told by a condition: an
+/// aggregate of `IF(c, x, NULL)`, as a PIVOT, a FILTER and most conditional sums are, is
+/// that of `x` over the rows where `c` holds, NULL adding nothing to any of them. Those
+/// are gathered once, and neither `x` nor the fold sees the others.
+pub const Taken = struct {
+    agg: Agg,
+    batch: Batch,
+    /// The rows of the batch these are, null for all of it.
+    sel: ?column.Selection,
+
+    pub fn of(arena: std.mem.Allocator, agg: Agg, b: Batch) !?Taken {
+        const g = eval.Guarded.of(agg.arg orelse return null) orelse return null;
+        var fields = std.array_list.Managed(ast.QualName).init(arena);
+        try ast.fieldsOf(g.value, &fields);
+        for (fields.items) |q| if (b.schema.resolve(q.parts) == null) return null;
+        const take = (try g.rows(arena, b)) orelse return null;
+        var out = Taken{ .agg = agg, .batch = b, .sel = null };
+        out.agg.arg = g.value;
+        var kept: usize = 0;
+        for (take) |x| kept += @intFromBool(x);
+        if (kept == b.len) return out;
+        const sel = try column.Selection.init(arena, take, kept);
+        const cols = try arena.dupe(column.Column, b.columns);
+        for (fields.items) |q| {
+            const i = b.schema.resolve(q.parts).?;
+            if (cols[i].len == b.len) cols[i] = try column.select(arena, b.columns[i], sel);
+        }
+        out.batch = .{ .schema = b.schema, .columns = cols, .len = kept };
+        out.sel = sel;
+        return out;
+    }
+
+    /// What `xs` has for each of these rows.
+    pub fn at(self: *const Taken, arena: std.mem.Allocator, comptime T: type, xs: []const T) ![]const T {
+        return if (self.sel) |sel| column.selectSlice(T, arena, xs, sel) else xs;
+    }
+};
 
 pub fn argCast(agg: Agg) ?types.Type {
     return read.castTo(agg.func, agg.ty);

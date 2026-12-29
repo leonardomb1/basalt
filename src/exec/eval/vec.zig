@@ -249,6 +249,36 @@ fn orInto(take: []bool, c: Vec) VecError!void {
     }
 }
 
+/// What `e` is over the rows its condition holds for, when it is NULL over all others:
+/// `IF(c, x, NULL)`, or a CASE of one condition and no ELSE.
+pub const Guarded = struct {
+    cond: *const ast.Expr,
+    value: *const ast.Expr,
+
+    pub fn of(e: *const ast.Expr) ?Guarded {
+        switch (e.*) {
+            .cond => |c| return if (c.els.* == .null_lit) .{ .cond = c.cond, .value = c.then } else null,
+            .match => |m| {
+                if (m.subject != null or m.arms.len == 0 or m.arms.len > 2 or m.arms[0].is_default) return null;
+                if (m.arms.len == 2 and !(m.arms[1].is_default and m.arms[1].value.* == .null_lit)) return null;
+                return .{ .cond = m.arms[0].guard.?, .value = m.arms[0].value };
+            },
+            else => return null,
+        }
+    }
+
+    /// The rows of `batch` the condition holds for; null where it fails or is no BOOL,
+    /// which is for the whole expression to report.
+    pub fn rows(self: Guarded, arena: std.mem.Allocator, batch: Batch) error{OutOfMemory}!?[]const bool {
+        const v = evalVec(arena, self.cond, batch) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (v == .col and v.col.ty.kind == .bool and v.col.validity.allSet(batch.len)) return v.col.data.b[0..batch.len];
+        const take = try arena.alloc(bool, batch.len);
+        @memset(take, false);
+        orInto(take, v) catch return null;
+        return take;
+    }
+};
+
 /// Per row, `t` where `take[i]` else `e`. A null scalar on either side is an
 /// all-null column of the other's type, so `IF(c, x, NULL)` stays vectorized.
 pub fn pickVec(arena: std.mem.Allocator, take: []const bool, t: Vec, e: Vec) VecError!Vec {

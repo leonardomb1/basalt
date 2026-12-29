@@ -19,6 +19,7 @@ const Layout = Aggregate.Layout;
 const Pairs = @import("pairs.zig").Pairs;
 const Rows = @import("kernel.zig").Rows;
 const inAggregate = @import("accumulate.zig").inAggregate;
+const Taken = @import("accumulate.zig").Taken;
 const Value = @import("../../value.zig").Value;
 const few_groups = Aggregate.few_groups;
 const keyKindOf = Aggregate.keyKindOf;
@@ -172,16 +173,22 @@ pub fn keyKinds(self: *Aggregate) ![]types.TypeKind {
 
 /// Each aggregate's argument over a batch whose rows know their group record
 /// (`tails`, null for a row sent to a spill file) and partition (`pidx`), folded
-/// one aggregate at a time by its kernel, straight from the operands where it has
-/// `foldExprRows`.
-pub fn foldRows(self: *Aggregate, pull: std.mem.Allocator, b: Batch, layout: *const Layout, tails: []const ?[*]u8, parts: anytype, pidx: []const u8) !void {
+/// one aggregate at a time by its kernel, over the rows it reads anything in (`Taken`),
+/// straight from the operands where it has `foldExprRows`.
+pub fn foldRows(self: *Aggregate, pull: std.mem.Allocator, all: Batch, layout: *const Layout, all_tails: []const ?[*]u8, parts: anytype, all_pidx: []const u8) !void {
     var allocs: [fold_parts]std.mem.Allocator = undefined;
     const per_part = self.part_state != null;
     if (per_part) for (parts, 0..) |*p, i| {
         allocs[i] = p.alloc;
     };
-    for (self.aggs, 0..) |agg, j| {
+    for (self.aggs, 0..) |given, j| {
         const k = layout.kernels[j];
+        const t = (try Taken.of(pull, given, all)) orelse Taken{ .agg = given, .batch = all, .sel = null };
+        if (t.batch.len == 0) continue;
+        const agg = t.agg;
+        const b = t.batch;
+        const tails = try t.at(pull, ?[*]u8, all_tails);
+        const pidx = if (all_pidx.len == 0) all_pidx else try t.at(pull, u8, all_pidx);
         if (agg.distinct) {
             try self.pairsOf(j).add(pull, try self.argColumn(pull, agg, agg.arg.?, b), b.len, .{ .tails = tails, .pidx = pidx, .layout = layout }, self.interner());
             continue;

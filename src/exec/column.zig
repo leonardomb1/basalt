@@ -255,7 +255,8 @@ const byte_rows: [256][8]u32 = blk: {
     break :blk t;
 };
 
-fn selectSlice(comptime T: type, arena: std.mem.Allocator, src: []const T, sel: Selection) ![]T {
+/// What `src` has for each row `sel` keeps.
+pub fn selectSlice(comptime T: type, arena: std.mem.Allocator, src: []const T, sel: Selection) ![]T {
     const out = try arena.alloc(T, sel.kept);
     var w: usize = 0;
     for (sel.runs) |r| {

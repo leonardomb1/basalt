@@ -952,6 +952,53 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
     };
 }
 
+test "an aggregate of IF(c, x, NULL), a CASE of one arm or a FILTER is that of x over the rows c holds for, and x is not computed for the others" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rows = std.array_list.Managed(u8).init(a);
+    try rows.appendSlice("g,k,n,d,s\n");
+    for (0..4_000) |i| {
+        const none = i % 11 == 0;
+        try rows.writer().print("{d},{s},{d},", .{ i % 3, if (i % 13 == 0) "" else ([_][]const u8{ "x", "y", "z", "" })[i % 4], i % 5 });
+        if (none) try rows.appendSlice(",\n") else try rows.writer().print("{d}.{d:0>2},t{d}\n", .{ i, i % 100, i % 17 });
+    }
+    const over = [_][]const u8{ "SUM(d)", "COUNT(d)", "COUNT(*)", "AVG(d * 2)", "MIN(s)", "MAX(d)", "MEDIAN(d)", "COUNT(DISTINCT s)", "SUM(100 / n)", "SUM(CAST(n AS INT))" };
+    const only = [_][]const u8{ "SUM(@d#)", "COUNT(@d#)", "COUNT(@1#)", "AVG(@d * 2#)", "MIN(@s#)", "MAX(@d#)", "MEDIAN(@d#)", "COUNT(DISTINCT @s#)", "SUM(@100 / n#)", "SUM(@CAST(n AS INT)#)" };
+    const conds = [_][]const u8{ "k = 'x' AND n > 0", "k <> 'y' AND n <> 0", "n > 100" };
+    for ([_][2][]const u8{ .{ "", "" }, .{ "g, ", " GROUP BY g ORDER BY g" } }) |by| for (conds) |c| {
+        var want: ?[]const u8 = null;
+        for (0..4) |form| {
+            var q = std.array_list.Managed(u8).init(a);
+            try q.writer().print("SELECT {s}", .{by[0]});
+            for (over, only, 0..) |o, x, i| {
+                if (i > 0) try q.appendSlice(", ");
+                const head = try std.fmt.allocPrint(a, "{s}", .{if (form == 1) try std.fmt.allocPrint(a, "IF({s}, ", .{c}) else try std.fmt.allocPrint(a, "CASE WHEN {s} THEN ", .{c})});
+                switch (form) {
+                    0 => try q.appendSlice(o),
+                    1, 2 => try q.appendSlice(try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, x, "@", head), "#", if (form == 1) ", NULL)" else " END")),
+                    else => try q.writer().print("{s} FILTER (WHERE {s})", .{ o, c }),
+                }
+                try q.writer().print(" AS c{d}", .{i});
+            }
+            try q.appendSlice(" FROM '$IN'");
+            if (form == 0) try q.writer().print(" WHERE {s}", .{c});
+            try q.appendSlice(by[1]);
+            errdefer std.debug.print("{s}\n", .{q.items});
+            for ([_]usize{ 1, 4 }) |threads| {
+                const out = try runCsvOpts(alloc, &tmp, rows.items, q.items, .{ .threads = threads });
+                defer alloc.free(out);
+                const got = try a.dupe(u8, out);
+                if (want == null) want = got;
+                if (form == 0 or by[0].len == 0 or std.mem.count(u8, want.?, "\n") == 4) try std.testing.expectEqualStrings(want.?, got);
+            }
+        }
+    };
+}
+
 test "a median or percentile of large groups, narrowed down over the lanes' own values, is the one of the values in order" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);

@@ -508,6 +508,7 @@ pub fn dateBesideTimestamp(a: Type, b: Type) bool {
 }
 
 pub const evalColumn = @import("eval/vec.zig").evalColumn;
+pub const Guarded = @import("eval/vec.zig").Guarded;
 pub const decFold = @import("eval/vec.zig").decFold;
 pub const constEval = @import("eval/vec.zig").constEval;
 pub const evalRow = @import("eval/row.zig").evalRow;
