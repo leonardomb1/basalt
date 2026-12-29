@@ -20,6 +20,7 @@
 //! flate `Compress` is unfinished in 0.15.2 (`drain` ends in `@panic("TODO")`); a writer
 //! asked for another codec fails up front instead of emitting an unreadable file.
 
+const platform = @import("../../base/platform.zig");
 const std = @import("std");
 const pagecache = @import("../../exec/pagecache.zig");
 const deflate = @import("deflate.zig");
@@ -102,7 +103,16 @@ pub fn snappyHead(src: []const u8) ?[]const u8 {
     return src[pos..][0..@min(len, src.len - pos)];
 }
 
-fn decodeInto(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8) Error!void {
+/// `src` as `codec` packed it, into `out`, all of which it fills. Placed at the start of a
+/// cache line where a target lets a function be, as how fast its short loops run depends
+/// on where in one they fall, which any change elsewhere in the binary would move.
+const decodeInto = if (platform.wasm) decodeAll else struct {
+    fn at(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8) align(64) Error!void {
+        return decodeAll(arena, codec, src, out);
+    }
+}.at;
+
+inline fn decodeAll(arena: std.mem.Allocator, codec: Codec, src: []const u8, out: []u8) Error!void {
     switch (codec) {
         .snappy => try snappyBlock(src, out),
         .lz4_raw => try lz4Block(src, out),
