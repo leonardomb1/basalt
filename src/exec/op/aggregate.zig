@@ -210,6 +210,24 @@ pub const Aggregate = struct {
         } else false;
     }
 
+    /// Whether `set`, of `bytes`, is better kept than copied when it is merged: its groups
+    /// are large, and an aggregate that holds their values whole can use them where they are.
+    pub fn sharesWell(set: *const GroupSet, bytes: usize) bool {
+        const layout = switch (set.store) {
+            .single => |st| st.layout,
+            inline else => |st| st.payload,
+        };
+        for (layout.kernels) |k| {
+            if (!k.shares and k.own != null) return false;
+        }
+        return for (layout.kernels) |k| {
+            if (k.shares) break bytes / @max(set.len, 1) >= share_min;
+        } else false;
+    }
+
+    /// The bytes a group has at least where it is kept.
+    const share_min = 1 << 16;
+
     /// Whether every one of `aggs` finishes without fail, so a group never emitted
     /// could not have failed the query: an integer or decimal `SUM` fails past its
     /// range, and only the accumulators known not to are taken.
@@ -229,6 +247,7 @@ pub const selectNth = @import("aggregate/funcs.zig").selectNth;
 test {
     _ = @import("aggregate/spill.zig");
     _ = @import("aggregate/funcs.zig");
+    _ = @import("aggregate/held.zig");
     _ = @import("aggregate/kernel.zig");
     _ = @import("aggregate/pairs.zig");
     _ = @import("aggregate/bits.zig");

@@ -961,7 +961,8 @@ const AggSink = struct {
     }
 
     /// Merge into partition `p`, its lock held, the partials from its watermark on
-    /// that are done, in morsel order, freeing each one's share as merged. An
+    /// that are done, in morsel order, freeing each one's share as merged unless its
+    /// groups' values are used where they are (`Aggregate.sharesWell`). An
     /// ungrouped aggregate merges into partition 0 alone (it has no key to hash, and
     /// the radix merge once dropped every partial, so COUNT(*) returned 0), keeping
     /// its partials, whose DISTINCT pairs its merge reads when it settles.
@@ -982,7 +983,7 @@ const AggSink = struct {
                         dst.merge = try op.Aggregate.GroupMerge.init(dst.arena.allocator(), st, self.la.aggs);
                         dst.merge.?.threads = self.threads;
                     }
-                    try dst.merge.?.addSet(st);
+                    try dst.merge.?.addKept(st);
                 }
                 continue;
             }
@@ -993,13 +994,14 @@ const AggSink = struct {
                 dst.merge.?.own = true;
             }
             if (st.pairs.len > 0) return self.drainPairs(p);
+            const kept = self.shared() == null and op.Aggregate.sharesWell(st, ls.parts.arenas[p].queryCapacity());
             if (self.shared() != null) {
                 for (0..st.len) |i| if (!try self.common.?.adopt(dst.arena.allocator(), st.store.fixed.at(i))) {
                     _ = try dst.merge.?.add(st, i);
                 };
-            } else try dst.merge.?.addSet(st);
+            } else if (kept) try dst.merge.?.addKept(st) else try dst.merge.?.addSet(st);
             st.freeTable();
-            self.heldFreed(ls.parts.free(p));
+            if (!kept) self.heldFreed(ls.parts.free(p));
         }
     }
 

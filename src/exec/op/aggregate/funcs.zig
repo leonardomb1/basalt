@@ -11,7 +11,8 @@
 //! `needs_alloc` (the state allocates per value), `fold_expr` (a DECIMAL arithmetic
 //! argument is added value by value from its operands, as the column would hold
 //! them, without the column), `own` (rebuild in the group's
-//! allocator when a merge frees its source), and `remove` (the exact inverse of
+//! allocator when a merge frees its source), `shares` (a merge may keep what its source
+//! holds where it is, see `Ctx.stays`), and `remove` (the exact inverse of
 //! `add`, which a window frame slides with when a value leaves it). A DISTINCT
 //! aggregate is its plain math behind `pairs.zig`'s filter.
 //!
@@ -32,6 +33,7 @@ const ast = @import("../../../lang/ast.zig");
 const column = @import("../../column.zig");
 const eval = @import("../../eval.zig");
 const fmtnum = @import("../../eval/format.zig");
+const Held = @import("held.zig").Held;
 const floatord = @import("../../floatord.zig");
 const decimal = @import("../../../base/decimal.zig");
 const decimal_ops = @import("../../decimal_ops.zig");
@@ -52,6 +54,9 @@ pub const Ctx = struct {
     desc: bool = false,
     /// The order a MIN (`.lt`) or MAX (`.gt`) keeps a value by.
     want: std.math.Order = .lt,
+    /// Whether the state a merge reads outlives the one it adds to, which may then keep
+    /// what it holds where it is (`Holding`).
+    stays: bool = false,
 };
 
 pub const Count = struct {
@@ -385,61 +390,21 @@ pub fn ExtremeValue() type {
     };
 }
 
-/// Values a group keeps whole, in blocks that never move: an arena keeps every
-/// buffer a growing list outgrows, so a list in one cost up to four times its
-/// values. Blocks start small, for a group of few values, and double up to
-/// `max_block`; `gather` lays them out in one slice for the selection.
-fn Held(comptime T: type) type {
-    return struct {
-        blocks: std.ArrayListUnmanaged([]T) = .empty,
-        last: usize = 0,
-        n: usize = 0,
-
-        const Self = @This();
-        const max_block = 8192;
-
-        fn append(self: *Self, a: std.mem.Allocator, x: T) !void {
-            if (self.blocks.items.len == 0 or self.last == self.blocks.items[self.blocks.items.len - 1].len) {
-                try self.blocks.append(a, try a.alloc(T, std.math.clamp(self.n, 16, max_block)));
-                self.last = 0;
-            }
-            self.blocks.items[self.blocks.items.len - 1][self.last] = x;
-            self.last += 1;
-            self.n += 1;
-        }
-
-        fn gather(self: *const Self, a: std.mem.Allocator) ![]T {
-            const out = try a.alloc(T, self.n);
-            var at: usize = 0;
-            for (self.blocks.items, 0..) |b, i| {
-                const len = if (i + 1 == self.blocks.items.len) self.last else b.len;
-                @memcpy(out[at .. at + len], b[0..len]);
-                at += len;
-            }
-            return out;
-        }
-
-        fn each(self: *const Self, comptime f: anytype, ctx: anytype) !void {
-            for (self.blocks.items, 0..) |b, i| {
-                const len = if (i + 1 == self.blocks.items.len) self.last else b.len;
-                for (b[0..len]) |x| try f(ctx, x);
-            }
-        }
-    };
-}
-
 /// The state of an aggregate that keeps a group's values whole (`Held`), `keep`
-/// copying a value out of its batch.
+/// copying a value out of its batch. What a merge takes from a state that stays
+/// (`Ctx.stays`) it leaves in the blocks it is in.
 fn Holding(comptime T: type, comptime keep: fn (T, Ctx) anyerror!T) type {
     return struct {
         pub const State = struct { vals: ?*Held(T) = null };
+        fn held(s: *State, cx: Ctx) !*Held(T) {
+            if (s.vals) |h| return h;
+            const h = try cx.alloc.create(Held(T));
+            h.* = .{};
+            s.vals = h;
+            return h;
+        }
         pub fn add(s: *State, x: T, cx: Ctx) !void {
-            const h = s.vals orelse blk: {
-                const p = try cx.alloc.create(Held(T));
-                p.* = .{};
-                s.vals = p;
-                break :blk p;
-            };
+            const h = try held(s, cx);
             try h.append(cx.alloc, try keep(x, cx));
         }
         const Into = struct { s: *State, cx: Ctx };
@@ -447,12 +412,15 @@ fn Holding(comptime T: type, comptime keep: fn (T, Ctx) anyerror!T) type {
             try add(i.s, x, i.cx);
         }
         pub fn merge(d: *State, s: *const State, cx: Ctx) !void {
-            if (s.vals) |h| try h.each(put, Into{ .s = d, .cx = cx });
+            const src = s.vals orelse return;
+            if (!cx.stays) return src.each(put, Into{ .s = d, .cx = cx });
+            const h = try held(d, cx);
+            try h.share(cx.alloc, src);
         }
         pub fn own(s: *State, cx: Ctx) !void {
-            const src = s.vals orelse return;
+            const src = State{ .vals = s.vals };
             s.vals = null;
-            try src.each(put, Into{ .s = s, .cx = cx });
+            try merge(s, &src, cx);
         }
     };
 }
@@ -467,6 +435,7 @@ fn asIs(x: f64, _: Ctx) anyerror!f64 {
 pub const Quantile = struct {
     pub const In = f64;
     pub const needs_alloc = true;
+    pub const shares = true;
     const H = Holding(f64, asIs);
     pub const State = H.State;
     pub const add = H.add;
@@ -475,16 +444,25 @@ pub const Quantile = struct {
     pub fn finish(s: *const State, cx: Ctx) !Value {
         const h = s.vals orelse return .null;
         if (h.n == 0) return .null;
-        const xs = try h.gather(cx.scratch);
         const t = if (cx.desc) 1 - cx.frac else cx.frac;
-        const at = t * @as(f64, @floatFromInt(xs.len - 1));
+        const at = t * @as(f64, @floatFromInt(h.n - 1));
         const lo_at: usize = @intFromFloat(@floor(at));
         const hi_at: usize = @intFromFloat(@ceil(at));
+        if (try h.about(cx.scratch, lo_at)) |few| {
+            var f = few;
+            if (f.nth(hi_at)) |hi| if (f.nth(lo_at)) |lo| return between(lo, hi, at);
+        }
+        const xs = try h.gather(cx.scratch);
         const hi = selectNth(xs, hi_at);
         if (lo_at == hi_at) return .{ .float = hi };
         var lo = xs[0];
         for (xs[1..hi_at]) |x| lo = @max(lo, x);
+        return between(lo, hi, at);
+    }
+    /// The value at rank `at`, `lo` and `hi` being those at the whole ranks around it.
+    fn between(lo: f64, hi: f64, at: f64) Value {
         const w = at - @floor(at);
+        if (w == 0) return .{ .float = hi };
         return .{ .float = if (w == 0.5) (lo + hi) / 2 else lo + (hi - lo) * w };
     }
 };
@@ -495,6 +473,7 @@ pub fn Disc(comptime T: type) type {
     return struct {
         pub const In = T;
         pub const needs_alloc = true;
+        pub const shares = true;
         const H = Holding(T, keepOf(T));
         pub const State = H.State;
         pub const add = H.add;
@@ -503,10 +482,15 @@ pub fn Disc(comptime T: type) type {
         pub fn finish(s: *const State, cx: Ctx) !Value {
             const h = s.vals orelse return .null;
             if (h.n == 0) return .null;
-            const xs = try h.gather(cx.scratch);
-            const place = @ceil(cx.frac * @as(f64, @floatFromInt(xs.len)));
+            const place = @ceil(cx.frac * @as(f64, @floatFromInt(h.n)));
             const i: usize = if (place < 1) 0 else @intFromFloat(place - 1);
-            return toValue(T, selectBy(T, xs, if (cx.desc) xs.len - 1 - i else i), cx.out);
+            const k = if (cx.desc) h.n - 1 - i else i;
+            if (try h.about(cx.scratch, k)) |few| {
+                var f = few;
+                if (f.nth(k)) |x| return toValue(T, x, cx.out);
+            }
+            const xs = try h.gather(cx.scratch);
+            return toValue(T, if (T == f64) selectNth(xs, k) else selectBy(T, xs, k), cx.out);
         }
     };
 }
@@ -807,6 +791,7 @@ pub fn Tally(comptime T: type, comptime func: ast.AggFunc) type {
     return struct {
         pub const In = T;
         pub const needs_alloc = true;
+        pub const shares = true;
         const H = Holding(T, keepOf(T));
         pub const State = H.State;
         pub const add = H.add;

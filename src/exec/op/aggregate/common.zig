@@ -225,7 +225,7 @@ pub const Common = struct {
         self.hold(s);
         defer self.locks[s].lock.unlock();
         self.seen[p >> 6] |= @as(u64, 1) << @truncate(p);
-        for (0..self.layout.kernels.len) |j| try self.layout.merge(a, self.states.ptr + p * self.layout.size, rec.tail, j);
+        for (0..self.layout.kernels.len) |j| try self.layout.merge(a, self.states.ptr + p * self.layout.size, rec.tail, j, false);
         return true;
     }
 

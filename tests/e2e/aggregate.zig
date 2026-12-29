@@ -9,6 +9,7 @@ const Diag = basalt.env.Diag;
 const ParamArg = basalt.env.ParamArg;
 const runToString = @import("harness.zig").runToString;
 const exec = @import("harness.zig").exec;
+const runCsvOpts = @import("harness.zig").runCsvOpts;
 const runCsvThreaded = @import("harness.zig").runCsvThreaded;
 const runScript = @import("harness.zig").runScript;
 const runScriptOpts = @import("harness.zig").runScriptOpts;
@@ -949,4 +950,43 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
         var rdiag: Diag = .{};
         try std.testing.expectError(error.CastFailed, exec(alloc, script, .{ .threads = threads }, &rdiag));
     };
+}
+
+test "a median or percentile of large groups, narrowed down over the lanes' own values, is the one of the values in order" {
+    const alloc = std.testing.allocator;
+    var ar = std.heap.ArenaAllocator.init(alloc);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 150_000;
+    var rows = try std.array_list.Managed(u8).initCapacity(a, n * 10);
+    try rows.appendSlice("g,v\n");
+    var of: [3]std.array_list.Managed(i64) = undefined;
+    for (&of) |*l| l.* = .init(a);
+    for (0..n) |i| {
+        const v: i64 = @as(i64, @intCast(i * 7919 % 100_003)) - 50_000;
+        const g: usize = if (i % 5 == 4) 1 else 0;
+        try rows.writer().print("{d},{d}\n", .{ g, v });
+        for ([_]usize{ g, 2 }) |x| try of[x].append(v);
+    }
+    var want: [3][]const u8 = undefined;
+    for (&of, &want) |*l, *w| {
+        std.sort.pdq(i64, l.items, {}, std.sort.asc(i64));
+        const m = l.items.len;
+        const med = @as(f64, @floatFromInt(l.items[(m - 1) / 2] + l.items[m / 2])) / 2;
+        const disc = l.items[@as(usize, @intFromFloat(@ceil(0.9 * @as(f64, @floatFromInt(m))))) - 1];
+        w.* = try std.fmt.allocPrint(a, "{d},{d}\n", .{ med, disc });
+    }
+    const cols = "MEDIAN(v) AS m, PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY v) AS p FROM '$IN'";
+    const grouped = try std.fmt.allocPrint(a, "g,m,p\n0,{s}1,{s}", .{ want[0], want[1] });
+    const whole = try std.fmt.allocPrint(a, "m,p\n{s}", .{want[2]});
+    for ([_]usize{ 1, 4 }) |threads| {
+        const got = try runCsvOpts(alloc, &tmp, rows.items, "SELECT g, " ++ cols ++ " GROUP BY g ORDER BY g", .{ .threads = threads });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(grouped, got);
+        const all = try runCsvOpts(alloc, &tmp, rows.items, "SELECT " ++ cols, .{ .threads = threads });
+        defer alloc.free(all);
+        try std.testing.expectEqualStrings(whole, all);
+    }
 }

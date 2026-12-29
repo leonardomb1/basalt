@@ -59,6 +59,8 @@ pub const Kernel = struct {
     foldExprRows: ?*const fn ([]const ?[*]u8, usize, *const ast.Expr, Batch, Rows) anyerror!bool = null,
     /// `n` values at once, for an aggregate that only counts them.
     addN: ?*const fn ([*]u8, usize) void = null,
+    /// Whether a merge may leave what its source holds where it is (`Ctx.stays`).
+    shares: bool = false,
 };
 
 fn hasAddAll(comptime Op: type) bool {
@@ -240,6 +242,7 @@ pub fn make(comptime Op: type) Kernel {
         .foldExpr = if (foldsExpr(Op)) K.foldExpr else null,
         .foldExprRows = if (foldsExpr(Op)) K.foldExprRows else null,
         .addN = if (@hasDecl(Op, "addN") and Op.In == void) K.addN else null,
+        .shares = @hasDecl(Op, "shares") and Op.shares,
     };
 }
 
@@ -373,8 +376,15 @@ pub const Layout = struct {
         return cx;
     }
 
-    pub fn merge(self: Layout, alloc: std.mem.Allocator, dst: [*]u8, src: [*]const u8, j: usize) !void {
-        try self.kernels[j].merge(dst + self.offs[j], src + self.offs[j], self.ctx(j, alloc));
+    pub fn merge(self: Layout, alloc: std.mem.Allocator, dst: [*]u8, src: [*]const u8, j: usize, stays: bool) !void {
+        try self.kernels[j].merge(dst + self.offs[j], src + self.offs[j], self.from(j, alloc, stays));
+    }
+
+    /// The context of aggregate `j` for a merge from a state that `stays`, or does not.
+    pub fn from(self: Layout, j: usize, alloc: std.mem.Allocator, stays: bool) Ctx {
+        var cx = self.ctx(j, alloc);
+        cx.stays = stays;
+        return cx;
     }
 
     /// Aggregate `j`'s results a record at a time, each of which `scratch` may hold.

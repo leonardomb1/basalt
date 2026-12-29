@@ -97,6 +97,8 @@ pub const GroupMerge = struct {
     alloc: std.mem.Allocator,
     aggs: []const Agg,
     own: bool = false,
+    /// Whether the set being added outlives this merge (`addKept`).
+    stays: bool = false,
     set: GroupSet,
     table: GroupTable,
     threads: usize = 1,
@@ -204,6 +206,14 @@ pub const GroupMerge = struct {
         for (self.pairs, src.pairs) |*d, *s| try d.absorb(0, s, src.part, self.remap.items);
     }
 
+    /// As `addSet` for a set that outlives this merge, whose groups may then keep what
+    /// `src` holds where it is.
+    pub fn addKept(self: *GroupMerge, src: *const GroupSet) !void {
+        self.stays = true;
+        defer self.stays = false;
+        return self.addSet(src);
+    }
+
     /// As `addSet` for each of `srcs` in order, one partition's sets from several
     /// lanes: every group first, then each DISTINCT aggregate's pairs from all of
     /// them at once, so a sharded merge starts its threads once, not once a set.
@@ -261,7 +271,7 @@ pub const GroupMerge = struct {
     pub fn add(self: *GroupMerge, src: *const GroupSet, i: usize) !u32 {
         switch (self.set.store) {
             .single => |dst| {
-                for (0..self.aggs.len) |j| try dst.layout.merge(self.alloc, dst.tail, src.tail(i), j);
+                for (0..self.aggs.len) |j| try dst.layout.merge(self.alloc, dst.tail, src.tail(i), j, self.stays);
                 return 0;
             },
             .fixed => |dst| {
@@ -302,7 +312,7 @@ pub const GroupMerge = struct {
     fn enter(self: *GroupMerge, dst: anytype, h: u64, key: anytype, tail: [*]u8, copy: bool) !u32 {
         const f = try self.find(dst, h, key);
         if (f.found) {
-            for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, tail, j);
+            for (0..self.aggs.len) |j| try dst.payload.merge(self.alloc, dst.at(f.slot).tail, tail, j, self.stays);
             return f.slot;
         }
         const nr = try dst.place(h);
@@ -336,7 +346,7 @@ pub const GroupMerge = struct {
         if (!self.own) return;
         for (layout.kernels, layout.offs, 0..) |k, off, j| {
             const own = k.own orelse continue;
-            try own(dst + off, layout.ctx(j, self.alloc));
+            try own(dst + off, layout.from(j, self.alloc, self.stays));
         }
     }
 
@@ -416,7 +426,7 @@ pub const GroupMerge = struct {
         try par.each(self.threads, keytable.parts, &ctx, GlobalCtx.run);
         for (errs) |e| if (e) |err| return err;
         for (partials) |pt| {
-            for (self.globals.items[0].pairs) |*pp| try layout.merge(self.alloc, dst, pt, pp.j);
+            for (self.globals.items[0].pairs) |*pp| try layout.merge(self.alloc, dst, pt, pp.j, false);
         }
         for (self.globals.items[0].pairs) |*pp| {
             const own = layout.kernels[pp.j].own orelse continue;
