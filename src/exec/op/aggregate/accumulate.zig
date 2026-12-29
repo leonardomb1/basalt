@@ -8,6 +8,7 @@ const Decimal = @import("../../value.zig").Decimal;
 const GroupSet = Aggregate.GroupSet;
 const Layout = @import("kernel.zig").Layout;
 const Value = @import("../../value.zig").Value;
+const aggregates = @import("../../../lang/aggregates.zig");
 const ast = @import("../../../lang/ast.zig");
 const column = @import("../../column.zig");
 const eval = @import("../../eval.zig");
@@ -92,11 +93,18 @@ pub fn argCast(agg: Agg) ?types.Type {
 /// the type they read (`count_if` folds BOOLs into an INT). A computed COUNT
 /// argument is built as no type in particular, which keeps presence only, unless
 /// DISTINCT reads its values: then as the argument's type, or a constant `1` came
-/// out as an empty text and failed its cast to the INT it is.
+/// out as an empty text and failed its cast to the INT it is. One with a FLOAT result
+/// gets its numbers as the argument has them, since AVG adds an INT or a DECIMAL
+/// exactly and every other reads them as floats itself.
 pub fn argColumn(self: *Aggregate, arena: std.mem.Allocator, agg: Agg, e: *const ast.Expr, b: Batch) anyerror!column.Column {
     var want = argCast(agg) orelse agg.ty;
     if (agg.func == .count) {
         if (agg.distinct and agg.arg_ty != null) want = agg.arg_ty.? else want.unknown = true;
+    }
+    if (agg.ty.kind == .float and aggregates.spec(agg.func).arg == .numeric) {
+        if (agg.arg_ty) |t| if (!t.unknown and t.kind.isNumeric()) {
+            want = t.asNullable();
+        };
     }
     if (e.* == .field) {
         if (b.schema.resolve(e.field.parts)) |ci| {

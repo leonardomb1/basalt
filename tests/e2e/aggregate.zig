@@ -952,6 +952,21 @@ test "GROUP BY text and numbers that repeat, hardly do, or begin to only later g
     };
 }
 
+test "AVG of a computed INT or DECIMAL adds it exactly, as it does a column's, grouped or not, on one lane or four" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const from = " FROM (VALUES (1, CAST('100000000000000000.5' AS DECIMAL(20,1)), 9007199254740993), (1, CAST('-100000000000000000.0' AS DECIMAL(20,1)), -9007199254740992)) t(g, d, i)";
+    for ([_]usize{ 1, 4 }) |threads| {
+        const whole = try runCsvOpts(alloc, &tmp, "g\n1\n", "SELECT AVG(d) AS a, AVG(d + 0) AS b, AVG(i) AS c, AVG(i + 0) AS d" ++ from, .{ .threads = threads });
+        defer alloc.free(whole);
+        try std.testing.expectEqualStrings("a,b,c,d\n0.25,0.25,0.5,0.5\n", whole);
+        const grouped = try runCsvOpts(alloc, &tmp, "g\n1\n", "SELECT g, AVG(d + 0) AS b, AVG(i + 0) AS d" ++ from ++ " GROUP BY g", .{ .threads = threads });
+        defer alloc.free(grouped);
+        try std.testing.expectEqualStrings("g,b,d\n1,0.25,0.5\n", grouped);
+    }
+}
+
 test "an aggregate of IF(c, x, NULL), a CASE of one arm or a FILTER is that of x over the rows c holds for, and x is not computed for the others" {
     const alloc = std.testing.allocator;
     var ar = std.heap.ArenaAllocator.init(alloc);
