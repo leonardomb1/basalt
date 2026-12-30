@@ -3003,6 +3003,7 @@ test {
     _ = @import("analyze/render.zig");
     _ = @import("analyze/schema.zig");
     _ = @import("analyze/targets.zig");
+    _ = @import("analyze/filememo.zig");
     _ = @import("analyze/jsonmemo.zig");
     _ = @import("analyze/holes.zig");
     _ = @import("analyze/tests.zig");

@@ -905,6 +905,28 @@ test "rows held in memory before a turned join or a semi join keep each table's 
     };
 }
 
+test "placing the filters and joins of a statement opens each of its files a few times, however many names it places" {
+    const filememo = @import("../analyze/filememo.zig");
+    const was = filememo.settled;
+    filememo.settled = 0;
+    defer filememo.settled = was;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |n| {
+        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
+        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
+        try writeParquetAs(a, try msgfmt.allocPrint(a, "{s}/{s}.parquet", .{ base, n }), &.{ .fields = fields }, 200, 100);
+    }
+    const q = "SELECT a_g, COUNT(*) AS n, SUM(e_v) AS s FROM '$B/a.parquet', '$B/b.parquet', '$B/c.parquet', '$B/d.parquet', '$B/e.parquet' WHERE a_id = b_id AND b_id = c_id AND c_id = d_id AND d_id = e_id AND a_v < 5 AND b_v < 6 AND c_v < 7 AND d_v < 8 GROUP BY a_g";
+    const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, try std.mem.replaceOwned(u8, a, q, "$B", base) }), 4, true);
+    errdefer std.debug.print("{s}\n", .{printed});
+    try testing.expect(try footerReads(printed) <= 5 * 6);
+}
+
 test "a join written with bare names, its keys in the WHERE or not, holds the sides the one with every name written out does and gives its rows" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();

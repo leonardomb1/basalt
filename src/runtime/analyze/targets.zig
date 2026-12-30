@@ -11,6 +11,7 @@ const ast = @import("../../lang/ast.zig");
 const pqcodec = @import("../../format/compress/codecs.zig");
 const csv = @import("../../format/csv.zig");
 const json = @import("../../format/json/read.zig");
+const filememo = @import("filememo.zig");
 const jsonmemo = @import("jsonmemo.zig");
 const jsonwrite = @import("../../format/json/write.zig");
 const xmlread = @import("../../format/xml/read.zig");
@@ -732,8 +733,16 @@ fn recordLanes(call: ast.BuiltinRead) bool {
 /// A local CSV header, parquet footer, Parquet folder's first file, workbook's first
 /// pass or JSON file's (or JSON folder's first file's) sampled rows, as the run reads
 /// them, an object's this run reads from its local copy (`store/copies.zig`) too;
-/// everything else stays unresolved.
+/// everything else stays unresolved. A local file is opened for them once (`filememo`).
 pub fn offlineSchema(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.Hint, tables: ?*lake.Memo) ?types.Schema {
+    const key = if (std.mem.eql(u8, rd.connector, "csv") and rd.form == .path) filememo.keyOf(rd.form.path, hints) else null;
+    if (key) |k| if (filememo.get(arena, k)) |s| return s;
+    const s = typedOffline(arena, rd, hints, tables) orelse return null;
+    if (key) |k| filememo.put(k, s);
+    return s;
+}
+
+fn typedOffline(arena: std.mem.Allocator, rd: ast.Read, hints: []const ast.Hint, tables: ?*lake.Memo) ?types.Schema {
     if (std.mem.eql(u8, rd.connector, "unit")) {
         if (rd.form == .values) return switch (@import("../connect/values.zig").schemaOf(arena, rd.form.values) catch return null) {
             .schema => |s| s,
