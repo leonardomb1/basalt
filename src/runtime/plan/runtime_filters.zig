@@ -174,12 +174,43 @@ fn readsFirst(j: *op.Join, built: bool) bool {
 /// its own becomes part of a larger one.
 fn addSlot(arena: std.mem.Allocator, rf: *op.RuntimeFilter, j: *op.Join, cols: []const usize) !void {
     for (rf.slots.items) |sl| if (sl.index == &j.index) return;
-    return addIndexSlot(arena, rf, &j.index, cols, if (j.name.len > 0) j.name else "?");
+    return addIndexSlot(arena, rf, &j.index, cols, if (j.name.len > 0) j.name else "?", null);
 }
 
-/// A slot on `rf` for `index`, its keys `cols` of the scan, named `label`.
-pub fn addIndexSlot(arena: std.mem.Allocator, rf: *op.RuntimeFilter, index: *const ?*op.JoinIndex, cols: []const usize, label: []const u8) !void {
-    try rf.slots.append(arena, .{ .index = index, .cols = cols, .label = label });
+/// A slot on `rf` for `index`, its keys `cols` of the scan, named `label`, tried by
+/// `trial` when not with the rows the index's join probes.
+pub fn addIndexSlot(arena: std.mem.Allocator, rf: *op.RuntimeFilter, index: *const ?*op.JoinIndex, cols: []const usize, label: []const u8, trial: ?*op.FilterTrial) !void {
+    try rf.slots.append(arena, .{ .index = index, .cols = cols, .label = label, .trial = trial });
+    try describe(arena, rf);
+}
+
+/// The slots of the filters under `at` for `index` taken out, a filter left with none too:
+/// what they stand over is read before that index is built.
+pub fn dropSlots(arena: std.mem.Allocator, at: *op.Op, index: *const ?*op.JoinIndex) !void {
+    var cur = at;
+    while (true) switch (cur.*) {
+        .filter => |f| cur = &f.child,
+        .project => |p| cur = &p.child,
+        .join => |j| cur = &j.probe,
+        .runtime_filter => |rf| {
+            var n: usize = 0;
+            for (rf.slots.items) |sl| {
+                if (sl.index == index) continue;
+                rf.slots.items[n] = sl;
+                n += 1;
+            }
+            rf.slots.shrinkRetainingCapacity(n);
+            if (n > 0) {
+                try describe(arena, rf);
+                cur = &rf.child;
+            } else cur.* = rf.child;
+        },
+        else => return,
+    };
+}
+
+/// Names the joins `rf` stands for, as `EXPLAIN ANALYZE` prints them.
+fn describe(arena: std.mem.Allocator, rf: *op.RuntimeFilter) !void {
     var b = std.array_list.Managed(u8).init(arena);
     try b.appendSlice(if (rf.slots.items.len == 1) "for the join with " else "for the joins with ");
     for (rf.slots.items, 0..) |sl, i| {

@@ -482,6 +482,7 @@ pub const notInTooLarge = @import("op/join.zig").notInTooLarge;
 pub const NLJoin = @import("op/nljoin.zig").NLJoin;
 pub const AsofJoin = @import("op/asof.zig").AsofJoin;
 pub const RuntimeFilter = @import("op/runtime_filter.zig").RuntimeFilter;
+pub const FilterTrial = @import("op/runtime_filter.zig").Trial;
 pub const nlRangeOf = @import("op/nljoin.zig").rangeOf;
 pub const KeyValues = @import("op/keyset.zig").KeyValues;
 pub const KeyPush = @import("op/keyset.zig").KeyPush;

@@ -877,6 +877,74 @@ fn heldBy(a: std.mem.Allocator, printed: []const u8) ![]const u8 {
     return out.items;
 }
 
+test "a join's side is read for the keys a join before it on the same key holds, unless it hands on its unmatched rows, and the rows are the written plan's" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{ "big.parquet", "b.parquet", "s.parquet" }, [_]usize{ 150_000, 60_000, 3_000 }) |n, rows|
+        try writeParquet(a, try std.fs.path.join(a, &.{ base, n }), rows, if (rows > 3_000) 10_000 else 1_000);
+    const Case2 = struct { from: []const u8, held: []const u8, b: []const u8 = "b.v", narrowed: bool = true };
+    const over_big = "'$B/big.parquet' a JOIN '$B/s.parquet' s ON s.id = a.id$W ";
+    const over_s = "'$B/s.parquet' s JOIN '$B/big.parquet' a ON a.id = s.id ";
+    for ([_]Case2{
+        .{ .from = over_big ++ "JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "3.0K " },
+        .{ .from = over_big ++ "JOIN '$B/b.parquet' b ON b.id = s.id$W", .held = "3.0K " },
+        .{ .from = over_big ++ "JOIN '$B/b.parquet' b ON b.v = a.v AND b.id = s.id$W", .held = "3.0K " },
+        .{ .from = over_big ++ "LEFT JOIN '$B/b.parquet' b ON b.id = a.id AND b.v > 2$W", .held = "2.1K " },
+        .{ .from = over_big ++ "RIGHT JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
+        .{ .from = over_big ++ "FULL JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
+        .{ .from = over_big ++ "WHERE EXISTS (SELECT 1 FROM '$B/b.parquet' b WHERE b.id = a.id AND b.v < 3)", .held = "900 ", .b = "a.v" },
+        .{ .from = over_big ++ "WHERE NOT EXISTS (SELECT 1 FROM '$B/b.parquet' b WHERE b.id = a.id AND b.v < 3)", .held = "900 ", .b = "a.v" },
+        .{ .from = over_big ++ "WHERE a.id NOT IN (SELECT b.id FROM '$B/b.parquet' b WHERE b.v < 3)", .held = "18.0K ", .b = "a.v", .narrowed = false },
+        .{ .from = "'$B/big.parquet' a JOIN '$B/s.parquet' s ON s.id = a.id AND s.v = a.v$W JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
+        .{ .from = "'$B/big.parquet' a LEFT JOIN '$B/s.parquet' s ON s.id = a.id$W JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
+        .{ .from = over_s ++ "JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "3.0K 3.0K " },
+        .{ .from = over_s ++ "LEFT JOIN '$B/b.parquet' b ON b.id = s.id AND b.v = a.v$W", .held = "3.0K 3.0K " },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.from});
+        const q = try std.mem.replaceOwned(u8, a, try msgfmt.allocPrint(a, "SELECT COUNT(*) AS n, SUM(a.id) AS i, SUM({s}) AS v FROM {s}", .{ c.b, c.from }), "$B", base);
+        const wired = try std.mem.replaceOwned(u8, a, q, "$W", "");
+        const plain = try std.mem.replaceOwned(u8, a, q, "$W", " WITH (runtime_filter = false, join_order = 'written')");
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, wired }), 4, true);
+        errdefer std.debug.print("{s}\n", .{printed});
+        const held = try heldBy(a, printed);
+        try testing.expect(std.mem.startsWith(u8, held, c.held));
+        if (c.narrowed) try testing.expectEqual(0, count(printed, "<probe> runtime filter") + count(printed, "rows checked: 0 "));
+        for ([_][]const u8{ "s.parquet", "big.parquet", "b.parquet" }) |n| try testing.expect(count(printed, try msgfmt.allocPrint(a, "/{s}\n", .{n})) > 0);
+        var want: ?[]const u8 = null;
+        for ([_][]const u8{ plain, wired, wired }, [_]usize{ 1, 1, 4 }) |x, threads| {
+            _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, x }), threads, false);
+            const got = try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10);
+            if (want) |w| try testing.expectEqualStrings(w, got) else want = got;
+        }
+    }
+}
+
+test "placing the filters and joins of a statement opens each of its files a few times, however many names it places" {
+    const filememo = @import("../analyze/filememo.zig");
+    const was = filememo.settled;
+    filememo.settled = 0;
+    defer filememo.settled = was;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |n| {
+        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
+        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
+        try writeParquetAs(a, try msgfmt.allocPrint(a, "{s}/{s}.parquet", .{ base, n }), &.{ .fields = fields }, 200, 100);
+    }
+    const q = "SELECT a_g, COUNT(*) AS n, SUM(e_v) AS s FROM '$B/a.parquet', '$B/b.parquet', '$B/c.parquet', '$B/d.parquet', '$B/e.parquet' WHERE a_id = b_id AND b_id = c_id AND c_id = d_id AND d_id = e_id AND a_v < 5 AND b_v < 6 AND c_v < 7 AND d_v < 8 GROUP BY a_g";
+    const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, try std.mem.replaceOwned(u8, a, q, "$B", base) }), 4, true);
+    errdefer std.debug.print("{s}\n", .{printed});
+    try testing.expect(try footerReads(printed) <= 5 * 6);
+}
+
 test "rows held in memory before a turned join or a semi join keep each table's column of a shared name its own, whichever the query names first" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
@@ -903,28 +971,6 @@ test "rows held in memory before a turned join or a semi join keep each table's 
         _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q }), threads, false);
         try testing.expectEqualStrings(c[1], try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
     };
-}
-
-test "placing the filters and joins of a statement opens each of its files a few times, however many names it places" {
-    const filememo = @import("../analyze/filememo.zig");
-    const was = filememo.settled;
-    filememo.settled = 0;
-    defer filememo.settled = was;
-    var ar = std.heap.ArenaAllocator.init(testing.allocator);
-    defer ar.deinit();
-    const a = ar.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const base = try tmp.dir.realpathAlloc(a, ".");
-    for ([_][]const u8{ "a", "b", "c", "d", "e" }) |n| {
-        const fields = try a.dupe(types.Schema.Field, pq_schema.fields);
-        for (fields) |*f| f.name = try msgfmt.allocPrint(a, "{s}_{s}", .{ n, f.name });
-        try writeParquetAs(a, try msgfmt.allocPrint(a, "{s}/{s}.parquet", .{ base, n }), &.{ .fields = fields }, 200, 100);
-    }
-    const q = "SELECT a_g, COUNT(*) AS n, SUM(e_v) AS s FROM '$B/a.parquet', '$B/b.parquet', '$B/c.parquet', '$B/d.parquet', '$B/e.parquet' WHERE a_id = b_id AND b_id = c_id AND c_id = d_id AND d_id = e_id AND a_v < 5 AND b_v < 6 AND c_v < 7 AND d_v < 8 GROUP BY a_g";
-    const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, try std.mem.replaceOwned(u8, a, q, "$B", base) }), 4, true);
-    errdefer std.debug.print("{s}\n", .{printed});
-    try testing.expect(try footerReads(printed) <= 5 * 6);
 }
 
 test "a join written with bare names, its keys in the WHERE or not, holds the sides the one with every name written out does and gives its rows" {
@@ -956,7 +1002,7 @@ test "a join written with bare names, its keys in the WHERE or not, holds the si
         .{
             .bare = "SELECT e_g, COUNT(*) AS n FROM '$B/d.parquet', '$B/a.parquet', '$B/c.parquet', '$B/e.parquet' WHERE d_id = a_id AND c_id = a_id AND c_v = e_id AND d_v = e_id AND a_v < 5 GROUP BY e_g ORDER BY e_g",
             .full = "SELECT e.e_g, COUNT(*) AS n FROM '$B/d.parquet' d JOIN '$B/a.parquet' a ON d.d_id = a.a_id JOIN '$B/c.parquet' c ON c.c_id = a.a_id JOIN '$B/e.parquet' e ON c.c_v = e.e_id AND d.d_v = e.e_id WHERE a.a_v < 5 GROUP BY e.e_g ORDER BY e.e_g",
-            .held = "10 100.0K 3.0K ",
+            .held = "10 3.0K 3.0K ",
         },
         .{
             .bare = "WITH x AS (SELECT * FROM '$B/d.parquet' LEFT JOIN '$B/a.parquet' ON d_id = a_id AND a_v = 3) SELECT d_g, COUNT(a_id) AS n FROM x WHERE d_id > 5 GROUP BY d_g ORDER BY d_g",

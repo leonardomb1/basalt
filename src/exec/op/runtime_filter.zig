@@ -10,8 +10,10 @@
 //!
 //! Once the filters standing for one join have checked `min_checked` rows between
 //! them and dropped under one in `min_drop_ratio`, they turn off: the hash per row
-//! costs more than it saves. The count is the join index's, shared by every lane
-//! and morsel, so a run cut into many morsels does not pay the trial once each.
+//! costs more than it saves. The count (`Trial`) is the join index's, shared by every
+//! lane and morsel, so a run cut into many morsels does not pay the trial once each; a
+//! filter over another join's build side has one of its own, as what it drops there
+//! says nothing of the probe rows.
 //! When they stop follows the lanes' timing; the rows that come out, and their
 //! order, are the same either way. A batch whose rows all drop comes out empty rather than pulled past, so
 //! the caller's arena is reset between batches however selective the filter is.
@@ -25,10 +27,26 @@ const Stats = @import("../op.zig").Stats;
 const column = @import("../column.zig");
 const keytable = @import("../keytable.zig");
 const picker = @import("../picker.zig");
+const platform = @import("../../base/platform.zig");
 const std = @import("std");
 
 pub const min_checked: u64 = 1 << 16;
 pub const min_drop_ratio: u64 = 8;
+
+/// What the filters standing for one join checked and dropped, over every lane and
+/// morsel, and whether they gave up.
+pub const Trial = struct {
+    checked: platform.Atomic(u64) = .init(0),
+    dropped: platform.Atomic(u64) = .init(0),
+    off: std.atomic.Value(bool) = .init(false),
+
+    /// Counts a batch, turning the filters off once they drop too few.
+    fn count(self: *Trial, checked: u64, dropped: u64) void {
+        const c = self.checked.fetchAdd(checked, .monotonic) + checked;
+        const d = self.dropped.fetchAdd(dropped, .monotonic) + dropped;
+        if (c >= min_checked and d * min_drop_ratio < c) self.off.store(true, .monotonic);
+    }
+};
 
 pub const RuntimeFilter = struct {
     stats: Stats = .{},
@@ -46,6 +64,8 @@ pub const RuntimeFilter = struct {
         cols: []const usize,
         /// The join it stands for, as `EXPLAIN ANALYZE` names it.
         label: []const u8,
+        /// Its trial, when not the index's.
+        trial: ?*Trial = null,
         ready: bool = false,
         enc: ?JoinIndex.Keyer = null,
         bloom: *const Bloom = undefined,
@@ -73,7 +93,8 @@ pub const RuntimeFilter = struct {
         for (self.slots.items) |*s| {
             if (s.off) continue;
             const ix = s.index.* orelse continue;
-            if (ix.filter_off.load(.monotonic)) {
+            const trial = s.trial orelse &ix.trial;
+            if (trial.off.load(.monotonic)) {
                 s.off = true;
                 continue;
             }
@@ -113,13 +134,9 @@ pub const RuntimeFilter = struct {
             }
             s.checked += kept;
             s.dropped += dropped;
-            const all_checked = ix.filter_checked.fetchAdd(kept, .monotonic) + kept;
-            const all_dropped = ix.filter_dropped.fetchAdd(dropped, .monotonic) + dropped;
+            trial.count(kept, dropped);
+            s.off = trial.off.load(.monotonic);
             kept -= dropped;
-            if (all_checked >= min_checked and all_dropped * min_drop_ratio < all_checked) {
-                ix.filter_off.store(true, .monotonic);
-                s.off = true;
-            }
             if (kept == 0) break;
         }
         if (self.leave) |lv| return picker.gather(arena, b, keep, kept, lv);

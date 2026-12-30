@@ -390,11 +390,8 @@ pub const JoinIndex = struct {
     state: std.mem.Allocator = undefined,
     bloom: ?Bloom = null,
     bloom_mtx: std.Thread.Mutex = .{},
-    /// What the runtime filters standing for this join checked and dropped, over
-    /// every lane and morsel, and whether they gave up (`exec/op/runtime_filter.zig`).
-    filter_checked: platform.Atomic(u64) = .init(0),
-    filter_dropped: platform.Atomic(u64) = .init(0),
-    filter_off: std.atomic.Value(bool) = .init(false),
+    /// The trial of the runtime filters standing for this join over its probe rows.
+    trial: @import("runtime_filter.zig").Trial = .{},
     threads: usize = 1,
     /// Each build column as codes (`inCodes`), made under `bloom_mtx` as the Bloom filter
     /// is; empty until one is asked for.

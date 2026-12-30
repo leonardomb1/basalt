@@ -37,6 +37,7 @@ const csvSplitFile = @import("sources.zig").csvSplitFile;
 const passingRows = @import("sources.zig").passingRows;
 const csv = @import("../../format/csv.zig");
 const pqdecode = @import("../../format/parquet/read.zig");
+const estimate = @import("../plan/estimate.zig");
 const joinorder = @import("../plan/joinorder.zig");
 const keypush = @import("../plan/keypush.zig");
 const projectedColumns = @import("../plan.zig").projectedColumns;
@@ -52,12 +53,14 @@ const LaneJoinChain = struct { joins: []const LaneJoin, out_schema: types.Schema
 /// last first, so a later join's runtime filter narrows an earlier join's build side
 /// as it is read (`plan/runtime_filters.zig`): a stand-in of the lanes' chain, over
 /// the real build sides, is wired as the serial plan is, and each stand-in join
-/// takes its index once built.
-/// `after` is what follows the span (the aggregate and its tail): each join's build
-/// side then reads only the columns it and what follows take.
+/// takes its index once built. A join whose own build side an earlier, smaller one
+/// narrows (`narrowLater`) comes after that one.
+/// `turned` is the join before the span, turned around, whose index stands. `after` is
+/// what follows the span (the aggregate and its tail): each join's build side then reads
+/// only the columns it and what follows take.
 /// `spill_parts`, when not 0, is the probe's morsel count: a build side past the
 /// spill threshold may then be partitioned on the lanes (`join_spill.zig`).
-pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: types.Schema, after: []const ast.Stage, held: ?[]const Batch, spill_parts: usize) anyerror!?LaneJoinChain {
+pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: types.Schema, after: []const ast.Stage, held: ?[]const Batch, turned: ?LaneJoin, spill_parts: usize) anyerror!?LaneJoinChain {
     const arena = env.arena;
     var plans = std.array_list.Managed(PlannedJoin).init(arena);
     var schema = left_schema;
@@ -74,16 +77,15 @@ pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: ty
         schema = pj.after.out.*;
         i = k;
     }
-    const stand = try standIn(env, plans.items, left_schema);
+    const stand = try standIn(env, plans.items, left_schema, turned);
     if (held) |rows| try heldSlots(env, plans.items, stand, rows, left_schema);
     const lanes = try arena.alloc(LaneJoin, plans.items.len);
-    var n = plans.items.len;
     var spilled: usize = 0;
-    while (n > 0) {
-        n -= 1;
+    for (try narrowLater(env, plans.items, stand)) |n| {
         const lp = (try indexLaneJoin(env, &plans.items[n], stand.joins[n].build.?, if (spilled == 0) spill_parts else 0)) orelse return closeFrom(env, src_base);
         if (lp.lane.spill != null) spilled += 1 else stand.joins[n].index = lp.lane.index;
         lanes[n] = lp.lane;
+        if (repeats(stand.joins[n].build.?)) lanes[n].filter_off = true;
     }
     return .{ .joins = lanes, .out_schema = schema };
 }
@@ -97,16 +99,21 @@ fn closeFrom(env: *Env, src_base: usize) ?LaneJoinChain {
 /// The lanes' chain as one serial tree over an empty head of `head` and the real
 /// build sides (a build side the lanes read in parallel as its chain over an empty
 /// read of its split), wired with its runtime filters; its joins, in order, which
-/// hold no index yet, and the head's read.
-const StandIn = struct { joins: []*op.Join, head: *op.Scan };
+/// hold no index yet, the head's read, and the join turned around under them all.
+const StandIn = struct { joins: []*op.Join, head: *op.Scan, turned: ?*op.Join };
 
-fn standIn(env: *Env, plans: []const PlannedJoin, head: types.Schema) !StandIn {
+fn standIn(env: *Env, plans: []const PlannedJoin, head: types.Schema, turned: ?LaneJoin) !StandIn {
     const arena = env.arena;
     const hb = try arena.create(connect_mod.OneBatch);
-    hb.* = .{ .b = null, .sch = head };
+    hb.* = .{ .b = null, .sch = if (turned) |t| t.left_schema.* else head };
     const hs = try arena.create(op.Scan);
     hs.* = .{ .src = hb.source() };
     var cur: op.Op = .{ .scan = hs };
+    var under: ?*op.Join = null;
+    if (turned) |t| {
+        cur = try buildLaneJoinChain(arena, null, t, cur);
+        under = topJoin(cur);
+    }
     const joins = try arena.alloc(*op.Join, plans.len);
     for (plans, joins) |*p, *out| {
         const j = try arena.create(op.Join);
@@ -128,7 +135,112 @@ fn standIn(env: *Env, plans: []const PlannedJoin, head: types.Schema) !StandIn {
         out.* = j;
     }
     try runtime_filters.wire(arena, &cur);
-    return .{ .joins = joins, .head = hs };
+    return .{ .joins = joins, .head = hs, .turned = under };
+}
+
+/// The first join at or under `o`.
+fn topJoin(o: op.Op) ?*op.Join {
+    var cur = o;
+    while (true) switch (cur) {
+        .filter => |f| cur = f.child,
+        .project => |pr| cur = pr.child,
+        .join => |j| return j,
+        else => return null,
+    };
+}
+
+/// The order the joins are indexed in, each build side one before it narrows given a
+/// filter by that one's index: a join keyed on what an earlier join is keyed on only
+/// meets rows whose key that one's build side has, so its own build rows of any other
+/// key can match none (TPC-H Q9's partsupp, read for the parts kept). Last first, but
+/// for a join of more rows than one that narrows it, which follows that one. Not a
+/// join that hands on its unmatched build rows, nor `NOT IN`, whose answer a null key
+/// on its build side decides.
+fn narrowLater(env: *Env, plans: []const PlannedJoin, stand: StandIn) ![]const usize {
+    const arena = env.arena;
+    var order = std.array_list.Managed(usize).init(arena);
+    var n = plans.len;
+    while (n > 0) {
+        n -= 1;
+        try indexAfter(env, plans, stand, n, &order);
+    }
+    for (order.items, 0..) |i, k| for (order.items[k + 1 ..]) |l|
+        try runtime_filters.dropSlots(arena, &stand.joins[i].build.?, &stand.joins[l].index);
+    return order.items;
+}
+
+/// Join `n` put in `order` after the smaller ones that narrow it, its filters by them
+/// and by the turned join wired.
+fn indexAfter(env: *Env, plans: []const PlannedJoin, stand: StandIn, n: usize, order: *std.array_list.Managed(usize)) !void {
+    if (std.mem.indexOfScalar(usize, order.items, n) != null) return;
+    const later = stand.joins[n];
+    const takes = switch (later.kind) {
+        .inner, .left, .semi, .anti => !later.null_aware,
+        else => false,
+    };
+    if (takes) {
+        if (stand.turned) |t| try narrowBy(env.arena, later, t, "the rows held before it");
+        for (stand.joins[0..n], 0..) |earlier, i| {
+            if (try sharedKeys(env.arena, later, earlier) == null) continue;
+            if (std.mem.indexOfScalar(usize, order.items, i) == null) {
+                const few = heldRows(env, plans[i]) orelse continue;
+                if (few >= heldRows(env, plans[n]) orelse continue) continue;
+                try indexAfter(env, plans, stand, i, order);
+            }
+            try narrowBy(env.arena, later, earlier, plans[i].name());
+        }
+    }
+    try order.append(n);
+}
+
+/// Whether a filter of `narrowLater` dropped most of what `build` read: a filter of its
+/// join over the probe rows would then drop, at a cost a row, those the join that
+/// narrowed it drops as well.
+fn repeats(build: op.Op) bool {
+    for (splitSlots(build)) |sl| if (sl.trial) |t| {
+        if (t.dropped.load(.monotonic) * 2 > t.checked.load(.monotonic)) return true;
+    };
+    return false;
+}
+
+/// The rows the build side of `p` reads, its filters aside, as far as a file or rows in
+/// memory tell; a database is not asked.
+fn heldRows(env: *Env, p: PlannedJoin) ?u64 {
+    if (p.rstages.len == 0 or (p.rstages[0].node == .read and p.rstages[0].node.read.form != .path)) return null;
+    return estimate.ofSide(env, p.rstages).rows;
+}
+
+/// `later`'s build side read under a filter by the index of `earlier`, which its probe
+/// rows have been through, where they share keys.
+fn narrowBy(arena: std.mem.Allocator, later: *op.Join, earlier: *op.Join, label: []const u8) !void {
+    const keys = (try sharedKeys(arena, later, earlier)) orelse return;
+    const at = (try buildScan(arena, &later.build.?)) orelse return;
+    const cols = (try traceTo(arena, later.build.?, keys, .{ .scan = at.scan })) orelse return;
+    const trial = try arena.create(op.FilterTrial);
+    trial.* = .{};
+    try runtime_filters.addIndexSlot(arena, at.rf, &earlier.index, cols, label, trial);
+}
+
+/// For each key of `earlier`, the build column `later` equates with it, of its type:
+/// with the key itself or with the build column that one matched. Null when `earlier`
+/// lets a row through unmatched, or `later` leaves one of its keys free.
+fn sharedKeys(arena: std.mem.Allocator, later: *op.Join, earlier: *op.Join) !?[]const usize {
+    if (earlier.filter_off or !keypush.dropsLeft(earlier.kind, earlier.null_aware)) return null;
+    const nl = earlier.left_schema.fields.len;
+    const out = try arena.alloc(usize, earlier.left_keys.len);
+    const found = try arena.alloc(bool, out.len);
+    @memset(found, false);
+    for (later.left_keys, later.right_keys) |lk, rk| {
+        const at = (try traceTo(arena, later.probe, &.{lk}, .{ .join = earlier })) orelse continue;
+        const build = later.right_schema.fields[rk].ty;
+        for (earlier.left_keys, earlier.right_keys, out, found) |a, b, *o, *f| {
+            const key = earlier.left_schema.fields[a].ty;
+            if ((at[0] != a and at[0] != nl + b) or key.kind != build.kind or key.scale != build.scale) continue;
+            o.* = rk;
+            f.* = true;
+        }
+    }
+    return if (out.len > 0 and std.mem.allEqual(bool, found, true)) out else null;
 }
 
 /// Each semi or anti join (not `NOT IN`, whose answer a null key on its build side
@@ -140,9 +252,9 @@ fn heldSlots(env: *Env, plans: []const PlannedJoin, stand: StandIn, rows: []cons
     const arena = env.arena;
     for (plans, stand.joins) |*p, j| {
         if ((p.j.kind != .semi and p.j.kind != .anti) or p.j.null_aware or p.split == null) continue;
-        const head_cols = (try traceTo(arena, j.probe, p.jr.plan.lks, stand.head)) orelse continue;
+        const head_cols = (try traceTo(arena, j.probe, p.jr.plan.lks, .{ .scan = stand.head })) orelse continue;
         const at = (try buildScan(arena, &j.build.?)) orelse continue;
-        const scan_cols = (try traceTo(arena, j.build.?, p.jr.plan.rks, at.scan)) orelse continue;
+        const scan_cols = (try traceTo(arena, j.build.?, p.jr.plan.rks, .{ .scan = at.scan })) orelse continue;
         const sch = at.scan.src.schema();
         const kinds = try arena.alloc(types.TypeKind, scan_cols.len);
         for (kinds, scan_cols) |*k, c| k.* = sch.fields[c].ty.kind;
@@ -152,19 +264,23 @@ fn heldSlots(env: *Env, plans: []const PlannedJoin, stand: StandIn, rows: []cons
         hs.* = head;
         const ix = try arena.create(?*op.JoinIndex);
         ix.* = try op.JoinIndex.fromBatchesMeeting(arena, rows, hs, head_cols, .{ .kinds = kinds, .held = true }, bytes, std.math.maxInt(usize), env.pipe.threads);
-        try runtime_filters.addIndexSlot(arena, at.rf, ix, scan_cols, "the rows held before it");
+        try runtime_filters.addIndexSlot(arena, at.rf, ix, scan_cols, "the rows held before it", null);
     }
 }
+
+/// Where a trace ends: the columns a read hands up, or those a join does.
+const Bottom = union(enum) { scan: *op.Scan, join: *op.Join };
 
 /// `cols` of `top` as columns of `bottom`, followed down through filters, projections
 /// that pass them through or name them as a plain field, runtime filters and the probe
 /// side of a join they are all left columns of; null where they are computed or reach
 /// another read. A field is the column its whole name resolves to there, as the
 /// engine reads it: `s.id` is never the left side's `id`, nor `doc.id` a column `id`.
-fn traceTo(arena: std.mem.Allocator, top: op.Op, cols_in: []const usize, bottom: *op.Scan) !?[]usize {
+fn traceTo(arena: std.mem.Allocator, top: op.Op, cols_in: []const usize, bottom: Bottom) !?[]usize {
     var path = std.ArrayListUnmanaged(op.Op).empty;
     var cur = top;
-    while (true) {
+    const base = while (true) {
+        if (bottom == .join and cur == .join and cur.join == bottom.join) break cur.join.out_schema.*;
         try path.append(arena, cur);
         switch (cur) {
             .filter => |f| cur = f.child,
@@ -172,19 +288,19 @@ fn traceTo(arena: std.mem.Allocator, top: op.Op, cols_in: []const usize, bottom:
             .project => |pr| cur = pr.child,
             .join => |pj| cur = pj.probe,
             .scan => |sc| {
-                if (sc != bottom) return null;
-                break;
+                if (bottom != .scan or sc != bottom.scan) return null;
+                break sc.src.schema();
             },
             else => return null,
         }
-    }
+    };
     const cols = try arena.dupe(usize, cols_in);
     for (path.items, 0..) |o, at| switch (o) {
         .project => |pr| for (cols) |*c| switch (pr.cols[c.*].source) {
             .passthrough => |i| c.* = i,
             .expr => |e| {
                 if (e.* != .field) return null;
-                c.* = below(path.items[at + 1 ..]).resolve(e.field.parts) orelse return null;
+                c.* = below(path.items[at + 1 ..], base).resolve(e.field.parts) orelse return null;
             },
         },
         .join => |pj| for (cols) |c| if (c >= pj.left_schema.fields.len) return null,
@@ -215,7 +331,7 @@ pub fn narrowMorsels(env: *Env, m: *Morsels, recs: []const analyze.Resolved, joi
         const cols = try arena.alloc(?[]const u8, lj.left_keys.len);
         var any = false;
         for (cols, lj.left_keys) |*c, k| {
-            const at = try traceTo(arena, probe, &.{k}, head);
+            const at = try traceTo(arena, probe, &.{k}, .{ .scan = head });
             c.* = if (at) |x| src.fields[x[0]].name else null;
             any = any or at != null;
         }
@@ -226,16 +342,15 @@ pub fn narrowMorsels(env: *Env, m: *Morsels, recs: []const analyze.Resolved, joi
     m.parquet.keys = out.items;
 }
 
-/// The schema `path`'s first operator hands up: a projection's or join's output, a
-/// read's, or what is below a filter.
-fn below(path: []const op.Op) types.Schema {
+/// The schema `path`'s first operator hands up: a projection's or join's output, or
+/// what is below a filter, `base` under them all.
+fn below(path: []const op.Op, base: types.Schema) types.Schema {
     for (path) |o| switch (o) {
         .project => |pr| return pr.out_schema.*,
         .join => |pj| return pj.left_schema.*,
-        .scan => |sc| return sc.src.schema(),
         else => {},
     };
-    return .{ .fields = &.{} };
+    return base;
 }
 
 /// The read at the bottom of a build side's stand-in chain and the runtime filter
@@ -743,7 +858,7 @@ pub fn feed(env: *Env, m_in: ?*const Morsels, head: ?ast.Stage, prefix: []const 
     if (flip) |f| env.log.log(.info, "join with `{s}`: the left side is held in memory and the right side read on the lanes, {s}", .{ span[0].node.join.alias, f.note["build: left ".len..] });
     if (rest.len > 0) {
         const held: ?[]const Batch = if (flip == null and out.m == .mem and out.recs.len == 0) out.m.mem.batches else null;
-        const chain = (try resolveLaneJoins(env, rest, out.out_schema, after, held, if (order == .any) out.m.coarser().count() else 0)) orelse return null;
+        const chain = (try resolveLaneJoins(env, rest, out.out_schema, after, held, if (flip) |f| f.lane else null, if (order == .any) out.m.coarser().count() else 0)) orelse return null;
         out.joins = try std.mem.concat(arena, LaneJoin, &.{ out.joins, chain.joins });
         out.out_schema = chain.out_schema;
     }
@@ -798,9 +913,11 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
     if (m.count() < 2) return not;
     const pre = try chainAt(env, m.schema().*, rstages[1..]);
 
-    const lp = try buildPipeline(env, left);
+    var split = try buildSplit(env, left);
+    const on_lanes = if (split) |sp| try chainAt(env, sp.schema().*, left[1..]) else null;
+    const lp = if (on_lanes == null) try buildPipeline(env, left) else null;
     var ad = analyze.Diag{};
-    const jr = analyze.resolveJoin(arena, lp.schema, pre.out.*, j, env.params_expr, &ad) catch |e| return aErr(env, &ad, e);
+    const jr = analyze.resolveJoin(arena, if (on_lanes) |c| c.out.* else lp.?.schema, pre.out.*, j, env.params_expr, &ad) catch |e| return aErr(env, &ad, e);
     if (jr.keys.join.keyless() or jr.residual != null) return not;
     const nl = jr.left.out.fields.len;
     const nr = jr.right.out.fields.len;
@@ -809,11 +926,28 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
 
     const probe_kinds = try arena.alloc(types.TypeKind, jr.plan.rks.len);
     for (probe_kinds, jr.plan.rks) |*x, k| x.* = jr.right.out.fields[k].ty.kind;
-    const build_chain = try chainOps(arena, env.errctx, jr.left.recs, lp.op);
-    defer build_chain.release();
-    const index = op.JoinIndex.createMeeting(arena, build_chain, jr.left.out, jr.plan.lks, .{ .kinds = probe_kinds }, cap, env.pipe.threads) catch |e| {
-        if (e == error.JoinBuildTooLarge) return not;
-        return e;
+    const asks = op.JoinIndex.Asks{ .kinds = probe_kinds };
+    var build_root: ?profile.Id = null;
+    const mark: Profile.Mark = if (env.profile) |p| p.mark() else .{};
+    const read0 = env.rows_read.load(.monotonic);
+    const built = if (split) |*sp| blk: {
+        const recs = try std.mem.concat(arena, analyze.Resolved, &.{ on_lanes.?.recs, jr.left.recs });
+        var seen: u64 = 0;
+        break :blk indexInParallel(env, sp, profile.keyOf(left[0].pos), recs, &.{}, jr.left.out, jr.plan.lks, asks, cap, &build_root, &seen);
+    } else blk: {
+        const chain = try chainOps(arena, env.errctx, jr.left.recs, lp.?.op);
+        defer chain.release();
+        const ix = op.JoinIndex.createMeeting(arena, chain, jr.left.out, jr.plan.lks, asks, cap, env.pipe.threads);
+        if (env.profile) |p| if (left[0].node == .read) {
+            build_root = try p.absorb(chain);
+        };
+        break :blk ix;
+    };
+    const index = built catch |e| {
+        if (e != error.JoinBuildTooLarge) return e;
+        if (env.profile) |p| try p.giveUp(mark, profile.given_up);
+        env.rows_read.uncount(env.rows_read.load(.monotonic) - read0);
+        return not;
     };
 
     const fields = try arena.alloc(types.Schema.Field, nr + nl);
@@ -855,6 +989,7 @@ pub fn flipFirstJoin(env: *Env, left: []const ast.Stage, js: ast.Stage, suffix: 
             .keys_off = keypush.disabled(js.hints),
             .note = choice.note,
             .at = profile.keyOf(js.pos),
+            .build_root = build_root,
         },
         .out_schema = after.out.*,
         .note = choice.note,

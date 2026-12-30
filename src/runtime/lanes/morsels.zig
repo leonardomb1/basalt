@@ -458,7 +458,7 @@ pub fn chainOver(p: Pipeline, src: driver.Source, wa: std.mem.Allocator, rd: *Re
         const rf = try wa.create(op.RuntimeFilter);
         rf.* = .{ .child = read, .back = wa, .note = p.slots_note };
         rf.stats.at = p.read_at;
-        for (p.slots) |sl| try rf.slots.append(wa, .{ .index = sl.index, .cols = sl.cols, .label = sl.label });
+        for (p.slots) |sl| try rf.slots.append(wa, .{ .index = sl.index, .cols = sl.cols, .label = sl.label, .trial = sl.trial });
         read = .{ .runtime_filter = rf };
     }
     var chain = try chainOps(wa, p.errctx, p.recs, read);
