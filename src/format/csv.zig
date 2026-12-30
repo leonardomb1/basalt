@@ -405,8 +405,8 @@ pub const CsvReader = struct {
         self.rec_start = self.offset;
         const first = (try self.takePhysical()) orelse return null;
         self.rec_end = self.offset;
-        if (isComment(if (self.rec_line == 1) stripBom(first) else first, self.dialect)) return trimCr(first);
-        if (!quotesOpen(first, self.dialect.delim, false)) return trimCr(first);
+        const text = if (self.rec_line == 1) stripBom(first) else first;
+        if (isComment(text, self.dialect) or !quotesOpen(text, self.dialect.delim, false)) return trimCr(first);
 
         self.join_buf.clearRetainingCapacity();
         try self.join_buf.appendSlice(first);
