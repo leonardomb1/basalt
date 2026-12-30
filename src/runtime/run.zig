@@ -607,7 +607,7 @@ fn scalarCell(env: *Env, l: ast.LetConst, stages: []const ast.Stage, of_explain:
     const what = try analyze.queryLetLabel(env.arena, l.name);
     const step = try explainStep.openStep(env, env.explain or of_explain, what);
     defer explainStep.closeStep(env, step);
-    if (step) |p| try explainStep.noteStep(env, p, stages);
+    if (step) |p| try explainStep.notePlan(env, p, stages);
     if (opts.lanes() > 1) {
         const ms = try runToMemory(env, opts, stages, what, lanes_used, batch_arena);
         if (try analyze.queryLetColumnsProblem(env.arena, l.name, ms.schema.fields.len)) |why| {

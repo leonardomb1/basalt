@@ -284,6 +284,16 @@ pub const Profile = struct {
         try self.steps.append(self.gpa, .{ .tree = self.tree, .id = id });
     }
 
+    /// Makes the trees folded as the plan's (`absorb`) steps of the tree before it: what a
+    /// step ran on a statement's path has no plan of its own to print under.
+    pub fn rootsToSteps(self: *Profile) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        try self.steps.ensureUnusedCapacity(self.gpa, self.roots.items.len);
+        for (self.roots.items) |r| self.steps.appendAssumeCapacity(.{ .tree = self.tree, .id = r });
+        self.roots.clearRetainingCapacity();
+    }
+
     /// Node `id` reads through key ranges from here on, shown as `text`: the read
     /// opened to plan them goes back to being a request of its own.
     pub fn splitRead(self: *Profile, id: Id, text: []const u8) !void {

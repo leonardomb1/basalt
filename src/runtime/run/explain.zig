@@ -27,8 +27,10 @@ const readLabel = @import("../connect.zig").readLabel;
 const trace = @import("../../base/iotrace.zig");
 const runDescribe = @import("../run.zig").runDescribe;
 const runOutput = @import("output.zig").runOutput;
+const keys_tag = @import("output.zig").keys_tag;
 const resolveFolder = @import("../connect.zig").resolveFolder;
 const isFolderRead = @import("../connect.zig").isFolderRead;
+const joinBindingStages = @import("../plan.zig").joinBindingStages;
 const std = @import("std");
 const platform = @import("../../base/platform.zig");
 const scope = @import("../../lang/scope.zig");
@@ -97,6 +99,7 @@ pub fn notePlan(env: *Env, prof: *Profile, stages: []const ast.Stage) !void {
     for (stages) |st| for (profile.kindsOf(st.node)) |k| {
         if (prof.fallback.get(k) == 0) prof.fallback.set(k, profile.keyOf(st.pos));
     };
+    if (stages.len > 0 and stages[0].node == .ref and prof.fallback.get(.scan) == 0) prof.fallback.set(.scan, profile.keyOf(stages[0].pos));
     try prof.describe(profile.merged_at, .scan, "the lanes' partial results, merged");
     try noteStages(env, prof, stages, 0);
 }
@@ -135,6 +138,7 @@ pub fn closeStep(env: *Env, step: ?*Profile) void {
     const p = step orelse return;
     trace.current = null;
     env.profile = null;
+    p.rootsToSteps() catch {};
     if (env.loop_report) |lr| {
         lr.adopt(env.report_row, p, .{ .wall_ns = 0, .rows_read = 0, .rows_out = 0, .lanes = 1 }, true) catch {};
         return;
@@ -155,9 +159,7 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
         const at = profile.keyOf(st.pos);
         switch (st.node) {
             .read => |rd| try prof.describe(at, .scan, (if (rd.held) |name| @import("scan_cache.zig").note(env, name) else null) orelse try readText(env, rd, st.hints)),
-            .ref => |name| if (env.bindings.get(name)) |b| {
-                try noteStages(env, prof, b.stages, depth + 1);
-            } else if (try heldText(env, name)) |text| try prof.describe(at, .scan, text) else if (@import("scan_cache.zig").note(env, name)) |text| try prof.describe(at, .scan, text),
+            .ref => |name| if (env.materialized.contains(name)) try prof.describe(at, .scan, try textOfHeld(env, name)) else if (env.bindings.get(name)) |b| try noteStages(env, prof, b.stages, depth + 1),
             .sort => |s| {
                 try prof.describe(at, .sort, try profile.stageText(env.arena, st));
                 if (i + 1 < stages.len and stages[i + 1].node == .limit)
@@ -166,7 +168,9 @@ fn noteStages(env: *Env, prof: *Profile, stages: []const ast.Stage, depth: usize
             else => {
                 const text = try profile.stageText(env.arena, st);
                 for (profile.kindsOf(st.node)) |k| try prof.describe(at, k, text);
-                if (st.node == .join) if (env.bindings.get(st.node.join.binding)) |b| try noteStages(env, prof, b.stages, depth + 1);
+                if (st.node != .join) continue;
+                const side = (try joinBindingStages(env, st.node.join)) orelse continue;
+                try noteStages(env, prof, try st.node.join.rightStages(env.arena, side), depth + 1);
             },
         }
     }
@@ -194,6 +198,14 @@ fn heldText(env: *Env, name: []const u8) !?[]const u8 {
     const bare = name[ast.held_prefix.len..];
     const t = env_mod.tableStoreOf(env, bare).find(bare) orelse return null;
     return try analyze.heldDetail(env.arena, try t.fact(env.arena));
+}
+
+/// A scan of the rows held in memory as `name`, whatever put them there, as the tree names it.
+fn textOfHeld(env: *Env, name: []const u8) ![]const u8 {
+    if (try heldText(env, name)) |text| return text;
+    if (@import("scan_cache.zig").note(env, name)) |text| return text;
+    if (std.mem.indexOf(u8, name, keys_tag)) |n| return msgfmt.allocPrint(env.arena, "the rows of `{s}` with the left side's keys, in memory", .{name[0..n]});
+    return msgfmt.allocPrint(env.arena, "{s}, in memory", .{name});
 }
 
 /// A read as the tree names it: the connector and what it reads; its `sent:` line says

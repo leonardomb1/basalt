@@ -1054,3 +1054,50 @@ test "a comma join whose columns are named bare joins on its WHERE wherever its 
         for ([_][]const u8{ "(400000)", "(4000000)" }) |pairs| try testing.expect(std.mem.indexOf(u8, printed, pairs) == null);
     };
 }
+
+/// The operators of the tree `title` heads in `printed`, a line each: up to the summary
+/// or the next tree.
+fn treeOf(a: std.mem.Allocator, printed: []const u8, title: []const u8) ![]const []const u8 {
+    var out = std.array_list.Managed([]const u8).init(a);
+    var it = std.mem.splitScalar(u8, printed, '\n');
+    var in = false;
+    while (it.next()) |ln| {
+        if (std.mem.endsWith(u8, ln, "(actuals)")) in = std.mem.startsWith(u8, ln, title) else if (std.mem.startsWith(u8, ln, "Summary")) in = false;
+        if (in and std.mem.indexOf(u8, ln, " (#") != null) try out.append(ln);
+    }
+    return out.items;
+}
+
+test "a scalar subquery, a LET and a table LET report every operator they ran, each named, as a statement does, on one lane and four" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "p.parquet" }), 2_000, 100);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "p1.parquet" }), 200, 100);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "big.parquet" }), 70_000, 35_000);
+    const grouped = [_][]const u8{ "aggregate (#", "scan (#", "p.parquet" };
+    const steps = [_]struct { script: []const u8, tree: []const u8, says: []const []const u8, held: []const u8 = "" }{
+        .{ .script = "SELECT COUNT(*) AS n FROM '$B/p1.parquet' WHERE v > (SELECT AVG(v) FROM '$B/p.parquet' WHERE id > 5);", .tree = "scalar subquery", .says = &.{ "avg(v)", "filter (#", "id > 5", "p.parquet" } },
+        .{ .script = "LET top = (SELECT MAX(v) FROM '$B/p.parquet'); SELECT $top AS n;", .tree = "LET `top`", .says = &.{ "scan (#", "p.parquet" } },
+        .{ .script = "LET t = TABLE (SELECT v, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY v); SELECT COUNT(*) AS n FROM t;", .tree = "table LET t", .says = &grouped },
+        .{ .script = "SELECT COUNT(*) AS n FROM '$B/p.parquet' a JOIN '$B/p1.parquet' b ON b.id = a.id WHERE b.v > 3;", .tree = "plan", .says = &.{"filter (#"} },
+        .{ .script = "WITH r AS (SELECT v, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY v) SELECT b.id FROM '$B/p1.parquet' b JOIN r ON r.v = b.id WHERE r.n = (SELECT MAX(n) FROM r);", .tree = "plan", .says = &.{"join (#"}, .held = "r, in memory" },
+        .{ .script = "SELECT COUNT(*) AS n FROM '$B/p1.parquet' WHERE id IN (SELECT v FROM '$B/p.parquet' GROUP BY v HAVING COUNT(*) > 5);", .tree = "plan", .says = &.{"join (#"}, .held = "2, in memory" },
+        .{ .script = "SELECT a.id FROM '$B/p1.parquet' a WHERE a.id < 9 AND a.v = (SELECT MIN(b.v) FROM '$B/p.parquet' b WHERE b.id = a.id);", .tree = "plan", .says = &.{"join (#"}, .held = "with the left side's keys, in memory" },
+        .{ .script = "WITH r AS (SELECT id, COUNT(*) AS n FROM '$B/big.parquet' GROUP BY id) SELECT n, COUNT(*) AS c FROM r GROUP BY n ORDER BY c;", .tree = "plan", .says = &.{ "sort (#", "aggregate (#" }, .held = "r, in memory" },
+        .{ .script = "SELECT COUNT(*) AS n, SUM(id) AS s FROM (SELECT id, v, ROW_NUMBER() OVER (PARTITION BY v ORDER BY id) AS rn FROM '$B/p.parquet') x WHERE rn <= 2;", .tree = "plan", .says = &.{"aggregate (#"}, .held = "the top-k window, in memory" },
+    };
+    for (steps) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const printed = try printedBy(a, tmp.dir, try std.mem.replaceOwned(u8, a, c.script, "$B", base), threads, true);
+        errdefer std.debug.print("-j{d} {s}\n{s}\n", .{ threads, c.script, printed });
+        const tree = try treeOf(a, printed, c.tree);
+        const text = try std.mem.join(a, "\n", tree);
+        for (c.says) |s| try testing.expect(std.mem.indexOf(u8, text, s) != null);
+        if (threads > 1) try testing.expect(std.mem.indexOf(u8, text, c.held) != null);
+        for (tree) |ln| try testing.expect(std.mem.indexOfScalarPos(u8, ln, std.mem.indexOf(u8, ln, " (#").?, ')').? + 1 < ln.len);
+        try testing.expect(std.mem.indexOf(u8, text, "__keys_") == null);
+    };
+}

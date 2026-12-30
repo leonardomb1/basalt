@@ -362,7 +362,9 @@ fn reduceJoinSides(env: *Env, stages: []const ast.Stage, added: *std.array_list.
     return out orelse stages;
 }
 
-const keys_tag = "__keys_";
+/// What the name of a side cut to the left side's keys has after its binding's own, and
+/// before what tells it from another's.
+pub const keys_tag = "__keys_";
 
 const Swap = placed.Swap;
 
@@ -842,7 +844,12 @@ fn windowTopKLanes(env: *Env, opts: RunOptions, stages_in: []const ast.Stage, la
         break :blk Morsels.ofCsv(mapped.?, &mapped.?.schema, opts.morsel_bytes);
     };
     if (m.count() < 2) return null;
-    const mat = try runWindowTopK(env, &m, stages[1..wi], topped[wi], opts, lanes_used);
+    const mat = held: {
+        const outer_scope = enterScope(env, "the top-k window");
+        defer leaveScope(env, outer_scope);
+        if (env.profile) |p| try notePlan(env, p, stages);
+        break :held try runWindowTopK(env, &m, stages[1..wi], topped[wi], opts, lanes_used);
+    };
     try notePrelude(env, "the top-k window", stages[0].pos);
     try env.materialized.put(env.arena, window_topk, mat);
 
@@ -1528,7 +1535,6 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
     if (env.union_sink == null and path.chunkCopy(stages, path_facts))
         if (try chunk_copy.run(env, stages, last.write, stats)) return;
     const chosen = try path.choose(arena, stages, head_stages, path_facts);
-    if (chosen == .serial and env.union_sink == null) if (try memLanes(env, opts, stages, last.write, stats, lanes_used)) return;
     if (chosen == .union_split) {
         return runUnionSplit(env, stages[0].node.union_, stages[0].hints, stages[1 .. stages.len - 1], stages[stages.len - 1], opts, stats, lanes_used, batch_arena);
     }
@@ -1536,6 +1542,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         try notePlan(env, p, head_stages);
         try notePlan(env, p, stages);
     }
+    if (chosen == .serial and env.union_sink == null) if (try memLanes(env, opts, stages, last.write, stats, lanes_used)) return;
     if (chosen == .lanes and !try keysPreferSerial(env, head_stages)) {
         const ln = chosen.lanes;
         if (ln.shape == .sink) if (try flipLaterJoin(env, head_stages, .ofAgg(ln.shape.sink), last.write, opts, stats, lanes_used, batch_arena)) return;
