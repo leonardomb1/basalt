@@ -442,7 +442,8 @@ pub fn drainFixed(self: *Aggregate, kinds: []const KeyKind, counts_only: bool) a
     return self.foldSets(.fixed, parts);
 }
 
-/// Gives what a lane's fold holds to its `pour`, and starts `parts` again from nothing.
+/// Gives what a lane's fold holds to its `pour`, counted as rows it gave, and starts
+/// `parts` again from nothing.
 fn handOver(self: *Aggregate, comptime tag: std.meta.Tag(GroupSet.Store), parts: anytype) !void {
     const p = self.pour.?;
     var sets: [fold_parts]GroupSet = undefined;
@@ -455,6 +456,8 @@ fn handOver(self: *Aggregate, comptime tag: std.meta.Tag(GroupSet.Store), parts:
         .part = @intCast(pi),
     };
     const layout = layoutOf(parts);
+    for (&sets) |*s| self.stats.rows += s.len;
+    if (self.cold) |c| self.stats.rows += c.total();
     try p.f(p.ctx, &sets);
     for (parts, 0..) |*o, pi| {
         if (o.table.lazy == 0) o.table.clear();

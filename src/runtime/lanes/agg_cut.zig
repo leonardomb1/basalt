@@ -632,7 +632,7 @@ pub fn finish(env: *Env, c: *Count, m: *const Morsels, recs: []const analyze.Res
         };
         @memset(cs.parts, null);
         defer cs.deinit();
-        const mark = if (env.profile) |p| p.mark() else 0;
+        const mark: profile.Profile.Mark = if (env.profile) |p| p.mark() else .{};
         cs.prof = env.profile;
         const used = drive(arena, .{ .m = &again, .recs = recs, .errctx = env.errctx, .rows_read = &read2 }, cs.parallelSink(), opts.lanes()) catch |e| {
             if (e != error.AggregatePastMemory) return e;

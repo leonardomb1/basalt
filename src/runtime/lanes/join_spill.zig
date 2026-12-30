@@ -37,6 +37,8 @@ const spill = @import("../../exec/spill.zig");
 const types = @import("../../lang/types.zig");
 const Space = @import("../../exec/space.zig").Space;
 const pagecache = @import("../../exec/pagecache.zig");
+const platform = @import("../../base/platform.zig");
+const profile = @import("../../exec/profile.zig");
 const spill_parts = @import("../../exec/op/spill_parts.zig");
 
 /// The build side's partitions, fixed before the probe pipeline's morsel count is
@@ -116,6 +118,14 @@ pub const Router = struct {
     active: usize = 0,
     prep: []const analyze.Resolved = &.{},
     errctx: ?*op.ErrCtx = null,
+    /// The profile, the join's stage and which of its inputs this side is: what the
+    /// profile puts under the scan its rows are read back by is the chain that gave them
+    /// (`below`) and the time they took to reach the files.
+    prof: ?*profile.Profile = null,
+    at: u64 = 0,
+    side: usize = 0,
+    below: ?profile.Id = null,
+    ns: platform.Atomic(u64) = .init(0),
     locals: std.ArrayListUnmanaged(*Local) = .empty,
     mtx: std.Thread.Mutex = .{},
 
@@ -154,10 +164,19 @@ pub const Router = struct {
         var keep = std.heap.ArenaAllocator.init(self.gpa);
         defer keep.deinit();
         const chain = try chainOps(keep.allocator(), self.errctx, self.prep, chain_in);
+        const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         while (try chain.next(scratch.allocator())) |b| {
             try self.route(l, scratch.allocator(), b, @intCast(i));
             _ = scratch.reset(.retain_capacity);
         }
+        const p = self.prof orelse return;
+        if (t0) |s| if (std.time.Instant.now()) |now| {
+            _ = self.ns.fetchAdd(now.since(s), .monotonic);
+        } else |_| {};
+        const id = try p.absorbInput(chain, self.at, self.side);
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.below = id;
     }
 
     fn route(self: *Router, l: *Local, scratch: std.mem.Allocator, b: Batch, morsel: u32) !void {
@@ -227,7 +246,7 @@ pub const Router = struct {
 /// gone, when they hold too much for `parts` probe partitions (`fits`).
 pub fn routeBuild(env: *Env, p: Pipeline, lj: LaneJoin, lanes: usize, parts: usize) !?*SpillJoin {
     const r = try env.arena.create(Router);
-    r.* = .{ .gpa = env.gpa, .space = env.space.?, .schema = lj.right_schema, .by = lj.right_keys, .parts = fine };
+    r.* = .{ .gpa = env.gpa, .space = env.space.?, .schema = lj.right_schema, .by = lj.right_keys, .parts = fine, .prof = env.profile, .at = lj.at, .side = 1 };
     errdefer r.deinit();
     var pp = p;
     pp.per_lane = false;
@@ -267,13 +286,14 @@ pub const Parts = struct {
             .build_src = .{ .schema = lj.right_schema, .lanes = build_lanes.items, .keep = true },
             .probe_src = .{ .schema = lj.left_schema, .lanes = probe_lanes },
             .schema = lj.out_schema,
+            .prof = self.probe.prof,
             .state = .init(pagecache.process),
             .build_scan = undefined,
             .probe_scan = undefined,
             .join = undefined,
         };
-        ps.build_scan = .{ .src = ps.build_src.source() };
-        ps.probe_scan = .{ .src = ps.probe_src.source() };
+        ps.build_scan = .{ .src = ps.build_src.source(), .stats = .{ .at = profile.parted_at } };
+        ps.probe_scan = .{ .src = ps.probe_src.source(), .stats = .{ .at = profile.parted_at } };
         ps.join = .{
             .probe = .{ .scan = &ps.probe_scan },
             .build = .{ .scan = &ps.build_scan },
@@ -298,8 +318,8 @@ pub const Parts = struct {
     }
 };
 
-/// A partition's join as a source; closing it drops what is left of its files and
-/// frees what the join held, as a lane reading every morsel through one chain never
+/// A partition's join as a source; closing it folds it into the profile, drops what is
+/// left of its files and frees what the join held, as a lane reading every morsel through one chain never
 /// resets the arena the partition was opened from.
 const PartSource = struct {
     state: std.heap.ArenaAllocator,
@@ -309,6 +329,7 @@ const PartSource = struct {
     probe_scan: op.Scan,
     join: op.Join,
     schema: *const types.Schema,
+    prof: ?*profile.Profile,
     done: bool = false,
 
     const vtable = driver.Source.VTable{ .schema = schemaFn, .next = nextFn, .close = closeFn };
@@ -334,6 +355,7 @@ const PartSource = struct {
     fn closeFn(ptr: *anyopaque) void {
         const self: *PartSource = @ptrCast(@alignCast(ptr));
         const o: op.Op = .{ .join = &self.join };
+        if (self.prof) |p| _ = p.absorb(o) catch {};
         o.release();
         self.probe_src.source().close();
         self.build_src.source().close();
@@ -378,7 +400,7 @@ pub fn drive(arena: std.mem.Allocator, p: Pipeline, k: usize, snk: ParallelSink,
     const count = p.m.count();
     const active = @min(count, fine);
     const pr = try arena.create(Router);
-    pr.* = .{ .gpa = sj.gpa, .space = sj.space, .schema = lj.left_schema, .by = lj.left_keys, .parts = count, .active = active, .prep = lj.probe_prep, .errctx = sj.errctx };
+    pr.* = .{ .gpa = sj.gpa, .space = sj.space, .schema = lj.left_schema, .by = lj.left_keys, .parts = count, .active = active, .prep = lj.probe_prep, .errctx = sj.errctx, .prof = sj.build.prof, .at = lj.at };
     defer pr.deinit();
     var pb = p;
     pb.joins = p.joins[0..k];
@@ -397,8 +419,22 @@ pub fn drive(arena: std.mem.Allocator, p: Pipeline, k: usize, snk: ParallelSink,
     pc.recs = lj.suffix;
     pc.joins = p.joins[k + 1 ..];
     pc.slots = &.{};
-    pc.read_at = 0;
-    return @max(used, try @import("morsels.zig").drive(arena, pc, snk, lanes));
+    pc.read_at = profile.joinedAt(lj.at);
+    const ran = try @import("morsels.zig").drive(arena, pc, snk, lanes);
+    if (pr.prof) |prof| try noteSides(prof, sj, pr);
+    return @max(used, ran);
+}
+
+/// The join of `sj` in the profile under the scans the lanes read its rows by, over the
+/// chains that wrote its two sides, the build side's written once however often it is read.
+fn noteSides(p: *profile.Profile, sj: *SpillJoin, probe: *Router) !void {
+    const join = p.rootAt(.join, sj.lj.at) orelse return;
+    for ([_]*Router{ probe, sj.build }) |side| {
+        p.charge(join, side.side, side.ns.swap(0, .monotonic));
+        if (side.below) |below| try p.graftInput(join, side.side, below);
+    }
+    try p.describe(profile.joinedAt(join.at), .scan, "the join's rows, a partition at a time");
+    try p.graftJoined(join);
 }
 
 test "fits: partitions spill no deeper than the serial join would, whatever -j" {

@@ -45,8 +45,20 @@ const Said = struct { at: u64, kind: Kind, scope: u64 = 0 };
 /// the pipeline's read.
 pub const merged_at: u64 = std.math.maxInt(u64);
 
+/// The name of the scan a breaker past its memory groups its rows from: the ones its
+/// lanes partitioned to disk by key, whose own chain stands under it.
+pub const parted_at: u64 = std.math.maxInt(u64) - 1;
+
+/// The name of the scan the lanes read the rows of the join built from the stage at `at`
+/// by, once its two sides are partitioned to disk and joined a partition at a time. No
+/// stage has the bit, the first of the file's in `keyOf`.
+pub fn joinedAt(at: u64) u64 {
+    return at | 1 << 63;
+}
+
 fn childPath(parent: Id, i: usize) u64 {
     var h = std.hash.Wyhash.init(parent.path);
+    h.update(std.mem.asBytes(&parent.at));
     h.update(std.mem.asBytes(&parent.kind));
     h.update(std.mem.asBytes(&i));
     return h.final();
@@ -76,6 +88,12 @@ pub const Fact = op.Fact;
 pub const Request = op.Request;
 
 const outside_plan = "outside the plan";
+
+/// The phase of a lane pass that outgrew `--op-memory`, the run starting over on disk.
+pub const given_up = "read until past --op-memory, then start over on disk";
+
+/// The phase of a run into memory that held more than it may, the plan then run without it.
+pub const too_many = "read into memory until too many, then plan without it";
 const request_scope: u64 = std.math.maxInt(u64);
 
 const Step = struct { tree: []const u8, id: ?Id = null, request: ?*Request = null };
@@ -158,6 +176,8 @@ pub const Profile = struct {
     /// list, a split union's branches: its nodes and their descriptions are kept
     /// apart from another run's of the same shape. 0 outside any.
     scope: u64 = 0,
+    /// The scope each `aside` one was opened in, whose descriptions it takes.
+    within: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Profile {
         return .{ .gpa = gpa };
@@ -179,6 +199,7 @@ pub const Profile = struct {
         var dt = self.details.valueIterator();
         while (dt.next()) |d| self.gpa.free(d.*);
         self.details.deinit(self.gpa);
+        self.within.deinit(self.gpa);
         self.phases.deinit(self.gpa);
         for (self.steps.items) |s| if (s.request) |r| {
             self.gpa.free(r.label);
@@ -392,20 +413,35 @@ pub const Profile = struct {
         }
     }
 
-    /// The nodes made so far, for `dropSince`.
-    pub fn mark(self: *Profile) usize {
+    /// The nodes made by a moment of the run, for `dropSince` and `giveUp`.
+    pub const Mark = struct { nodes: usize = 0, at: ?std.time.Instant = null };
+
+    pub fn mark(self: *Profile) Mark {
         self.mtx.lock();
         defer self.mtx.unlock();
-        return self.nodes.count();
+        return .{ .nodes = self.nodes.count(), .at = std.time.Instant.now() catch null };
     }
 
-    /// Forget the nodes made since `at` and the roots among them: a pass whose result
-    /// was thrown away, the run then making it again another way.
-    pub fn dropSince(self: *Profile, at: usize) void {
+    /// `dropSince` for a pass that outgrew what it may hold, whose time the summary says
+    /// under `what`: the run spent it, and no operator of the plan did.
+    pub fn giveUp(self: *Profile, since: Mark, what: []const u8) !void {
+        self.dropSince(since);
+        const t0 = since.at orelse return;
+        try self.phase(what, (std.time.Instant.now() catch return).since(t0));
+    }
+
+    /// Forget the nodes made since `since` and the roots among them: a pass whose result
+    /// was thrown away, the run then making it again another way. A request one of them
+    /// had claimed was sent all the same, and shows on its own.
+    pub fn dropSince(self: *Profile, since: Mark) void {
         self.mtx.lock();
         defer self.mtx.unlock();
+        const at = since.nodes;
         if (at >= self.nodes.count()) return;
-        for (self.nodes.values()[at..]) |*n| self.freeNode(n);
+        for (self.nodes.values()[at..]) |*n| {
+            if (n.request) |r| r.claimed = false;
+            self.freeNode(n);
+        }
         self.nodes.shrinkRetainingCapacity(at);
         var i: usize = 0;
         while (i < self.roots.items.len) {
@@ -426,6 +462,56 @@ pub const Profile = struct {
         return self.fold(root, true, below_path);
     }
 
+    /// `absorb` for the chain that wrote the rows input `i` of the join at `at` reads back
+    /// from disk: a join's two sides may be one binding, its stages the same.
+    pub fn absorbInput(self: *Profile, root: op.Op, at: u64, i: usize) !Id {
+        return self.fold(root, true, childPath(.{ .at = at, .kind = .join, .path = below_path }, i));
+    }
+
+    /// Adds `ns`, spent on writing what input `i` of `of` reads before it read any, to that
+    /// input and to `of`, whose time holds its inputs': on no lane, being all of theirs.
+    pub fn charge(self: *Profile, of: Id, i: usize, ns: u64) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        const n = self.nodes.getPtr(of) orelse return;
+        if (i >= n.children.len) return;
+        n.total.ns += ns;
+        if (self.nodes.getPtr(n.children[i].id)) |c| c.total.ns += ns;
+    }
+
+    /// Adds the `rows` node `id` gave that no lane's chain had to itself.
+    pub fn gave(self: *Profile, id: Id, rows: u64) void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        if (self.nodes.getPtr(id)) |n| n.total.rows += rows;
+    }
+
+    /// Put the chain rooted at `below` under input `i` of `of`, a scan, its time inside.
+    pub fn graftInput(self: *Profile, of: Id, i: usize, below: Id) !void {
+        const at = blk: {
+            self.mtx.lock();
+            defer self.mtx.unlock();
+            const n = self.nodes.getPtr(of) orelse return;
+            if (i >= n.children.len) return;
+            break :blk n.children[i].id;
+        };
+        return self.graftUnder(at, below, true);
+    }
+
+    /// Put the join rooted at `join` under the scans its rows are read by (`joinedAt`).
+    pub fn graftJoined(self: *Profile, join: Id) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        for (self.nodes.values()) |*n| {
+            if (n.id.at != joinedAt(join.at) or n.id.kind != .scan or n.id.scope != self.scope) continue;
+            self.dropRoot(join);
+            if (n.children.len > 0) continue;
+            const kids = try self.gpa.alloc(Child, 1);
+            kids[0] = .{ .id = join, .role = .input, .nested = true };
+            n.children = kids;
+        }
+    }
+
     /// `absorb` for a chain whose rows the lanes' own scan of `merged_at` pulls, a unit of
     /// them at a time (`runtime/lanes/grouped.zig`), kept apart from theirs until
     /// `graftScan` puts it there.
@@ -442,17 +528,43 @@ pub const Profile = struct {
     }
 
     /// Put the chain rooted at `below` under the lanes' scan that pulled its rows, their
-    /// time inside its own.
+    /// time inside its own: not the scan at its own leaf, which the lanes' of a grouping
+    /// of groups pull from in turn.
     pub fn graftScan(self: *Profile, below: Id) !void {
         self.mtx.lock();
         defer self.mtx.unlock();
         for (self.nodes.values()) |*n| {
             if (n.id.at != merged_at or n.id.kind != .scan or n.id.scope != self.scope or n.children.len > 0) continue;
+            if (self.holds(below, n.id)) continue;
             const kids = try self.gpa.alloc(Child, 1);
             kids[0] = .{ .id = below, .role = .input, .nested = true };
             n.children = kids;
             return self.dropRoot(below);
         }
+    }
+
+    /// Whether the tree rooted at `root` has node `id`, which it then never goes under.
+    fn holds(self: *const Profile, root: Id, id: Id) bool {
+        if (std.meta.eql(root, id)) return true;
+        const n = self.nodes.getPtr(root) orelse return false;
+        for (n.children) |c| if (self.holds(c.id, id)) return true;
+        return false;
+    }
+
+    /// Put the chain rooted at `more` beside the one rooted at `first`, under the scan that
+    /// reads what both gave.
+    pub fn graftBeside(self: *Profile, first: Id, more: Id) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        for (self.nodes.values()) |*n| for (n.children) |c| {
+            if (!std.meta.eql(c.id, first)) continue;
+            const kids = try self.gpa.alloc(Child, n.children.len + 1);
+            @memcpy(kids[0..n.children.len], n.children);
+            kids[n.children.len] = .{ .id = more, .role = .input, .nested = c.nested };
+            self.gpa.free(n.children);
+            n.children = kids;
+            return self.dropRoot(more);
+        };
     }
 
     /// Register a chain's shape and no figures: for a path that runs the operators'
@@ -509,9 +621,11 @@ pub const Profile = struct {
     fn graftUnder(self: *Profile, above: Id, below: Id, nested: bool) !void {
         self.mtx.lock();
         defer self.mtx.unlock();
+        if (self.holds(above, below)) return self.dropRoot(below);
         var cur = above;
         while (self.nodes.getPtr(cur)) |n| {
             if (n.children.len == 0) {
+                if (self.holds(below, n.id)) return;
                 const kids = try self.gpa.alloc(Child, 1);
                 kids[0] = .{ .id = below, .role = .input, .nested = nested };
                 n.children = kids;
@@ -542,12 +656,37 @@ pub const Profile = struct {
         if (grafted) self.dropRoot(build);
     }
 
-    /// The first root folded whose operator is `kind`.
+    /// The first root folded whose operator is `kind`, but for one whose rows the lanes pull
+    /// (`absorbUnder`).
     pub fn rootOf(self: *Profile, kind: Kind) ?Id {
         self.mtx.lock();
         defer self.mtx.unlock();
-        for (self.roots.items) |r| if (r.kind == kind and r.scope == self.scope) return r;
+        for (self.roots.items) |r| if (r.kind == kind and r.scope == self.scope and r.path != under_path) return r;
         return null;
+    }
+
+    /// The root folded whose operator is `kind`, built from the stage at `at`.
+    pub fn rootAt(self: *Profile, kind: Kind, at: u64) ?Id {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        for (self.roots.items) |r| if (r.kind == kind and r.at == at and r.scope == self.scope) return r;
+        return null;
+    }
+
+    /// `rootOf`, no root any more: a breaker whose rows are handed on to another of its
+    /// kind, until `graftScan` puts it under that one or `giveBack` where it was.
+    pub fn takeRoot(self: *Profile, kind: Kind) ?Id {
+        const id = self.rootOf(kind) orelse return null;
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.dropRoot(id);
+        return id;
+    }
+
+    pub fn giveBack(self: *Profile, root: Id) !void {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        try self.roots.append(self.gpa, root);
     }
 
     fn dropRoot(self: *Profile, id: Id) void {
@@ -653,7 +792,23 @@ pub const Profile = struct {
     }
 
     pub fn detail(self: *const Profile, id: Id) []const u8 {
-        return self.details.get(.{ .at = id.at, .kind = id.kind, .scope = id.scope }) orelse "";
+        var scope = id.scope;
+        while (true) {
+            if (self.details.get(.{ .at = id.at, .kind = id.kind, .scope = scope })) |text| return text;
+            scope = self.within.get(scope) orelse return "";
+        }
+    }
+
+    /// Keeps what runs from here on apart from what ran over the same stages before, a
+    /// second read of one input, until the caller puts back the scope returned.
+    pub fn aside(self: *Profile) !u64 {
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        const outer = self.scope;
+        const apart = std.hash.Wyhash.hash(outer, "aside");
+        try self.within.put(self.gpa, apart, outer);
+        self.scope = apart;
+        return outer;
     }
 
     pub fn phase(self: *Profile, name: []const u8, ns: u64) !void {

@@ -516,6 +516,11 @@ pub const RowCounter = struct {
         while (c) |x| : (c = x.up) _ = x.n.fetchAdd(k, order);
         return self.n.fetchAdd(k, order);
     }
+    /// Takes back the `k` rows a pass given up had read, which the run reads again.
+    pub fn uncount(self: *RowCounter, k: u64) void {
+        var c: ?*RowCounter = self;
+        while (c) |x| : (c = x.up) _ = x.n.fetchSub(k, .monotonic);
+    }
     pub fn load(self: *const RowCounter, comptime order: std.builtin.AtomicOrder) u64 {
         return self.n.load(order);
     }

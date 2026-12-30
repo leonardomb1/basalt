@@ -36,6 +36,7 @@ const pagecache = @import("../../exec/pagecache.zig");
 const msgfmt = @import("../../base/msgfmt.zig");
 const types = @import("../../lang/types.zig");
 const writeTail = @import("agg.zig").writeTail;
+const noteReread = @import("agg.zig").noteReread;
 const rowwise = @import("agg.zig").rowwise;
 const agg_spill = @import("agg_spill.zig");
 const obs = @import("../../exec/obs.zig");
@@ -433,8 +434,10 @@ pub fn runParallelDistinct(
     defer g.deinit();
     const p: Pipeline = .{ .m = m, .recs = pre.recs, .errctx = env.errctx, .rows_read = env.rows_read };
     const read0 = env.rows_read.load(.monotonic);
+    const mark: Profile.Mark = if (env.profile) |pr| pr.mark() else .{};
     const lanes = drive(arena, p, g.parallelSink(), opts.lanes()) catch |e| {
         if (e != error.DistinctPastMemory) return e;
+        if (env.profile) |pr| try pr.giveUp(mark, profile.given_up);
         for (items) |*it| _ = it.arena.reset(.free_all);
         for (parts) |*pt| pt.deinitPart();
         g.parts = &.{};
@@ -471,7 +474,10 @@ fn runSpilled(env: *Env, p: Pipeline, row_schema: *const types.Schema, keys: ?[]
     try guard.close();
     _ = env.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
     lanes_used.* = @max(lanes_used.*, used);
-    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel distinct partitioned to disk, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
+    if (env.profile) |pr| {
+        try noteReread(env, pr, p);
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel distinct partitioned to disk, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
+    }
     return true;
 }
 

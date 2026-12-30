@@ -616,7 +616,7 @@ pub fn runParallelMap(env: *Env, m_in: ?Morsels, head: ast.Stage, map_stages: []
     var out_schema = map.out.*;
     if (jshape) |js| {
         if (nextJoin(js.suffix) == js.suffix.len) {
-            const lp = (try resolveLaneJoin(env, js.join, js.join_hints, js.suffix, out_schema, if (lim == null) m.count() else 0)) orelse return false;
+            const lp = (try resolveLaneJoin(env, js.stage, js.suffix, out_schema, if (lim == null) m.count() else 0)) orelse return false;
             joins = try env.arena.dupe(LaneJoin, &.{lp.lane});
             out_schema = lp.out_schema;
         } else {
@@ -768,7 +768,7 @@ pub fn runParallelSqlMapJoin(env: *Env, stages: []const ast.Stage, shape: MapJoi
     for (env.sources.items[src_base..]) |sc| sc.close();
     env.sources.shrinkRetainingCapacity(src_base);
 
-    const lp = (try resolveLaneJoin(env, shape.join, shape.join_hints, shape.suffix, pre.out.*, 0)) orelse return false;
+    const lp = (try resolveLaneJoin(env, shape.stage, shape.suffix, pre.out.*, 0)) orelse return false;
 
     var where_extra: ?[]const u8 = null;
     if (try narrowingKeyExprs(arena, shape, lp.lane, shape.prefix)) |exprs| {

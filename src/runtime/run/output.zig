@@ -1390,6 +1390,12 @@ fn runOutputBody(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, l
     defer pq_files.close();
     env.pipe = .{ .threads = opts.lanes(), .pq_files = outer_pipe.pq_files orelse &pq_files };
     defer env.pipe = outer_pipe;
+    const began: Profile.Mark = if (env.profile) |p| p.mark() else .{};
+    const read0 = env.rows_read.load(.monotonic);
+    errdefer |e| if (e == error.PastMemCap) {
+        if (env.profile) |p| p.giveUp(began, profile.too_many) catch {};
+        env.rows_read.uncount(env.rows_read.load(.monotonic) - read0);
+    };
     const outer_stop = env.stop;
     defer env.stop = outer_stop;
     env.stop = if (env.union_sink != null) outer_stop else if ((env.max_rows != null or env.max_bytes != null) and last == .write and std.mem.eql(u8, last.write.connector, "stdout")) blk: {
@@ -1542,6 +1548,8 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
         try notePlan(env, p, head_stages);
         try notePlan(env, p, stages);
     }
+    const before_lanes: Profile.Mark = if (env.profile) |p| p.mark() else .{};
+    const read0 = env.rows_read.load(.monotonic);
     if (chosen == .serial and env.union_sink == null) if (try memLanes(env, opts, stages, last.write, stats, lanes_used)) return;
     if (chosen == .lanes and !try keysPreferSerial(env, head_stages)) {
         const ln = chosen.lanes;
@@ -1555,6 +1563,8 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
     }
     if (chosen == .serial) if (path.oneLaneTurn(head_stages, path_facts)) |sh| if (try flipLaterJoin(env, head_stages, .ofAgg(sh), last.write, opts, stats, lanes_used, batch_arena)) return;
     if (chosen == .serial) if (heldTurn(env, head_stages)) |t| if (try flipLaterJoin(env, head_stages, t, last.write, opts, stats, lanes_used, batch_arena)) return;
+    if (env.profile) |p| p.dropSince(before_lanes);
+    env.rows_read.uncount(env.rows_read.load(.monotonic) - read0);
     const sql: ?path.Sql = if (chosen == .sql) chosen.sql else null;
 
     pipe.sql_desc = null;
@@ -1619,6 +1629,7 @@ fn runPlanned(env: *Env, opts_in: RunOptions, stages_in: []const ast.Stage, last
                 .map, .none => false,
             };
             if (ran) return;
+            if (env.profile) |p| p.dropSince(before_lanes);
             if (env.sources.items.len == src_base) {
                 pipe.sql_desc = null;
                 res.op.release();

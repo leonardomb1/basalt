@@ -182,6 +182,13 @@ pub const Cold = struct {
         return c;
     }
 
+    /// The rows set aside, of every partition.
+    pub fn total(self: *const Cold) usize {
+        var n: usize = 0;
+        for (self.blocks.items) |*b| n += b.starts[b.starts.len - 1] - b.starts[0];
+        return n;
+    }
+
     pub fn count(self: *const Cold, p: usize) usize {
         var n: usize = 0;
         for (self.blocks.items) |*b| n += b.starts[p + 1] - b.starts[p];

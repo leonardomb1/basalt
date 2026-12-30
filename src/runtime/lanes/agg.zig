@@ -187,14 +187,18 @@ const LaneAgg = struct {
     aggs: []const op.Aggregate.Agg,
     prof: ?*Profile = null,
     err: ?*op.ErrCtx = null,
+    /// The stage it is, as the profile names it: over the groups of another the query has
+    /// two of its kind.
+    at: u64 = 0,
 
     fn of(env: *Env, r: analyze.Resolved, strs: *op.Aggregate.StrTable) LaneAgg {
-        return .{ .strs = strs, .in_schema = r.in, .out_schema = r.out, .by = r.plan.aggregate.by, .aggs = r.plan.aggregate.aggs, .prof = env.profile, .err = env.errctx };
+        return .{ .strs = strs, .in_schema = r.in, .out_schema = r.out, .by = r.plan.aggregate.by, .aggs = r.plan.aggregate.aggs, .prof = env.profile, .err = env.errctx, .at = profile.keyOf(r.stage.pos) };
     }
 
     /// Fold `child` into private group tables, one per hash partition of `parts`.
     fn fold(self: LaneAgg, child: op.Op, state: std.mem.Allocator, gpa: std.mem.Allocator, parts: *LaneParts, past: ?op.Aggregate.Past, seen: ?op.Aggregate.Seen, first: ?*op.Aggregate.First, cold: ?*op.Aggregate.Cold, pour: ?op.Aggregate.Pour, window: usize, common: ?*op.Aggregate.Common) ![]op.Aggregate.GroupSet {
         var agg = op.Aggregate{
+            .stats = .{ .at = self.at },
             .strs = self.strs,
             .child = child,
             .in_schema = self.in_schema,
@@ -219,6 +223,7 @@ const LaneAgg = struct {
         if (self.prof) |p| {
             if (t0) |s| agg.stats.ns = if (std.time.Instant.now()) |now| now.since(s) else |_| 0;
             for (sets) |st| agg.stats.rows += st.len;
+            if (cold) |c| agg.stats.rows += c.total();
             agg.stats.calls = 1;
             _ = try p.absorb(.{ .aggregate = &agg });
         }
@@ -229,6 +234,7 @@ const LaneAgg = struct {
     /// for the caller to give it.
     fn serial(self: LaneAgg) op.Aggregate {
         return .{
+            .stats = .{ .at = self.at },
             .strs = self.strs,
             .child = undefined,
             .in_schema = self.in_schema,
@@ -1100,6 +1106,7 @@ const AggSink = struct {
             const made = try self.mergeOf(p, &self.partials[0].?.sets[0], 0);
             try self.shared().?.give(p - pq_parts, made.set.store.fixed);
             made.set.len = made.set.store.fixed.len;
+            if (self.env.profile) |pr| if (pr.rootAt(.aggregate, self.la.at)) |a| pr.gave(a, made.set.len);
             try made.settle();
             return made.deinit();
         }
@@ -1248,10 +1255,13 @@ const AggSink = struct {
         @memset(flags, false);
         var h = Handed{ .g = self, .keep = keep, .made = flags[0..n], .lent = flags[n..] };
         const groups = grouped.Groups{ .ptr = &h, .vtable = &Handed.vtable, .agg = self.la.emitter(env), .best = try bestOver(env.arena, self.la, self.tail), .count = n, .max_lanes = std.math.maxInt(usize), .label = self.m.?.label(), .unit = "partitions" };
+        const own = if (env.profile) |p| p.takeRoot(.aggregate) else null;
         if (!try grouped.write(env, &groups, self.agg_stage, over, self.w, self.opts, self.stats, self.lanes_used)) {
-            return if (std.mem.indexOfScalar(bool, h.made, true) == null) false else error.AggregatePastMemory;
+            if (std.mem.indexOfScalar(bool, h.made, true) != null) return error.AggregatePastMemory;
+            if (own) |a| try env.profile.?.giveBack(a);
+            return false;
         }
-        if (env.profile) |p| if (p.rootOf(.aggregate)) |a| try p.graftScan(a);
+        if (own) |a| try env.profile.?.graftScan(a);
         return true;
     }
 
@@ -1445,7 +1455,7 @@ fn byRowGroup(env: *Env, f: Fold) !union(enum) { written, not, after: u64 } {
     if (over == .map and !try g.holds(env, f.opts.lanes())) return .not;
     g.groups.best = try bestOver(env.arena, f.la, f.shape.tail);
     const read0 = env.rows_read.load(.monotonic);
-    const mark = if (env.profile) |pr| pr.mark() else 0;
+    const mark: Profile.Mark = if (env.profile) |pr| pr.mark() else .{};
     const written = grouped.write(env, &g.groups, f.shape.agg, over, f.w, f.opts, f.stats, f.lanes_used) catch |e| blk: {
         if (e != error.KeysPastStatistics or over == .map) return e;
         break :blk false;
@@ -1523,9 +1533,10 @@ fn foldAll(env: *Env, f: Fold, cut: ?*agg_cut.Count, rows_read: *obs.RowCounter)
     defer if (g_live) g.deinit();
     const p: Pipeline = .{ .m = &mm, .recs = f.pre_recs, .joins = f.joins, .errctx = env.errctx, .rows_read = rows_read, .per_lane = lane_local, .read_at = f.read_at, .reads = try readBy(env.arena, la, true), .texts = try readBy(env.arena, la, false) };
     const read0 = rows_read.load(.monotonic);
-    const mark = if (env.profile) |pr| pr.mark() else 0;
+    const mark: Profile.Mark = if (env.profile) |pr| pr.mark() else .{};
     const used = drive(env.arena, p, g.parallelSink(), f.opts.lanes()) catch |e| {
         if (e != error.AggregatePastMemory) return e;
+        if (env.profile) |pr| try pr.giveUp(mark, profile.given_up);
         if (la.by.len == 0 and f.roll == null) if (try agg_spill.globalSplit(env.arena, la.aggs, la.in_schema)) |gs| {
             g.deinit();
             g_live = false;
@@ -1586,6 +1597,7 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     pp.reads = null;
     pp.texts = null;
     const template = op.Aggregate{
+        .stats = .{ .at = la.at },
         .child = undefined,
         .in_schema = la.in_schema,
         .by = &.{},
@@ -1599,8 +1611,14 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     var drow: Batch = undefined;
     var used = try agg_spill.runGlobal(env, pp, template, gs.by, try agg_spill.distinctCombine(arena, d.aggs, d.out_schema), opts.lanes(), &drow);
 
+    const counts = if (env.profile) |pr| pr.rootOf(.aggregate) else null;
+    var others: ?profile.Id = null;
     var nrow: ?Batch = null;
     if (gs.rest.len > 0) {
+        const outer = if (env.profile) |pr| try pr.aside() else 0;
+        defer if (env.profile) |pr| {
+            pr.scope = outer;
+        };
         const n = try subAgg(arena, la, gs.rest);
         var ms = @import("../env.zig").MemSink{ .arena = arena, .batches = std.array_list.Managed(Batch).init(arena), .schema = n.out_schema.* };
         const lane_local = exact(n.aggs);
@@ -1609,7 +1627,8 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
         np.rows_read = &unseen;
         np.per_lane = lane_local;
         const slots = if (lane_local) np.m.workers(opts.lanes()) else np.m.count();
-        var ng = try AggSink.init(env, n, slots, &.{}, w, opts.lanes(), stats);
+        var unwritten: Stats = .{};
+        var ng = try AggSink.init(env, n, slots, &.{}, w, opts.lanes(), &unwritten);
         defer ng.deinit();
         ng.whole = lane_local;
         ng.budget = 0;
@@ -1617,6 +1636,10 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
         used = @max(used, try drive(arena, np, ng.parallelSink(), opts.lanes()));
         if (ms.batches.items.len != 1 or ms.batches.items[0].len != 1) return error.AggregateGaveNoRow;
         nrow = ms.batches.items[0];
+        if (env.profile) |pr| {
+            try noteReread(env, pr, p);
+            others = pr.rootOf(.aggregate);
+        }
     }
 
     const cols = try arena.alloc(column.Column, la.aggs.len);
@@ -1630,11 +1653,22 @@ fn runSpilledGlobal(env: *Env, p: Pipeline, la: LaneAgg, gs: agg_spill.GlobalSpl
     var guard = SinkGuard.init(snk);
     defer guard.abort();
     try writeTailFrom(env, snk, one.source(), after.recs, stats, .aggregate);
+    if (counts) |c| if (others) |o| try env.profile.?.graftBeside(c, o);
     try guard.close();
     _ = p.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
     lanes_used.* = @max(lanes_used.*, used);
-    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate partitioned to disk by its distinct values, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
+    if (env.profile) |pr| {
+        try noteReread(env, pr, p);
+        pr.path = try msgfmt.allocPrint(arena, "{s} parallel aggregate partitioned to disk by its distinct values{s}, {d} {s}", .{ p.m.label(), if (gs.rest.len > 0) ", its other aggregates over a read of their own" else "", p.m.count(), p.m.unitName() });
+    }
     return true;
+}
+
+/// What the lanes of a breaker's second read of `p` hang on: the builds its joins probe,
+/// and what a database was sent.
+pub fn noteReread(env: *Env, pr: *Profile, p: Pipeline) !void {
+    try graftBuilds(pr, p.joins);
+    if (p.m.* == .sql) try pr.sentOnLanes(p.read_at, try p.m.sql.split.sentNote(env.arena));
 }
 
 /// `la` narrowed to the aggregates at `at`, its output to their columns.
@@ -1664,6 +1698,7 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
     pp.reads = null;
     pp.texts = null;
     const template = op.Aggregate{
+        .stats = .{ .at = la.at },
         .child = undefined,
         .in_schema = la.in_schema,
         .by = la.by,
@@ -1682,7 +1717,10 @@ fn runSpilled(env: *Env, p: Pipeline, la: LaneAgg, tail: []const ast.Stage, w: a
     try guard.close();
     _ = p.rows_read.fetchAdd(again.load(.monotonic) -| first, .monotonic);
     lanes_used.* = @max(lanes_used.*, used);
-    if (env.profile) |pr| pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate partitioned to disk, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
+    if (env.profile) |pr| {
+        try noteReread(env, pr, p);
+        pr.path = try msgfmt.allocPrint(env.arena, "{s} parallel aggregate partitioned to disk, {d} {s}", .{ p.m.label(), p.m.count(), p.m.unitName() });
+    }
     return true;
 }
 

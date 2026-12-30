@@ -101,6 +101,7 @@ pub fn notePlan(env: *Env, prof: *Profile, stages: []const ast.Stage) !void {
     };
     if (stages.len > 0 and stages[0].node == .ref and prof.fallback.get(.scan) == 0) prof.fallback.set(.scan, profile.keyOf(stages[0].pos));
     try prof.describe(profile.merged_at, .scan, "the lanes' partial results, merged");
+    try prof.describe(profile.parted_at, .scan, "the rows, partitioned to disk by key");
     try noteStages(env, prof, stages, 0);
 }
 

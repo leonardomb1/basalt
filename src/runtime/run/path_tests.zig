@@ -191,12 +191,19 @@ fn printedBy(a: std.mem.Allocator, dir: std.fs.Dir, script: []const u8, threads:
 /// `printedBy` as a request of a session that keeps what it reads in `cache`, when given.
 fn printedOver(a: std.mem.Allocator, dir: std.fs.Dir, script: []const u8, threads: usize, explain: bool, cache: ?*env_mod.ScanCache) ![]const u8 {
     if (cache) |c| c.beginRequest();
+    return printedWith(a, dir, script, .{ .threads = threads, .explain = explain, .scan_cache = cache });
+}
+
+/// What `script` says on stderr, run as `opts` say, its log left out.
+fn printedWith(a: std.mem.Allocator, dir: std.fs.Dir, script: []const u8, opts_in: env_mod.RunOptions) ![]const u8 {
+    var opts = opts_in;
+    opts.log = .{ .quiet = true, .summary = .none };
     var pd: parser.Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
     const prog = try parser.parseSource(a, script, &pd);
     var diag = env_mod.Diag{};
     var out = try Capture.begin(dir, std.posix.STDOUT_FILENO, "stdout.txt");
     var err = try Capture.begin(dir, std.posix.STDERR_FILENO, "stderr.txt");
-    const res = run(testing.allocator, prog, .{ .threads = threads, .explain = explain, .log = .{ .quiet = true, .summary = .none }, .scan_cache = cache }, &diag);
+    const res = run(testing.allocator, prog, opts, &diag);
     const printed = try err.end(a);
     _ = try out.end(a);
     _ = res catch |e| {
@@ -1099,5 +1106,86 @@ test "a scalar subquery, a LET and a table LET report every operator they ran, e
         if (threads > 1) try testing.expect(std.mem.indexOf(u8, text, c.held) != null);
         for (tree) |ln| try testing.expect(std.mem.indexOfScalarPos(u8, ln, std.mem.indexOf(u8, ln, " (#").?, ')').? + 1 < ln.len);
         try testing.expect(std.mem.indexOf(u8, text, "__keys_") == null);
+    };
+}
+
+/// An operator of a report's tree: its line, how deep it is, and the rows it gave.
+const Shown = struct { line: []const u8, depth: usize, rows: u64 };
+
+fn shownIn(a: std.mem.Allocator, printed: []const u8) ![]const Shown {
+    var out = std.array_list.Managed(Shown).init(a);
+    const plan = std.mem.indexOf(u8, printed, "\nplan (actuals)\n") orelse return error.NoPlan;
+    var it = std.mem.splitScalar(u8, printed[plan..], '\n');
+    while (it.next()) |ln| {
+        if (std.mem.indexOf(u8, ln, "─ ")) |at| {
+            var depth: usize = 0;
+            for (ln[0..at]) |c| depth += @intFromBool(c == ' ');
+            try out.append(.{ .line = ln, .depth = depth, .rows = 0 });
+        } else if (std.mem.indexOf(u8, ln, "  rows: ")) |at| out.items[out.items.len - 1].rows = countOf(ln[at + 8 .. std.mem.indexOf(u8, ln, "   batches").?]);
+    }
+    return out.items;
+}
+
+/// The last count of `text`, as the report writes one: `7`, or `40.0K (40000)`.
+fn countOf(text: []const u8) u64 {
+    const last = if (std.mem.lastIndexOf(u8, text, "-> ")) |i| text[i + 3 ..] else text;
+    if (std.mem.indexOfScalar(u8, last, '(')) |i| if (std.fmt.parseInt(u64, last[i + 1 .. std.mem.indexOfScalarPos(u8, last, i, ')').?], 10)) |n| return n else |_| {};
+    return std.fmt.parseInt(u64, last[0 .. std.mem.indexOfScalar(u8, last, ' ') orelse last.len], 10) catch 0;
+}
+
+test "a plan past --op-memory, or a grouping of groups, reports what gave the result in one tree: every row read once, each operator with its own text" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "p.parquet" }), 20_000, 2_000);
+    try writeParquet(a, try std.fs.path.join(a, &.{ base, "q.parquet" }), 8_000, 1_000);
+    const Op = struct { text: []const u8, rows: u64 };
+    const plans = [_]struct { q: []const u8, kb: usize = 512, disk: bool = true, reads: u64 = 20_000, out: u64 = 1, ops: []const Op }{
+        .{ .q = "SELECT id * 7 AS k, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY 1", .out = 20_000, .ops = &.{.{ .text = "by k; count(*)", .rows = 20_000 }} },
+        .{ .q = "SELECT DISTINCT id * 7 AS k, v FROM '$B/p.parquet'", .out = 20_000, .ops = &.{.{ .text = "distinct (#", .rows = 20_000 }} },
+        .{ .q = "SELECT COUNT(DISTINCT id) AS n, SUM(v) AS s FROM '$B/p.parquet'", .kb = 64, .ops = &.{} },
+        .{ .q = "SELECT COUNT(*) AS n, MAX(q.v) AS m FROM '$B/p.parquet' p JOIN '$B/q.parquet' q ON q.id = p.id % 8000", .kb = 128, .reads = 28_000, .ops = &.{.{ .text = "inner on", .rows = 20_000 }} },
+        .{ .q = "SELECT p.id * 3 + q.v AS k, MAX(q.g) AS g FROM '$B/p.parquet' p JOIN '$B/q.parquet' q ON q.id = p.id % 8000 GROUP BY 1", .kb = 256, .reads = 28_000, .out = 20_000, .ops = &.{ .{ .text = "inner on", .rows = 20_000 }, .{ .text = "by k; max(q.g)", .rows = 20_000 } } },
+        .{ .q = "SELECT n, COUNT(*) AS c FROM (SELECT id, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY id) x GROUP BY n ORDER BY c", .kb = 1 << 20, .disk = false, .ops = &.{ .{ .text = "by id; count(*)", .rows = 20_000 }, .{ .text = "by n; count(*)", .rows = 1 } } },
+        .{ .q = "SELECT n, COUNT(*) AS c FROM (SELECT id * 7 AS k, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY 1) x GROUP BY n ORDER BY c", .kb = 1 << 20, .disk = false, .ops = &.{ .{ .text = "by k; count(*)", .rows = 20_000 }, .{ .text = "by n; count(*)", .rows = 1 } } },
+        .{ .q = "SELECT MAX(n) AS m FROM (SELECT id * 7 AS k, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY 1) x", .kb = 1 << 20, .disk = false, .ops = &.{ .{ .text = "by k; count(*)", .rows = 20_000 }, .{ .text = "max(n)", .rows = 1 } } },
+        .{ .q = "SELECT MAX(c) AS m FROM (SELECT n, COUNT(*) AS c FROM (SELECT id, COUNT(*) AS n FROM '$B/p.parquet' GROUP BY id) x GROUP BY n) y", .kb = 1 << 20, .disk = false, .ops = &.{ .{ .text = "by id; count(*)", .rows = 20_000 }, .{ .text = "by n; count(*)", .rows = 1 }, .{ .text = "max(c)", .rows = 1 } } },
+    };
+    for (plans) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try msgfmt.allocPrint(a, "LOAD INTO '$B/never.csv' AS {s};", .{c.q});
+        const printed = try printedWith(a, tmp.dir, try std.mem.replaceOwned(u8, a, script, "$B", base), .{ .threads = threads, .explain = true, .op_memory = c.kb << 10, .spill_dir = base });
+        errdefer std.debug.print("-j{d} {s}\n{s}\n", .{ threads, c.q, printed });
+        const ops = try shownIn(a, printed);
+        var roots: usize = 0;
+        var held = false;
+        var disk = false;
+        for (ops, 0..) |o, n| {
+            const number = o.line[std.mem.indexOf(u8, o.line, " (#").?..][0 .. std.mem.indexOfScalar(u8, o.line[std.mem.indexOf(u8, o.line, " (#").?..], ')').? + 1];
+            for (ops[0..n]) |before| try testing.expect(std.mem.indexOf(u8, before.line, number) == null);
+            roots += @intFromBool(o.depth == 0);
+            held = held or std.mem.endsWith(u8, o.line, ", in memory");
+            disk = disk or std.mem.endsWith(u8, o.line, "the rows, partitioned to disk by key");
+            if (std.mem.endsWith(u8, o.line, "/p.parquet")) try testing.expectEqual(@as(u64, 20_000), o.rows);
+            if (std.mem.endsWith(u8, o.line, "/q.parquet")) try testing.expectEqual(@as(u64, 8_000), o.rows);
+            if (std.mem.indexOf(u8, o.line, "distinct (#") == null and std.mem.indexOf(u8, o.line, "runtime filter (#") == null)
+                try testing.expect(!std.mem.endsWith(u8, o.line, ")") or std.mem.indexOf(u8, o.line, ")  ") != null);
+        }
+        try testing.expect(roots == 1 or held);
+        if (threads > 1 and c.disk) try testing.expect(disk);
+        for (c.ops) |want| {
+            var found: usize = 0;
+            for (ops) |o| if (std.mem.indexOf(u8, o.line, want.text) != null) {
+                found += 1;
+                if (threads > 1 and c.disk) try testing.expectEqual(want.rows, o.rows) else try testing.expect(o.rows >= want.rows);
+            };
+            try testing.expectEqual(@as(usize, 1), found);
+        }
+        const read = std.mem.indexOf(u8, printed, "Rows read: ").? + "Rows read: ".len;
+        const out = std.mem.indexOf(u8, printed, "   Rows out: ").?;
+        try testing.expectEqual(c.reads, countOf(printed[read..out]));
+        try testing.expectEqual(c.out, countOf(printed[out + "   Rows out: ".len .. std.mem.indexOf(u8, printed, "   Path: ").?]));
     };
 }

@@ -66,6 +66,13 @@ const RouteSink = struct {
     by: []const usize,
     locals: std.ArrayListUnmanaged(*Local) = .empty,
     mtx: std.Thread.Mutex = .{},
+    prof: ?*Profile = null,
+    /// The input's morsels: a unit past them drains a join's unmatched rows.
+    units: usize,
+    /// What the profile puts under the scan the rows are read back by: the chain that gave
+    /// them, and the time they took to reach the files.
+    below: ?profile.Id = null,
+    ns: platform.Atomic(u64) = .init(0),
 
     const vtable = ParallelSink.VTable{ .initLocal = initLocal, .sink = sink, .combine = combine, .finalize = finalize };
 
@@ -91,10 +98,20 @@ const RouteSink = struct {
         const l: *Local = @ptrCast(@alignCast(local));
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
+        const t0 = if (self.prof != null) std.time.Instant.now() catch null else null;
         while (try chain.next(scratch.allocator())) |b| {
             try self.route(l, scratch.allocator(), b, @intCast(i));
             _ = scratch.reset(.retain_capacity);
         }
+        const p = self.prof orelse return;
+        if (t0) |s| if (std.time.Instant.now()) |now| {
+            _ = self.ns.fetchAdd(now.since(s), .monotonic);
+        } else |_| {};
+        if (i >= self.units) return;
+        const id = try p.absorbBelow(chain);
+        self.mtx.lock();
+        defer self.mtx.unlock();
+        self.below = id;
     }
 
     fn route(self: *RouteSink, l: *Local, scratch: std.mem.Allocator, b: Batch, morsel: u32) !void {
@@ -267,7 +284,7 @@ fn aggregatePart(ctx: *PartCtx, p: usize) !void {
     if (lanes.items.len == 0 and !ctx.global) return;
 
     var st = std.heap.ArenaAllocator.init(gpa);
-    var scan = op.Scan{ .src = ms.source() };
+    var scan = op.Scan{ .src = ms.source(), .stats = .{ .at = profile.parted_at } };
     const o: op.Op = switch (ctx.part) {
         .aggregate => |plan| blk: {
             const agg = try gpa.create(op.Aggregate);
@@ -311,6 +328,7 @@ fn aggregatePart(ctx: *PartCtx, p: usize) !void {
         }
         _ = work.reset(.retain_capacity);
     }
+    if (ctx.env.profile) |pr| _ = try pr.absorb(o);
     if (out) |*w| {
         try ctx.results[p].append(pa, try w.finish());
         out = null;
@@ -471,7 +489,7 @@ fn runBy(
     tail: []const analyze.Resolved,
     stats: *Stats,
 ) !usize {
-    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = part.inSchema(), .by = by };
+    var rs = RouteSink{ .gpa = env.gpa, .space = env.space.?, .schema = part.inSchema(), .by = by, .prof = env.profile, .units = p.m.count() };
     defer rs.deinit();
     var pp = p;
     pp.per_lane = false;
@@ -509,6 +527,11 @@ fn runBy(
     defer for (results) |r| for (r.items) |held| spill.discard(held);
     _ = try parallel.spawnJoin(env.arena, workers, partWorker, &ctx);
     if (ctx.queue.failure()) |e| return e;
+    const feeds: profile.Kind = if (part == .distinct) .distinct else .aggregate;
+    if (env.profile) |pr| if (pr.rootOf(feeds)) |top| {
+        pr.charge(top, 0, rs.ns.load(.monotonic));
+        if (rs.below) |below| try pr.graftInput(top, 0, below);
+    };
     var nruns: usize = 0;
     for (results) |r| nruns += r.items.len;
     const flat = try env.arena.alloc(?spill.Run, nruns);
@@ -522,7 +545,6 @@ fn runBy(
     }
     var groups = GroupsSource{ .schema = part.outSchema(), .results = flat };
     defer groups.source().close();
-    const feeds: profile.Kind = if (part == .distinct) .distinct else .aggregate;
     if (unit_rows > 0 and workers >= 2 and nruns >= 2 and rowwise(tail)) {
         var ord = try OrderedOut.init(env.arena, 2 * workers, snk);
         defer ord.freeRest();

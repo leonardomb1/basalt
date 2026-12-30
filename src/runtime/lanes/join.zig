@@ -60,7 +60,6 @@ const LaneJoinChain = struct { joins: []const LaneJoin, out_schema: types.Schema
 pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: types.Schema, after: []const ast.Stage, held: ?[]const Batch, spill_parts: usize) anyerror!?LaneJoinChain {
     const arena = env.arena;
     var plans = std.array_list.Managed(PlannedJoin).init(arena);
-    var ats = std.array_list.Managed(u64).init(arena);
     var schema = left_schema;
     const src_base = env.sources.items.len;
     var i: usize = 0;
@@ -69,10 +68,9 @@ pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: ty
         var k = i + 1;
         while (k < join_span.len and join_span[k].node != .join) k += 1;
         const rest = try std.mem.concat(arena, ast.Stage, &.{ join_span[i + 1 ..], after });
-        const pj = (try planLaneJoin(env, join_span[i].node.join, join_span[i].hints, join_span[i + 1 .. k], schema, rest)) orelse
+        const pj = (try planLaneJoin(env, join_span[i], join_span[i + 1 .. k], schema, rest)) orelse
             return closeFrom(env, src_base);
         try plans.append(pj);
-        try ats.append(profile.keyOf(join_span[i].pos));
         schema = pj.after.out.*;
         i = k;
     }
@@ -86,7 +84,6 @@ pub fn resolveLaneJoins(env: *Env, join_span: []const ast.Stage, left_schema: ty
         const lp = (try indexLaneJoin(env, &plans.items[n], stand.joins[n].build.?, if (spilled == 0) spill_parts else 0)) orelse return closeFrom(env, src_base);
         if (lp.lane.spill != null) spilled += 1 else stand.joins[n].index = lp.lane.index;
         lanes[n] = lp.lane;
-        lanes[n].at = ats.items[n];
     }
     return .{ .joins = lanes, .out_schema = schema };
 }
@@ -322,6 +319,8 @@ const LaneJoinPlan = struct { lane: LaneJoin, out_schema: types.Schema };
 /// drains (for a split build side, its stand-in over an empty read of the split).
 const PlannedJoin = struct {
     j: ast.Join,
+    /// Its stage, as the profile names it.
+    at: u64,
     hints: []const ast.Hint,
     rstages: []const ast.Stage,
     split: ?Morsels,
@@ -439,15 +438,16 @@ fn indexInParallel(env: *Env, split: *Morsels, read_at: u64, recs: []const analy
 /// a join that could spill serially, or when its keys all turned out to be filters
 /// (a nested-loop join): its reads are closed and the caller falls back to the
 /// serial plan, which reads that side again.
-pub fn resolveLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, left_schema: types.Schema, spill_parts: usize) anyerror!?LaneJoinPlan {
-    var pj = (try planLaneJoin(env, j, join_hints, suffix, left_schema, suffix)) orelse return null;
+pub fn resolveLaneJoin(env: *Env, join: ast.Stage, suffix: []const ast.Stage, left_schema: types.Schema, spill_parts: usize) anyerror!?LaneJoinPlan {
+    var pj = (try planLaneJoin(env, join, suffix, left_schema, suffix)) orelse return null;
     return indexLaneJoin(env, &pj, pj.build, spill_parts);
 }
 
 /// The join resolved over its planned build side, nothing read yet; null, its reads
 /// closed, for a join whose keys all turned out to be filters. `after`, when known,
 /// is every stage after the join: the build side is narrowed to what they take.
-fn planLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []const ast.Stage, left_schema: types.Schema, after: ?[]const ast.Stage) anyerror!?PlannedJoin {
+fn planLaneJoin(env: *Env, join: ast.Stage, suffix: []const ast.Stage, left_schema: types.Schema, after: ?[]const ast.Stage) anyerror!?PlannedJoin {
+    const j = join.node.join;
     const arena = env.arena;
     const src_base = env.sources.items.len;
     const rstages = if (after) |rest| try rightStagesFor(env, j, rest) else blk: {
@@ -476,7 +476,8 @@ fn planLaneJoin(env: *Env, j: ast.Join, join_hints: []const ast.Hint, suffix: []
     for (left_kinds, jr.plan.lks) |*x, k| x.* = jr.left.out.fields[k].ty.kind;
     var pj = PlannedJoin{
         .j = j,
-        .hints = join_hints,
+        .at = profile.keyOf(join.pos),
+        .hints = join.hints,
         .rstages = rstages,
         .split = split,
         .build = undefined,
@@ -510,6 +511,8 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, spill_parts: usize) 
     var build_root: ?profile.Id = null;
     var seen: u64 = 0;
     const asks = op.JoinIndex.Asks.of(pj.left_kinds, j.kind, jr.residual != null);
+    const mark: Profile.Mark = if (env.profile) |p| p.mark() else .{};
+    const read0 = env.rows_read.load(.monotonic);
     const built = if (pj.split) |*sp|
         indexInParallel(env, sp, profile.keyOf(pj.rstages[0].pos), pj.split_recs, splitSlots(build), jr.right.out, jr.plan.rks, asks, cap, &build_root, &seen)
     else
@@ -520,6 +523,8 @@ fn indexLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, spill_parts: usize) 
             if (e == error.JoinBuildTooLarge) env.errctx.set("{s}", .{op.failLabel(e)});
             return e;
         }
+        if (env.profile) |p| try p.giveUp(mark, profile.given_up);
+        env.rows_read.uncount(env.rows_read.load(.monotonic) - read0);
         if (spill_parts > 0 and pj.split != null) if (try spillLaneJoin(env, pj, build, spill_parts, seen)) |sp| return sp;
         for (env.sources.items[pj.src_base..]) |sc| sc.close();
         env.sources.shrinkRetainingCapacity(pj.src_base);
@@ -557,6 +562,7 @@ fn laneOf(env: *Env, pj: *const PlannedJoin, index: *op.JoinIndex, shared_matche
         .suffix = pj.after.recs,
         .shared_matched = shared_matched,
         .build_root = build_root,
+        .at = pj.at,
         .name = pj.name(),
         .filter_off = runtime_filters.disabled(pj.hints),
         .keys_off = keypush.disabled(pj.hints),
@@ -576,6 +582,7 @@ fn spillLaneJoin(env: *Env, pj: *PlannedJoin, build: op.Op, parts: usize, seen: 
     lane.filter_off = true;
     const pl: Pipeline = .{ .m = &pj.split.?, .recs = pj.split_recs, .errctx = env.errctx, .rows_read = env.rows_read, .read_at = profile.keyOf(pj.rstages[0].pos), .slots = splitSlots(build) };
     lane.spill = (try join_spill.routeBuild(env, pl, lane, env.pipe.threads, parts)) orelse return null;
+    if (env.profile) |p| if (pj.split.? == .sql) try p.sentOnLanes(pl.read_at, try pj.split.?.sql.split.sentNote(env.arena));
     env.log.log(.info, "join build side `{s}` is past {d} bytes; both sides are partitioned to disk by key and the partitions joined on the lanes", .{ pj.j.binding, try joinSpillAt(env, pj.hints) });
     return .{ .lane = lane, .out_schema = pj.after.out.* };
 }

@@ -128,6 +128,7 @@ pub fn runParallelSort(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
     if (built.op == .window and built.op.window.part.len > 0) {
         const read0 = env.rows_read.load(.monotonic);
         const wo = built.op.window;
+        const mark: profile.Profile.Mark = if (env.profile) |pr| pr.mark() else .{};
         if (runWindowBuckets(env, m, fed.recs, wo, opts, lanes_used)) |rows_in| {
             var rows = rows_in;
             defer rows.deinit();
@@ -147,6 +148,7 @@ pub fn runParallelSort(env: *Env, m_in: *const Morsels, head: ?ast.Stage, shape:
             return true;
         } else |e| {
             if (e != error.WindowPastMemory) return e;
+            if (env.profile) |pr| try pr.giveUp(mark, profile.given_up);
             first = env.rows_read.load(.monotonic) - read0;
             env.log.log(.info, "the window's rows are past {d} bytes (--op-memory); it sorts them on lanes, spilling, and computes it on one thread", .{env.op_memory});
         }
