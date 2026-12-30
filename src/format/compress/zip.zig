@@ -365,8 +365,8 @@ const RangeOpen = struct {
         const extra = try self.rm.headers(self.arena, .GET, self.range);
         h.req = try self.rm.client.request(.GET, uri, .{ .privileged_headers = extra, .headers = .{ .accept_encoding = .omit } });
         errdefer drop(&h.req);
-        try h.req.sendBodiless();
-        h.response = try h.req.receiveHead(&h.redirect_buf);
+        h.req.sendBodiless() catch |e| return h.req.failure(e);
+        h.response = h.req.receiveHead(&h.redirect_buf) catch |e| return h.req.failure(e);
         const head = try objstore.Response.ofHead(self.arena, &h.response.head);
         switch (head.code) {
             200, 206 => try self.rm.sameVersion(head),

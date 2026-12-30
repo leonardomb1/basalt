@@ -1032,6 +1032,53 @@ test "a listing page that meets SlowDown is fetched again" {
     try std.testing.expectEqual(@as(usize, 2), srv.requests());
 }
 
+test "a listing page that falls silent part way is fetched again" {
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const page = "<ListBucketResult><Contents><Key>p/a.csv</Key></Contents></ListBucketResult>";
+    const Stalling = struct {
+        /// Half of the page on the first connection, which stays open, all of it on the second.
+        fn serve(listener: *std.net.Server) void {
+            const whole = reply("200 OK", "", page);
+            var head: [8192]u8 = undefined;
+            var n: usize = 0;
+            const first = listener.accept() catch return;
+            defer first.stream.close();
+            _ = http_fake.readHead(first.stream, &head, &n) catch return;
+            first.stream.writeAll(whole[0 .. whole.len - page.len / 2]) catch return;
+            const second = listener.accept() catch return;
+            defer second.stream.close();
+            n = 0;
+            _ = http_fake.readHead(second.stream, &head, &n) catch return;
+            second.stream.writeAll(whole) catch return;
+        }
+    };
+    var listener = try http_fake.listen(16);
+    defer listener.deinit();
+    const th = try std.Thread.spawn(.{}, Stalling.serve, .{&listener});
+    defer th.join();
+    defer http_fake.wake(&listener);
+    var client = HttpClient{ .allocator = std.heap.page_allocator, .io_timeout_s = 1 };
+    defer client.deinit();
+
+    const base = try bucketBase(a, "lake", default_region, try http_fake.urlOf(a, &listener, ""));
+    const ctx = ListPage{
+        .arena = a,
+        .client = &client,
+        .creds = .{ .access = example_access, .secret = example_secret },
+        .region = default_region,
+        .prefix = "p/",
+        .base_url = base.url,
+        .host = base.host,
+        .uri_path = base.uri_path,
+        .sleep = testSleep,
+    };
+    const keys = try objstore.listPages(a, list_spec, ctx, ListPage.page);
+    try std.testing.expectEqual(@as(usize, 1), keys.len);
+    try std.testing.expectEqualStrings("p/a.csv", keys[0].name);
+}
+
 test "an upload part is re-put under its part number after a reset and a 502; a 403 is not retried" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();

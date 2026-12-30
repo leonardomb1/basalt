@@ -236,9 +236,13 @@ fn exchangeOnce(arena: std.mem.Allocator, client: *HttpClient, call: Call, locat
         },
     });
     defer req.deinit();
-    errdefer if (req.connection) |c| {
-        c.closing = true;
+    return answerOf(arena, &req, call, location) catch |e| {
+        if (req.connection) |c| c.closing = true;
+        return req.failure(e);
     };
+}
+
+fn answerOf(arena: std.mem.Allocator, req: *HttpClient.Request, call: Call, location: *?[]const u8) !Response {
     if (call.payload) |p| {
         req.transfer_encoding = .{ .content_length = p.len };
         var body = try req.sendBodyUnflushed(&.{});
@@ -1191,6 +1195,44 @@ test "a 204 with no length, its connection kept open, is answered at once: it ha
     const r = try exchangeOnce(a, &client, .{ .method = .DELETE, .url = url }, &location);
     try std.testing.expectEqual(@as(u16, 204), r.code);
     try std.testing.expect(std.time.milliTimestamp() - started < 2_000);
+}
+
+test "a request whose connection is lost says how, in a name the retries and the run both take for passing" {
+    var ar = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cut = "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nhalf of it";
+    const Lost = enum { closed, reset, silent, silent_body };
+    for ([_]struct { Lost, anyerror }{
+        .{ .closed, error.ServerClosedConnection },
+        .{ .reset, error.ConnectionResetByPeer },
+        .{ .silent, error.ConnectionTimedOut },
+        .{ .silent_body, error.ConnectionTimedOut },
+    }) |c| {
+        var client = HttpClient{ .allocator = std.heap.page_allocator, .io_timeout_s = 1 };
+        defer client.deinit();
+        var location: ?[]const u8 = null;
+        const got = if (c[0] == .reset) blk: {
+            var srv: http_fake.FakeServer = undefined;
+            try srv.start(&.{null});
+            defer srv.stop();
+            break :blk exchangeOnce(a, &client, .{ .method = .GET, .url = try srv.url(a, "/k") }, &location);
+        } else blk: {
+            var listener = try http_fake.listen(16);
+            defer listener.deinit();
+            http_fake.hang_released.store(c[0] == .closed, .seq_cst);
+            const th = if (c[0] == .silent_body)
+                try std.Thread.spawn(.{}, http_fake.answerThenHold, .{ &listener, @as([]const u8, cut) })
+            else
+                try std.Thread.spawn(.{}, http_fake.serveThenHang, .{ &listener, @as([]const []const u8, &.{}) });
+            defer th.join();
+            defer http_fake.hang_released.store(true, .seq_cst);
+            break :blk exchangeOnce(a, &client, .{ .method = .GET, .url = try http_fake.urlOf(a, &listener, "/k") }, &location);
+        };
+        errdefer std.debug.print("{t}\n", .{c[0]});
+        try std.testing.expectError(c[1], got);
+        try std.testing.expect(transient(c[1]) and netconn.transientRun(c[1]));
+    }
 }
 
 test "a store that accepts a request and never answers fails it after the client's io timeout instead of hanging" {

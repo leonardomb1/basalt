@@ -1078,13 +1078,15 @@ pub const Response = struct {
     /// After receiving `error.ReadFailed` from the `Reader` returned by
     /// `reader` or `readerDecompressing`, this function accesses the
     /// more specific error code: how the body broke its framing, or how the connection
-    /// under it failed; `HttpBodyTruncated` when the body only stopped short of its end.
+    /// under it failed; `HttpBodyTruncated` when the body only stopped short of its end,
+    /// `ConnectionTimedOut` when nothing more came for the client's `io_timeout_s`.
     /// Null when the transfer did not fail, but a decoder reading it.
     pub fn bodyErr(response: *const Response) ?BodyError {
         const r = response.request;
         const e: BodyError = if (r.reader.body_err) |framing| framing else (r.connection orelse return null).getReadError() orelse return null;
         return switch (e) {
             error.HttpChunkTruncated, error.TlsConnectionTruncated => error.HttpBodyTruncated,
+            error.WouldBlock => error.ConnectionTimedOut,
             else => e,
         };
     }
@@ -1256,6 +1258,26 @@ pub const Request = struct {
         r.client.connection_pool.release(lost);
         r.attach(next);
         return true;
+    }
+
+    /// `e`, or how the connection was lost when it is what sending the request or reading
+    /// the head of its answer failed with: std's `ReadFailed` and `WriteFailed` are a local
+    /// file's failures too, which no later try gets past, so whoever sorts errors into
+    /// passing and lasting ones cannot tell by them.
+    pub fn failure(r: *const Request, e: anyerror) anyerror {
+        switch (e) {
+            error.HttpConnectionClosing => return error.ServerClosedConnection,
+            error.ReadFailed, error.WriteFailed => {},
+            else => return e,
+        }
+        const c = r.connection orelse return error.ConnectionIoFailed;
+        if (netconn.ioTimedOut(&c.stream_reader, &c.stream_writer)) return error.ConnectionTimedOut;
+        const why: anyerror = (if (e == error.ReadFailed) c.getReadError() else c.stream_writer.err) orelse return error.ConnectionIoFailed;
+        return switch (why) {
+            error.ConnectionResetByPeer, error.BrokenPipe, error.ConnectionTimedOut => why,
+            error.TlsConnectionTruncated => error.ServerClosedConnection,
+            else => error.ConnectionIoFailed,
+        };
     }
 
     fn attach(r: *Request, connection: *Connection) void {

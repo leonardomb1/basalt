@@ -340,8 +340,8 @@ pub const Stream = struct {
             if (hf.req.connection) |c| c.closing = true;
             hf.req.deinit();
         }
-        try hf.req.sendBodiless();
-        hf.response = try hf.req.receiveHead(&hf.redirect_buf);
+        hf.req.sendBodiless() catch |e| return hf.req.failure(e);
+        hf.response = hf.req.receiveHead(&hf.redirect_buf) catch |e| return hf.req.failure(e);
     }
 };
 
