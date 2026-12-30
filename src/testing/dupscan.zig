@@ -415,7 +415,7 @@ pub const plan = [_]Rule{
     .{ .home = "Value.own", .pattern = own_value_pattern, .exact = true, .allow = &.{"exec/value.zig"} },
     .{ .home = "minmax", .pattern = minmax_pattern, .exact = true, .allow = &.{"exec/minmax.zig"} },
     .{ .home = "decimal.roundTo", .pattern = round_to_pattern, .exact = true, .allow = &.{"base/decimal.zig"} },
-    .{ .home = "csv.Quoting", .pattern = csv_quote_pattern, .under = "format/", .exact = true, .allow = &.{"format/csv.zig"} },
+    .{ .home = "csv.QuoteScan", .pattern = csv_quote_pattern, .under = "format/", .exact = true, .allow = &.{"format/csv.zig"} },
     .{ .home = "ast.projectedFrom", .pattern = projected_pattern, .exact = true, .allow = &.{"lang/ast.zig"} },
     .{ .home = "ast.splitAnd", .pattern = split_and_pattern, .exact = true, .allow = &.{
         "lang/ast.zig",

@@ -35,8 +35,10 @@
 //! on into the next file. `MappedCsv` maps a local, uncompressed, non-archive
 //! file once so workers parse disjoint newline-aligned chunks in parallel (the
 //! parse, not the read, is the bottleneck). A file with a newline inside a quoted
-//! field cannot be split, as no offset tells whether a newline is quoted, and
-//! falls back to the serial reader, as compressed and archived files do.
+//! field cannot be split so, as no offset tells whether a newline is quoted, nor can a
+//! compressed one: a local one is cut into blocks as it is read, which threads parse
+//! (`csv_blocks.zig`). An archive's member and what comes over a network are read a line
+//! at a time.
 //!
 //! The sink appends to a `.gz` by adding a gzip member. On failure a local file
 //! keeps the rows already flushed (a CSV has no transaction); an object is never
@@ -56,6 +58,7 @@ const Batch = @import("../exec/batch.zig").Batch;
 const Value = @import("../exec/value.zig").Value;
 const eval = @import("../exec/eval.zig");
 const driver = @import("../exec/driver.zig");
+const csv_blocks = @import("csv_blocks.zig");
 const http_fake = @import("../testing/http_fake.zig");
 const Output = @import("output.zig").Output;
 const texttype = @import("texttype.zig");
@@ -188,6 +191,12 @@ pub const CsvReader = struct {
     offset: u64 = 0,
     rec_start: u64 = 0,
     rec_end: u64 = 0,
+    /// The threads that may parse a local file's blocks (`csv_blocks.zig`), and those
+    /// blocks once `next` reads by them: not a file with comments or bare `\r` line ends,
+    /// nor a stream that may keep a thread waiting when nobody wants its rows any more.
+    threads: usize = 1,
+    blocks: enum { undecided, no, yes } = .undecided,
+    block: csv_blocks.Blocks = undefined,
 
     const Pending = struct { text: []const u8, line_no: u64, path: []const u8, start: u64 = 0, end: u64 = 0 };
 
@@ -303,7 +312,56 @@ pub const CsvReader = struct {
     }
 
     pub fn next(self: *CsvReader, arena: std.mem.Allocator) !?Batch {
-        return self.nextInto(arena, null);
+        if (self.blocks == .undecided) {
+            self.blocks = .no;
+            if (self.inBlocks()) {
+                try self.block.init(self.arena, self.blocksFrom(), self.line_no, self.threads);
+                self.blocks = .yes;
+            }
+        }
+        if (self.blocks == .no or self.pending_i < self.pending.len) return self.nextInto(arena, null);
+        while (!self.done) {
+            if (!self.stream_eof) if (self.block.next(arena) catch |e| return self.blockFailed(e)) |b| return b;
+            self.stream_eof = false;
+            if (!try self.advance()) {
+                self.done = true;
+                break;
+            }
+            if (!self.inBlocks()) {
+                self.block.close();
+                self.blocks = .no;
+                return self.nextInto(arena, null);
+            }
+            if (!self.dialect.header) if (self.rdr.peek(3) catch null) |b| if (stripBom(b).len == 0) self.rdr.toss(3);
+            self.block.reopen(self.blocksFrom(), self.line_no);
+        }
+        return null;
+    }
+
+    fn inBlocks(self: *const CsvReader) bool {
+        return self.eol == '\n' and self.dialect.comment == null and self.stream.isLocalFile();
+    }
+
+    fn blocksFrom(self: *const CsvReader) csv_blocks.From {
+        return .{ .rdr = self.rdr, .schema = &self.schema, .dialect = self.dialect, .slot = self.slot, .blind = self.blind, .path = self.path, .max_record = MAX_RECORD };
+    }
+
+    fn blockFailed(self: *CsvReader, e: anyerror) anyerror {
+        self.line_no = self.block.lines;
+        return switch (e) {
+            error.StreamBroke => self.readFailed(),
+            error.LineTooLong => self.lineTooLong(),
+            error.RecordTooLong => self.recordTooLong(self.line_no + 1),
+            else => e,
+        };
+    }
+
+    fn lineTooLong(self: *const CsvReader) anyerror {
+        return explainf(error.CsvRecordTooLong, "`{s}` line {d} is longer than {d} MiB — is it a CSV?", .{ self.path, self.line_no + 1, MAX_RECORD >> 20 });
+    }
+
+    fn recordTooLong(self: *const CsvReader, line: u64) anyerror {
+        return explainf(error.CsvRecordTooLong, "`{s}`: the record from line {d} runs past {d} MiB without closing its quote — is a quote left open?", .{ self.path, line, MAX_RECORD >> 20 });
     }
 
     /// `next`, each row's record span appended to `spans` (its start, then its end).
@@ -323,6 +381,7 @@ pub const CsvReader = struct {
                 line = at.text;
                 self.pending_i += 1;
             } else {
+                if (self.blocks == .yes) break;
                 if (self.stream_eof) {
                     if (!(try self.advance())) {
                         self.done = true;
@@ -379,6 +438,8 @@ pub const CsvReader = struct {
     }
 
     pub fn close(self: *CsvReader) void {
+        if (self.blocks == .yes) self.block.close();
+        self.blocks = .no;
         self.stream.close();
     }
 
@@ -415,7 +476,7 @@ pub const CsvReader = struct {
             const more = (try self.takePhysical()) orelse return unterminated(self.path, self.rec_line);
             quoted = quotesOpen(more, self.dialect.delim, true);
             if (self.join_buf.items.len + more.len >= MAX_RECORD)
-                return explainf(error.CsvRecordTooLong, "`{s}`: the record from line {d} runs past {d} MiB without closing its quote — is a quote left open?", .{ self.path, self.rec_line, MAX_RECORD >> 20 });
+                return self.recordTooLong(self.rec_line);
             try self.join_buf.append(self.eol);
             try self.join_buf.appendSlice(more);
         }
@@ -449,7 +510,7 @@ pub const CsvReader = struct {
                 error.StreamTooLong => {
                     const held = self.rdr.buffered();
                     if (self.long_buf.items.len + held.len >= MAX_RECORD)
-                        return explainf(error.CsvRecordTooLong, "`{s}` line {d} is longer than {d} MiB — is it a CSV?", .{ self.path, self.line_no + 1, MAX_RECORD >> 20 });
+                        return self.lineTooLong();
                     try self.long_buf.appendSlice(held);
                     self.rdr.toss(held.len);
                     continue;
@@ -741,6 +802,11 @@ pub const CsvSliceReader = struct {
     blind: bool = false,
     path: []const u8 = "",
     whole: []const u8 = "",
+    /// The lines of the file before `whole`, or before `data` when it is not given.
+    line_base: u64 = 0,
+    /// Whether the text goes on past `data`: a record it leaves open is not read, `pos`
+    /// staying where it starts.
+    partial: bool = false,
 
     pub fn next(self: *CsvSliceReader, arena: std.mem.Allocator) !?Batch {
         if (self.pos >= self.data.len) return null;
@@ -771,7 +837,10 @@ pub const CsvSliceReader = struct {
         while (rows < BATCH_ROWS and self.pos < self.data.len) {
             const rec = if (comments) scanDialect(self.data, self.pos, self.dialect) else scanRecord(self.data, self.pos, self.dialect.delim);
             const line = rec.line;
-            if (rec.open) return unterminated(self.path, self.lineOf(line));
+            if (rec.open) {
+                if (self.partial) break;
+                return unterminated(self.path, self.lineOf(line));
+            }
             self.pos = rec.next;
             if (comments and isComment(line, self.dialect)) continue;
             if (skipsBlank(line, if (one_column) 1 else 2)) continue;
@@ -790,12 +859,11 @@ pub const CsvSliceReader = struct {
 
     pub fn close(_: *CsvSliceReader) void {}
 
-    /// Counted only for an error message: a split file has no quoted newline, so its
-    /// newlines are its line breaks.
+    /// Counted only for an error message.
     fn lineOf(self: *const CsvSliceReader, line: []const u8) u64 {
         const base = if (self.whole.len > 0) self.whole else self.data;
         const off = @intFromPtr(line.ptr) -| @intFromPtr(base.ptr);
-        return std.mem.count(u8, base[0..@min(off, base.len)], "\n") + 1;
+        return self.line_base + std.mem.count(u8, base[0..@min(off, base.len)], "\n") + 1;
     }
 };
 
@@ -830,45 +898,6 @@ const TypeSniffer = struct {
     }
 };
 
-/// A record's quoting as its bytes go by, the one rule both readers and the append
-/// header cut records by: a quote opens a field only where a field starts, and
-/// inside one `""` is a quote.
-const Quoting = struct {
-    in_q: bool = false,
-    at_field: bool = true,
-
-    /// Steps over `s`, stopping at the first newline outside a quoted field, whose
-    /// index it returns; null when `s` holds none.
-    inline fn scan(self: *Quoting, s: []const u8, delim: u8) ?usize {
-        var i: usize = 0;
-        while (i < s.len) : (i += 1) {
-            const c = s[i];
-            if (c == '"') {
-                if (self.in_q) {
-                    if (i + 1 < s.len and s[i + 1] == '"') {
-                        i += 1;
-                        continue;
-                    }
-                    self.in_q = false;
-                } else if (self.at_field) {
-                    self.in_q = true;
-                }
-                self.at_field = false;
-            } else if (c == delim and !self.in_q) {
-                self.at_field = true;
-            } else if (c == '\n' and !self.in_q) {
-                return i;
-            } else {
-                self.at_field = false;
-            }
-        }
-        return null;
-    }
-};
-
-/// One record from `data[start]`, where the next begins, and whether it ends inside a
-/// quote the data never closes. A quoteless line ends at the next newline, found by
-/// two SIMD scans.
 /// `scanRecord` under dialect `d`: a comment ends at its line's end, whatever quotes
 /// it holds, a file's first after its byte order mark.
 fn scanDialect(data: []const u8, start: usize, d: Dialect) struct { line: []const u8, next: usize, open: bool = false } {
@@ -883,25 +912,51 @@ fn scanDialect(data: []const u8, start: usize, d: Dialect) struct { line: []cons
     return .{ .line = r.line, .next = r.next, .open = r.open };
 }
 
-fn scanRecord(data: []const u8, start: usize, delim: u8) struct { line: []const u8, next: usize, open: bool = false } {
-    if (std.mem.indexOfScalarPos(u8, data, start, '\n')) |nl| {
-        if (std.mem.indexOfScalar(u8, data[start..nl], '"') == null)
-            return .{ .line = trimCr(data[start..nl]), .next = nl + 1 };
+/// One record from `data[start]`, where the next begins, and whether it ends inside a
+/// quote the data never closes.
+pub fn scanRecord(data: []const u8, start: usize, delim: u8) struct { line: []const u8, next: usize, open: bool = false } {
+    var open = false;
+    var from = start;
+    while (std.mem.indexOfScalarPos(u8, data, from, '\n')) |nl| {
+        open = quotesOpen(data[from..nl], delim, open);
+        if (!open) return .{ .line = trimCr(data[start..nl]), .next = nl + 1 };
+        from = nl + 1;
     }
-    var q = Quoting{};
-    if (q.scan(data[start..], delim)) |off|
-        return .{ .line = trimCr(data[start .. start + off]), .next = start + off + 1 };
-    return .{ .line = trimCr(data[start..]), .next = data.len, .open = q.in_q };
+    return .{ .line = trimCr(data[start..]), .next = data.len, .open = quotesOpen(data[from..], delim, open) };
 }
+
+/// A record's quoting, from quote to quote, each found by SIMD: the one rule the readers,
+/// the cut of a stream into blocks and the append header go by. A quote opens a field only
+/// where a field starts, and inside one `""` is a quote.
+pub const QuoteScan = struct {
+    in_q: bool = false,
+    at: usize = 0,
+
+    /// Passes the next quote of `data`, returning where it is; null past the last, or at a
+    /// closing one that ends `data` when there is `more` to come, as it may be the first of
+    /// two.
+    pub inline fn next(self: *QuoteScan, data: []const u8, delim: u8, more: bool) ?usize {
+        const q = std.mem.indexOfScalarPos(u8, data, self.at, '"') orelse return null;
+        if (!self.in_q) {
+            self.in_q = q == 0 or data[q - 1] == delim or data[q - 1] == '\n';
+        } else if (q + 1 < data.len and data[q + 1] == '"') {
+            self.at = q + 2;
+            return q;
+        } else {
+            if (more and q + 1 == data.len) return null;
+            self.in_q = false;
+        }
+        self.at = q + 1;
+        return q;
+    }
+};
 
 /// Whether a quoted field is left open at the end of `line`, which starts inside one
 /// when `in_quote` (a continuation line), so a long record is scanned once, not once
-/// per line; a quoteless line is one SIMD scan (a byte walk capped the parse at
-/// ~75 MB/s).
+/// per line.
 fn quotesOpen(line: []const u8, delim: u8, in_quote: bool) bool {
-    const first_q = std.mem.indexOfScalar(u8, line, '"') orelse return in_quote;
-    var q = Quoting{ .in_q = in_quote, .at_field = !in_quote and (first_q == 0 or line[first_q - 1] == delim) };
-    _ = q.scan(line[first_q..], delim);
+    var q = QuoteScan{ .in_q = in_quote };
+    while (q.next(line, delim, false)) |_| {}
     return q.in_q;
 }
 

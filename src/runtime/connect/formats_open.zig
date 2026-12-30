@@ -129,6 +129,7 @@ const impls = struct {
                 return planErrT(env.diag, e, try msgfmt.allocPrint(env.arena, "could not open {s} `{s}` ({s})", .{ what, r.path, try pathFail(env.arena, r.path, e) }));
             };
             if (r.project) |p| try reader.project(p);
+            reader.threads = env.pipe.threads;
             return reader.source();
         }
 

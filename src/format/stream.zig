@@ -250,6 +250,12 @@ pub const Stream = struct {
         }
     }
 
+    /// Whether it reads a regular file on this machine, which never keeps a reader waiting.
+    pub fn isLocalFile(self: *const Stream) bool {
+        if (self.backend != .file) return false;
+        return (self.backend.file.file.stat() catch return false).kind == .file;
+    }
+
     fn decode(self: *Stream) !void {
         self.codec = splitCodec(self.name).codec;
         switch (self.codec) {
