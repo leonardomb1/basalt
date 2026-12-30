@@ -70,23 +70,15 @@ pub const ReadAhead = struct {
             self.mtx.unlock();
             if (quit) return;
             const block = self.blocks[i];
-            var n: usize = 0;
+            var w: Writer = .fixed(block);
             var end = false;
             var failed: ?anyerror = null;
-            while (n < block.len) {
-                const k = self.inner.readSliceShort(block[n..]) catch |e| {
-                    failed = e;
-                    end = true;
-                    break;
-                };
-                n += k;
-                if (n < block.len) {
-                    end = true;
-                    break;
-                }
-            }
+            while (!end and w.end < block.len) _ = self.inner.stream(&w, .limited(block.len - w.end)) catch |e| {
+                if (e != error.EndOfStream) failed = e;
+                end = true;
+            };
             self.mtx.lock();
-            self.lens[i] = n;
+            self.lens[i] = w.end;
             self.last[i] = end;
             if (failed) |e| self.err = e;
             self.full[i] = true;

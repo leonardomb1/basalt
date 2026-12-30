@@ -241,15 +241,18 @@ pub const Inflate = struct {
         r.seek -= discard_n;
     }
 
-    /// Decodes into the buffer past `end`; EndOfStream once the stream is done.
+    /// Decodes into the buffer past `end`; EndOfStream once the stream is done. What was
+    /// decoded before a failure is handed out first, the failure raised when more is asked
+    /// for, so a file cut short gives all it held.
     fn fillFn(r: *Reader) Reader.Error!void {
         const self: *Inflate = @alignCast(@fieldParentPtr("reader", r));
+        if (self.err != null) return error.ReadFailed;
         if (self.state == .end) return error.EndOfStream;
         if (r.buffer.len - r.end < out_slack + (16 << 10)) rebase(r, 0);
         const start = r.end;
         self.run() catch |e| {
             self.err = e;
-            return error.ReadFailed;
+            if (r.end == start) return error.ReadFailed;
         };
         if (r.end == start and self.state == .end) return error.EndOfStream;
     }
