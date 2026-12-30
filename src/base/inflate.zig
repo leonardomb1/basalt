@@ -1,14 +1,15 @@
 //! A DEFLATE decoder (RFC 1951) in a raw, gzip (RFC 1952) or zlib (RFC 1950)
 //! container, read as a `std.Io.Reader`, for `.gz` files, gzip Parquet pages and zip
-//! members. `std.compress.flate.Decompress` pulled its input a few bits at a time
-//! through the input reader and checked the CRC a byte at a time: 270 MB/s, against
-//! 1.5 GB/s for libdeflate on a gzipped TPC-H `lineitem.csv`.
+//! members. `std.compress.flate.Decompress` pulls its input a few bits at a time
+//! through the input reader and checks the CRC a byte at a time.
 //!
 //! This decodes as libdeflate does: a 64-bit bit buffer refilled with one unaligned
 //! 8-byte load, the bytes it takes past the bits it needs being the input's own
 //! next bytes, so a later refill ORs in the same values; a literal/length table of
-//! 11 bits and a distance table of 8, a longer code reaching a subtable; a match of
-//! distance 8 or more copied 8 bytes at a time, which the output's slack covers.
+//! 11 bits and a distance table of 8, a longer code reaching a subtable, an entry's
+//! count holding a length's or distance's extra bits too, so one shift takes both; up
+//! to three literals to a refill, and the next symbol looked up before a match is
+//! copied; a match copied in wide steps that the output's slack covers.
 //! The output is the reader's own buffer, its last 32 KiB kept across a rebase as
 //! the window a match reaches into, and the checksum runs over each decoded run at
 //! once (`base/crc32.zig`).
@@ -41,7 +42,7 @@ pub const history_len = 32 << 10;
 pub const buffer_len = history_len + (256 << 10);
 
 const max_match = 258;
-const out_slack = max_match + 16;
+const out_slack = max_match + 64;
 
 /// The most bytes DEFLATE decodes from one input byte: a 258-byte match in two
 /// bits, the bound zlib documents. A size declared past it cannot be decoded.
@@ -67,39 +68,61 @@ const pre_bits = 7;
 const litlen_len = 2342;
 const dist_len = 402;
 
-/// A table entry: `n` the bits a code takes (the main table's bits for a subtable
-/// link), `extra` the extra bits a length or distance reads (a subtable's bits for a
-/// link), `kind`, and `val` the literal, base or subtable offset.
+/// A table entry, laid out so the loop shifts by the whole of it and tests one bit: `n`
+/// the bits it takes, a length's or distance's extra bits among them (a subtable's entry
+/// takes those past the main table's); `code` those of the code alone, for a link the
+/// subtable's; `val` the literal, base or subtable offset. `special` marks what is no
+/// symbol to decode: the block's end, a link, and neither of the two for an invalid code.
 const Entry = packed struct(u32) {
-    n: u4 = 0,
-    extra: u4 = 0,
-    kind: Kind = .invalid,
-    _pad: u5 = 0,
-    val: u16 = 0,
+    n: u8 = 0,
+    code: u4 = 0,
+    _pad: u1 = 0,
+    end: bool = false,
+    link: bool = false,
+    special: bool = false,
+    val: u15 = 0,
+    literal: bool = false,
 
-    const Kind = enum(u3) { literal, length, end, link, invalid, sym };
+    const invalid: Entry = .{ .special = true };
+
+    /// A length or distance, its base and extra bits, `bb` the bits from the code on.
+    inline fn value(e: Entry, bb: u64) usize {
+        const w: u32 = @bitCast(e);
+        return (w >> 16) + @as(usize, @intCast(low(bb, e.n) >> @truncate(w >> 8)));
+    }
+
+    /// The entry a link leads to, `bb` the bits past the main table's.
+    inline fn sub(e: Entry, table: [*]const Entry, bb: u64) Entry {
+        return table[@as(usize, e.val) + @as(usize, @intCast(low(bb, e.code)))];
+    }
+
+    /// The `n` low bits of `bb`, fewer than 64.
+    inline fn low(bb: u64, n: u8) u64 {
+        return bb & ((@as(u64, 1) << @truncate(n)) - 1);
+    }
 };
 
-const length_base = [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+const length_base = [29]u15{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
 const length_extra = [29]u4{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
-const dist_base = [30]u16{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+const dist_base = [30]u15{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
 const dist_extra = [30]u4{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
 const pre_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
 
+/// A symbol's entry, `n` its extra bits alone.
 fn litlenEntry(sym: usize) Entry {
-    if (sym < 256) return .{ .kind = .literal, .val = @intCast(sym) };
-    if (sym == 256) return .{ .kind = .end };
-    if (sym - 257 < length_base.len) return .{ .kind = .length, .extra = length_extra[sym - 257], .val = length_base[sym - 257] };
-    return .{ .kind = .invalid };
+    if (sym < 256) return .{ .literal = true, .val = @intCast(sym) };
+    if (sym == 256) return .{ .special = true, .end = true };
+    if (sym - 257 < length_base.len) return .{ .n = length_extra[sym - 257], .val = length_base[sym - 257] };
+    return .invalid;
 }
 
 fn distEntry(sym: usize) Entry {
-    if (sym < dist_base.len) return .{ .kind = .length, .extra = dist_extra[sym], .val = dist_base[sym] };
-    return .{ .kind = .invalid };
+    if (sym < dist_base.len) return .{ .n = dist_extra[sym], .val = dist_base[sym] };
+    return .invalid;
 }
 
 fn preEntry(sym: usize) Entry {
-    return .{ .kind = .sym, .val = @intCast(sym) };
+    return .{ .literal = true, .val = @intCast(sym) };
 }
 
 /// The canonical code of `lens` laid into `table` with a main table of `bits`;
@@ -116,7 +139,7 @@ fn build(table: []Entry, lens: []const u8, bits: u4, comptime entryOf: fn (usize
         if (count[l] != 0) max = @intCast(l);
     }
     const main_len = @as(usize, 1) << bits;
-    @memset(table[0..main_len], .{});
+    if (left > 0) @memset(table[0..main_len], .invalid);
     if (max == 0) return true;
     if (left > 0 and max != 1) return false;
 
@@ -132,31 +155,33 @@ fn build(table: []Entry, lens: []const u8, bits: u4, comptime entryOf: fn (usize
         next[l] += 1;
     };
 
-    var sub_bits = [_]u4{0} ** (1 << litlen_bits);
-    for (lens, 0..) |l, s| if (l > bits) {
-        const r = reverse(codes[s], l);
-        const p = r & (main_len - 1);
-        sub_bits[p] = @max(sub_bits[p], @as(u4, @intCast(l - bits)));
-    };
-    var at = main_len;
-    for (0..main_len) |p| if (sub_bits[p] != 0) {
-        const size = @as(usize, 1) << sub_bits[p];
-        if (at + size > table.len) return false;
-        table[p] = .{ .kind = .link, .n = bits, .extra = sub_bits[p], .val = @intCast(at) };
-        @memset(table[at .. at + size], .{});
-        at += size;
-    };
+    if (max > bits) {
+        var sub_bits = [_]u4{0} ** (1 << litlen_bits);
+        for (lens, 0..) |l, s| if (l > bits) {
+            const r = reverse(codes[s], l);
+            const p = r & (main_len - 1);
+            sub_bits[p] = @max(sub_bits[p], @as(u4, @intCast(l - bits)));
+        };
+        var at = main_len;
+        for (0..main_len) |p| if (sub_bits[p] != 0) {
+            const size = @as(usize, 1) << sub_bits[p];
+            if (at + size > table.len) return false;
+            table[p] = .{ .special = true, .link = true, .n = bits, .code = sub_bits[p], .val = @intCast(at) };
+            at += size;
+        };
+    }
 
     for (lens, 0..) |l, s| if (l != 0) {
         var e = entryOf(s);
-        e.n = @intCast(l);
+        e.code = @intCast(if (l <= bits) l else l - bits);
+        e.n += e.code;
         const r = reverse(codes[s], l);
         if (l <= bits) {
             var i: usize = r;
             while (i < main_len) : (i += @as(usize, 1) << @intCast(l)) table[i] = e;
         } else {
             const link = table[r & (main_len - 1)];
-            const sb: u5 = link.extra;
+            const sb: u5 = link.code;
             const step = @as(usize, 1) << @intCast(l - bits);
             var i: usize = r >> bits;
             while (i < (@as(usize, 1) << sb)) : (i += step) table[link.val + i] = e;
@@ -499,8 +524,8 @@ pub const Inflate = struct {
         while (i < total) {
             try self.need(pre_bits);
             const e = pre[@intCast(self.bitbuf & ((1 << pre_bits) - 1))];
-            if (e.kind != .sym or e.n > self.bitsleft) return error.InvalidCode;
-            self.drop(e.n);
+            if (e.special or e.n > self.bitsleft) return error.InvalidCode;
+            self.drop(@intCast(e.n));
             const sym = e.val;
             if (sym < 16) {
                 lens[i] = @intCast(sym);
@@ -549,174 +574,181 @@ pub const Inflate = struct {
         }
     }
 
-    inline fn lookup(table: []const Entry, bb: u64, comptime tb: u4) Entry {
-        const e = table[@intCast(bb & ((1 << tb) - 1))];
-        if (e.kind != .link) return e;
-        return table[e.val + @as(usize, @intCast((bb >> tb) & ((@as(u64, 1) << e.extra) - 1)))];
-    }
-
-    /// Symbols until the block ends or the output nears full. The bit buffer, its
-    /// count and the input position live in locals: held in `self`, every byte
-    /// stored to the output could alias them, and each symbol reloaded them. A
-    /// refill comes when a literal or length and its extra bits (20) might not fit,
-    /// and again before a distance and its extra bits (28), so literals run several
-    /// to a refill.
+    /// Symbols until the block ends or the output nears full: by the fast loop where it
+    /// may run, by one checked symbol where the input at hand is short.
     fn huffman(self: *Inflate) Error!void {
         const r = &self.reader;
         const out = r.buffer;
-        var op = r.end;
         const op_end = out.len - out_slack;
-        var bb = self.bitbuf;
-        var bl = self.bitsleft;
-        var ip = self.ip;
-        var in = self.input.buffered();
-        defer {
-            r.end = op;
-            self.bitbuf = bb;
-            self.bitsleft = bl;
-            self.ip = ip;
-        }
-        {
-            // The fast loop: 16 bytes of input left cover both refills, so no symbol
-            // checks for the input's end; an invalid entry is neither a literal nor a
-            // length, so it still ends in an error.
-            var fb: u64 = bb;
-            var fl: u64 = bl;
-            defer {
-                bb = fb;
-                bl = @intCast(fl);
-            }
-            while (op < op_end and in.len - ip >= 16) {
-                fb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(fl);
-                ip += @intCast((63 - fl) >> 3);
-                fl |= 56;
-                var e = lookup(&self.litlen, fb, litlen_bits);
-                fb >>= e.n;
-                fl -= e.n;
-                if (e.kind == .literal) {
-                    out[op] = @truncate(e.val);
-                    op += 1;
-                    e = lookup(&self.litlen, fb, litlen_bits);
-                    fb >>= e.n;
-                    fl -= e.n;
-                    if (e.kind == .literal) {
-                        out[op] = @truncate(e.val);
-                        op += 1;
-                        continue;
-                    }
-                }
-                if (e.kind != .length) {
-                    if (e.kind != .end) return error.InvalidCode;
-                    self.state = .block;
-                    return;
-                }
-                const len: usize = e.val + @as(u32, @truncate(fb & ((@as(u64, 1) << e.extra) - 1)));
-                fb >>= e.extra;
-                fl -= e.extra;
-                fb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(fl);
-                ip += @intCast((63 - fl) >> 3);
-                fl |= 56;
-                e = lookup(&self.dist, fb, dist_bits);
-                if (e.kind != .length) return error.InvalidCode;
-                fb >>= e.n;
-                fl -= e.n;
-                const d: usize = e.val + @as(u32, @truncate(fb & ((@as(u64, 1) << e.extra) - 1)));
-                fb >>= e.extra;
-                fl -= e.extra;
-                if (d > op) return error.InvalidMatch;
-                copyMatch(out, op, d, len);
-                op += len;
-            }
-        }
-        while (op < op_end) {
-            if (bl < 20) {
-                if (in.len - ip >= 8) {
-                    bb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(bl);
-                    const n: u7 = (63 - bl) >> 3;
-                    ip += n;
-                    bl += n * 8;
-                } else {
-                    self.bitbuf = bb;
-                    self.bitsleft = bl;
-                    self.ip = ip;
-                    try self.refill(20);
-                    bb = self.bitbuf;
-                    bl = self.bitsleft;
-                    ip = self.ip;
-                    in = self.input.buffered();
-                }
-            }
-            var e = lookup(&self.litlen, bb, litlen_bits);
-            if (e.n > bl or e.n == 0) return if (e.n == 0) error.InvalidCode else error.EndOfStream;
-            bb >>= e.n;
-            bl -= e.n;
-            if (e.kind == .literal) {
-                out[op] = @intCast(e.val);
-                op += 1;
+        while (r.end < op_end) {
+            if (try self.fast(out, op_end)) return;
+            if (r.end >= op_end) return;
+            if (self.bitsleft < 20) try self.refill(20);
+            const s = try self.symbol(&self.litlen, litlen_bits);
+            if (s.e.literal) {
+                out[r.end] = @intCast(s.e.val);
+                r.end += 1;
                 continue;
             }
-            if (e.kind != .length) {
-                if (e.kind != .end) return error.InvalidCode;
+            if (s.e.end) {
                 self.state = .block;
                 return;
             }
-            if (e.extra > bl) return error.EndOfStream;
-            const len: usize = e.val + @as(u32, @truncate(bb & ((@as(u64, 1) << e.extra) - 1)));
-            bb >>= e.extra;
-            bl -= e.extra;
-            if (bl < 28) {
-                if (in.len - ip >= 8) {
-                    bb |= std.mem.readInt(u64, in[ip..][0..8], .little) << @intCast(bl);
-                    const n: u7 = (63 - bl) >> 3;
-                    ip += n;
-                    bl += n * 8;
-                } else {
-                    self.bitbuf = bb;
-                    self.bitsleft = bl;
-                    self.ip = ip;
-                    try self.refill(28);
-                    bb = self.bitbuf;
-                    bl = self.bitsleft;
-                    ip = self.ip;
-                    in = self.input.buffered();
-                }
-            }
-            e = lookup(&self.dist, bb, dist_bits);
-            if (e.kind != .length or e.n == 0) return error.InvalidCode;
-            if (e.n + @as(u7, e.extra) > bl) return error.EndOfStream;
-            bb >>= e.n;
-            bl -= e.n;
-            const d: usize = e.val + @as(u32, @truncate(bb & ((@as(u64, 1) << e.extra) - 1)));
-            bb >>= e.extra;
-            bl -= e.extra;
-            if (d > op) return error.InvalidMatch;
-            copyMatch(out, op, d, len);
-            op += len;
+            if (self.bitsleft < 28) try self.refill(28);
+            const d = (try self.symbol(&self.dist, dist_bits)).v;
+            if (d > r.end) return error.InvalidMatch;
+            copyMatch(out.ptr + r.end, d, s.v);
+            r.end += s.v;
         }
     }
 
-    /// A match of distance 8 or more takes its first 16 bytes in two words whatever
-    /// its length, the output's slack covering the bytes past it, and the rest a word
-    /// at a time; a word read from `s` never reaches past what is already written.
-    inline fn copyMatch(out: []u8, op: usize, d: usize, len: usize) void {
-        var s = op - d;
-        var t = op;
-        const end = op + len;
-        if (d >= 8) {
-            std.mem.writeInt(u64, out[t..][0..8], std.mem.readInt(u64, out[s..][0..8], .little), .little);
-            std.mem.writeInt(u64, out[t + 8 ..][0..8], std.mem.readInt(u64, out[s + 8 ..][0..8], .little), .little);
-            s += 16;
-            t += 16;
-            while (t < end) : ({
-                s += 8;
-                t += 8;
-            }) std.mem.writeInt(u64, out[t..][0..8], std.mem.readInt(u64, out[s..][0..8], .little), .little);
+    /// The next symbol of `table` and its value, checked against the bits there are.
+    fn symbol(self: *Inflate, table: []const Entry, comptime tb: u4) Error!struct { e: Entry, v: usize } {
+        var e = table[@intCast(Entry.low(self.bitbuf, tb))];
+        if (e.link) {
+            if (self.bitsleft < tb) return error.EndOfStream;
+            self.drop(tb);
+            e = e.sub(table.ptr, self.bitbuf);
+        }
+        if (e.special and !e.end) return error.InvalidCode;
+        if (e.n > self.bitsleft) return error.EndOfStream;
+        defer self.drop(@intCast(e.n));
+        return .{ .e = e, .v = e.value(self.bitbuf) };
+    }
+
+    /// The loop for where 24 bytes of input and the output's slack are left, enough for
+    /// its refills and copies, so no symbol checks for an end: true when the block did.
+    /// A refill leaves 56 bits at least, which hold two literals and a length (42) or
+    /// three literals (33), with those left the next look into a table needs; a distance
+    /// takes 28, and the next symbol is looked up before its match is copied. Only the
+    /// low byte of `fl` counts bits: a whole entry is subtracted from it.
+    noinline fn fast(self: *Inflate, out: []u8, op_end: usize) Error!bool {
+        const in = self.input.buffered();
+        if (self.reader.end >= op_end or in.len - self.ip < 24) return false;
+        var b: Bits = .{ .buf = self.bitbuf, .left = self.bitsleft, .p = in.ptr + self.ip };
+        const in_end = in.ptr + in.len - 24;
+        var op = out.ptr + self.reader.end;
+        const out_end = out.ptr + op_end;
+        defer {
+            self.reader.end = op - out.ptr;
+            self.bitbuf = b.buf;
+            self.bitsleft = @intCast(b.left & 0xff);
+            self.ip = b.p - in.ptr;
+        }
+        const litlen = &self.litlen;
+        const dist = &self.dist;
+        b.fill();
+        var e = b.peek(litlen, litlen_bits);
+        while (@intFromPtr(b.p) <= @intFromPtr(in_end) and @intFromPtr(op) < @intFromPtr(out_end)) {
+            var saved = b.take(e);
+            if (e.literal) {
+                op[0] = @truncate(e.val);
+                e = b.peek(litlen, litlen_bits);
+                saved = b.take(e);
+                if (!e.literal) {
+                    op += 1;
+                } else {
+                    op[1] = @truncate(e.val);
+                    e = b.peek(litlen, litlen_bits);
+                    saved = b.take(e);
+                    if (e.literal) {
+                        op[2] = @truncate(e.val);
+                        op += 3;
+                        e = b.peek(litlen, litlen_bits);
+                        b.fill();
+                        continue;
+                    }
+                    op += 2;
+                }
+            }
+            if (e.special) {
+                @branchHint(.unlikely);
+                if (e.link) {
+                    e = e.sub(litlen, b.buf);
+                    saved = b.take(e);
+                    if (e.literal) {
+                        op[0] = @truncate(e.val);
+                        op += 1;
+                        e = b.peek(litlen, litlen_bits);
+                        b.fill();
+                        continue;
+                    }
+                }
+                if (e.special) {
+                    if (!e.end) return error.InvalidCode;
+                    self.state = .block;
+                    return true;
+                }
+            }
+            const len = e.value(saved);
+            e = b.peek(dist, dist_bits);
+            if (b.left & 0xff < 28 + litlen_bits) b.fill();
+            if (e.special) {
+                @branchHint(.unlikely);
+                if (!e.link) return error.InvalidCode;
+                _ = b.take(e);
+                e = e.sub(dist, b.buf);
+                if (e.special) return error.InvalidCode;
+            }
+            const d = e.value(b.take(e));
+            if (d > op - out.ptr) return error.InvalidMatch;
+            e = b.peek(litlen, litlen_bits);
+            b.fill();
+            copyMatch(op, d, len);
+            op += len;
+        }
+        return false;
+    }
+
+    /// The fast loop's bit buffer. Only the low byte of `left` counts bits: a whole entry
+    /// is subtracted from it.
+    const Bits = struct {
+        buf: u64,
+        left: u32,
+        p: [*]const u8,
+
+        inline fn fill(b: *Bits) void {
+            b.buf |= std.mem.readInt(u64, b.p[0..8], .little) << @truncate(b.left);
+            b.p += 7;
+            b.p -= (b.left >> 3) & 7;
+            b.left |= 56;
+        }
+
+        inline fn peek(b: *const Bits, table: [*]const Entry, comptime tb: u4) Entry {
+            return table[@intCast(b.buf & ((1 << tb) - 1))];
+        }
+
+        /// Takes an entry's bits, returning the buffer as it was, which still holds the
+        /// extra ones.
+        inline fn take(b: *Bits, e: Entry) u64 {
+            const was = b.buf;
+            b.buf >>= @truncate(e.n);
+            b.left -%= @bitCast(e);
+            return was;
+        }
+    };
+
+    inline fn copyMatch(to: [*]u8, d: usize, len: usize) void {
+        var t = to;
+        var s = to - d;
+        const end = t + len;
+        if (d >= 16) {
+            while (true) {
+                inline for (0..2) |k| t[k * 16 ..][0..16].* = @as(@Vector(16, u8), s[k * 16 ..][0..16].*);
+                s += 32;
+                t += 32;
+                if (@intFromPtr(t) >= @intFromPtr(end)) break;
+            }
         } else if (d == 1) {
-            @memset(out[t..end], out[s]);
-        } else while (t < end) : ({
-            s += 1;
-            t += 1;
-        }) out[t] = out[s];
+            @memset(t[0..len], s[0]);
+        } else {
+            const step = if (d >= 8) 8 else d;
+            while (@intFromPtr(t) < @intFromPtr(end)) {
+                t[0..8].* = @as([8]u8, s[0..8].*);
+                s += step;
+                t += step;
+            }
+        }
     }
 };
 
@@ -868,5 +900,138 @@ test "a stream whose input comes a few bytes at a time decodes as it does whole,
             var out: std.Io.Writer.Allocating = .init(a);
             try testing.expectError(error.ReadFailed, d.reader.streamRemaining(&out.writer));
         };
+    };
+}
+
+/// A raw stream written symbol by symbol from code lengths a test chooses, for the codes
+/// zlib hardly ever writes.
+const TestStream = struct {
+    bytes: std.array_list.Managed(u8),
+    acc: u64 = 0,
+    n: u6 = 0,
+    litlen: [286]u8 = undefined,
+    dist: [30]u8 = undefined,
+
+    fn put(self: *TestStream, v: u64, n: usize) !void {
+        self.acc |= v << self.n;
+        self.n += @intCast(n);
+        while (self.n >= 8) : (self.n -= 8) {
+            try self.bytes.append(@truncate(self.acc));
+            self.acc >>= 8;
+        }
+    }
+
+    fn block(self: *TestStream, final: bool) !void {
+        try self.put(@intFromBool(final), 1);
+        try self.put(2, 2);
+        try self.put(self.litlen.len - 257, 5);
+        try self.put(self.dist.len - 1, 5);
+        try self.put(pre_order.len - 4, 4);
+        for (pre_order) |s| try self.put(if (s < 16) 4 else 0, 3);
+        for (self.litlen ++ self.dist) |l| try self.put(@bitReverse(@as(u4, @intCast(l))), 4);
+    }
+
+    /// Symbol `s`, whose canonical code follows those of the shorter ones and of the
+    /// symbols before it of its own length.
+    fn code(self: *TestStream, lens: []const u8, s: usize) !void {
+        var c: usize = 0;
+        for (lens, 0..) |l, i| if (l != 0 and (l < lens[s] or (l == lens[s] and i < s))) {
+            c += @as(usize, 1) << @intCast(lens[s] - l);
+        };
+        var i = lens[s];
+        while (i > 0) : (i -= 1) try self.put(c >> @intCast(i - 1) & 1, 1);
+    }
+
+    fn match(self: *TestStream, len: usize, len_extra: usize, d: usize, d_extra: usize) !void {
+        try self.code(&self.litlen, 257 + len);
+        try self.put(len_extra, length_extra[len]);
+        try self.code(&self.dist, d);
+        try self.put(d_extra, dist_extra[d]);
+    }
+};
+
+test "symbols of the longest codes one after another decode, literals, lengths and distances with every extra bit" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for (0..12) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const r = prng.random();
+        var s = TestStream{ .bytes = .init(a) };
+        var want = std.array_list.Managed(u8).init(a);
+        for (0..4) |b| {
+            var lit = [_]usize{ 'x', 0, 255, 'y', 'z', '0', 256, 257 + 28, 257 + 27, 257 + 26, 257 + 24, 257 + 23, 257 + 16, 257 + 8, 257, 257 + 7 };
+            var dist = [_]usize{ 29, 28, 27, 26, 25, 24, 20, 15, 11, 9, 8, 5, 4, 3, 1, 0 };
+            r.shuffle(usize, &lit);
+            r.shuffle(usize, &dist);
+            s.litlen = @splat(0);
+            s.dist = @splat(0);
+            for (lit, dist, 1..) |l, d, n| {
+                s.litlen[l] = @intCast(@min(n, 15));
+                s.dist[d] = @intCast(@min(n, 15));
+            }
+            try s.block(b == 3);
+            for (0..1500) |_| {
+                const sym = lit[r.uintLessThan(usize, 16)];
+                if (sym == 256) continue;
+                if (sym > 256) {
+                    const l = sym - 257;
+                    const d = dist[r.uintLessThan(usize, 16)];
+                    const le = r.int(u16) & ((@as(usize, 1) << @intCast(length_extra[l])) - 1);
+                    const de = r.int(u16) & ((@as(usize, 1) << @intCast(dist_extra[d])) - 1);
+                    if (dist_base[d] + de > want.items.len) continue;
+                    try s.match(l, le, d, de);
+                    for (0..length_base[l] + le) |_| try want.append(want.items[want.items.len - dist_base[d] - de]);
+                } else {
+                    try s.code(&s.litlen, sym);
+                    try want.append(@intCast(sym));
+                }
+            }
+            try s.code(&s.litlen, 256);
+        }
+        try s.put(0, 7);
+        var in: Reader = .fixed(s.bytes.items);
+        var d = Inflate.init(&in, .raw, try a.alloc(u8, buffer_len));
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try d.reader.streamRemaining(&out.writer);
+        try testing.expectEqual(want.items.len, out.written().len);
+        try testing.expect(std.mem.eql(u8, want.items, out.written()));
+    }
+}
+
+test "a distance code of a single symbol refuses the bit it leaves out, whatever the block before had there" {
+    const testing = std.testing;
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_]usize{ 0, 1 }) |bit| for ([_]usize{ 0, 64 }) |after| {
+        var s = TestStream{ .bytes = .init(a), .litlen = @splat(0), .dist = @splat(0) };
+        s.litlen['x'] = 1;
+        s.litlen[256] = 2;
+        s.litlen[257] = 2;
+        s.dist[0] = 1;
+        s.dist[1] = 1;
+        try s.block(false);
+        for (0..4) |_| try s.code(&s.litlen, 'x');
+        try s.code(&s.litlen, 256);
+        s.dist[1] = 0;
+        try s.block(true);
+        try s.code(&s.litlen, 257);
+        try s.put(bit, 1);
+        try s.code(&s.litlen, 256);
+        try s.put(0, 7);
+        try s.bytes.appendNTimes(0, after);
+        var in: Reader = .fixed(s.bytes.items);
+        var d = Inflate.init(&in, .raw, try a.alloc(u8, buffer_len));
+        var out: std.Io.Writer.Allocating = .init(a);
+        if (bit == 0) {
+            _ = try d.reader.streamRemaining(&out.writer);
+            try testing.expectEqualStrings("xxxxxxx", out.written());
+        } else {
+            try testing.expectError(error.ReadFailed, d.reader.streamRemaining(&out.writer));
+            try testing.expectEqual(error.InvalidCode, d.err.?);
+        }
     };
 }
