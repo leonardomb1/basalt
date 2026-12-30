@@ -185,6 +185,9 @@ one that gives another value each time it is read (`random()`) is refused: compu
 in a derived table or CTE. Under `GROUP BY` an item reads the aliases of keys and
 aggregates (`SUM(x) AS s, s * 2 AS twice`).
 
+Inside an aggregate a name is the input's column, if the input has one: `SELECT
+abs(v) AS v, SUM(v) ... GROUP BY 1` sums the column `v`, as in SQL.
+
 `GROUP BY`, `ORDER BY` and `HAVING` may repeat an expression instead of its alias:
 it binds to the one column the projection already produced when it is the same
 expression — same columns, same literals to the letter, spacing and keyword case

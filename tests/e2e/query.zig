@@ -1233,6 +1233,63 @@ test "GROUP BY two tables' columns of one name keeps them apart wherever the que
     };
 }
 
+test "a column of one table is never read as another's of its name, nor as an alias of its name, by an aggregate, a window or a sort" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "x.csv", .data = "a,b,v\n1,1,1\n2,2,2\n3,3,3\n4,4,4\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "y.csv", .data = "a,c,b,v\n10,1,5,10\n20,2,6,20\n30,3,7,30\n" });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const cases = [_]struct { q: []const u8, want: []const u8 }{
+        .{ .q = "SELECT b % 2 AS v, sum(v) AS s FROM '$B/x.csv' GROUP BY 1 ORDER BY 1", .want = "v,s\n0,6\n1,4\n" },
+        .{ .q = "SELECT b % 2 AS v, sum(x.v) AS s FROM '$B/x.csv' x GROUP BY 1 ORDER BY 1", .want = "v,s\n0,6\n1,4\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.a) AS s1, sum(x.a) AS s0 $F GROUP BY 1 ORDER BY 1", .want = "k,s1,s0\n0,20,2\n1,40,4\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.v) AS s1, sum(x.v) AS s0 $F GROUP BY 1 ORDER BY 1", .want = "k,s1,s0\n0,20,2\n1,40,4\n" },
+        .{ .q = "SELECT y.a, sum(x.a) AS s, y.b % 2 AS k $F GROUP BY 1, 3 ORDER BY 1", .want = "a,s,k\n10,1,1\n20,2,0\n30,3,1\n" },
+        .{ .q = "SELECT y.b % 2 AS a, sum(x.a) AS s $F GROUP BY 1 ORDER BY 1", .want = "a,s\n0,2\n1,4\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.a) AS s1 $F GROUP BY 1 HAVING sum(x.a) > 2 ORDER BY 1", .want = "k,s1\n1,40\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.a + x.a) AS s $F GROUP BY 1 ORDER BY 1", .want = "k,s\n0,22\n1,44\n" },
+        .{ .q = "SELECT y.b % 2 AS k, max(y.a) AS s, count(DISTINCT x.a) AS d, min(x.a) AS m $F GROUP BY ROLLUP(y.b % 2) ORDER BY 1 NULLS LAST", .want = "k,s,d,m\n0,20,1,2\n1,30,2,1\n,30,3,1\n" },
+        .{ .q = "SELECT y.b % 2 AS k, arg_max(y.a, x.a) AS s, arg_max(x.a, y.a) AS t $F GROUP BY 1 ORDER BY 1", .want = "k,s,t\n0,20,2\n1,30,3\n" },
+        .{ .q = "SELECT y.a, x.a, sum(x.a) OVER (ORDER BY y.a) AS w $F ORDER BY 1", .want = "a,a_r,w\n10,1,1\n20,2,3\n30,3,6\n" },
+        .{ .q = "SELECT x.a, y.a, y.a + x.a AS t, row_number() OVER (ORDER BY x.a DESC) AS w $F ORDER BY 1", .want = "a,a_r,t,w\n1,10,11,3\n2,20,22,2\n3,30,33,1\n" },
+        .{ .q = "SELECT y.b, row_number() OVER (ORDER BY y.a) AS w $F ORDER BY x.b DESC", .want = "b,w\n7,3\n6,2\n5,1\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.b) AS s1, count(*) AS n $F GROUP BY 1, x.b ORDER BY 2", .want = "k,s1,n\n1,5,1\n0,6,1\n1,7,1\n" },
+        .{ .q = "SELECT b % 2 AS q, sum(q) AS s FROM '$B/x.csv' GROUP BY 1 ORDER BY 1", .want = "q,s\n0,0\n1,2\n" },
+        .{ .q = "SELECT b % 2 AS v, max(v) - min(v) AS r FROM '$B/x.csv' GROUP BY 1 HAVING sum(v) > 4 ORDER BY sum(v) DESC", .want = "v,r\n0,2\n" },
+        .{ .q = "SELECT b % 2 AS v, count(*) AS n FROM '$B/x.csv' GROUP BY 1 ORDER BY sum(v) DESC", .want = "v,n\n0,2\n1,2\n" },
+        .{ .q = "SELECT b % 2 AS v, sum(v) AS s, sum(sum(v)) OVER () AS t FROM '$B/x.csv' GROUP BY 1 ORDER BY 1", .want = "v,s,t\n0,6,10\n1,4,10\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(y.v) AS s1 $F GROUP BY 1 ORDER BY sum(x.v) DESC", .want = "k,s1\n1,40\n0,20\n" },
+        .{ .q = "SELECT y.b % 2 AS k, sum(c) AS s $F GROUP BY 1 ORDER BY 1", .want = "k,s\n0,2\n1,4\n" },
+        .{ .q = "SELECT y.a, row_number() OVER (ORDER BY y.c) AS w FROM (SELECT a, 5 - a AS r FROM '$B/x.csv') x JOIN (SELECT 100 - a AS a, c FROM '$B/y.csv') y ON y.c = x.a ORDER BY x.a DESC", .want = "a,w\n70,3\n80,2\n90,1\n" },
+        .{ .q = "SELECT x.a, row_number() OVER (ORDER BY y.c) AS w FROM '$B/x.csv' x JOIN (SELECT 100 - a AS a, c FROM '$B/y.csv') y ON y.c = x.a ORDER BY y.a", .want = "a,w\n3,3\n2,2\n1,1\n" },
+        .{ .q = "SELECT y.a, row_number() OVER (ORDER BY y.c) AS w FROM '$B/x.csv' x JOIN (SELECT 100 - a AS a, c FROM '$B/y.csv') y ON y.c = x.a ORDER BY x.a * -1", .want = "a,w\n70,3\n80,2\n90,1\n" },
+        .{ .q = "SELECT y.a % 20 AS v, y.v AS b, sum(y.v) AS s $F GROUP BY y.a % 20, y.v ORDER BY 2", .want = "v,b,s\n10,10,10\n0,20,20\n10,30,30\n" },
+        .{ .q = "SELECT v AS k, a % 3 AS v, sum(v) AS s FROM '$B/x.csv' GROUP BY v, a % 3 ORDER BY 1", .want = "k,v,s\n1,1,1\n2,2,2\n3,0,3\n4,1,4\n" },
+        .{ .q = "SELECT v AS k, a % 3 AS v, sum(v) AS s FROM '$B/x.csv' GROUP BY a % 3, v ORDER BY 1", .want = "k,v,s\n1,1,1\n2,2,2\n3,0,3\n4,1,4\n" },
+        .{ .q = "SELECT x.b % 2 AS a, x.a AS v, sum(x.a) AS s $F GROUP BY 1, 2 ORDER BY 2", .want = "a,v,s\n1,1,1\n0,2,2\n1,3,3\n" },
+        .{ .q = "SELECT y.v AS v, count(*) AS n, sum(x.v) AS s $F GROUP BY 1 ORDER BY 1 DESC", .want = "v,n,s\n30,1,3\n20,1,2\n10,1,1\n" },
+    };
+    for (cases) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const from = try std.mem.replaceOwned(u8, alloc, c.q, "$F", "FROM '$B/x.csv' x JOIN '$B/y.csv' y ON y.c = x.a");
+        defer alloc.free(from);
+        const q = try std.mem.replaceOwned(u8, alloc, from, "$B", base);
+        defer alloc.free(q);
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q });
+        defer alloc.free(script);
+        errdefer std.debug.print("query: {s}\n", .{c.q});
+        const out = try runScriptOpts(alloc, &tmp, script, .{ .threads = threads });
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(c.want, out);
+    };
+    for ([_][2][]const u8{ .{ "sum(v)", "column reference `v` is ambiguous" }, .{ "sum(x.c)", "unknown column `x.c`" } }) |r| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS SELECT y.b % 2 AS k, {s} AS s FROM '$B/x.csv' x JOIN '$B/y.csv' y ON y.c = x.a GROUP BY 1;", .{r[0]});
+        defer alloc.free(script);
+        try expectRefusedAlike(alloc, &tmp, script, r[1]);
+    }
+}
+
 test "join: an ON with no `=` key runs as a nested-loop or range join, of any kind" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
