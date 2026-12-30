@@ -1276,7 +1276,9 @@ fn fileSide(rst: []const ast.Stage) bool {
 /// The columns `rest` reads from what `pre` leaves, as select items written the way
 /// `rest` names them, so `o.o_orderdate` keeps its side. A name qualified by a join in
 /// `rest` is that join's; a bare one is kept when a read of `pre` has it and dropped
-/// when only a read of `rest` does. Null when `rest` reads every column or a bare
+/// when only a read of `rest` does. Bare names come before the qualified: `a` and `x.a`
+/// are both a column `a` of the rows held, where a bare name is the first of its name,
+/// `x.a` the one that came from `x`. Null when `rest` reads every column or a bare
 /// name's side cannot be told from the files.
 fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]const ast.SelectItem {
     var quals = std.array_list.Managed(ast.QualName).init(env.arena);
@@ -1320,8 +1322,9 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
 
     var seen = std.StringHashMap(void).init(env.arena);
     var out = std.array_list.Managed(ast.SelectItem).init(env.arena);
-    next: for (quals.items) |q| {
-        if (q.parts.len > 1) {
+    for ([_]bool{ true, false }) |bare| next: for (quals.items) |q| {
+        if (bare != (q.parts.len == 1)) continue;
+        if (!bare) {
             for (later.items) |a| if (std.ascii.eqlIgnoreCase(a, q.parts[0])) continue :next;
         } else {
             if (made.contains(q.parts[0])) continue;
@@ -1337,7 +1340,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
         const key = try std.mem.join(env.arena, ".", q.parts);
         if ((try seen.getOrPut(key)).found_existing) continue;
         try out.append(.{ .field = q });
-    }
+    };
     if (out.items.len == 0) return null;
     return try out.toOwnedSlice();
 }

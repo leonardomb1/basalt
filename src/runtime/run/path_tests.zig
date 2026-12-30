@@ -877,6 +877,34 @@ fn heldBy(a: std.mem.Allocator, printed: []const u8) ![]const u8 {
     return out.items;
 }
 
+test "rows held in memory before a turned join or a semi join keep each table's column of a shared name its own, whichever the query names first" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    for ([_][]const u8{ "x.parquet", "y.parquet", "big.parquet" }, [_]usize{ 40_000, 3_000, 300_000 }) |n, rows|
+        try writeParquet(a, try std.fs.path.join(a, &.{ base, n }), rows, 10_000);
+    const pair = "'$B/x.parquet' x JOIN (SELECT id * 10 AS id, id AS k, g, v FROM '$B/y.parquet') y ON x.id = y.k ";
+    const over_big = pair ++ "JOIN '$B/big.parquet' b ON b.id = y.k";
+    const semis = pair ++ "WHERE y.id IN (SELECT id FROM '$B/big.parquet' WHERE v < 9) AND x.id IN (SELECT id FROM '$B/big.parquet' WHERE v < 4)";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT SUM(x.id) AS xs, SUM(y.id) AS ys, COUNT(*) AS n FROM " ++ over_big, "xs,ys,n\n4498500,44985000,3000\n" },
+        .{ "SELECT SUM(y.id) AS ys, SUM(x.id) AS xs, COUNT(*) AS n FROM " ++ over_big, "ys,xs,n\n44985000,4498500,3000\n" },
+        .{ "SELECT y.id % 20 AS k, MAX(x.id) AS xm, MAX(y.id) AS ym FROM " ++ over_big ++ " GROUP BY 1 ORDER BY 1", "k,xm,ym\n0,2998,29980\n10,2999,29990\n" },
+        .{ "SELECT SUM(y.id) AS ys, SUM(x.id) AS xs, COUNT(*) AS n FROM " ++ semis, "ys,xs,n\n17958000,1795800,1200\n" },
+        .{ "SELECT SUM(x.id) AS xs, SUM(y.id) AS ys, COUNT(*) AS n FROM " ++ semis, "xs,ys,n\n1795800,17958000,1200\n" },
+    }) |c| for ([_]usize{ 1, 4 }) |threads| {
+        errdefer std.debug.print("-j{d} {s}\n", .{ threads, c[0] });
+        const q = try std.mem.replaceOwned(u8, a, c[0], "$B", base);
+        const printed = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "EXPLAIN ANALYZE LOAD INTO '{s}/never.csv' AS {s};", .{ base, q }), threads, true);
+        try testing.expect(std.mem.indexOf(u8, printed, "read into memory first") != null);
+        _ = try printedBy(a, tmp.dir, try msgfmt.allocPrint(a, "LOAD INTO '{s}/out.csv' AS {s};", .{ base, q }), threads, false);
+        try testing.expectEqualStrings(c[1], try tmp.dir.readFileAlloc(a, "out.csv", 1 << 10));
+    };
+}
+
 test "a join written with bare names, its keys in the WHERE or not, holds the sides the one with every name written out does and gives its rows" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
