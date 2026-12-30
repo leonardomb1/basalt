@@ -205,6 +205,26 @@ pub const rusage = !wasm;
 /// Linux's per-process I/O counters, `/proc/self/io`.
 pub const procfs = builtin.target.os.tag == .linux;
 
+/// The open files the process's table has room for from the start: a file a partition and
+/// lane of a join past `--op-memory`, for as many lanes as a large machine has.
+const files_at_start = 4096;
+
+/// Makes room for `files_at_start` open files, or as many as the process may have, while it
+/// has one thread. Linux doubles the table as files open, and once threads share it each
+/// time waits until none can be reading the old one, holding up every thread that opens a
+/// file meanwhile. What fails here leaves the table to grow as it would.
+pub fn reserveFiles() void {
+    if (comptime builtin.target.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const limit = std.posix.getrlimit(.NOFILE) catch return;
+    const made = linux.eventfd(0, linux.EFD.CLOEXEC);
+    if (linux.E.init(made) != .SUCCESS) return;
+    const fd: i32 = @intCast(made);
+    defer _ = linux.close(fd);
+    const high = linux.fcntl(fd, linux.F.DUPFD, @min(files_at_start, limit.cur) -| 1);
+    if (linux.E.init(high) == .SUCCESS) _ = linux.close(@intCast(high));
+}
+
 /// Linux's Landlock, which a process confines its own files with (`landlock.zig`).
 pub const landlock = builtin.target.os.tag == .linux;
 
@@ -320,4 +340,27 @@ test "readBytes counts a file's bytes as the process reads them, not its own, an
     for (0..1_000_000) |i| x +%= i *% i;
     std.mem.doNotOptimizeAway(x);
     try std.testing.expect(cpuMicros().? >= t0);
+}
+
+test "reserveFiles leaves room for the files it says and none of them open" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const open = struct {
+        fn count() !usize {
+            var dir = try std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true });
+            defer dir.close();
+            var it = dir.iterate();
+            var n: usize = 0;
+            while (try it.next()) |_| n += 1;
+            return n;
+        }
+    };
+    const before = try open.count();
+    reserveFiles();
+    try std.testing.expectEqual(before, try open.count());
+    var buf: [4096]u8 = undefined;
+    const status = try std.fs.cwd().readFile("/proc/self/status", &buf);
+    const key = "FDSize:";
+    const rest = status[(std.mem.indexOf(u8, status, key) orelse return error.SkipZigTest) + key.len ..];
+    const room = try std.fmt.parseInt(u64, std.mem.trim(u8, rest[0..std.mem.indexOfScalar(u8, rest, '\n').?], " \t"), 10);
+    try std.testing.expect(room >= @min(files_at_start, (try std.posix.getrlimit(.NOFILE)).cur));
 }

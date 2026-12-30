@@ -17,6 +17,7 @@ pub fn main() !void {
     };
     const gpa = if (builtin.mode == .Debug) debug_gpa.allocator() else root.pagecache.process;
     var failed: ?anyerror = null;
+    platform.reserveFiles();
     root.landlock.host.begin();
     const t = platform.spawn(.{ .stack_size = query_stack }, runCli, .{ gpa, &failed }) catch {
         root.landlock.host.end();

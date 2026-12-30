@@ -12,6 +12,7 @@ import re
 import signal
 import tempfile
 import threading
+import resource
 import subprocess
 import sys
 import time
@@ -976,6 +977,23 @@ def capped_reads(binary):
     k4.close()
 
 
+def file_table(binary):
+    """The table of open files is as large as it gets before the kernel has threads: grown
+    later, each time holds up every lane that opens a file."""
+    if not os.path.exists("/proc/self/status"):
+        return
+    k = Kernel(binary)
+    try:
+        k.run("SELECT 1 AS a;")
+        with open(f"/proc/{k.p.pid}/status") as f:
+            room = next(int(ln.split()[1]) for ln in f if ln.startswith("FDSize:"))
+    finally:
+        k.close()
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    want = 4096 if soft == resource.RLIM_INFINITY else min(4096, soft)
+    report("room for open files from the start", room >= want, f"{room} of {want}")
+
+
 def run_limits(binary):
     """`timeout_ms` and `max_scan_bytes` cancel a run past its deadline or once it has
     read that many bytes, as a `cancel` does, and its status names the limit."""
@@ -1564,6 +1582,7 @@ def main(binary):
     byte_cap(binary)
     capped_reads(binary)
     run_limits(binary)
+    file_table(binary)
 
     print(f"==> kernel: {passed} passed, {failed} failed")
     return 1 if failed else 0
