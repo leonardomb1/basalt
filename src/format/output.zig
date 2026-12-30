@@ -10,7 +10,8 @@
 //! replaced meanwhile fails rather than report rows that went to the old one; an upload is never committed, so its
 //! staged blocks or multipart parts stay invisible. A local file this opened is
 //! synced to disk before `finish` closes it, and before its `.part` is renamed over
-//! the target, so a crash after the rename cannot leave the target torn.
+//! the target, so a crash after the rename cannot leave the target torn. The disk is
+//! put to work on it as it is written (`early`), or the sync would wait for all of it.
 
 const std = @import("std");
 const platform = @import("../base/platform.zig");
@@ -46,6 +47,42 @@ pub const Output = struct {
     end: u64 = 0,
     appending: bool = false,
     path: []const u8 = "",
+    /// Where the bytes of the local file the disk was not yet put to work on begin.
+    unsent: u64 = 0,
+
+    /// The bytes gathered before the disk is put to work on them.
+    const early_bytes = if (@import("builtin").is_test) 256 << 10 else 8 << 20;
+
+    /// The file writer's own, with `sendEarly` after each write.
+    const early: std.Io.Writer.VTable = blk: {
+        var v = std.fs.File.Writer.initInterface(&.{}).vtable.*;
+        v.drain = drainEarly;
+        v.sendFile = sendFileEarly;
+        break :blk v;
+    };
+
+    fn ofFile(io_w: *std.Io.Writer) *Output {
+        const fw: *std.fs.File.Writer = @alignCast(@fieldParentPtr("interface", io_w));
+        return @alignCast(@fieldParentPtr("fw", fw));
+    }
+
+    fn drainEarly(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const n = try std.fs.File.Writer.drain(io_w, data, splat);
+        ofFile(io_w).sendEarly();
+        return n;
+    }
+
+    fn sendFileEarly(io_w: *std.Io.Writer, from: *std.fs.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
+        const n = try std.fs.File.Writer.sendFile(io_w, from, limit);
+        ofFile(io_w).sendEarly();
+        return n;
+    }
+
+    fn sendEarly(self: *Output) void {
+        if (self.fw.pos < self.unsent + early_bytes) return;
+        platform.startWriting(self.fw.file, self.unsent, self.fw.pos - self.unsent);
+        self.unsent = self.fw.pos;
+    }
 
     const Backend = union(enum) {
         file: std.fs.File,
@@ -70,11 +107,13 @@ pub const Output = struct {
             if (std.fs.path.dirname(path)) |d| try std.fs.cwd().makePath(d);
             self.backend = .{ .file = if (mode == .append) try std.fs.cwd().createFile(path, .{ .truncate = false, .read = true }) else try self.part.create(path) };
             self.fw = self.backend.file.writer(&self.buf);
+            if (platform.posix_fs) self.fw.interface.vtable = &early;
             if (mode == .append) {
                 errdefer self.backend.file.close();
                 self.end = try self.backend.file.getEndPos();
                 self.appending = true;
                 self.path = path;
+                self.unsent = self.end;
                 try self.fw.seekTo(self.end);
             }
         }
@@ -298,4 +337,28 @@ test "a local file in folders that do not exist yet makes them" {
     try o.writer().writeAll("id\n1\n");
     try o.finish();
     try std.testing.expectEqualStrings("id\n1\n", try tmp.dir.readFileAlloc(a, "out/day=1/t.csv", 1 << 10));
+}
+
+test "the disk is put to work on a local file as it is written, whole or appended to, and the bytes are those written" {
+    if (comptime !platform.posix_fs) return error.SkipZigTest;
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "out.bin" });
+    const chunk = try a.alloc(u8, 100 << 10);
+    for (chunk, 0..) |*b, i| b.* = @truncate(i *% 31);
+    const whole = 9 * chunk.len;
+    for ([_]driver.FileMode{ .truncate, .append }, 0..) |mode, before| {
+        const o = try Output.open(a, path, "", mode);
+        const from = before * whole;
+        try std.testing.expectEqual(@as(u64, from), o.unsent);
+        for (0..9) |_| try o.writer().writeAll(chunk);
+        try std.testing.expect(o.unsent >= from + whole - Output.early_bytes - chunk.len and o.unsent <= from + whole);
+        try o.finish();
+    }
+    const got = try tmp.dir.readFileAlloc(a, "out.bin", 4 * whole);
+    try std.testing.expectEqual(2 * whole, got.len);
+    for (0..18) |i| try std.testing.expectEqualSlices(u8, chunk, got[i * chunk.len ..][0..chunk.len]);
 }

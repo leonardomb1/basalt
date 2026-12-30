@@ -181,6 +181,17 @@ pub fn syncFile(f: std.fs.File) std.fs.File.SyncError!void {
     return f.sync();
 }
 
+/// Linux's `SYNC_FILE_RANGE_WRITE`.
+const sync_file_range_write = 2;
+
+/// Has the system start writing `len` bytes of `f` from `at` to its disk, not waiting for
+/// them: a hint, which leaves a sync after it to be asked for and less for it to wait on.
+/// Nothing where the system has no such call or `f` lies on no disk.
+pub fn startWriting(f: std.fs.File, at: u64, len: u64) void {
+    if (comptime builtin.target.os.tag != .linux or @sizeOf(usize) != 8) return;
+    _ = std.os.linux.syscall4(.sync_file_range, @bitCast(@as(isize, f.handle)), at, len, sync_file_range_write);
+}
+
 /// `std.posix.fsync` of a directory, so a rename in it survives a crash.
 pub fn syncDir(fd: std.posix.fd_t) std.posix.SyncError!void {
     if (comptime !posix_fs) return;
