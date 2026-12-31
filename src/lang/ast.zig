@@ -721,7 +721,8 @@ pub fn anyExpr(e: *const Expr, ctx: anytype, comptime pred: fn (@TypeOf(ctx), *c
 /// the columns resolve: one side each makes a computed key, named `left_name` and
 /// `right_name` on the side that computes it; both on one side make a filter. A
 /// value with a column qualified by a left table's name (`a_left`, `b_left`) is
-/// the left side's.
+/// the left side's, and a `b` written with the joined table's alone (`b_right`, the
+/// name taken off) the right side's.
 pub const DeferredKey = struct {
     a: *Expr,
     b: *Expr,
@@ -730,6 +731,7 @@ pub const DeferredKey = struct {
     pos: Pos,
     a_left: bool = false,
     b_left: bool = false,
+    b_right: bool = false,
     /// The WHERE equality this key came from (`FROM a, b WHERE a.k = b.k`), over both
     /// sides as written: the condition each pair is tested by when the hash cannot
     /// compare the two values (a DATE with a TIMESTAMP). Null for an ON's key.
@@ -767,11 +769,10 @@ pub const Join = struct {
         return self.kind != .cross and self.asof == null and self.left_keys.len == 0 and self.deferred.len == 0;
     }
 
-    /// Whether key pair `i` is loose: its side is known only once each side's
-    /// columns are, so either name may be either side's.
-    pub fn looseKey(self: Join, i: usize) bool {
-        const p = if (i < self.pins.len) self.pins[i] else KeyPin{};
-        return !p.left and !p.right;
+    /// Which names of key pair `i` a qualifier placed. One it did not may be either
+    /// side's until each side's columns are known.
+    pub fn pin(self: Join, i: usize) KeyPin {
+        return if (i < self.pins.len) self.pins[i] else .{};
     }
 
     pub fn rightStages(self: Join, arena: std.mem.Allocator, stages: []const Stage) ![]const Stage {

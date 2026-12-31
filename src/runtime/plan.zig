@@ -150,6 +150,7 @@ pub fn chainOps(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, recs: []const analyz
 /// position counts them, so it needs them all.
 pub fn projectedColumns(env: *Env, stages: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env.arena, null);
+    w.checked = true;
     return w.walk(stages);
 }
 
@@ -174,14 +175,15 @@ pub fn readProjection(env: *Env, rd: ast.Read, hints: []const ast.Hint, after: [
 }
 
 /// The names a join and the stages after it (`after`) may take from its right side:
-/// its keys (both names of a loose pair) and every name its ON uses, then what the rest uses that is the side's
-/// (qualified by its alias) or could be (unqualified, a clash's `_r` suffix also read
-/// as the bare name). Null when the rest keeps every column or cannot be read.
+/// its keys (a pair's left name too, written without its table) and every name its ON
+/// uses, then what the rest uses that is the side's (qualified by its alias) or could be
+/// (unqualified, a clash's `_r` suffix also read as the bare name). Null when the rest
+/// keeps every column or cannot be read.
 pub fn rightNeeds(env: *Env, j: ast.Join, after: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env.arena, if (j.alias.len > 0) j.alias else j.binding);
     for (j.right_keys, 0..) |q, i| {
         try w.key(q);
-        if (j.looseKey(i)) try w.key(j.left_keys[i]);
+        if (!j.pin(i).left) try w.key(j.left_keys[i]);
     }
     if (j.asof) |a| try w.key(a.right);
     for (j.deferred) |d| {
@@ -203,6 +205,9 @@ const Needs = struct {
     made: std.StringHashMap(void),
     joined: bool = false,
     whole_row: bool = false,
+    /// Whether the columns a join only checks for (`Join.own_cols`) are taken too, as a
+    /// condition folded away leaves one that nothing else reads.
+    checked: bool = false,
 
     fn init(arena: std.mem.Allocator, own: ?[]const u8) Needs {
         return .{
@@ -274,12 +279,13 @@ const Needs = struct {
                 .join => |j| {
                     for (j.left_keys, 0..) |q, i| {
                         try self.key(q);
-                        if (j.looseKey(i)) try self.key(j.right_keys[i]);
+                        if (!j.pin(i).right) try self.key(j.right_keys[i]);
                     }
                     if (j.asof) |a| try self.key(a.left);
+                    if (self.checked) for (j.own_cols) |q| try self.key(q);
                     for (j.deferred) |d| {
                         try self.expr(d.a);
-                        try self.expr(d.b);
+                        if (!d.b_right) try self.expr(d.b);
                         try self.made.put(d.left_name, {});
                         try self.made.put(d.right_name, {});
                     }
@@ -360,9 +366,9 @@ const Needs = struct {
 /// output) or when two of its items share a name, which a drop would rename. A
 /// computed column that may fail on a row is kept, so a run that failed on it still
 /// fails. A window's functions are dropped alike, and a window left with none goes
-/// (`windowKept`). The first join's own columns keep only what the read before it still takes
-/// (`Needs`, as `projectedColumns` narrows that read), so the join never asks the
-/// left side for a column the pruning dropped, a self-join's other side's included.
+/// (`windowKept`). A join's own columns keep only what it or a later stage reads
+/// (`keepOwn`), so the join never asks the left side for a column the pruning dropped, a
+/// self-join's other side's included.
 pub fn pruneSelects(arena: std.mem.Allocator, stages_in: []const ast.Stage) ![]const ast.Stage {
     return pruneBelow(arena, stages_in, stages_in.len);
 }
@@ -413,20 +419,20 @@ fn pruneBelow(arena: std.mem.Allocator, stages_in: []const ast.Stage, limit: usi
     return keepOwn(arena, if (gone.items.len == 0) out orelse return stages_in else try without(arena, out.?, gone.items));
 }
 
-/// `stages`, each join's own columns only those the read before it still takes.
+/// `stages`, each join's own columns only those it or a stage after it still reads.
 fn keepOwn(arena: std.mem.Allocator, stages: []const ast.Stage) ![]const ast.Stage {
     for (stages) |st| {
         if (st.node == .join and st.node.join.own_cols.len > 0) break;
     } else return stages;
-    var w = Needs.init(arena, null);
-    const left = (try w.walk(stages[1..])) orelse return stages;
-    var reads = std.StringHashMap(void).init(arena);
-    for (left) |n| try reads.put(n, {});
     const o = try arena.dupe(ast.Stage, stages);
-    for (o) |*st| {
-        if (st.node != .join or st.node.join.own_cols.len == 0) continue;
+    for (o) |*st| if (st.node == .join) {
+        st.node.join.own_cols = &.{};
+    };
+    for (stages, o, 0..) |was, *st, i| {
+        if (was.node != .join or was.node.join.own_cols.len == 0) continue;
+        const later = try laterNames(arena, o[i..]);
         var own = std.array_list.Managed(ast.QualName).init(arena);
-        for (st.node.join.own_cols) |q| if (reads.contains(q.last())) try own.append(q);
+        for (was.node.join.own_cols) |q| if (later == null or later.?.contains(q.last())) try own.append(q);
         st.node.join.own_cols = try own.toOwnedSlice();
     }
     return o;
@@ -600,13 +606,13 @@ fn stageReads(arena: std.mem.Allocator, st: ast.Stage, set: *std.StringHashMap(v
         .join => |j| {
             for (j.left_keys, 0..) |q, i| {
                 try qualNames(q, set);
-                if (j.looseKey(i)) try qualNames(j.right_keys[i], set);
+                if (!j.pin(i).right) try qualNames(j.right_keys[i], set);
             }
             if (j.asof) |a| try qualNames(a.left, set);
             for (j.own_cols) |q| try qualNames(q, set);
             for (j.deferred) |d| {
                 if (!try exprNames(arena, d.a, set)) return .opaque_;
-                if (!try exprNames(arena, d.b, set)) return .opaque_;
+                if (!d.b_right and !try exprNames(arena, d.b, set)) return .opaque_;
             }
             if (j.residual) |e| if (!try exprNames(arena, e, set)) return .opaque_;
         },

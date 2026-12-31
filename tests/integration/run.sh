@@ -912,6 +912,7 @@ chain_cte|all|fewer||WITH bb AS (SELECT id, a_id, w AS ww FROM db.it_jp_b WHERE 
 then_clash_key|all|fewer||SELECT a.id, b.id AS bid, c.label FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id RIGHT JOIN db.it_jp_c c ON c.b_id = b.id;
 then_selected_key|all|fewer||SELECT q.id, x.k FROM (SELECT b.id FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id) q JOIN (VALUES (2), (8)) x(k) ON q.id = x.k;
 star_position|all|||SELECT v, w FROM (SELECT * FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id ORDER BY 3 DESC, 5 LIMIT 3) q;
+folded_column|all|||SELECT c.id, q.k FROM db.it_jp_c c LEFT JOIN (SELECT * FROM db.it_jp_a a JOIN db.it_jp_b b ON b.a_id = a.id WHERE 1 = 1 OR a.v > 0) q ON q.id = c.b_id;
 residual|all|fewer||SELECT a.id, b.id AS bid FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id AND b.w > a.v;
 group_by|all|=5||SELECT c.cidade, count(*) AS n, sum(i.qtd) AS q FROM db.it_jp_item i JOIN db.it_jp_ped p ON p.id = i.ped JOIN db.it_jp_cli c ON c.id = p.cli GROUP BY c.cidade;
 group_by_left|all|=7||SELECT a.id, count(b.id) AS n, max(b.w) AS m FROM db.it_jp_a a LEFT JOIN db.it_jp_b b ON b.a_id = a.id GROUP BY a.id;

@@ -207,7 +207,11 @@ pub fn settle(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
 
 /// Whether a key or a condition of `j` waits for its columns to be known.
 fn open(j: ast.Join) bool {
-    return j.asof == null and !j.null_aware and (j.deferred.len > 0 or (j.residual != null and j.kind == .left));
+    if (j.asof != null or j.null_aware) return false;
+    if (j.deferred.len > 0 or (j.residual != null and j.kind == .left)) return true;
+    return for (0..j.left_keys.len) |i| {
+        if (j.pin(i).left != j.pin(i).right) break true;
+    } else false;
 }
 
 fn lastOpen(stages: []const ast.Stage) ?usize {

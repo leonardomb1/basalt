@@ -1236,12 +1236,12 @@ fn drops(env: *Env, span: []const ast.Stage, consumer: []const ast.Stage) anyerr
 }
 
 /// The names `j`'s keys may have on the rows before it: the left one of each pair, and
-/// the right one too of a loose pair, as either side may be written first (`ON
-/// l_orderkey = o_orderkey`).
+/// the right one too where it is written without its table, as either side may be
+/// written first (`ON l_orderkey = o_orderkey`).
 fn keyNames(arena: std.mem.Allocator, j: ast.Join) ![]const ast.QualName {
     var out = std.array_list.Managed(ast.QualName).init(arena);
     try out.appendSlice(j.left_keys);
-    for (j.right_keys, 0..) |q, i| if (j.looseKey(i)) try out.append(q);
+    for (j.right_keys, 0..) |q, i| if (!j.pin(i).right) try out.append(q);
     return out.toOwnedSlice();
 }
 
@@ -1292,7 +1292,7 @@ fn flipKeeps(env: *Env, pre: []const ast.Stage, rest: []const ast.Stage) !?[]con
             if (j.asof) |a| try quals.append(a.left);
             for (j.deferred) |d| {
                 try ast.fieldsOf(d.a, &quals);
-                try ast.fieldsOf(d.b, &quals);
+                if (!d.b_right) try ast.fieldsOf(d.b, &quals);
                 try made.put(d.left_name, {});
                 try made.put(d.right_name, {});
             }

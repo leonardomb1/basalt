@@ -287,6 +287,7 @@ fn buildChain(env: *Env, stages: []const ast.Stage, si: usize, end: usize, probe
         const st = chain[k];
         at[k] = sch.fields.len;
         const a = try plan.assembleJoin(env, st.node.join, st.hints, sides[k], sch, cur, null);
+        if (a.other != null) return planErr(env.diag, "internal error: a reordered join has other keys than as written");
         a.o.note = try msgfmt.allocPrint(arena, "joined {d} of {d}, written {d} (est. {s})", .{ n + 1, chain.len, k + 1, try estimate.describe(arena, order.rows[k], .rows) });
         cur = .{ .join = a.o };
         cur.stampNew(profile.keyOf(st.pos));

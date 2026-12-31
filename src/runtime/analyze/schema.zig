@@ -658,34 +658,118 @@ fn fitOf(arena: std.mem.Allocator, e: *const ast.Expr, left: types.Schema, right
     return f;
 }
 
+/// Which side alone has both columns of the key pair `lq = rq`, one of them written
+/// without its table and not a column of the side the parser took it for (`ON a.k = b.k
+/// AND x = b.y`, `x` one of `b`'s): such a pair compares two values of one row, and keys
+/// nothing. Null for a pair the join is keyed by, or that `joinPair` has to refuse.
+fn oneSided(left: types.Schema, right: types.Schema, lq: ast.QualName, rq: ast.QualName, pin: ast.KeyPin) ?enum { left, right } {
+    if ((pin.left and pin.right) or std.mem.eql(u8, lq.last(), rq.last())) return null;
+    const l_in_l = left.resolve(lq.parts) != null;
+    const l_in_r = lq.parts.len == 1 and right.indexOf(lq.last()) != null;
+    const r_in_l = left.resolve(rq.parts) != null;
+    const r_in_r = right.indexOf(rq.last()) != null;
+    if (l_in_l and r_in_r) return null;
+    if (!pin.left and !pin.right and r_in_l and l_in_r) return null;
+    if (!pin.right and !r_in_r and l_in_l and r_in_l) return .left;
+    if (!pin.left and !l_in_l and l_in_r and r_in_r) return .right;
+    return null;
+}
+
+/// What a join's keys and conditions become as `orientKeys` places them: the stages
+/// that narrow each side, and the condition left for each pair of rows.
+const Placing = struct {
+    arena: std.mem.Allocator,
+    j: ast.Join,
+    left: std.array_list.Managed(ast.Stage),
+    right: std.array_list.Managed(ast.Stage),
+    residual: ?*ast.Expr,
+
+    /// An `=` whose columns are all the left side's: a filter of the left rows where the
+    /// join drops those that match nothing, a condition of each pair where it keeps them.
+    fn onLeft(self: *Placing, l: *ast.Expr, r: *ast.Expr, pos: ast.Pos) !void {
+        const eq = try eqExpr(self.arena, l, r);
+        if (self.j.kind == .inner) {
+            try self.left.append(.{ .node = .{ .filter = eq }, .pos = pos });
+        } else try self.pair(eq);
+    }
+
+    /// An `=` whose columns are all the right side's, written over its own names.
+    fn onRight(self: *Placing, l: *ast.Expr, r: *ast.Expr, pos: ast.Pos) !void {
+        if (self.j.kind != .right and self.j.kind != .full) {
+            try self.right.append(.{ .node = .{ .filter = try eqExpr(self.arena, l, r) }, .pos = pos });
+        } else try self.pair(try eqExpr(self.arena, try self.ofRight(l), try self.ofRight(r)));
+    }
+
+    /// `e`, over the right side's own names, with its columns written with that side's
+    /// table, as a condition over both sides reads them.
+    fn ofRight(self: *Placing, e: *const ast.Expr) !*ast.Expr {
+        const rel = if (self.j.alias.len > 0) self.j.alias else self.j.binding;
+        const Ctx = struct { arena: std.mem.Allocator, rel: []const u8 };
+        const S = struct {
+            fn recur(cx: Ctx, node: *const ast.Expr) error{OutOfMemory}!*ast.Expr {
+                if (node.* != .field or node.field.dollar) return ast.rebuildExpr(cx.arena, node, cx, recur);
+                var q = node.field;
+                q.parts = try std.mem.concat(cx.arena, []const u8, &.{ &.{cx.rel}, q.parts });
+                q.safe = if (q.safe.len == 0) &.{} else try std.mem.concat(cx.arena, bool, &.{ &.{false}, q.safe });
+                q.sides = &.{};
+                return ast.mk(cx.arena, .{ .field = q });
+            }
+        };
+        return S.recur(.{ .arena = self.arena, .rel = rel }, e);
+    }
+
+    fn pair(self: *Placing, e: *ast.Expr) !void {
+        self.residual = if (self.residual) |r| try ast.mk(self.arena, .{ .binary = .{ .op = .@"and", .l = r, .r = e } }) else e;
+    }
+};
+
+fn eqExpr(arena: std.mem.Allocator, l: *ast.Expr, r: *ast.Expr) !*ast.Expr {
+    return ast.mk(arena, .{ .binary = .{ .op = .eq, .l = l, .r = r } });
+}
+
 /// Places each deferred key by where its columns resolve, as `joinPair` does for a
 /// plain one: a value of each side makes a computed key; two of the left side make
-/// a filter of an inner join's left rows, two of the right side narrow the right.
-/// Two of a side the join keeps unmatched (the left of a left join, the right of a
-/// right one) cannot filter it, so they join the residual condition instead. With
-/// no key left the join runs as a nested loop over the residual.
+/// a filter of an inner join's left rows, two of the right side narrow the right, and
+/// so does a plain key whose two columns prove one side's (`oneSided`). Two of a side
+/// the join keeps unmatched (the left of a left join, the right of a right one) cannot
+/// filter it, so they join the residual condition instead, as a value over both sides
+/// does. With no key left the join runs as a nested loop over the residual.
 pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, j: ast.Join, diag: *Diag) Error!KeyPrep {
-    if (j.deferred.len == 0) return .{ .join = j };
+    const stray = for (j.left_keys, 0..) |lq, i| {
+        if (i < j.right_keys.len and oneSided(left, right, lq, j.right_keys[i], j.pin(i)) != null) break true;
+    } else false;
+    if (j.deferred.len == 0 and !stray) return .{ .join = j };
     var lk = std.array_list.Managed(ast.QualName).init(arena);
     var rk = std.array_list.Managed(ast.QualName).init(arena);
     var pins = std.array_list.Managed(ast.KeyPin).init(arena);
-    try lk.appendSlice(j.left_keys);
-    try rk.appendSlice(j.right_keys);
-    for (j.left_keys, 0..) |_, i| try pins.append(if (i < j.pins.len) j.pins[i] else .{});
     var lcomp = std.array_list.Managed(ast.SelectItem).init(arena);
     var rcomp = std.array_list.Managed(ast.SelectItem).init(arena);
-    var lfilt = std.array_list.Managed(ast.Stage).init(arena);
-    var rfilt = std.array_list.Managed(ast.Stage).init(arena);
+    var to = Placing{ .arena = arena, .j = j, .left = .init(arena), .right = .init(arena), .residual = j.residual };
+    for (j.left_keys, 0..) |lq, i| {
+        const rq = if (i < j.right_keys.len) j.right_keys[i] else return fail(diag, "join has mismatched key lists", .{});
+        const side = oneSided(left, right, lq, rq, j.pin(i)) orelse {
+            try lk.append(lq);
+            try rk.append(rq);
+            try pins.append(j.pin(i));
+            continue;
+        };
+        const l = try ast.mk(arena, .{ .field = lq });
+        const r = try ast.mk(arena, .{ .field = rq });
+        const pos: ast.Pos = if (lq.span orelse rq.span) |sp| sp.start else .{ .line = 0, .col = 0 };
+        switch (side) {
+            .left => try to.onLeft(l, r, pos),
+            .right => try to.onRight(l, r, pos),
+        }
+    }
     const rname = if (j.alias.len > 0) j.alias else j.binding;
-    var residual = j.residual;
     for (j.deferred) |d| {
         var fa = try fitOf(arena, d.a, left, right);
         var fb = try fitOf(arena, d.b, left, right);
         if (d.a_left) fa.right = false;
         if (d.b_left) fb.right = false;
+        if (d.b_right) fb.left = false;
         const as_written = fa.left and fb.right;
         const flipped = fb.left and fa.right;
-        const eq = try ast.mk(arena, .{ .binary = .{ .op = .eq, .l = d.a, .r = d.b } });
         if (fa.unknown orelse fb.unknown) |u| {
             if (d.where != null) return failPos(diag, d.pos, "unknown column `{s}` in the WHERE — neither `{s}` nor the tables before it have it", .{ u, rname });
             return failPos(diag, d.pos, "unknown column `{s}` in the ON of the join with `{s}` — neither side has it", .{ u, rname });
@@ -697,7 +781,7 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
             const re = if (as_written) d.b else d.a;
             if (d.where) |w| {
                 if (!hashable(arena, left, right, le, re)) {
-                    residual = if (residual) |r| try ast.mk(arena, .{ .binary = .{ .op = .@"and", .l = r, .r = w } }) else w;
+                    try to.pair(w);
                     continue;
                 }
                 if (le.* == .field and re.* == .field) {
@@ -712,32 +796,27 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
             try lk.append(try qualOne(arena, d.left_name));
             try rk.append(try qualOne(arena, d.right_name));
             try pins.append(.{});
-        } else if (fa.left and fb.left and j.kind == .inner) {
-            try lfilt.append(.{ .node = .{ .filter = eq }, .pos = d.pos });
-        } else if (fa.right and fb.right and j.kind != .right and j.kind != .full) {
-            try rfilt.append(.{ .node = .{ .filter = eq }, .pos = d.pos });
-        } else if ((fa.left and fb.left) or (fa.right and fb.right)) {
-            residual = if (residual) |r| blk: {
-                const both = try ast.mk(arena, .{ .binary = .{ .op = .@"and", .l = r, .r = eq } });
-                break :blk both;
-            } else eq;
-        } else return failPos(diag, d.pos, "each value of an `=` in the ON of the join with `{s}` must name one side's columns, not both", .{rname});
+        } else if (fa.left and fb.left) {
+            try to.onLeft(d.a, d.b, d.pos);
+        } else if (fa.right and fb.right) {
+            try to.onRight(d.a, d.b, d.pos);
+        } else try to.pair(try eqExpr(arena, d.a, if (d.b_right) try to.ofRight(d.b) else d.b));
     }
     if (lcomp.items.len > 0) {
         try lcomp.insert(0, .star);
-        try lfilt.append(.{ .node = .{ .select = try lcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
+        try to.left.append(.{ .node = .{ .select = try lcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
     }
     if (rcomp.items.len > 0) {
         try rcomp.insert(0, .star);
-        try rfilt.append(.{ .node = .{ .select = try rcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
+        try to.right.append(.{ .node = .{ .select = try rcomp.toOwnedSlice() }, .pos = j.deferred[0].pos });
     }
     var out = j;
     out.left_keys = try lk.toOwnedSlice();
     out.right_keys = try rk.toOwnedSlice();
     out.pins = try pins.toOwnedSlice();
     out.deferred = &.{};
-    out.residual = residual;
-    return .{ .join = out, .left = try lfilt.toOwnedSlice(), .right = try rfilt.toOwnedSlice() };
+    out.residual = to.residual;
+    return .{ .join = out, .left = try to.left.toOwnedSlice(), .right = try to.right.toOwnedSlice() };
 }
 
 /// Whether a key's two values, typed over their sides, are ones the join's hash
@@ -785,7 +864,7 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
     const lks = try arena.alloc(usize, j.left_keys.len);
     const rks = try arena.alloc(usize, j.right_keys.len);
     for (j.left_keys, j.right_keys, lks, rks, 0..) |lq, rq, *lo, *ro, i| {
-        const pair = try joinPair(left, right, lq, rq, if (i < j.pins.len) j.pins[i] else .{}, diag);
+        const pair = try joinPair(left, right, lq, rq, j.pin(i), diag);
         lo.* = pair[0];
         ro.* = pair[1];
         const lt = left.fields[pair[0]].ty;
@@ -1435,6 +1514,20 @@ test "orientKeys: each value goes to the side its columns are on; one side's pai
     try std.testing.expectEqual(@as(usize, 1), lp.join.left_keys.len);
     try std.testing.expect(lp.join.residual.?.* == .binary);
     try std.testing.expectEqual(@as(usize, 1), lp.left.len);
+
+    const one = struct {
+        fn keys(al: std.mem.Allocator, l: types.Schema, r: types.Schema, lk: []const u8, rk: []const u8, pin: ast.KeyPin, dg: *Diag) !KeyPrep {
+            const j = ast.Join{ .kind = .left, .binding = "r", .left_keys = try al.dupe(ast.QualName, &.{try qualOne(al, lk)}), .right_keys = try al.dupe(ast.QualName, &.{try qualOne(al, rk)}), .pins = try al.dupe(ast.KeyPin, &.{pin}) };
+            return orientKeys(al, l, r, j, dg);
+        }
+    }.keys;
+    const turned = try one(a, both, right, "code", "cr", .{}, &diag);
+    try std.testing.expectEqual(@as(usize, 1), turned.join.left_keys.len);
+    try std.testing.expect(turned.join.residual == null and turned.right.len == 0);
+    const theirs = try one(a, left, both, "code", "cr", .{ .right = true }, &diag);
+    try std.testing.expect(theirs.join.left_keys.len == 0 and theirs.right[0].node == .filter);
+    const ours = try one(a, left, right, "cr", "d", .{ .left = true }, &diag);
+    try std.testing.expect(ours.join.left_keys.len == 0 and ours.join.residual != null);
 
     const own = try ast.mk(a, .{ .unary = .{ .op = .not, .e = try fld(a, "code") } });
     const both_sides = try ast.mk(a, .{ .binary = .{ .op = .lt, .l = try fld(a, "code"), .r = try fld(a, "d") } });

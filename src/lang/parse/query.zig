@@ -1965,7 +1965,23 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     if ((l_left and r_right) or (l_right and r_left)) {
                         const le = if (l_left) c.binary.l else c.binary.r;
                         const re = if (l_left) c.binary.r else c.binary.l;
-                        try pins.append(.{ .left = le.* == .field and le.field.parts.len > 1, .right = true });
+                        if (!(le.* == .field and !structish(le.field, &aliases)) and hasFieldOf(le, false)) {
+                            const ln = try self.freshName("__jk{d}");
+                            const rn = try self.freshName("__jk{d}");
+                            try deferred.append(.{
+                                .a = try self.stripExpr(le, &aliases),
+                                .b = try self.stripRightExpr(re, rname),
+                                .left_name = ln,
+                                .right_name = rn,
+                                .pos = .{ .line = opos.line, .col = opos.col, .file = opos.file },
+                                .a_left = hasFieldOf(le, true),
+                                .b_right = true,
+                            });
+                            try key_cols.append(ln);
+                            try key_cols.append(rn);
+                            continue;
+                        }
+                        try pins.append(.{ .left = le.* != .field or le.field.parts.len > 1, .right = true });
                         if (le.* == .field and !structish(le.field, &aliases)) {
                             try left_keys.append(stripQual(le.field, &aliases));
                         } else {

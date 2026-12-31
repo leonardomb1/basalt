@@ -3749,3 +3749,20 @@ test "ORDER BY a position under a `*` counts the columns of the file, however fe
         try expectFile(&tmp, "out.csv", c[1]);
     };
 }
+
+test "an ON equality whose bare column is one side's own is read from that side's file, though nothing else names it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,a,b,v\n0,6,1,40\n1,1,2,30\n2,2,3,20\n3,3,4,10\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "u.csv", .data = "k,w\n0,5\n2,4\n3,6\n" });
+    for ([_][2][]const u8{
+        .{ "SELECT id FROM '$B/t.csv' t JOIN '$B/u.csv' u ON t.id = u.k AND w = u.k + 2", "id\n2\n" },
+        .{ "SELECT v FROM '$B/t.csv' t JOIN '$B/u.csv' u ON t.id = u.k AND a = t.id ORDER BY 1", "v\n10\n20\n" },
+    }) |c| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, 1, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    }
+}
