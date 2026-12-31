@@ -456,7 +456,9 @@ pub const SelectItem = union(enum) {
     /// grouping set's key copy still answers to `r.r_name`.
     pub const Rename = struct { from: []const u8, to: []const u8, rel: []const u8 = "" };
     /// `t.*` over a join: the columns of the join side `rel`, or with `rel` empty the
-    /// FROM table's, those of none of the join sides `rights`; less the hidden `drop`.
+    /// FROM table's, those of none of the join sides `rights`; less the hidden `drop`. A
+    /// join side's go by the names they have in it, as the join may have named one apart,
+    /// the FROM table's by their own.
     /// A USING side's own key copy (`copies`) is listed in its place under its key's name.
     /// `marks`: a column not under its table's name is so for a clash, which a bare
     /// reference to that name after it still is.

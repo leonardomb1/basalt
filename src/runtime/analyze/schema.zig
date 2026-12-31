@@ -96,7 +96,8 @@ pub fn selectCols(arena: std.mem.Allocator, in: types.Schema, items: []const ast
             }
         },
         .star_of => |so| for (in.fields, 0..) |f, idx| {
-            const base = if (f.base.len > 0) f.base else f.name;
+            const head = so.rel.len == 0;
+            const base = if (f.base.len > 0 and !head) f.base else f.name;
             if (so.rel.len > 0) {
                 if (!std.mem.eql(u8, f.rel, so.rel)) continue;
             } else if (ast.nameIn(so.rights, f.rel)) continue;
@@ -106,7 +107,7 @@ pub fn selectCols(arena: std.mem.Allocator, in: types.Schema, items: []const ast
             }
             if (ast.nameIn(so.drop, f.name)) continue;
             const nm = try freeName(arena, cols.items, base, f.name);
-            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and !std.mem.eql(u8, nm, base) });
+            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and ((head and f.clash) or !std.mem.eql(u8, nm, base)) });
         },
         .field => |q| {
             try single(in, q, diag);

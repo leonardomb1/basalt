@@ -197,6 +197,7 @@ test "a name that may be either of two columns is refused: in a comma list whose
     defer tmp.cleanup();
     for ([_][2][]const u8{
         .{ "SELECT a.a, v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk", "`v` is ambiguous" },
+        .{ "SELECT *, v AS q FROM a JOIN b ON a.k1 = b.v, h, (SELECT ck, cb FROM c) c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
         .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE v IS NULL", "`v` is ambiguous" },
         .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE NOT (a.a = 1 OR w IS NULL)", "unknown field `w`" },
         .{ "SELECT a.b IS NULL AS q FROM a", "`b`" },
@@ -286,6 +287,15 @@ test "a sort or DISTINCT ON key written with its table past a table's star is th
         .{ "SELECT b.*, a.*, rank() OVER (ORDER BY a.v) AS r FROM a JOIN b ON a.k1 = b.v ORDER BY a.v DESC", "bk,b,v,a,k1,v_r,r\n8,80,2,2,2,20,2\n7,70,1,1,1,10,1\n" },
         .{ "SELECT a.*, c.cb, rank() OVER (ORDER BY a.a) AS r, sum(c.ck) OVER (ORDER BY c.v DESC) AS s FROM a, c WHERE a.k1 = c.ck ORDER BY c.v / 1000, 4 DESC", "a,k1,v,cb,r,s\n2,2,20,8,2,2\n1,1,10,7,1,3\n" },
         .{ "SELECT a.*, (SELECT max(g.d) FROM g WHERE g.x = a.a) AS m FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v,m\n1,1,10,5\n2,2,20,6\n1,1,10,5\n2,2,20,6\n" },
+    });
+}
+
+test "a table's star names a column as the table does, though a CTE's column list, a RENAME or an EXCEPT made that name out of a joined table's" {
+    try expectAnswers(&.{
+        .{ "SELECT w.* FROM (SELECT a.a, b.bk FROM a JOIN b ON a.k1 = b.v) w(c0, c1) JOIN c ON w.c0 = c.ck ORDER BY 1", "c0,c1\n1,7\n2,8\n" },
+        .{ "SELECT c.ck, q.* FROM (SELECT * RENAME (bk AS x) FROM a JOIN b ON a.k1 = b.v) q JOIN c ON q.x = c.cb ORDER BY 1", "ck,a,k1,v,x,b,v_r\n1,1,1,10,7,70,1\n2,2,2,20,8,80,2\n" },
+        .{ "SELECT q.*, c.v FROM (SELECT * EXCEPT (v) FROM a JOIN b ON a.k1 = b.v) q JOIN c ON q.a = c.ck ORDER BY 1", "a,k1,bk,b,v_r,v\n1,1,7,70,1,100\n2,2,8,80,2,200\n" },
+        .{ "SELECT * FROM (SELECT a.a, b.bk, a.v FROM a JOIN b ON a.k1 = b.v) w(c0, c1, v), g, c WHERE w.c0 = c.ck AND c.cb - 6 = g.x AND g.v < 3 ORDER BY 1", "c0,c1,v,x,d,v_r,ck,cb,v_r2\n1,7,10,1,5,1,1,7,100\n2,8,20,2,5,2,2,8,200\n" },
     });
 }
 
