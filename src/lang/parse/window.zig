@@ -36,6 +36,7 @@
 //! the analyzer. Over a date or timestamp key a RANGE offset is a number of days or
 //! an `INTERVAL 'n' DAY|HOUR|MINUTE|SECOND`.
 
+const AliasSet = @import("../sql_parser.zig").AliasSet;
 const Parser = @import("../sql_parser.zig").Parser;
 const Error = @import("../sql_parser.zig").Error;
 const Pos = @import("../sql_parser.zig").Pos;
@@ -567,29 +568,65 @@ fn unknownCall(self: *Parser, e: *ast.Expr) Error!?ast.Expr.Call {
 /// `e` with each part that a computed grouping key spells (through the SELECT
 /// list's aliases: `upper(g)` grouped as `G2`, or the hidden name of a key the list
 /// leaves out) read from that key's column, the only form of it left past the
-/// aggregate.
+/// aggregate, and with each alias of an item that only shows a key read as that key.
 pub fn groupKeyRefs(self: *Parser, e: *ast.Expr, group: []const ast.QualName, map: []const Parser.ExprAlias) Error!*ast.Expr {
     const Ctx = struct { p: *Parser, group: []const ast.QualName, map: []const Parser.ExprAlias };
     const S = struct {
         fn recur(cx: Ctx, node: *const ast.Expr) Error!*ast.Expr {
             switch (node.*) {
-                .field => |q| if (q.parts.len == 1) return @constCast(node),
+                .field => |q| if (q.parts.len == 1) return if (Parser.keyShownAs(cx.map, cx.group, q)) |k| cx.p.mk(.{ .field = k }) else @constCast(node),
                 .null_lit, .bool_lit, .int_lit, .float_lit, .dec_lit, .str_lit, .lambda_var => return @constCast(node),
                 .call => |c| if (aggregates.lookup(c.name) != null) return @constCast(node),
                 else => {},
             }
             var buf = std.array_list.Managed(u8).init(cx.p.arena);
             try cx.p.exprKey(node, &buf);
-            var name = Parser.resolveExprAlias(cx.map, buf.items);
-            if (name.ptr == buf.items.ptr) for (cx.p.hidden_keys.items) |hk| {
-                if (std.mem.eql(u8, hk[0], buf.items)) name = hk[1];
+            var aliased = false;
+            for (cx.map) |m| if (std.mem.eql(u8, m.synth, buf.items)) {
+                aliased = true;
+                if (key(cx.group, m.out)) |k| return cx.p.mk(.{ .field = k });
             };
-            for (cx.group) |k| if (k.parts.len == 1 and std.mem.eql(u8, k.parts[0], name))
-                return cx.p.mk(.{ .field = try cx.p.singleName(k.parts[0]) });
+            for (cx.p.hidden_keys.items) |hk| if (std.mem.eql(u8, hk[0], buf.items)) {
+                if (key(cx.group, hk[1])) |k| return cx.p.mk(.{ .field = k });
+            };
+            if (!aliased) if (key(cx.group, buf.items)) |k| return cx.p.mk(.{ .field = k });
             return ast.rebuildExpr(cx.p.arena, node, cx, recur);
+        }
+
+        fn key(group_: []const ast.QualName, name: []const u8) ?ast.QualName {
+            for (group_) |k| if (k.parts.len == 1 and std.mem.eql(u8, k.parts[0], name)) return k;
+            return null;
         }
     };
     return S.recur(.{ .p = self, .group = group, .map = map }, e);
+}
+
+/// `e`, an expression over the groups, as they have it: its keys by their names there
+/// (`groupKeyRefs`), its columns without the FROM table's alias. One written with its
+/// table is refused unless it is a key: past the grouping its bare name may be an
+/// aggregate's (`SELECT SUM(v) AS v, t.v + 1 ...`), which is another value.
+pub fn groupedRefs(self: *Parser, e: *ast.Expr, group: []const ast.QualName, map: []const Parser.ExprAlias, aliases: *const AliasSet, pos: Pos) Error!*ast.Expr {
+    const keyed = if (group.len == 0) e else try self.groupKeyRefs(e, group, map);
+    const Cx = struct {
+        aliases: *const AliasSet,
+        own: *std.array_list.Managed(*const ast.Expr),
+        full: *bool,
+
+        fn note(cx: @This(), n: *const ast.Expr) ?bool {
+            if (n.* == .call and aggregates.lookup(n.call.name) != null) return false;
+            if (n.* == .field and !n.field.dollar and n.field.parts.len == 2 and cx.aliases.knows(n.field.parts[0]))
+                cx.own.append(n) catch {
+                    cx.full.* = true;
+                };
+            return null;
+        }
+    };
+    var own = std.array_list.Managed(*const ast.Expr).init(self.arena);
+    var full = false;
+    _ = ast.anyExpr(keyed, Cx{ .aliases = aliases, .own = &own, .full = &full }, Cx.note);
+    if (full) return error.OutOfMemory;
+    for (own.items) |n| try self.groupedOnly(try self.stripExpr(@constCast(n), aliases), group, &.{}, &.{}, pos);
+    return self.stripExpr(keyed, aliases);
 }
 
 /// Whether `e` reads the column `name`.

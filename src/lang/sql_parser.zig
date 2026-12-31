@@ -1342,9 +1342,12 @@ pub const Parser = struct {
     pub const distinctDropTail = @import("parse/query.zig").distinctDropTail;
     pub const BranchInfo = struct { read: ast.Read, tag: ?[]const u8, tag_col: ?[]const u8 };
 
-    pub const ExprAlias = struct { synth: []const u8, out: []const u8, expr: ?*const ast.Expr = null };
+    /// `key` is set where the SELECT item called `synth` shows the grouping key `key`
+    /// alone (`SELECT region AS r ... GROUP BY 1`): past the grouping either name is it.
+    pub const ExprAlias = struct { synth: []const u8, out: []const u8, expr: ?*const ast.Expr = null, key: ?ast.QualName = null };
 
     pub const resolveExprAlias = @import("parse/query.zig").resolveExprAlias;
+    pub const keyShownAs = @import("parse/query.zig").keyShownAs;
     pub const Core = struct {
         stages: []const ast.Stage,
         aliases: AliasSet,
@@ -1435,6 +1438,7 @@ pub const Parser = struct {
     pub const checkCall = @import("parse/window.zig").checkCall;
     pub const groupedOnly = @import("parse/window.zig").groupedOnly;
     pub const groupKeyRefs = @import("parse/window.zig").groupKeyRefs;
+    pub const groupedRefs = @import("parse/window.zig").groupedRefs;
     pub const parseFromSource = @import("parse/from.zig").parseFromSource;
     pub const settleExt = settleDynamicExt;
     pub const parseSubQuery = @import("parse/from.zig").parseSubQuery;
