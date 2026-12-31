@@ -3727,3 +3727,25 @@ test "a LIMIT over a LIMIT, written or left by a condition that is never true, o
         try expectFile(&tmp, "out.csv", c[1]);
     };
 }
+
+test "ORDER BY a position under a `*` counts the columns of the file, however few of them the query around it reads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "id,a,b,v\n0,6,1,40\n1,1,2,30\n2,2,3,20\n3,3,4,10\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "u.csv", .data = "k,w\n0,5\n2,4\n3,6\n" });
+    for ([_][2][]const u8{
+        .{ "SELECT v, id FROM (SELECT * FROM '$B/t.csv' ORDER BY 2, 1 LIMIT 2) q", "v,id\n30,1\n20,2\n" },
+        .{ "SELECT v FROM (SELECT * FROM '$B/t.csv' ORDER BY 3 DESC LIMIT 1) q", "v\n10\n" },
+        .{ "SELECT v FROM (SELECT * FROM '$B/t.csv' JOIN '$B/u.csv' ON k = id ORDER BY 6 LIMIT 1) q", "v\n20\n" },
+        .{ "SELECT z FROM (SELECT * FROM (SELECT id, a, v + 1 AS z FROM '$B/t.csv') r ORDER BY 2, 1 LIMIT 1) q", "z\n31\n" },
+        .{ "SELECT v FROM (SELECT t.*, w FROM '$B/t.csv' t JOIN '$B/u.csv' ON k = id ORDER BY 5 DESC LIMIT 2) q", "v\n10\n40\n" },
+        .{ "SELECT z FROM (SELECT q.a, q.v AS z FROM (SELECT * FROM (VALUES (5, 1)) s(x, y) JOIN '$B/t.csv' t ON t.b > s.y) q JOIN '$B/u.csv' u ON q.id = u.k) w ORDER BY 1", "z\n10\n20\n" },
+    }) |c| for ([_]usize{ 1, 4 }) |threads| {
+        errdefer std.debug.print("{s} -j {d}\n", .{ c[0], threads });
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, threads, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    };
+}

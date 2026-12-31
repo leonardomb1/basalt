@@ -146,7 +146,8 @@ pub fn chainOps(ta: std.mem.Allocator, errctx: ?*op.ErrCtx, recs: []const analyz
 /// asks only for what its expressions read; a lone `* EXCEPT` (the drop of those
 /// keys after the join) passes the rest through. A `* REPLACE` takes the columns it
 /// replaces too, as it puts each value where one stood and fails where none did. A
-/// `search` of a star reads whole rows, so it proves nothing.
+/// `search` of a star reads whole rows, so it proves nothing, and an ORDER BY of a
+/// position counts them, so it needs them all.
 pub fn projectedColumns(env: *Env, stages: []const ast.Stage) !?[][]const u8 {
     var w = Needs.init(env.arena, null);
     return w.walk(stages);
@@ -219,7 +220,10 @@ const Needs = struct {
         for (stages) |st| {
             switch (st.node) {
                 .filter => |e| try self.expr(e),
-                .sort => |so| for (so.keys) |k| try self.field(k.field),
+                .sort => |so| for (so.keys) |k| {
+                    if (k.position != 0) return null;
+                    try self.field(k.field);
+                },
                 .distinct => |d| {
                     const on = d.on orelse return null;
                     for (on) |q| try self.field(q);
@@ -435,10 +439,40 @@ fn keepOwn(arena: std.mem.Allocator, stages: []const ast.Stage) ![]const ast.Sta
 /// (`matchedMarks`), and no join asking its left side for a column only a condition
 /// now gone read.
 pub fn settle(env: *Env, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline)) ![]const ast.Stage {
-    const named = try reused.settle(env.arena, stages, bindings, env.tables, .{ .ctx = env, .f = columnsOf });
+    const named = try reused.settle(env.arena, try namedSorts(env, stages), bindings, env.tables, .{ .ctx = env, .f = columnsOf });
     const known = try analyze.settleFilters(env.arena, named, env.params_expr);
     const out = try pushdown.matchedMarks(env.arena, known, bindings);
     return if (known.ptr == stages.ptr) out else keepOwn(env.arena, out);
+}
+
+/// `stages` with each ORDER BY of a position (`SELECT * FROM 'f' ORDER BY 2`) by the name
+/// of the column there, where nothing between the read and the sort changes the columns
+/// and they are known without asking the source: the read then takes no more of them than
+/// the rest of the query does. Any other is left to the sort, which counts them.
+fn namedSorts(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
+    if (stages.len == 0 or stages[0].node != .read) return stages;
+    var out: ?[]ast.Stage = null;
+    var cols: ?types.Schema = null;
+    for (stages[1..], 1..) |st, i| switch (st.node) {
+        .filter, .limit, .distinct => {},
+        .sort => |so| {
+            if (for (so.keys) |k| {
+                if (k.position != 0) break false;
+            } else true) continue;
+            const sch = cols orelse @import("analyze/targets.zig").offlineSchema(env.arena, stages[0].node.read, stages[0].hints, env.tables) orelse break;
+            cols = sch;
+            const keys = try env.arena.dupe(ast.SortKey, so.keys);
+            for (keys) |*k| {
+                if (k.position == 0 or k.position > sch.fields.len) continue;
+                k.field = try ast.QualName.one(env.arena, sch.fields[k.position - 1].name);
+                k.position = 0;
+            }
+            if (out == null) out = try env.arena.dupe(ast.Stage, stages);
+            out.?[i].node = .{ .sort = .{ .keys = keys } };
+        },
+        else => break,
+    };
+    return out orelse stages;
 }
 
 /// The columns of a database table, asked for once a statement, or of a remote Parquet
@@ -549,7 +583,10 @@ fn stageReads(arena: std.mem.Allocator, st: ast.Stage, set: *std.StringHashMap(v
     switch (st.node) {
         .filter => |e| if (!try exprNames(arena, e, set)) return .opaque_,
         .limit => {},
-        .sort => |so| for (so.keys) |k| try qualNames(k.field, set),
+        .sort => |so| for (so.keys) |k| {
+            if (k.position != 0) return .opaque_;
+            try qualNames(k.field, set);
+        },
         .distinct => |d| for (d.on orelse return .opaque_) |q| try qualNames(q, set),
         .window => |wd| {
             for (wd.partition_by) |q| try qualNames(q, set);
