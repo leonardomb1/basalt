@@ -385,8 +385,9 @@ pub const JoinIndex = struct {
     /// Each build row whose key no probe key can equal (`keytable.Encoded.absent`),
     /// left out of every chain; empty when none is.
     absent: []const bool = &.{},
-    /// The allocator the index lives in; `filter` takes its Bloom filter from it under
-    /// `bloom_mtx`, as the lanes allocate nothing else from it while they run.
+    /// The allocator the index lives in, which the other indexes of its plan share: what a
+    /// lane makes of an index on first use (`filter`, `inCodes`) it takes from it under
+    /// `making`, as the lanes allocate nothing else from it while they run.
     state: std.mem.Allocator = undefined,
     bloom: ?Bloom = null,
     bloom_mtx: std.Thread.Mutex = .{},
@@ -417,6 +418,9 @@ pub const JoinIndex = struct {
     rest: Spans = undefined,
 
     pub const no_place = std.math.maxInt(u32);
+
+    /// Held to allocate from any index's `state` while lanes run, within `bloom_mtx`.
+    var making: std.Thread.Mutex = .{};
 
     /// A text column's rows handed on so far, and once they were as many as the build's,
     /// the column as codes, if its strings are few enough.
@@ -804,6 +808,8 @@ pub const JoinIndex = struct {
         self.bloom_mtx.lock();
         defer self.bloom_mtx.unlock();
         if (self.coded.len == 0) {
+            making.lock();
+            defer making.unlock();
             const all = try self.state.alloc(Coded, self.build_batch.columns.len);
             @memset(all, .{});
             self.coded = all;
@@ -812,6 +818,8 @@ pub const JoinIndex = struct {
         it.rows += n;
         if (it.tried or it.rows < c.len) return it.col;
         it.tried = true;
+        making.lock();
+        defer making.unlock();
         it.col = try TextKeys.coded(self.state, c, self.threads, coded_max);
         return it.col;
     }
@@ -822,6 +830,8 @@ pub const JoinIndex = struct {
         self.bloom_mtx.lock();
         defer self.bloom_mtx.unlock();
         if (self.bloom == null) {
+            making.lock();
+            defer making.unlock();
             var n: usize = 0;
             for (self.null_keys) |nl| n += @intFromBool(!nl);
             const f = try Bloom.init(self.state, n);
