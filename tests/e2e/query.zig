@@ -3788,3 +3788,23 @@ test "a grouped side joined to few rows on a key both tables call the same, name
         try expectFile(&tmp, "out.csv", "b,n\n3,40\n");
     }
 }
+
+test "a function over a column of a file with no rows, whose type nothing tells, gives nulls of its own type to a DISTINCT, a GROUP BY and a sort" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "x\n2\n1\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "none.csv", .data = "b,k\n" });
+    for ([_][]const u8{
+        "SELECT DISTINCT least(n.k * 2, n.k) AS v, t.x FROM '$B/t.csv' t LEFT JOIN '$B/none.csv' n ON n.b = t.x ORDER BY t.x",
+        "SELECT greatest(n.k * 2, n.k) AS v, t.x FROM '$B/t.csv' t LEFT JOIN '$B/none.csv' n ON n.b = t.x GROUP BY 1, 2 HAVING count(*) > 0 ORDER BY v, x",
+    }) |q| {
+        errdefer std.debug.print("{s}\n", .{q});
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s};", .{q});
+        defer alloc.free(script);
+        for ([_]u32{ 1, 4 }) |threads| {
+            try checkAndRun(alloc, &tmp, script, threads, &.{});
+            try expectFile(&tmp, "out.csv", "v,x\n,1\n,2\n");
+        }
+    }
+}

@@ -54,7 +54,12 @@ pub fn evalColumn(arena: std.mem.Allocator, expr: *const ast.Expr, batch: Batch,
         error.OutOfMemory => return error.OutOfMemory,
     };
     return switch (v) {
-        .col => |c| if (numericDrift(c.ty, out_ty)) rebuildAs(arena, c, out_ty) else c,
+        .col => |c| if (numericDrift(c.ty, out_ty))
+            rebuildAs(arena, c, out_ty)
+        else if (nullsOfAnother(c, out_ty))
+            broadcastScalar(arena, .null, out_ty, c.len)
+        else
+            c,
         .scalar => |s| broadcastScalar(arena, s, out_ty, batch.len),
     };
 }
@@ -63,6 +68,14 @@ pub fn evalColumn(arena: std.mem.Allocator, expr: *const ast.Expr, batch: Batch,
 /// `coalesce(f, 0.5)` over a FLOAT `f` that is null all batch holds decimals.
 fn numericDrift(have: Type, want: Type) bool {
     return !want.unknown and have.kind != want.kind and have.kind.isNumeric() and want.kind.isNumeric();
+}
+
+/// Whether a column holds nulls alone, under another kind than its expression types as:
+/// `least(k * 2, k)` over a `k` of a file with no rows, whose type no value told.
+fn nullsOfAnother(c: Column, want: Type) bool {
+    if (want.unknown or c.ty.kind == want.kind) return false;
+    for (0..c.len) |i| if (c.validity.get(i)) return false;
+    return true;
 }
 
 fn rebuildAs(arena: std.mem.Allocator, c: Column, ty: Type) EvalError!Column {
