@@ -1174,6 +1174,8 @@ test "sql: GROUP BY, HAVING and ORDER BY refusals name the problem" {
         .{ .q = "LOAD INTO 'o.csv' AS SELECT 1 AS a, 2 AS a;", .msg = "LOAD INTO writes each column under its own name, and two SELECT items are named `a` — give one a different alias" },
         .{ .q = "SELECT v AS a, g AS a FROM 'x.csv' ORDER BY a;", .msg = "ORDER BY `a` is ambiguous: two SELECT items are named so — alias one apart" },
         .{ .q = "SELECT g AS a, v AS a, COUNT(*) FROM 'x.csv' GROUP BY a;", .msg = "GROUP BY `a` is ambiguous: two SELECT items are named so — alias one apart" },
+        .{ .q = "SELECT * REPLACE (1 AS a), g AS a FROM 'x.csv';", .msg = "`* REPLACE` gives `a` a value, and another SELECT item is named `a` too — give that one a different alias" },
+        .{ .q = "SELECT rank() OVER (ORDER BY g) AS a, * REPLACE (1 AS a) FROM 'x.csv';", .msg = "`* REPLACE` gives `a` a value, and another SELECT item is named `a` too — give that one a different alias" },
         .{ .q = "SELECT *, v AS a, g AS a FROM 'x.csv';", .msg = "two SELECT items are named `a` — give one a different alias" },
         .{ .q = "SELECT v AS a, g AS a FROM 'x.csv' UNION ALL BY NAME SELECT v AS a FROM 'x.csv';", .msg = "UNION BY NAME lines columns up by name, and two SELECT items are named `a` — give one a different alias" },
         .{ .q = "SELECT g FROM 'x.csv' GROUP BY g;", .msg = "GROUP BY without aggregate functions in SELECT or HAVING" },

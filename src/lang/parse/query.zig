@@ -1808,6 +1808,15 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     self.win_sink = null;
     self.corr = null;
 
+    for (replaces.items) |r| for (raw_items.items) |ri| {
+        const name = switch (ri) {
+            .win => |wi| win_calls.items[wi].out orelse continue,
+            .item => |it| if (it == .computed) it.computed.name else continue,
+            .qstar => continue,
+        };
+        if (std.mem.eql(u8, name, r.to)) return self.fail(pos, "`* REPLACE` gives `{s}` a value, and another SELECT item is named `{s}` too — give that one a different alias", .{ name, name });
+    };
+
     var aliases = AliasSet{};
     var read_hints = std.array_list.Managed(ast.Hint).init(self.arena);
     const src: ast.Stage.Node = if (self.eatKw("from"))
