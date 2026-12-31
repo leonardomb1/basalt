@@ -303,8 +303,11 @@ pub const Blocks = struct {
         self.carry.clearRetainingCapacity();
     }
 
-    /// Reads on until `b` holds `want` bytes, or the stream ends (`last`) or breaks.
+    /// Reads on until `b` holds `want` bytes, or the stream ends (`last`) or breaks;
+    /// nothing where what the block before left is as much, which may be more than a block
+    /// after a long record.
     fn load(self: *Blocks, b: *Block, want: usize) error{OutOfMemory}!void {
+        if (b.text.items.len >= want) return;
         try b.text.ensureTotalCapacity(pagecache.process, want);
         var w: std.Io.Writer = .fixed(b.text.allocatedSlice()[b.text.items.len..want]);
         while (!b.last and w.end < w.buffer.len) _ = self.from.rdr.stream(&w, .limited(w.buffer.len - w.end)) catch |e| {
@@ -352,8 +355,9 @@ const testing = std.testing;
 const CsvReader = csv.CsvReader;
 const eval = @import("../exec/eval.zig");
 
-/// A CSV of about `rows` rows with what makes one hard to cut in it, and past the sampled
-/// rows, now and then, one record that does not parse.
+/// A CSV of about `rows` rows with what makes one hard to cut in it, records of several
+/// blocks after one another among them, and past the sampled rows, now and then, one record
+/// that does not parse.
 fn awkward(a: std.mem.Allocator, rand: std.Random, rows: usize, header: bool) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     const eol = if (rand.boolean()) "\r\n" else "\n";
@@ -361,6 +365,7 @@ fn awkward(a: std.mem.Allocator, rand: std.Random, rows: usize, header: bool) ![
     if (header) try w.writer.print("text,id,n{s}", .{eol});
     const texts = [_][]const u8{ "plain", "", "\"\"", "\"a,b\"", "\"line\nbreak\"", "\"say \"\"hi\"\"\"", "12\" pipe", "\"\"\"\"", "\"tail\" on", "é", "\"\n\n\"", "\"x\"\"\"" };
     const bad: ?usize = if (rand.uintLessThan(u8, 3) == 0) csv.SAMPLE_ROWS + rand.uintLessThan(usize, rows) else null;
+    var long = false;
     for (0..csv.SAMPLE_ROWS + rows) |i| {
         if (rand.uintLessThan(u8, 40) == 0) try w.writer.writeAll(eol);
         if (bad == i) {
@@ -372,8 +377,9 @@ fn awkward(a: std.mem.Allocator, rand: std.Random, rows: usize, header: bool) ![
                 else => "1,2,3,4",
             });
         } else {
-            if (rand.uintLessThan(u16, 400) == 0)
-                try w.writer.print("\"{s}\"", .{"long \n" ** 1200})
+            long = rand.uintLessThan(u16, if (long) 2 else 400) == 0;
+            if (long)
+                try w.writer.print("\"{s}\"", .{("long \n" ** 5000)[0 .. 6 * rand.uintAtMost(usize, 5000)]})
             else
                 try w.writer.writeAll(texts[rand.uintLessThan(usize, texts.len)]);
             try w.writer.print(",{d},{d}", .{ i, rand.int(i16) });
