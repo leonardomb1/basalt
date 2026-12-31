@@ -609,12 +609,17 @@ pub const MultipartWriter = struct {
         return etag;
     }
 
+    /// One PUT of the whole object. Under `If-Match`, a replay whose predecessor's answer
+    /// was lost finds the object changed by that one; it counts as done when what is there
+    /// is what was sent.
     pub fn singlePut(self: *MultipartWriter, bytes: []const u8) !void {
-        const Ctx = struct { w: *MultipartWriter, ph: []const u8, bytes: []const u8 };
-        const ctx = Ctx{ .w = self, .ph = try payloadHash(self.up.fresh(), bytes), .bytes = bytes };
-        try objstore.retry(self.policy(), ctx, struct {
-            fn attempt(c: Ctx) !objstore.Verdict {
+        const Ctx = struct { w: *MultipartWriter, ph: []const u8, bytes: []const u8, replay: bool = false };
+        var ctx = Ctx{ .w = self, .ph = try payloadHash(self.up.fresh(), bytes), .bytes = bytes };
+        try objstore.retry(self.policy(), &ctx, struct {
+            fn attempt(c: *Ctx) !objstore.Verdict {
                 const w = c.w;
+                const replay = c.replay;
+                c.replay = true;
                 const signed_hdrs = try w.signed("PUT", w.obj.uri_path, &.{}, c.ph, w.content_type);
                 const hdrs = if (w.up.if_match.len > 0) try std.mem.concat(w.up.alloc(), std.http.Header, &.{ signed_hdrs, &.{.{ .name = "If-Match", .value = w.up.if_match }} }) else signed_hdrs;
                 const r = try objstore.exchange(w.up.alloc(), w.up.client, .{
@@ -628,7 +633,9 @@ pub const MultipartWriter = struct {
                     w.up.last_status = null;
                     return .done;
                 }
-                if (r.code == 412 and w.up.if_match.len > 0) return objstore.changed();
+                const refused = r.code == 412 and w.up.if_match.len > 0;
+                if (refused and replay) if (try objstore.found(&w.up, try w.holds(c.bytes), Error.S3Throttled)) |v| return v;
+                if (refused) return objstore.changed();
                 if (try w.createBucketIfMissing(r.code, r.body)) return .again;
                 return w.failed(r);
             }
@@ -673,8 +680,9 @@ pub const MultipartWriter = struct {
 
     /// CompleteMultipartUpload over the parts put. A 200 carrying `<Error>` is
     /// documented S3 behaviour under internal faults and is retried as a failure.
-    /// A replay whose predecessor's answer was lost may meet NoSuchUpload because
-    /// that one completed; it counts as done when the object is there (`landed`).
+    /// A replay whose predecessor's answer was lost may meet NoSuchUpload, or an object
+    /// `If-Match` no longer finds, because that one completed; it counts as done when the
+    /// object is there (`landed`).
     pub fn commit(self: *MultipartWriter) !void {
         const a = self.up.fresh();
         const q = [_][]const u8{
@@ -697,27 +705,40 @@ pub const MultipartWriter = struct {
                 const signed_hdrs = try w.signed("POST", w.obj.uri_path, c.q, c.ph, null);
                 const hdrs = if (w.up.if_match.len > 0) try std.mem.concat(w.up.alloc(), std.http.Header, &.{ signed_hdrs, &.{.{ .name = "If-Match", .value = w.up.if_match }} }) else signed_hdrs;
                 var r = try objstore.exchange(w.up.alloc(), w.up.client, .{ .method = .POST, .url = c.url, .headers = hdrs, .payload = c.body });
-                if (r.code == 412 and w.up.if_match.len > 0) return objstore.changed();
                 if (r.code == 200 and std.mem.indexOf(u8, r.body, "<Error>") != null) r.code = 500;
-                const gone = statusToError(r.code, r.body) == Error.S3UploadMissing;
-                if (r.code == 200 or (replay and gone and try w.landed())) {
+                if (r.code == 200) {
                     w.up.last_status = null;
                     return .done;
                 }
+                const refused = r.code == 412 and w.up.if_match.len > 0;
+                const gone = statusToError(r.code, r.body) == Error.S3UploadMissing;
+                if (replay and (gone or refused)) if (try objstore.found(&w.up, try w.landed(gone), Error.S3Throttled)) |v| return v;
+                if (refused) return objstore.changed();
                 return w.failed(r);
             }
         }.attempt);
     }
 
     /// Whether the object a lost CompleteMultipartUpload answer was about exists:
-    /// HEAD finds the multipart ETag these parts make, or the uploaded size when a
-    /// part ETag is not a plain MD5 (SSE-KMS, SSE-C).
-    fn landed(self: *MultipartWriter) !bool {
+    /// HEAD finds the multipart ETag these parts make. When a part ETag is not a plain
+    /// MD5 (SSE-KMS, SSE-C) the uploaded size tells once the upload is `gone`, and else
+    /// nothing does, as another's object may be as large.
+    fn landed(self: *MultipartWriter, gone: bool) !objstore.Whose {
         const hdrs = try self.signed("HEAD", self.obj.uri_path, &.{}, empty_payload_hash, null);
         const r = try objstore.exchange(self.up.alloc(), self.up.client, .{ .method = .HEAD, .url = self.obj.url, .headers = hdrs });
-        if (r.code != 200) return false;
-        if (try multipartEtag(self.up.alloc(), self.up.ids.items)) |want| return std.ascii.eqlIgnoreCase(r.etag, want);
-        return r.content_length == self.up.total;
+        if (r.code != 200) return if (gone and !objstore.retriable(r.code)) .other else objstore.unanswered(r.code);
+        if (try multipartEtag(self.up.alloc(), self.up.ids.items)) |want| return if (std.ascii.eqlIgnoreCase(r.etag, want)) .mine else .other;
+        if (r.content_length != self.up.total) return .other;
+        return if (gone) .mine else .unsure;
+    }
+
+    /// Whether the object is `bytes`.
+    fn holds(self: *MultipartWriter, bytes: []const u8) !objstore.Whose {
+        const hdrs = try self.signed("GET", self.obj.uri_path, &.{}, empty_payload_hash, null);
+        const r = objstore.exchange(self.up.alloc(), self.up.client, .{ .method = .GET, .url = self.obj.url, .headers = hdrs, .max_body = @max(bytes.len, 64 << 10) }) catch |e|
+            return if (e == error.HttpBodyTooLarge) .other else e;
+        if (r.code != 200) return objstore.unanswered(r.code);
+        return if (std.mem.eql(u8, r.body, bytes)) .mine else .other;
     }
 
     /// Creates the bucket on the first NoSuchBucket so the caller can retry. False
@@ -1147,6 +1168,58 @@ test "a complete whose answer was lost counts as done only when the object it ma
         if (c.requests >= 3) try std.testing.expect(std.mem.startsWith(u8, srv.line(2), "HEAD /lake/out.csv "));
         if (!c.ok) try std.testing.expect(std.mem.startsWith(u8, srv.line(c.requests - 1), "DELETE /lake/out.csv?uploadId=up1 "));
     }
+}
+
+test "a write under If-Match whose answer was lost is done when what it sent is there, and refused when another's is" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var client = HttpClient{ .allocator = std.testing.allocator };
+    defer client.deinit();
+    const changed = reply("412 Precondition Failed", "", "<Error><Code>PreconditionFailed</Code></Error>");
+    const part = "\"9dd4e461268c8034f5c8564e155c67a6\"";
+    const head_ok = try msgfmt.allocPrint(a, "HTTP/1.1 200 OK\r\nETag: {s}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n", .{(try multipartEtag(a, &.{part})).?});
+    const Case = struct { replies: []const ?[]const u8, parts: bool = false, part: []const u8 = part, ok: bool, why: []const u8 = "run it again" };
+    for ([_]Case{
+        .{ .replies = &.{ reply_reset, changed, reply("200 OK", "", "x,y") }, .ok = true },
+        .{ .replies = &.{ reply("503 Slow Down", "", ""), changed, reply("200 OK", "", "x,y") }, .ok = true },
+        .{ .replies = &.{ reply_reset, changed, reply("200 OK", "", "x,z") }, .ok = false },
+        .{ .replies = &.{ reply_reset, changed, reply("200 OK", "", "x,y,z") }, .ok = false },
+        .{ .replies = &.{ reply_reset, changed, reply("503 Slow Down", "", "<Error><Code>SlowDown</Code></Error>"), changed, reply("200 OK", "", "x,y") }, .ok = true },
+        .{ .replies = &.{ reply_reset, changed, reply("200 OK", "", "x" ** (65 << 10)) }, .ok = false },
+        .{ .replies = &.{ reply_reset, changed, reply("403 Forbidden", "", "<Error><Code>AccessDenied</Code></Error>") }, .ok = false, .why = "not known" },
+        .{ .replies = &.{changed}, .ok = false },
+        .{ .replies = &.{ reply_reset, changed, head_ok }, .parts = true, .ok = true },
+        .{ .replies = &.{ reply_reset, changed, "HTTP/1.1 200 OK\r\nETag: \"other-1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n", reply("204 No Content", "", "") }, .parts = true, .part = "\"kms\"", .ok = false, .why = "not known" },
+        .{ .replies = &.{ changed, reply("204 No Content", "", "") }, .parts = true, .ok = false },
+    }) |c| {
+        var srv: http_fake.FakeServer = undefined;
+        try srv.start(c.replies);
+        defer srv.stop();
+        var w = try testWriter(a, &client, &srv);
+        w.up.if_match = "\"old\"";
+        if (c.parts) try w.up.ids.append(a, c.part);
+        const got = if (c.parts) w.up.finish() else w.singlePut("x,y");
+        if (c.ok) try got else try std.testing.expectError(error.ObjectChanged, got);
+        if (!c.ok) try std.testing.expect(std.mem.indexOf(u8, @import("../exec/eval.zig").takeFailure(error.ObjectChanged).?, c.why) != null);
+        try std.testing.expectEqual(c.replies.len, srv.requests());
+    }
+}
+
+test "a part no answer came for fails the write as that, not as the throttling an earlier part went through" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var client = HttpClient{ .allocator = std.testing.allocator };
+    defer client.deinit();
+    var srv: http_fake.FakeServer = undefined;
+    try srv.start(&.{ reply("503 Slow Down", "", "<Error><Code>SlowDown</Code></Error>"), reply("200 OK", "ETag: \"p1\"\r\n", ""), reply_reset, reply_reset, reply_reset, reply_reset, reply_reset });
+    defer srv.stop();
+    var w = try testWriter(a, &client, &srv);
+    w.up.part = try a.alloc(u8, 4);
+    try std.testing.expectError(error.WriteFailed, w.up.put("part one"));
+    try std.testing.expect(@import("../net/conn.zig").transientNet(w.up.last_status.?) and w.up.last_status.? != Error.S3Throttled);
+    try std.testing.expectEqualStrings("", w.up.last_error);
 }
 
 test "abort sends a signed AbortMultipartUpload for a started upload and keeps the error that caused it" {

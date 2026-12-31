@@ -375,8 +375,14 @@ pub const Upload = struct {
         return up;
     }
 
+    /// A failure of its own reaches the caller as `last_status`, one the store never
+    /// answered too, for which no message of an earlier answer stands.
     pub fn put(self: *Upload, bytes: []const u8) std.Io.Writer.Error!usize {
-        self.stage(bytes) catch return error.WriteFailed;
+        self.stage(bytes) catch |e| {
+            if (self.last_status == null or self.last_status.? != e) self.last_error = "";
+            self.last_status = e;
+            return error.WriteFailed;
+        };
         return bytes.len;
     }
 
@@ -403,6 +409,8 @@ pub const Upload = struct {
             self.started = true;
         }
         const id = try self.vtable.put_part(self, bytes);
+        self.last_status = null;
+        self.last_error = "";
         try self.ids.append(self.arena, id);
         self.total += bytes.len;
     }
@@ -795,6 +803,29 @@ pub fn etagOf(arena: std.mem.Allocator, url: []const u8) !?[]const u8 {
 /// version of the object than the one read.
 pub fn changed() anyerror {
     return @import("../exec/eval/support.zig").explain(error.ObjectChanged, "the object changed since it was read, so the rewrite is not put in its place; run it again");
+}
+
+/// Whose write a replay under `If-Match` finds in the object's place, its predecessor's
+/// answer lost: `busy` when the store did not say this time, `unsure` when it cannot.
+pub const Whose = enum { mine, other, busy, unsure };
+
+/// The verdict of a replay that found `whose` write there, `busy` the store's error for a
+/// request to make again; null for another's.
+pub fn found(up: *Upload, whose: Whose, busy: anyerror) !?Verdict {
+    switch (whose) {
+        .mine => {
+            up.last_status = null;
+            return .done;
+        },
+        .busy => return .{ .failed = .{ .code = 503, .err = busy } },
+        .unsure => return @import("../exec/eval/support.zig").explain(error.ObjectChanged, "the object changed since it was read, and as the store's answer to this write was lost it is not known whether the write is what changed it; look at the object before running it again"),
+        .other => return null,
+    }
+}
+
+/// What a request about the object in question that got `code`, not its answer, tells.
+pub fn unanswered(code: u16) Whose {
+    return if (retriable(code)) .busy else if (code == 404) .other else .unsure;
 }
 
 pub fn cast(comptime T: type, ptr: *const anyopaque) *const T {

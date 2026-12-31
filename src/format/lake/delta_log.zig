@@ -214,17 +214,27 @@ pub fn syncDir(path: []const u8) !void {
 }
 
 /// One conditional PUT, then the same create again, which a store honouring the
-/// condition refuses; a second success means the condition was ignored.
+/// condition refuses; a second success means the condition was ignored. A create whose
+/// answer was lost is sent again and finds the object it made there: the same bytes, which
+/// no other writer's commit has, are this one's.
 fn createObject(arena: std.mem.Allocator, at: []const u8, bytes: []const u8) !bool {
     var client = http_client.initClient(arena);
     defer client.deinit();
     const obj = try objstore.parse(arena, at);
     var why: []const u8 = "";
-    const made = obj.putIfAbsent(arena, &client, bytes, "application/json", &why) catch |e| return explainStore(e, at, why);
-    if (!made) return false;
+    const made = obj.putIfAbsent(arena, &client, bytes, "application/json", &why) catch |e| {
+        if (holds(arena, at, bytes) catch false) return true;
+        return explainStore(e, at, why);
+    };
+    if (!made) return holds(arena, at, bytes) catch |e| return explainStore(e, at, "it may be this write's, and reading it back failed");
     if (obj.putIfAbsent(arena, &client, bytes, "application/json", &why) catch |e| return explainStore(e, at, why))
         return eval.explain(Error.DeltaStoreUnsafe, try msgfmt.allocPrint(arena, "`{s}` was committed, but its store ignored `If-None-Match: *` (a second create of it succeeded), so two writers could overwrite each other's commit there; do not write this table from basalt on this store", .{at}));
     return true;
+}
+
+/// Whether the object at `at` is `bytes`.
+fn holds(arena: std.mem.Allocator, at: []const u8, bytes: []const u8) !bool {
+    return std.mem.eql(u8, table.readWhole(arena, at) catch |e| return if (table.absent(e)) false else e, bytes);
 }
 
 fn explainStore(e: anyerror, at: []const u8, why: []const u8) anyerror {
@@ -596,6 +606,20 @@ test "local commit: a hidden synced file linked to the name, refused once the na
     var n: usize = 0;
     while (try it.next()) |_| n += 1;
     try testing.expectEqual(@as(usize, 1), n);
+}
+
+test "createIfAbsent: a create in a store whose answer was lost is this writer's, and one it finds made by another is not" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var srv: @import("../../testing/http_fake.zig").BucketServer = undefined;
+    try srv.start(testing.allocator);
+    defer srv.stop();
+    try srv.use(a);
+    srv.lose.store(1, .seq_cst);
+    try testing.expect(try createIfAbsent(a, "s3://buck/t/metadata/v2.metadata.json", "mine"));
+    try testing.expect(!try createIfAbsent(a, "s3://buck/t/metadata/v2.metadata.json", "theirs"));
+    try testing.expect(try createIfAbsent(a, "s3://buck/t/metadata/v3.metadata.json", "theirs"));
 }
 
 test "local commit: an append read at version 0 moves past a winner already on disk" {

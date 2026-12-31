@@ -349,7 +349,8 @@ pub const RangeServer = struct {
 /// test changes `objects` between requests with `put` and `remove`; an object's ETag is
 /// of its bytes. `use` points the process's S3 environment at it. While `down`, each
 /// connection is closed unanswered. A PUT under an `If-Match` of another version is
-/// answered 412. `lists` and `gets` count the requests answered, and
+/// answered 412, and so is one under an `If-None-Match` of an object there; `lose` PUTs
+/// are done and closed unanswered. `lists` and `gets` count the requests answered, and
 /// `cut` GETs end half way.
 pub const BucketServer = struct {
     listener: std.net.Server,
@@ -363,6 +364,7 @@ pub const BucketServer = struct {
     lists: std.atomic.Value(usize) = .init(0),
     gets: std.atomic.Value(usize) = .init(0),
     cut: std.atomic.Value(usize) = .init(0),
+    lose: std.atomic.Value(usize) = .init(0),
     busy: std.Thread.WaitGroup = .{},
     silent: std.atomic.Value(Silent) = .init(.none),
     hold: std.Thread.ResetEvent = .{},
@@ -459,8 +461,14 @@ pub const BucketServer = struct {
             defer self.mu.unlock();
             const now = self.objects.get(key) orelse break :blk false;
             break :blk std.mem.eql(u8, want, try std.fmt.allocPrint(a, "\"{x:0>16}\"", .{std.hash.Wyhash.hash(0, now)}));
+        } else if (std.ascii.indexOfIgnoreCase(head[0..end], "if-none-match: *") != null) blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk !self.objects.contains(key);
         } else true;
         if (same) try self.put(key, body);
+        const lost = self.lose.load(.seq_cst);
+        if (lost > 0) return self.lose.store(lost - 1, .seq_cst);
         const none = "<Error><Code>PreconditionFailed</Code><Message>no</Message></Error>";
         return stream.writeAll(if (same) "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n" else std.fmt.comptimePrint("HTTP/1.1 412 Precondition Failed\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ none.len, none }));
     }

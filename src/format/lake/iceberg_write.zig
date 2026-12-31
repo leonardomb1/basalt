@@ -1785,11 +1785,14 @@ pub const Sink = struct {
         const a = self.mem.allocator();
         const made = try a.alloc(Entry, self.done.items.len);
         for (made, self.done.items) |*e, w| e.* = entryOf(self.plan, w, self.sorted);
-        self.committed = try commit(a, self.plan, .{
+        self.committed = commit(a, self.plan, .{
             .operation = if (self.plan.mode == .append) "append" else "overwrite",
             .data = made,
             .keep = self.plan.mode == .append,
-        });
+        }) catch |e| {
+            if (e == dlog.Error.DeltaCommitUnsynced) self.begun.clearRetainingCapacity();
+            return e;
+        };
     }
 
     /// Its data files closed and their entries kept, for a commit made with others

@@ -55,6 +55,7 @@ const percent = @import("../base/percent.zig");
 const scheme = @import("scheme.zig");
 const http_fake = @import("../testing/http_fake.zig");
 const civil = @import("../base/civil.zig");
+const xml = @import("../format/xml/token.zig");
 const remotefs = @import("remotefs.zig");
 
 pub const api_version = "2021-08-06";
@@ -328,6 +329,7 @@ pub const BlockBlobWriter = struct {
     content_type: []const u8,
     rand: std.Random.DefaultPrng,
     sleep: objstore.Sleep = std.Thread.sleep,
+    nonce: u32 = 0,
 
     const parts = objstore.Upload.partsOf(BlockBlobWriter);
 
@@ -345,15 +347,17 @@ pub const BlockBlobWriter = struct {
             .cred = blob.cred,
             .content_type = content_type,
             .rand = objstore.jitterPrng(),
+            .nonce = std.crypto.random.int(u32),
         };
         return self;
     }
 
     /// Block IDs must all be the same length and base64-encoded; the commit list
-    /// defines order, so a counter is enough.
+    /// defines order, so a counter is enough, after what tells this upload's from
+    /// another's of the same blob, which shares the blocks not committed yet.
     fn blockId(self: *BlockBlobWriter, n: usize) ![]const u8 {
         var raw: [16]u8 = undefined;
-        _ = try std.fmt.bufPrint(&raw, "blk{d:0>13}", .{n});
+        _ = try std.fmt.bufPrint(&raw, "{x:0>8}{d:0>8}", .{ self.nonce, n });
         const enc = std.base64.standard.Encoder;
         const out = try self.up.arena.alloc(u8, enc.calcSize(raw.len));
         _ = enc.encode(out, &raw);
@@ -393,7 +397,9 @@ pub const BlockBlobWriter = struct {
 
     /// Put Block List over the blocks put, in order. A replay after a lost answer
     /// is harmless: `Latest` resolves an id against the committed list once the
-    /// uncommitted one is gone, so the same list commits again.
+    /// uncommitted one is gone, so the same list commits again. Under `If-Match` it finds
+    /// the blob changed by its predecessor, and counts as done when this upload's blocks
+    /// are the ones committed.
     pub fn commit(self: *BlockBlobWriter) !void {
         const a = self.up.fresh();
         var body = std.array_list.Managed(u8).init(a);
@@ -456,15 +462,39 @@ pub const BlockBlobWriter = struct {
     }
 
     const Sign = struct { ms_headers: []const MsHeader = &.{}, content_length: usize, query: []const []const u8, if_match: []const u8 = "" };
-    const Send = struct { w: *BlockBlobWriter, url: []const u8, sign: Sign, body: []const u8 };
+    const Send = struct { w: *BlockBlobWriter, url: []const u8, sign: Sign, body: []const u8, replay: bool = false };
+
+    /// Whether the blob's committed blocks are the ones put, in order; for a blob of none,
+    /// whether it is empty.
+    fn landed(self: *BlockBlobWriter) !objstore.Whose {
+        const a = self.up.alloc();
+        const put = self.up.ids.items;
+        const empty = put.len == 0;
+        const hdrs = try signedHeaders(a, self.blob.account, self.cred, .{
+            .method = if (empty) "HEAD" else "GET",
+            .canonical_resource = self.blob.canonical_resource,
+            .query = if (empty) &.{} else &.{ "blocklisttype:committed", "comp:blocklist" },
+        });
+        const url = try authed(a, if (empty) self.blob.url else try msgfmt.allocPrint(a, "{s}?comp=blocklist&blocklisttype=committed", .{self.blob.url}), self.cred);
+        const r = try objstore.exchange(a, self.up.client, .{ .method = if (empty) .HEAD else .GET, .url = url, .headers = hdrs });
+        if (r.code != 200) return objstore.unanswered(r.code);
+        if (empty) return if (r.content_length == 0) .mine else .other;
+        const have = try xml.elementTexts(a, r.body, "Name");
+        if (have.len != put.len) return .other;
+        for (have, put) |h, p| if (!std.mem.eql(u8, h, p)) return .other;
+        return .mine;
+    }
 
     /// PUT with retry, signed afresh per attempt. `last_status` is cleared on success,
     /// since `putPart` retries a missing container and that first attempt's stale
     /// error must not be re-raised.
     fn send(self: *BlockBlobWriter, url: []const u8, sign: Sign, body: []const u8) !void {
-        try objstore.retry(self.policy(), Send{ .w = self, .url = url, .sign = sign, .body = body }, struct {
-            fn attempt(c: Send) !objstore.Verdict {
+        var ctx = Send{ .w = self, .url = url, .sign = sign, .body = body };
+        try objstore.retry(self.policy(), &ctx, struct {
+            fn attempt(c: *Send) !objstore.Verdict {
                 const w = c.w;
+                const replay = c.replay;
+                c.replay = true;
                 const hdrs = try signedHeaders(w.up.alloc(), w.blob.account, w.cred, .{
                     .method = "PUT",
                     .canonical_resource = w.blob.canonical_resource,
@@ -478,7 +508,9 @@ pub const BlockBlobWriter = struct {
                     w.up.last_status = null;
                     return .done;
                 }
-                if (r.code == 412 and c.sign.if_match.len > 0) return objstore.changed();
+                const refused = r.code == 412 and c.sign.if_match.len > 0;
+                if (refused and replay) if (try objstore.found(&w.up, try w.landed(), Error.AzureThrottled)) |v| return v;
+                if (refused) return objstore.changed();
                 return w.failed(r);
             }
         }.attempt);
@@ -660,6 +692,38 @@ test "putIfAbsent: 201 creates, 409 and 412 find one there, a missing container 
     try std.testing.expect(try w.putIfAbsent("{}"));
     try std.testing.expectEqual(@as(usize, 6), srv.requests());
     try std.testing.expect(std.mem.indexOf(u8, srv.line(4), "restype=container") != null);
+}
+
+test "a block list under If-Match whose answer was lost is done when its own blocks are the ones committed, or it has none and the blob is empty" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const reply = http_fake.FakeServer.reply;
+    var client = HttpClient{ .allocator = std.testing.allocator };
+    defer client.deinit();
+    const changed = reply("412 Precondition Failed", "", "<Error><Code>ConditionNotMet</Code></Error>");
+    for ([_]struct { blocks: usize, mine: bool }{ .{ .blocks = 1, .mine = true }, .{ .blocks = 1, .mine = false }, .{ .blocks = 0, .mine = true }, .{ .blocks = 0, .mine = false } }) |c| {
+        var w = BlockBlobWriter{
+            .up = .{ .arena = a, .vtable = BlockBlobWriter.parts, .client = &client, .if_match = "\"old\"" },
+            .blob = undefined,
+            .cred = .{ .key = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==" },
+            .content_type = "text/csv",
+            .rand = std.Random.DefaultPrng.init(0),
+            .sleep = testSleep,
+            .nonce = 7,
+        };
+        if (c.blocks > 0) try w.up.ids.append(a, try w.blockId(0));
+        const list = try msgfmt.allocPrint(a, "<BlockList><CommittedBlocks><Block><Name>{s}</Name><Size>1</Size></Block></CommittedBlocks></BlockList>", .{try w.blockId(if (c.mine) 0 else 1)});
+        const body = if (c.blocks > 0) list else "";
+        var srv: http_fake.FakeServer = undefined;
+        try srv.start(&.{ reply("503 Server Busy", "", ""), changed, try msgfmt.allocPrint(a, "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ if (c.blocks == 0 and !c.mine) 9 else body.len, body }) });
+        defer srv.stop();
+        w.blob = try parseUrl(a, "az://devstoreaccount1/c/f.csv", try srv.url(a, ""));
+        if (c.mine) try w.commit() else try std.testing.expectError(error.ObjectChanged, w.commit());
+        _ = @import("../exec/eval.zig").takeFailure(error.ObjectChanged);
+        try std.testing.expectEqual(@as(usize, 3), srv.requests());
+        try std.testing.expect(std.mem.startsWith(u8, srv.line(2), if (c.blocks > 0) "GET " else "HEAD "));
+    }
 }
 
 test "If-None-Match is signed in its own line of the string to sign" {
