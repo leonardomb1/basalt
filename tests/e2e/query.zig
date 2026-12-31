@@ -2606,7 +2606,9 @@ test "ORDER BY a position over a SELECT list with a `*` orders by that column of
         .{ .out = "two_keys", .sql = "SELECT * FROM '$B/a.csv' ORDER BY 2, 3 DESC", .want = "id,grp,amt\n2,a,20\n1,a,10\n3,b,5\n" },
         .{ .out = "computed", .sql = "SELECT *, amt * 2 AS d FROM '$B/a.csv' ORDER BY 4 DESC LIMIT 2", .want = "id,grp,amt,d\n2,a,20,40\n1,a,10,20\n" },
         .{ .out = "except", .sql = "SELECT * EXCEPT (id) FROM '$B/a.csv' ORDER BY 2", .want = "grp,amt\nb,5\na,10\na,20\n" },
+        .{ .out = "one_name", .sql = "SELECT count(*) AS n FROM (SELECT * FROM '$B/twin.csv' ORDER BY 2 LIMIT 1) t", .want = "n\n1\n" },
     };
+    try tmp.dir.writeFile(.{ .sub_path = "twin.csv", .data = "a,a\n1,20\n1,10\n" });
     var script = std.array_list.Managed(u8).init(alloc);
     defer script.deinit();
     for (cases) |c| try script.writer().print("LOAD INTO '$B/{s}.csv' AS\n{s};\n", .{ c.out, c.sql });

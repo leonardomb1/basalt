@@ -347,7 +347,7 @@ pub fn narrowMorsels(env: *Env, m: *Morsels, recs: []const analyze.Resolved, joi
 fn below(path: []const op.Op, base: types.Schema) types.Schema {
     for (path) |o| switch (o) {
         .project => |pr| return pr.out_schema.*,
-        .join => |pj| return pj.left_schema.*,
+        .join => |pj| return pj.out_schema.*,
         else => {},
     };
     return base;

@@ -96,16 +96,17 @@ pub fn selectCols(arena: std.mem.Allocator, in: types.Schema, items: []const ast
             }
         },
         .star_of => |so| for (in.fields, 0..) |f, idx| {
+            const base = if (f.base.len > 0) f.base else f.name;
             if (so.rel.len > 0) {
                 if (!std.mem.eql(u8, f.rel, so.rel)) continue;
             } else if (ast.nameIn(so.rights, f.rel)) continue;
             if (renameTo(so.copies, f.name)) |key| {
-                try cols.append(.{ .name = try freeName(arena, cols.items, key, key), .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base });
+                try cols.append(.{ .name = try freeName(arena, cols.items, key, key), .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and !std.mem.eql(u8, key, base) });
                 continue;
             }
             if (ast.nameIn(so.drop, f.name)) continue;
-            const nm = try freeName(arena, cols.items, if (f.base.len > 0) f.base else f.name, f.name);
-            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base });
+            const nm = try freeName(arena, cols.items, base, f.name);
+            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and !std.mem.eql(u8, nm, base) });
         },
         .field => |q| {
             try single(in, q, diag);
@@ -713,7 +714,7 @@ const Placing = struct {
     /// An `=` whose columns are all the right side's, written over its own names.
     fn onRight(self: *Placing, l: *ast.Expr, r: *ast.Expr, pos: ast.Pos) !void {
         if (self.j.kind != .right and self.j.kind != .full) {
-            try self.right.append(.{ .node = .{ .filter = try eqExpr(self.arena, l, r) }, .pos = pos });
+            try self.right.append(.{ .node = .{ .filter = try eqExpr(self.arena, try within(self.arena, l), try within(self.arena, r)) }, .pos = pos });
         } else try self.pair(try eqExpr(self.arena, try self.ofRight(l), try self.ofRight(r)));
     }
 
@@ -739,6 +740,15 @@ const Placing = struct {
         self.residual = if (self.residual) |r| try ast.mk(self.arena, .{ .binary = .{ .op = .@"and", .l = r, .r = e } }) else e;
     }
 };
+
+/// `e`, over a join's right side's own names, without the FROM's join sides, one of which
+/// that side may have joined for itself.
+fn within(arena: std.mem.Allocator, e: *const ast.Expr) error{OutOfMemory}!*ast.Expr {
+    if (e.* != .field or e.field.sides.len == 0) return ast.rebuildExpr(arena, e, arena, within);
+    var q = e.field;
+    q.sides = &.{};
+    return ast.mk(arena, .{ .field = q });
+}
 
 fn eqExpr(arena: std.mem.Allocator, l: *ast.Expr, r: *ast.Expr) !*ast.Expr {
     return ast.mk(arena, .{ .binary = .{ .op = .eq, .l = l, .r = r } });
@@ -809,7 +819,7 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
                 }
             }
             try lcomp.append(.{ .computed = .{ .name = d.left_name, .expr = le } });
-            try rcomp.append(.{ .computed = .{ .name = d.right_name, .expr = re } });
+            try rcomp.append(.{ .computed = .{ .name = d.right_name, .expr = try within(arena, re) } });
             try lk.append(try qualOne(arena, d.left_name));
             try rk.append(try qualOne(arena, d.right_name));
             try pins.append(.{});
@@ -1167,7 +1177,7 @@ fn narrowRight(arena: std.mem.Allocator, left: types.Schema, right: types.Schema
             any = true;
         } else true;
         if (right_only and any) {
-            try rstages.append(.{ .node = .{ .filter = c }, .pos = .{ .line = 0, .col = 0 } });
+            try rstages.append(.{ .node = .{ .filter = try within(arena, c) }, .pos = .{ .line = 0, .col = 0 } });
         } else try keep.append(c);
     }
     if (keep.items.len == conj.items.len) return kp;

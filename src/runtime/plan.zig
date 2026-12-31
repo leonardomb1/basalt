@@ -454,7 +454,8 @@ pub fn settle(env: *Env, stages: []const ast.Stage, bindings: *const std.StringH
 /// `stages` with each ORDER BY of a position (`SELECT * FROM 'f' ORDER BY 2`) by the name
 /// of the column there, where nothing between the read and the sort changes the columns
 /// and they are known without asking the source: the read then takes no more of them than
-/// the rest of the query does. Any other is left to the sort, which counts them.
+/// the rest of the query does. Any other, one whose name another column has too among
+/// them, is left to the sort, which counts them.
 fn namedSorts(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
     if (stages.len == 0 or stages[0].node != .read) return stages;
     var out: ?[]ast.Stage = null;
@@ -469,7 +470,7 @@ fn namedSorts(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
             cols = sch;
             const keys = try env.arena.dupe(ast.SortKey, so.keys);
             for (keys) |*k| {
-                if (k.position == 0 or k.position > sch.fields.len) continue;
+                if (k.position == 0 or k.position > sch.fields.len or sch.ambiguous(sch.fields[k.position - 1].name)) continue;
                 k.field = try ast.QualName.one(env.arena, sch.fields[k.position - 1].name);
                 k.position = 0;
             }

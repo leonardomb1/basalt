@@ -1991,7 +1991,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                         const l = if (flip) b else a;
                         const r = if (flip) a else b;
                         try left_keys.append(stripQual(l, &aliases));
-                        try right_keys.append(stripPrefix(r, rname));
+                        try right_keys.append(if (r.parts.len < 2) stripQual(r, &aliases) else stripPrefix(r, rname));
                         try pins.append(.{ .left = keySide(l, rname) == .left, .right = keySide(r, rname) == .right });
                         continue;
                     }

@@ -196,12 +196,25 @@ fn backThrough(arena: std.mem.Allocator, e: *ast.Expr, items: []const ast.Select
     return if (ok) out else null;
 }
 
+/// A column written with its table keeps that name through a `*`, whatever the star
+/// renames, but for one a rename gives a table, and through an item that is it; past a
+/// `* REPLACE`, which may be of it under another name, or any other item it is not known.
 fn backRecur(cx: Back, e: *const ast.Expr) error{OutOfMemory}!*ast.Expr {
     if (e.* == .field and !e.field.dollar) {
-        if (e.field.parts.len > 1) for (cx.items) |it| switch (it) {
+        const q = e.field;
+        if (q.parts.len > 1) for (cx.items) |it| switch (it) {
             .star, .star_except => return @constCast(e),
+            .star_rename => |rs| {
+                for (rs) |r| if (std.mem.eql(u8, r.rel, q.parts[0]) and std.mem.eql(u8, r.to, q.last())) return fieldOf(cx.arena, r.from);
+                return @constCast(e);
+            },
             else => {},
         };
+        if (q.parts.len > 1) {
+            for (cx.items) |it| if (it == .field and it.field.eql(q)) return @constCast(e);
+            cx.ok.* = false;
+            return @constCast(e);
+        }
         if (try source(cx.arena, cx.items, e.field.last())) |src| return src;
         cx.ok.* = false;
         return @constCast(e);
@@ -600,6 +613,21 @@ test "traceKey: through filters, selects, renames and computed keys to the read'
     const k = (try traceKey(a, &with_key, "__jk1")).?;
     try testing.expectEqualStrings("trim", k.call.name);
     try testing.expectEqualStrings("code", k.call.args[0].field.parts[0]);
+
+    const of_b = try ast.mk(a, .{ .field = .{ .parts = &.{ "b", "id" } } });
+    const bid: ast.SelectItem = .{ .computed = .{ .name = "bid", .expr = of_b } };
+    for ([_]struct { ast.SelectItem, ?[]const []const u8 }{
+        .{ .star, &.{ "b", "id" } },
+        .{ .{ .star_rename = &.{.{ .from = "id", .to = "y" }} }, &.{ "b", "id" } },
+        .{ .{ .star_rename = &.{.{ .from = "id_r", .to = "id", .rel = "b" }} }, &.{"id_r"} },
+        .{ .{ .field = .{ .parts = &.{ "b", "id" } } }, &.{ "b", "id" } },
+        .{ .{ .field = .{ .parts = &.{ "a", "id" } } }, null },
+        .{ .{ .star_replace = &.{.{ .from = "__h", .to = "id_r" }} }, null },
+    }) |c| {
+        const over = [_]ast.Stage{ .{ .node = .{ .select = &.{c[0]} }, .pos = pos }, .{ .node = .{ .select = &.{bid} }, .pos = pos } };
+        const got = try traceKey(a, &over, "bid");
+        if (c[1]) |want| try testing.expectEqualDeep(want, got.?.field.parts) else try testing.expect(got == null);
+    }
 
     const limited = [_]ast.Stage{ .{ .node = .{ .limit = .{ .count = 5 } }, .pos = pos }, bst[1] };
     try testing.expect((try traceKey(a, &limited, "code")) == null);

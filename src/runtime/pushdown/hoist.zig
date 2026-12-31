@@ -291,7 +291,7 @@ fn refsOnlyProbe(
         if (q.dollar) continue;
         if (q.parts.len > 1) {
             for (q.parts[0 .. q.parts.len - 1]) |rel| {
-                if (std.mem.eql(u8, rel, j.binding) or std.mem.eql(u8, rel, j.alias)) return false;
+                if (std.mem.eql(u8, rel, sideName(j))) return false;
             }
             continue;
         }
@@ -326,8 +326,9 @@ pub const mkExpr = ast.mk;
 /// A filter over the right side's join keys alone, restated over the left keys so
 /// it runs before an inner join: only references written with the right side's
 /// name (`c.id`) qualify, since a bare or other-qualified name may be a left
-/// column that shares a key's name. A left key written without its table that only
-/// the right side has (`right`, against the stages `before` the join) is no key.
+/// column that shares a key's name. A left key written without its table, which the
+/// right side (`right`) has or may have, is one only where the stages `before` the join
+/// prove it theirs: a column of the right side alone keys nothing.
 fn deriveProbePredicate(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
@@ -341,7 +342,12 @@ fn deriveProbePredicate(
 
     var map = std.StringHashMap(ast.QualName).init(gpa);
     defer map.deinit();
-    for (j.right_keys, j.left_keys) |r, l| try map.put(r.last(), l);
+    var sure = std.StringHashMap(bool).init(gpa);
+    defer sure.deinit();
+    for (j.right_keys, j.left_keys, 0..) |r, l, i| {
+        try map.put(r.last(), l);
+        try sure.put(r.last(), j.pin(i).left);
+    }
 
     const side = if (j.alias.len > 0) j.alias else j.binding;
     var list = std.array_list.Managed(ast.QualName).init(arena);
@@ -350,15 +356,9 @@ fn deriveProbePredicate(
     for (list.items) |q| {
         if (q.parts.len != 2 or !std.mem.eql(u8, q.parts[0], side)) return null;
         const l = map.get(q.last()) orelse return null;
-        if (l.parts.len > 1 or std.mem.eql(u8, l.last(), q.last())) continue;
-        const names = (try right.get()) orelse continue;
-        if (!ast.nameIn(names, l.last())) continue;
-        var ahead = std.array_list.Managed([]const u8).init(arena);
-        for (before, 0..) |st, i| if (st.node == .join) {
-            const more = (try bindingNames(arena, right.bindings, st.node.join.binding, right.tables)) orelse return null;
-            try ahead.appendSlice(more);
-        } else if (i == 0 and !try stageNames(right.bindings, before[0..1], &ahead, 0, right.tables)) return null;
-        if (!ast.nameIn(ahead.items, l.last())) return null;
+        if (l.parts.len > 1 or sure.get(q.last()).? or std.mem.eql(u8, l.last(), q.last())) continue;
+        if (try right.get()) |names| if (!ast.nameIn(names, l.last())) continue;
+        if (try ownerOf(arena, l, before, right.bindings, right.tables) == null or !try provides(arena, l.last(), before, right.bindings, right.tables)) return null;
     }
     return try swapKeysRecur(.{ .arena = arena, .map = &map }, e);
 }
@@ -602,7 +602,11 @@ fn endsCommas(stages: []const ast.Stage, i: usize) bool {
 /// relations; the filters between them go back to the WHERE, for `keyCrossJoins` to key
 /// in the new order and `hoistThroughJoins` to move down again. What reads the FROM's
 /// columns by their place or by the name a clash gave them gets them as written
-/// (`Moved.asWritten`). Where the WHERE then stands, or would, when it moved any.
+/// (`Moved.asWritten`). The conditions ahead of the first comma join are of what stands
+/// there, a CTE's own WHERE say, and stay; so does the whole where a later relation takes
+/// the name of one a condition or key already read, as a CTE's body may have used it, or
+/// follows a `search` of whole rows, which it would add its columns to.
+/// Where the WHERE then stands, or would, when it moved any.
 fn orderCommaJoins(
     arena: std.mem.Allocator,
     list: *std.array_list.Managed(ast.Stage),
@@ -617,12 +621,25 @@ fn orderCommaJoins(
         else => break,
     };
     if (b == 0) return null;
+    while (b < at and list.items[b].node == .filter) b += 1;
     const here = filterAt(list.items, at);
     var region = std.array_list.Managed(ast.Stage).init(arena);
     var where: ?*ast.Expr = null;
+    var read = std.array_list.Managed(ast.QualName).init(arena);
+    var rows = false;
     for (list.items[b..at]) |st| switch (st.node) {
-        .join => try region.append(st),
-        .filter => |f| where = try andWith(arena, where, f),
+        .join => |j| {
+            if (rows) return null;
+            for (read.items) |q| if (q.parts.len > 1 and std.mem.eql(u8, q.parts[0], sideName(j))) return null;
+            for (region.items) |was| if (std.mem.eql(u8, sideName(was.node.join), sideName(j))) return null;
+            for (j.deferred) |d| try namesIn(arena, d.where.?, &read);
+            try region.append(st);
+        },
+        .filter => |f| {
+            try namesIn(arena, f, &read);
+            rows = rows or ast.searchesRows(f);
+            where = try andWith(arena, where, f);
+        },
         else => unreachable,
     };
     if (here) where = try andWith(arena, where, list.items[at].node.filter);
@@ -776,8 +793,8 @@ const Moved = struct {
 
     /// How the WHERE and the stages `after` it, as far as the first that lists its
     /// columns, read the FROM's: by names one relation each has, by their places (a
-    /// `*` that a write or a sort takes) or a name a clash made, or in a way that cannot
-    /// be told.
+    /// `*` that a write or a sort takes) or a name a clash made, which a list that gives
+    /// two columns one name (`SELECT a.v, b.v`) hands on, or in a way that cannot be told.
     fn reads(self: Moved, where: ?*ast.Expr, after: []const ast.Stage) !enum { names, places, unknown } {
         var joined = std.array_list.Managed([]const u8).init(self.arena);
         if (where) |w| if (!try self.named(w, &.{})) return .unknown;
@@ -789,14 +806,20 @@ const Moved = struct {
                 if (j.kind != .semi and j.kind != .anti)
                     try joined.appendSlice((try bindingNames(self.arena, self.bindings, j.binding, self.tables)) orelse return .places);
                 if (j.residual) |e| if (!try self.named(e, joined.items)) return .places;
+                if (j.asof) |a| if (!try self.namedBy(a.left, joined.items)) return .places;
             },
             .select => |items| {
                 var all = false;
+                var given = std.array_list.Managed([]const u8).init(self.arena);
                 for (items) |it| switch (it) {
-                    .field => |q| if (!try self.namedBy(q, joined.items)) return .places,
+                    .field => |q| {
+                        if (ast.nameIn(given.items, q.last()) or !try self.namedBy(q, joined.items)) return .places;
+                        try given.append(q.last());
+                    },
                     .computed => |c| {
                         if (!try self.named(c.expr, joined.items)) return .places;
                         try joined.append(c.name);
+                        try given.append(c.name);
                     },
                     .star => all = true,
                     .star_except => |names| {
@@ -834,6 +857,7 @@ const Moved = struct {
     fn named(self: Moved, e: *const ast.Expr, joined: []const []const u8) !bool {
         var refs = std.array_list.Managed(ast.QualName).init(self.arena);
         try ast.fieldsOf(e, &refs);
+        try ast.searchFields(self.arena, e, &refs);
         for (refs.items) |q| if (!try self.namedBy(q, joined)) return false;
         return true;
     }
@@ -845,7 +869,7 @@ const Moved = struct {
         if (q.dollar or q.parts.len > 1 or std.mem.startsWith(u8, q.last(), "__")) return true;
         if (try ownerOf(self.arena, q, self.flat, self.bindings, self.tables) != null) return true;
         var head = std.array_list.Managed([]const u8).init(self.arena);
-        if (!try self.headNames(&head)) return false;
+        _ = (try self.headNames(&head)) orelse return false;
         if (ast.nameIn(head.items, q.last())) return true;
         if (!ast.nameIn(joined, q.last())) return false;
         for (self.region) |st| {
@@ -861,7 +885,7 @@ const Moved = struct {
     fn ownOfHead(self: Moved) !?[]const ast.QualName {
         var out = std.array_list.Managed(ast.QualName).init(self.arena);
         var ahead = std.array_list.Managed([]const u8).init(self.arena);
-        if (!try self.headNames(&ahead)) return null;
+        _ = (try self.headNames(&ahead)) orelse return null;
         const head = ahead.items.len;
         for (self.region) |st| {
             const j = st.node.join;
@@ -875,30 +899,36 @@ const Moved = struct {
     }
 
     /// The names of relation 0's columns, those of the joins ahead of the comma's among
-    /// them; false when they are not known.
-    fn headNames(self: Moved, out: *std.array_list.Managed([]const u8)) !bool {
+    /// them, and whether one of these is not its table's, for a clash; null when they are
+    /// not known.
+    fn headNames(self: Moved, out: *std.array_list.Managed([]const u8)) !?bool {
         var k = self.b;
         while (k > 0 and (self.flat[k - 1].node == .filter or self.flat[k - 1].node == .join)) k -= 1;
-        if (!try stageNames(self.bindings, self.flat[0..k], out, 0, self.tables)) return false;
+        if (!try stageNames(self.bindings, self.flat[0..k], out, 0, self.tables)) return null;
+        var clash = false;
         for (self.flat[k..self.b]) |st| if (st.node == .join) {
             const j = st.node.join;
             if (j.kind == .semi or j.kind == .anti) continue;
-            try addJoined(self.arena, out, (try bindingNames(self.arena, self.bindings, j.binding, self.tables)) orelse return false);
+            clash = try addJoined(self.arena, out, (try bindingNames(self.arena, self.bindings, j.binding, self.tables)) orelse return null) or clash;
         };
-        return true;
+        return clash;
     }
 
     /// `names`, a join's right side's, added to `out` as the join calls them
     /// (`analyze/schema.zig` `joinPlan`): one taken already with `_r`, `_r2`, ... after it.
-    fn addJoined(arena: std.mem.Allocator, out: *std.array_list.Managed([]const u8), names: []const []const u8) !void {
+    /// Whether one was.
+    fn addJoined(arena: std.mem.Allocator, out: *std.array_list.Managed([]const u8), names: []const []const u8) !bool {
+        var clash = false;
         for (names) |name| {
             var nm = name;
             var n: usize = 0;
             while (ast.nameIn(out.items, nm)) : (n += 1) {
                 nm = if (n == 0) try msgfmt.allocPrint(arena, "{s}_r", .{name}) else try msgfmt.allocPrint(arena, "{s}_r{d}", .{ name, n + 1 });
             }
+            clash = clash or n > 0;
             try out.append(nm);
         }
+        return clash;
     }
 
     /// The select that gives the columns their places and names of the FROM as written
@@ -910,7 +940,7 @@ const Moved = struct {
         const n = self.region.len;
         const cols = try a.alloc([]const []const u8, n + 1);
         var head = std.array_list.Managed([]const u8).init(a);
-        if (!try self.headNames(&head)) return null;
+        var clash = (try self.headNames(&head)) orelse return null;
         cols[0] = head.items;
         for (self.region, cols[1..]) |st, *c| c.* = (try bindingNames(a, self.bindings, st.node.join.binding, self.tables)) orelse return null;
         const at = try a.alloc(usize, n + 1);
@@ -921,27 +951,23 @@ const Moved = struct {
         try written.appendSlice(cols[0]);
         for (order) |r| {
             at[r] = now.items.len;
-            try addJoined(a, &now, cols[r]);
+            clash = try addJoined(a, &now, cols[r]) or clash;
         }
         for (1..n + 1) |r| {
             was[r] = written.items.len;
-            try addJoined(a, &written, cols[r]);
+            _ = try addJoined(a, &written, cols[r]);
         }
-        var clash = false;
-        for (1..n + 1) |r| for (cols[r], written.items[was[r]..][0..cols[r].len]) |c, w| {
-            clash = clash or !std.mem.eql(u8, c, w);
-        };
         var items = std.array_list.Managed(ast.SelectItem).init(a);
         const rights = try a.alloc([]const u8, n);
         for (self.region, rights) |st, *r| r.* = sideName(st.node.join);
         if (clash) {
-            try items.append(.{ .star_of = .{ .rights = rights } });
+            try items.append(.{ .star_of = .{ .rights = rights, .marks = true } });
             for (1..n + 1, rights) |r, rel| {
                 var renames = std.array_list.Managed(ast.SelectItem.Rename).init(a);
                 for (now.items[at[r]..][0..cols[r].len], written.items[was[r]..][0..cols[r].len]) |x, w| {
                     if (!std.mem.eql(u8, x, w)) try renames.append(.{ .from = x, .to = w });
                 }
-                try items.append(.{ .star_of = .{ .rel = rel, .rights = rights, .copies = renames.items } });
+                try items.append(.{ .star_of = .{ .rel = rel, .rights = rights, .copies = renames.items, .marks = true } });
             }
         } else {
             for (cols[0]) |c| try items.append(.{ .field = try ast.QualName.one(a, c) });
@@ -955,7 +981,8 @@ const Moved = struct {
     }
 };
 
-/// What a join's right side is called by where its columns are read.
+/// What a join's right side is called by where its columns are read: its alias alone when
+/// it has one, as the name it hides may be another table's alias.
 fn sideName(j: ast.Join) []const u8 {
     return if (j.alias.len > 0) j.alias else j.binding;
 }
@@ -1053,10 +1080,32 @@ fn columnRef(e: *const ast.Expr) ?ast.QualName {
     return e.field;
 }
 
+/// Whether one of the relations ending `stages` has a column called `name` itself, not
+/// one a join would rename so.
+fn provides(arena: std.mem.Allocator, name: []const u8, stages: []const ast.Stage, bindings: *const std.StringHashMap(ast.Pipeline), tables: ?*Tables) !bool {
+    var b = stages.len;
+    while (b > 0 and (stages[b - 1].node == .filter or stages[b - 1].node == .join)) b -= 1;
+    var names = std.array_list.Managed([]const u8).init(arena);
+    if (try stageNames(bindings, stages[0..b], &names, 0, tables) and ast.nameIn(names.items, name)) return true;
+    for (stages[b..]) |st| if (st.node == .join and st.node.join.kind != .semi and st.node.join.kind != .anti) {
+        if (ast.nameIn((try bindingNames(arena, bindings, st.node.join.binding, tables)) orelse continue, name)) return true;
+    };
+    return false;
+}
+
+/// The columns `e` names, those of its `search` calls' lists among them, and as `t.*` a
+/// table one of them searches whole.
+fn namesIn(arena: std.mem.Allocator, e: *const ast.Expr, out: *std.array_list.Managed(ast.QualName)) !void {
+    try ast.fieldsOf(e, out);
+    try ast.searchFields(arena, e, out);
+    try ast.searchTables(arena, e, out);
+}
+
 /// Which of the relations ending `stages` alone has the column `q`: 0 for the input
 /// ahead of the trailing joins and filters, `k + 1` for the join at `k`; null when a
 /// relation's names are not known, or none or several have it. A column written
-/// with a join's alias is that join's; with any other name, or written with the FROM
+/// with a join's alias is that join's, the last so called (an inlined query may have had
+/// one of the name for itself); with any other name, or written with the FROM
 /// table's (`Join.own_cols`, the name taken off), the input's if it has it.
 fn ownerOf(
     arena: std.mem.Allocator,
@@ -1073,10 +1122,12 @@ fn ownerOf(
     const name = q.last();
     const one = [_][]const u8{name};
     if (q.parts.len == 2) {
-        for (stages[b..], b..) |st, k| {
-            if (st.node != .join) continue;
-            const j = st.node.join;
-            if (!std.mem.eql(u8, j.alias, q.parts[0]) and !std.mem.eql(u8, j.binding, q.parts[0])) continue;
+        var k = stages.len;
+        while (k > b) {
+            k -= 1;
+            if (stages[k].node != .join) continue;
+            const j = stages[k].node.join;
+            if (!std.mem.eql(u8, sideName(j), q.parts[0])) continue;
             if (j.kind != .cross and j.kind != .inner) return null;
             const side = (try bindingNames(arena, bindings, j.binding, tables)) orelse return null;
             return if (ast.nameIn(side, name)) k + 1 else null;
@@ -1241,7 +1292,7 @@ fn sideFor(
         switch (stages[k].node) {
             .filter => {},
             .join => |j| {
-                const hit = if (alias) |a| std.mem.eql(u8, j.alias, a) or std.mem.eql(u8, j.binding, a) else k == owner.?;
+                const hit = if (alias) |a| std.mem.eql(u8, sideName(j), a) else k == owner.?;
                 if (hit) {
                     if (j.kind != .inner and j.kind != .cross and j.kind != .right) return null;
                     return .{ .at = k, .alias = alias };

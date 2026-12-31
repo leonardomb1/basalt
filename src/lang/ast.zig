@@ -458,7 +458,9 @@ pub const SelectItem = union(enum) {
     /// `t.*` over a join: the columns of the join side `rel`, or with `rel` empty the
     /// FROM table's, those of none of the join sides `rights`; less the hidden `drop`.
     /// A USING side's own key copy (`copies`) is listed in its place under its key's name.
-    pub const StarOf = struct { rel: []const u8 = "", rights: []const []const u8 = &.{}, drop: []const []const u8 = &.{}, copies: []const Rename = &.{} };
+    /// `marks`: a column not under its table's name is so for a clash, which a bare
+    /// reference to that name after it still is.
+    pub const StarOf = struct { rel: []const u8 = "", rights: []const []const u8 = &.{}, drop: []const []const u8 = &.{}, copies: []const Rename = &.{}, marks: bool = false };
 };
 
 /// `UNNEST(col)`: `field` is the column's name, `rel` the table it was qualified
@@ -602,6 +604,23 @@ pub fn searchFields(arena: std.mem.Allocator, e: *const Expr, out: *std.array_li
                 var split = std.mem.splitScalar(u8, it.str_lit[1..], '.');
                 while (split.next()) |p| parts.append(p) catch return true;
                 s.out.append(.{ .parts = parts.items }) catch return true;
+            };
+            return null;
+        }
+    };
+    if (anyExpr(e, &S{ .arena = arena, .out = out }, S.add)) return error.OutOfMemory;
+}
+
+/// The tables a `search` in `e` searches whole (`t.*`), each appended to `out` as `t.*`.
+pub fn searchTables(arena: std.mem.Allocator, e: *const Expr, out: *std.array_list.Managed(QualName)) error{OutOfMemory}!void {
+    const S = struct {
+        arena: std.mem.Allocator,
+        out: *std.array_list.Managed(QualName),
+        fn add(s: *const @This(), n: *const Expr) ?bool {
+            if (n.* != .call or !std.mem.eql(u8, n.call.name, "search")) return null;
+            for (searchList(n.call) orelse return null) |it| if (std.mem.startsWith(u8, it.str_lit, "*@")) {
+                const parts = s.arena.dupe([]const u8, &.{ it.str_lit[2..], "*" }) catch return true;
+                s.out.append(.{ .parts = parts }) catch return true;
             };
             return null;
         }

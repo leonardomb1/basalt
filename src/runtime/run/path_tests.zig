@@ -901,6 +901,7 @@ test "a join's side is read for the keys a join before it on the same key holds,
         .{ .from = over_big ++ "WHERE a.id NOT IN (SELECT b.id FROM '$B/b.parquet' b WHERE b.v < 3)", .held = "18.0K ", .b = "a.v", .narrowed = false },
         .{ .from = "'$B/big.parquet' a JOIN '$B/s.parquet' s ON s.id = a.id AND s.v = a.v$W JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
         .{ .from = "'$B/big.parquet' a LEFT JOIN '$B/s.parquet' s ON s.id = a.id$W JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "60.0K ", .narrowed = false },
+        .{ .from = "(SELECT s.id AS sid, t.id, t.v FROM (SELECT * FROM '$B/big.parquet' a JOIN '$B/s.parquet' s ON s.id = a.id$W) t JOIN (SELECT id AS k, id + 20000 AS id FROM '$B/s.parquet') s ON s.k = t.id$W) a JOIN '$B/b.parquet' b ON b.id = a.sid$W", .held = "60.0K ", .narrowed = false },
         .{ .from = over_s ++ "JOIN '$B/b.parquet' b ON b.id = a.id$W", .held = "3.0K 3.0K " },
         .{ .from = over_s ++ "LEFT JOIN '$B/b.parquet' b ON b.id = s.id AND b.v = a.v$W", .held = "3.0K 3.0K " },
     }) |c| {
