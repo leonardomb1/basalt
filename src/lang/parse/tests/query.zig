@@ -1254,3 +1254,20 @@ test "sql: grouping sets over aggregates that combine from partials aggregate by
         };
     }
 }
+
+test "sql: a RIGHT or FULL JOIN after a comma, which joins only what follows the comma, is refused; a LEFT one, a CROSS JOIN before it and a comma after it are not" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    for ([_][]const u8{ "RIGHT", "FULL" }) |kind| {
+        const q = try std.fmt.allocPrint(a, "SELECT * FROM 'a.csv' a, 'b.csv' b {s} JOIN 'c.csv' c ON b.y = c.z;", .{kind});
+        try testing.expectError(error.ParseFailed, parseSource(a, q, &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.msg, "after a comma joins only the tables since the comma") != null);
+    }
+    for ([_][]const u8{
+        "SELECT * FROM 'a.csv' a, 'b.csv' b LEFT JOIN 'c.csv' c ON b.y = c.z;",
+        "SELECT * FROM 'a.csv' a CROSS JOIN 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z;",
+        "SELECT * FROM 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z, 'a.csv' a;",
+    }) |q| _ = try parseSource(a, q, &diag);
+}

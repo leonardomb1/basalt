@@ -20,7 +20,11 @@ pair instead. A name written bare is told by the columns of the two sides: a fil
 lake table's or a database table's, asked of the source before the run where only it
 knows them. One that both sides or neither may have, or a `RIGHT` or `FULL` join after
 it, leaves the equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
-WHERE a.k = b.k` is that keyed join too. `USING (k, d)` joins on the columns of those names on both sides,
+WHERE a.k = b.k` is that keyed join too, and the tables of such a list are joined in the
+order its equalities tie them, `SELECT *` still listing them as written. A comma binds
+looser than `JOIN`, so a `RIGHT` or `FULL` join after one, which would join only the
+tables since the comma, is refused: list the others after it, or write `CROSS JOIN`.
+`USING (k, d)` joins on the columns of those names on both sides,
 and `SELECT *` lists each once, first, as SQL does; under a right or full join
 that column is the first non-null of the two. Each side keeps its own copy too:
 `a.k` and `b.k` are that side's value (null on the rows an outer join adds

@@ -1756,12 +1756,16 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     try stages.append(.{ .node = src, .hints = try read_hints.toOwnedSlice(), .pos = pos });
     var key_cols = std.array_list.Managed([]const u8).init(self.arena);
 
+    var listed = false;
     while (true) {
         const comma = self.at(.comma);
+        listed = listed or comma;
         const jk: ?ast.JoinKind = if (comma) .cross else if (self.cur().tag == .ident) join_words.get(self.cur().text) else null;
         if (self.isKw("natural"))
             return self.fail(self.curPos(), "NATURAL JOIN is not supported — name the shared columns: `JOIN t USING (a, b)`", .{});
         var kind = jk orelse break;
+        if (listed and (kind == .right or kind == .full))
+            return self.fail(self.curPos(), "a {s} JOIN after a comma joins only the tables since the comma, not those before it — list those last (`FROM b {s} JOIN c ON ... CROSS JOIN a`), or write the comma as CROSS JOIN to join them too", .{ if (kind == .right) "RIGHT" else "FULL", if (kind == .right) "RIGHT" else "FULL" });
         if (comma) {
             _ = self.advance();
         } else if (kind == .asof) {
