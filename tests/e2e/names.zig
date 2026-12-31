@@ -164,98 +164,55 @@ test "a table called by an alias another table has for its name is the one of th
     });
 }
 
-test "an alias of a grouping key's item is the key's name too: HAVING, the items after it, GROUPING, an aggregate's neighbour and ORDER BY" {
+test "a comma binds looser than a RIGHT or FULL JOIN after it: the tables before it meet every row of that join, unmatched ones too, in the columns' written order" {
     try expectAnswers(&.{
-        .{ "SELECT d AS s, count(*) AS n FROM g GROUP BY d HAVING s > 5", "s,n\n6,2\n" },
-        .{ "SELECT d AS s, s + 1 AS t, count(*) + s AS n FROM g GROUP BY 1 ORDER BY abs(s)", "s,t,n\n5,6,7\n6,7,8\n" },
-        .{ "SELECT d AS s, grouping(s) AS k, count(*) AS n FROM g GROUP BY ROLLUP (d) ORDER BY 2, 1", "s,k,n\n5,0,2\n6,0,2\n,1,4\n" },
-        .{ "SELECT d AS s, sum(count(*)) OVER (ORDER BY s) AS w FROM g GROUP BY d ORDER BY 1", "s,w\n5,2\n6,4\n" },
+        .{ "SELECT a.a, bk, ck FROM a, b RIGHT JOIN c ON b.bk = c.cb - 1 ORDER BY 3, 1", "a,bk,ck\n1,,1\n2,,1\n1,7,2\n2,7,2\n" },
+        .{ "SELECT * FROM a, b RIGHT JOIN c ON b.bk = c.cb - 1 ORDER BY ck, a", "a,k1,v,bk,b,v_r,ck,cb,v_r2\n1,1,10,,,,1,7,100\n2,2,20,,,,1,7,100\n1,1,10,7,70,1,2,8,200\n2,2,20,7,70,1,2,8,200\n" },
+        .{ "SELECT * FROM a, b FULL JOIN h ON b.v = h.b WHERE a.a = 2 ORDER BY bk, h.b", "a,k1,v,bk,b,v_r,b_r,s\n2,2,20,7,70,1,1,p\n2,2,20,8,80,2,2,q\n2,2,20,,,,5,r\n" },
+        .{ "SELECT a.v, h.s, b.v FROM a, b FULL JOIN h ON b.v + 1 = h.b ORDER BY 1, 2 NULLS FIRST", "v,s,v_r\n10,,2\n10,p,\n10,q,1\n10,r,\n20,,2\n20,p,\n20,q,1\n20,r,\n" },
+        .{ "SELECT * FROM a JOIN g ON a.a = g.x, b LEFT JOIN c ON bk = cb FULL JOIN h ON h.b = c.ck + 1, a d WHERE a.k1 = d.a AND a.a = 1 ORDER BY bk, h.b", "a,k1,v,x,d,v_r,bk,b,v_r2,ck,cb,v_r3,b_r,s,a_r,k1_r,v_r4\n1,1,10,1,5,1,7,70,1,1,7,100,2,q,1,1,10\n1,1,10,1,5,1,8,80,2,2,8,200,,,1,1,10\n1,1,10,1,5,1,,,,,,,1,p,1,1,10\n1,1,10,1,5,1,,,,,,,5,r,1,1,10\n" },
+        .{ "SELECT * FROM a, b FULL JOIN h USING (b) ORDER BY 1, 4", "a,k1,v,b,bk,v_r,s\n1,1,10,1,,,p\n1,1,10,2,,,q\n1,1,10,5,,,r\n1,1,10,70,7,1,\n1,1,10,80,8,2,\n2,2,20,1,,,p\n2,2,20,2,,,q\n2,2,20,5,,,r\n2,2,20,70,7,1,\n2,2,20,80,8,2,\n" },
+        .{ "SELECT h.*, a.a, b.b AS q, b.* FROM a, b FULL JOIN h USING (b) WHERE a.a = 1 ORDER BY 1, q", "b,s,a,q,bk,b_r,v\n1,p,1,,,,\n2,q,1,,,,\n5,r,1,,,,\n,,1,70,7,70,1\n,,1,80,8,80,2\n" },
+        .{ "SELECT a.a, count(*) AS n, sum(h.b) AS s FROM a, b RIGHT JOIN h ON b.v = h.b WHERE a.k1 < 3 GROUP BY a.a ORDER BY 1", "a,n,s\n1,3,8\n2,3,8\n" },
+        .{ "SELECT a.v, b.v, count(*) AS n FROM a, b FULL JOIN h ON b.v = h.b GROUP BY a.v, b.v ORDER BY 1, 2", "v,v_r,n\n10,1,1\n10,2,1\n10,,1\n20,1,1\n20,2,1\n20,,1\n" },
+        .{ "SELECT *, rank() OVER (ORDER BY a.v, h.b, bk) AS r FROM a, b FULL JOIN h ON b.v = h.b ORDER BY r", "a,k1,v,bk,b,v_r,b_r,s,r\n1,1,10,7,70,1,1,p,1\n1,1,10,8,80,2,2,q,2\n1,1,10,,,,5,r,3\n2,2,20,7,70,1,1,p,4\n2,2,20,8,80,2,2,q,5\n2,2,20,,,,5,r,6\n" },
+        .{ "SELECT a.a, h.s FROM a, b RIGHT JOIN h ON b.v = h.b WHERE EXISTS (SELECT 1 FROM g WHERE g.x = a.a AND g.v > 1) AND a.a = b.v", "a,s\n2,q\n" },
+        .{ "SELECT a.a, (SELECT count(*) FROM b, c RIGHT JOIN h ON c.ck = h.b WHERE b.v = a.a) AS n FROM a ORDER BY 1", "a,n\n1,3\n2,3\n" },
+        .{ "SELECT q.b, q.a FROM (SELECT h.b, a.a FROM a, b RIGHT JOIN h ON b.v = h.b) q WHERE q.a = 1 ORDER BY 1", "b,a\n1,1\n2,1\n5,1\n" },
+        .{ "SELECT a.*, b.bk FROM a, b FULL JOIN (SELECT v, 'p' AS s FROM b) u USING (v) ORDER BY 1, 4", "a,k1,v,bk\n1,1,10,7\n1,1,10,8\n2,2,20,7\n2,2,20,8\n" },
+        .{ "SELECT b.*, (SELECT max(g.v) FROM g WHERE g.x = a.a) AS m FROM a, b RIGHT JOIN c ON b.bk = c.cb - 1 ORDER BY 4, 1 NULLS FIRST", "bk,b,v,m\n,,,1\n7,70,1,1\n,,,3\n7,70,1,3\n" },
+        .{ "SELECT b.*, a.a FROM a, b RIGHT JOIN c ON b.bk = c.cb - 1 WHERE a.a = 1 OR EXISTS (SELECT 1 FROM g WHERE g.x = a.a AND g.v > 2) ORDER BY 4, 1 NULLS FIRST", "bk,b,v,a\n,,,1\n7,70,1,1\n,,,2\n7,70,1,2\n" },
+        .{ "SELECT * FROM a, (SELECT 1 AS n, 9 AS v) q RIGHT JOIN h ON n = h.b, c WHERE c.ck = a.a ORDER BY a, h.b", "a,k1,v,n,v_r,b,s,ck,cb,v_r2\n1,1,10,1,9,1,p,1,7,100\n1,1,10,,,2,q,1,7,100\n1,1,10,,,5,r,1,7,100\n2,2,20,1,9,1,p,2,8,200\n2,2,20,,,2,q,2,8,200\n2,2,20,,,5,r,2,8,200\n" },
+        .{ "SELECT * FROM a, b RIGHT JOIN c ON b.bk = c.cb ORDER BY b.v DESC, c.v, a.v", "a,k1,v,bk,b,v_r,ck,cb,v_r2\n1,1,10,8,80,2,2,8,200\n2,2,20,8,80,2,2,8,200\n1,1,10,7,70,1,1,7,100\n2,2,20,7,70,1,1,7,100\n" },
+        .{ "SELECT a.v, h.s FROM a, b RIGHT JOIN h ON b.v = h.b ORDER BY b.v DESC, a.v, h.b", "v,s\n10,r\n20,r\n10,q\n20,q\n10,p\n20,p\n" },
+        .{ "SELECT DISTINCT * FROM a, b RIGHT JOIN c ON b.bk = c.cb ORDER BY c.v DESC, a.v", "a,k1,v,bk,b,v_r,ck,cb,v_r2\n1,1,10,8,80,2,2,8,200\n2,2,20,8,80,2,2,8,200\n1,1,10,7,70,1,1,7,100\n2,2,20,7,70,1,1,7,100\n" },
+        .{ "SELECT DISTINCT ON (c.v) * FROM a, b RIGHT JOIN c ON b.bk = c.cb ORDER BY c.v DESC, a.v DESC", "a,k1,v,bk,b,v_r,ck,cb,v_r2\n2,2,20,8,80,2,2,8,200\n2,2,20,7,70,1,1,7,100\n" },
     });
 }
 
-test "a column written with its table is never the aggregate of its name" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    for ([_][]const u8{
-        "SELECT sum(v) AS v, r.v + 1 AS q FROM g r GROUP BY x",
-        "SELECT sum(v) AS v, count(*) + r.v AS q FROM g r",
-        "SELECT sum(v) AS v, x FROM g r GROUP BY x HAVING r.v > 2",
-        "SELECT sum(v) AS v, x FROM g r GROUP BY x ORDER BY r.v",
-        "SELECT sum(v) AS v, x, rank() OVER (ORDER BY r.v) AS k FROM g r GROUP BY x",
-    }) |q| {
-        errdefer std.debug.print("{s}\n", .{q});
-        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, q });
-        defer alloc.free(script);
-        try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
-    }
-}
-
-test "a name that may be either of two columns is refused: in a comma list whose tables join out of order, in an ON, as a grouping key that is no column beside the one it shows, in ORDER BY over a DISTINCT" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    for ([_][2][]const u8{
-        .{ "SELECT a.a, v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk", "`v` is ambiguous" },
-        .{ "SELECT *, v AS q FROM a JOIN b ON a.k1 = b.v, h, (SELECT ck, cb FROM c) c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
-        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE v IS NULL", "`v` is ambiguous" },
-        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE NOT (a.a = 1 OR w IS NULL)", "unknown field `w`" },
-        .{ "SELECT a.b IS NULL AS q FROM a", "`b`" },
-        .{ "SELECT *, v AS q FROM a, h, c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
-        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b JOIN a ON h.b = a.k1 AND b.bk = b", "`b` is ambiguous" },
-        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b LEFT JOIN a ON h.b = a.k1 AND b = b.bk", "`b` is ambiguous" },
-        .{ "SELECT a.a AS v, count(*) AS n FROM a JOIN b ON a.k1 = b.v GROUP BY ROLLUP (a.a, v)", "`v` is ambiguous" },
-        .{ "SELECT x AS s, count(*) AS n FROM g r GROUP BY GROUPING SETS ((s, d), (r.x))", "`s`" },
-    }) |c| {
-        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, c[0] });
-        defer alloc.free(script);
-        try harness.expectRefusedAlike(alloc, &tmp, script, c[1]);
-    }
-    for ([_][]const u8{
-        "SELECT x AS d, count(*) AS n FROM g r GROUP BY d, r.d",
-        "SELECT x AS d, count(*) AS n FROM g r GROUP BY r.d, d",
-        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY r.v",
-        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY -r.v",
-    }) |q| {
-        errdefer std.debug.print("{s}\n", .{q});
-        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, q });
-        defer alloc.free(script);
-        try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
-    }
-}
-
-test "a comma list whose tables join out of order gives a column the name of the order written, to the output, a query over it and an ASOF join" {
+test "a USING after a comma merges the columns of its own part, whatever table before the comma has one of the name, and a star lists it at the head of that part" {
     try expectAnswers(&.{
-        .{ "SELECT a.v, b.v, c.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "v,v_r,v_r2\n10,1,100\n20,2,200\n" },
-        .{ "SELECT v_r2 FROM (SELECT a.v, c.v, b.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk) q ORDER BY 1", "v_r2\n100\n200\n" },
-        .{ "SELECT a.a, g.d FROM a, b, c ASOF JOIN g ON a.a = g.x AND v_r2 >= g.v WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "a,d\n1,5\n2,6\n" },
+        .{ "SELECT a.v, c.v AS cv, q.v AS qv, s FROM a, c JOIN (SELECT 100 AS v, 'm' AS s UNION ALL SELECT 10, 'n') q USING (v) ORDER BY 1", "v,cv,qv,s\n10,100,100,m\n20,100,100,m\n" },
+        .{ "SELECT * FROM a, c JOIN (SELECT 100 AS v, 'm' AS s) q USING (v) ORDER BY 1", "a,k1,v,v_r,ck,cb,s\n1,1,10,100,1,7,m\n2,2,20,100,1,7,m\n" },
+        .{ "SELECT * FROM a, b LEFT JOIN h USING (b) LEFT JOIN (SELECT 70 AS b, 1 AS u) k USING (b), g WHERE g.x = a.a ORDER BY a, bk, g.v", "a,k1,v,b,bk,v_r,s,u,x,d,v_r2\n1,1,10,70,7,1,,1,1,5,1\n1,1,10,80,8,2,,,1,5,1\n2,2,20,70,7,1,,1,2,5,2\n2,2,20,70,7,1,,1,2,6,3\n2,2,20,80,8,2,,,2,5,2\n2,2,20,80,8,2,,,2,6,3\n" },
+        .{ "SELECT c.*, q.*, a.v AS av FROM a, c JOIN (SELECT v, x FROM g UNION SELECT 200, 9) q USING (v) ORDER BY av", "ck,cb,v,v_r,x,av\n2,8,200,200,9,10\n2,8,200,200,9,20\n" },
+        .{ "SELECT * FROM a JOIN (SELECT v, 1 AS t FROM a) t USING (v), b JOIN (SELECT v, 2 AS w FROM b) u USING (v) ORDER BY t.v, u.v", "v,a,k1,t,v_r,bk,b,w\n10,1,1,1,1,7,70,2\n10,1,1,1,2,8,80,2\n20,2,2,1,1,7,70,2\n20,2,2,1,2,8,80,2\n" },
+        .{ "SELECT * FROM b JOIN (SELECT v, 2 AS w FROM b) u USING (v), a RIGHT JOIN c USING (v) WHERE c.ck = 1 ORDER BY bk", "v,bk,b,w,v_r,a,k1,ck,cb\n1,7,70,2,100,,,1,7\n2,8,80,2,100,,,1,7\n" },
+        .{ "SELECT count(*) AS n FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v) WHERE a.k1 = b.v", "n\n2\n" },
+        .{ "SELECT * FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v) JOIN (SELECT v, 3 AS y FROM b) k USING (v) ORDER BY 1, 4", "a,k1,v,v_r,bk,b,w,y\n1,1,10,1,7,70,2,3\n1,1,10,2,8,80,2,3\n2,2,20,1,7,70,2,3\n2,2,20,2,8,80,2,3\n" },
+        .{ "SELECT b.*, a.v AS av, w FROM a, b FULL JOIN (SELECT v + 1 AS v, 2 AS w FROM b) u USING (v) ORDER BY 4, 1, 5", "bk,b,v,av,w\n7,70,1,10,\n8,80,2,10,2\n,,,10,2\n7,70,1,20,\n8,80,2,20,2\n,,,20,2\n" },
+        .{ "SELECT * FROM b JOIN h ON b.v = h.b JOIN (SELECT 'p' AS s, 3 AS t) k USING (s), a RIGHT JOIN c ON a.a = c.ck - 1 ORDER BY ck", "s,bk,b,v,b_r,t,a,k1,v_r,ck,cb,v_r2\np,7,70,1,1,3,,,,1,7,100\np,7,70,1,1,3,1,1,10,2,8,200\n" },
+        .{ "SELECT * FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v) ORDER BY b.v DESC, a.v", "a,k1,v,v_r,bk,b,w\n1,1,10,2,8,80,2\n2,2,20,2,8,80,2\n1,1,10,1,7,70,2\n2,2,20,1,7,70,2\n" },
+        .{ "SELECT *, b.* FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v) ORDER BY 1, 4", "a,k1,v,v_r,bk,b,w,bk_r,b_r,v_r_r\n1,1,10,1,7,70,2,7,70,1\n1,1,10,2,8,80,2,8,80,2\n2,2,20,1,7,70,2,7,70,1\n2,2,20,2,8,80,2,8,80,2\n" },
+        .{ "SELECT a.*, w FROM a JOIN (SELECT v, 1 AS w FROM a) u USING (v), b RIGHT JOIN c ON b.bk = c.cb ORDER BY 1, 4", "a,k1,v,w\n1,1,10,1\n1,1,10,1\n2,2,20,1\n2,2,20,1\n" },
+        .{ "SELECT DISTINCT * FROM a, b LEFT JOIN (SELECT 1 AS v, 2 AS w) u USING (v) ORDER BY b.v DESC, a.v", "a,k1,v,v_r,bk,b,w\n1,1,10,2,8,80,\n2,2,20,2,8,80,\n1,1,10,1,7,70,2\n2,2,20,1,7,70,2\n" },
+        .{ "SELECT a.a, bk, d FROM b, a JOIN (SELECT x AS a2, d FROM g) q ON a2 = a WHERE bk = 7 ORDER BY 1, 3", "a,bk,d\n1,7,5\n2,7,5\n2,7,6\n" },
+        .{ "SELECT count(*) AS n FROM a, b JOIN (SELECT v FROM b) u USING (v), c JOIN (SELECT v FROM c) w USING (v)", "n\n8\n" },
+        .{ "SELECT a.a, s, m FROM a, b JOIN h ON b.v = h.b JOIN (SELECT 'p' AS s, 3 AS m) k USING (s) JOIN (SELECT 'p' AS s) l USING (s) ORDER BY 1", "a,s,m\n1,p,3\n2,p,3\n" },
+        .{ "SELECT t.* FROM b, (SELECT 1 AS n, 10 AS m, 5 AS t) t JOIN (SELECT 1 AS n, 6 AS o) q USING (n) JOIN (SELECT 1 AS n, 10 AS m) r USING (n, m)", "n,m,t\n1,10,5\n1,10,5\n" },
+        .{ "SELECT * FROM b, (SELECT 1 AS n, 10 AS m, 5 AS t) t JOIN (SELECT 1 AS n, 6 AS o) q USING (n) JOIN (SELECT 1 AS n, 10 AS m) r USING (n, m) ORDER BY bk", "bk,b,v,n,m,t,o\n7,70,1,1,10,5,6\n8,80,2,1,10,5,6\n" },
+        .{ "SELECT r.*, a.a FROM a, (SELECT DISTINCT h.s FROM g RIGHT JOIN h ON g.x = h.b) r RIGHT JOIN h ON r.s = h.s ORDER BY 1, 2", "s,a\np,1\np,2\nq,1\nq,2\nr,1\nr,2\n" },
     });
-}
-
-test "GROUP BY ALL over a star: a column written with its table in another item, HAVING and ORDER BY" {
-    try expectAnswers(&.{
-        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL HAVING r.d > 5 ORDER BY r.x", "x,d,s\n2,6,3\n3,6,4\n" },
-        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY -(r.x * 10 + r.d)", "x,d,s\n3,6,4\n2,6,3\n2,5,2\n1,5,1\n" },
-        .{ "SELECT r.*, r.x + sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY r.v", "x,d,v,s\n1,5,1,2\n2,5,2,4\n2,6,3,5\n3,6,4,7\n" },
-    });
-}
-
-test "a table of a derived table's own and one around it of the same alias stay two: in a search over it, and in the columns of an ON" {
-    try expectAnswers(&.{
-        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search((y.s), 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
-        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search(y.*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
-        .{ "SELECT q.a, y.s FROM (SELECT * FROM a, b WHERE search(*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
-        .{ "SELECT a.a, q.y FROM a JOIN b ON a.k1 = b.v LEFT JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d > 5 ORDER BY 1", "a,y\n1,\n2,2\n" },
-        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d + 1 = q.d + 1 ORDER BY 1", "a\n1\n2\n2\n" },
-    });
-}
-
-test "a column of another table of a comma list than the one it is written with is refused, in whatever order they join" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const script = tables ++ " SELECT a.cb FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk;";
-    try harness.expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ script, "unknown column `a.cb`");
 }
 
 test "a sort or DISTINCT ON key written with its table past a table's star is that table's column, whatever column the list gives the name" {
@@ -290,6 +247,157 @@ test "a sort or DISTINCT ON key written with its table past a table's star is th
     });
 }
 
+test "an alias of a grouping key's item is the key's name too: HAVING, the items after it, GROUPING, an aggregate's neighbour and ORDER BY" {
+    try expectAnswers(&.{
+        .{ "SELECT d AS s, count(*) AS n FROM g GROUP BY d HAVING s > 5", "s,n\n6,2\n" },
+        .{ "SELECT d AS s, s + 1 AS t, count(*) + s AS n FROM g GROUP BY 1 ORDER BY abs(s)", "s,t,n\n5,6,7\n6,7,8\n" },
+        .{ "SELECT d AS s, grouping(s) AS k, count(*) AS n FROM g GROUP BY ROLLUP (d) ORDER BY 2, 1", "s,k,n\n5,0,2\n6,0,2\n,1,4\n" },
+        .{ "SELECT d AS s, sum(count(*)) OVER (ORDER BY s) AS w FROM g GROUP BY d ORDER BY 1", "s,w\n5,2\n6,4\n" },
+    });
+}
+
+test "a column written with its table is never the aggregate of its name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "SELECT sum(v) AS v, r.v + 1 AS q FROM g r GROUP BY x",
+        "SELECT sum(v) AS v, count(*) + r.v AS q FROM g r",
+        "SELECT sum(v) AS v, x FROM g r GROUP BY x HAVING r.v > 2",
+        "SELECT sum(v) AS v, x FROM g r GROUP BY x ORDER BY r.v",
+        "SELECT sum(v) AS v, x, rank() OVER (ORDER BY r.v) AS k FROM g r GROUP BY x",
+    }) |q| {
+        errdefer std.debug.print("{s}\n", .{q});
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, q });
+        defer alloc.free(script);
+        try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
+    }
+}
+
+test "a name that may be either of two columns is refused: in a comma list whose tables join out of order, in an ON, as a grouping key that is no column beside the one it shows, in ORDER BY over a DISTINCT" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "SELECT a.a, v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk", "`v` is ambiguous" },
+        .{ "SELECT a.a, bk FROM a, b JOIN g ON x = v", "`v` is ambiguous" },
+        .{ "SELECT *, v AS q FROM a, b FULL JOIN h ON b.v = h.b", "`v` is ambiguous" },
+        .{ "SELECT * FROM a, b FULL JOIN h ON b.v = h.b WHERE b.k1 = 1", "unknown column `b.k1`" },
+        .{ "SELECT a.a, bk FROM a CROSS JOIN b JOIN h ON h.b = v", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a, b JOIN h ON b.v = h.b JOIN c USING (v)", "USING (v) is ambiguous" },
+        .{ "SELECT a.a FROM a, b JOIN h ON b.v = h.b JOIN (SELECT 1 AS k1) q USING (k1)", "none of them has a column `k1`" },
+        .{ "SELECT a.a FROM a, c JOIN h ON c.ck = h.b ASOF JOIN (SELECT 1 AS k1) q USING (k1)", "none of them has a column `k1`" },
+        .{ "SELECT *, v AS q FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v)", "`v` is ambiguous" },
+        .{ "SELECT *, k1 AS q FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v), a d", "`k1` is ambiguous" },
+        .{ "SELECT *, v AS q FROM a, (SELECT 7 AS bk, 1 AS v) RIGHT JOIN h ON bk = h.b", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a, b FULL JOIN h ON b.v = h.b WHERE v_r = 1", "`v_r`" },
+        .{ "SELECT a.a FROM a, b FULL JOIN h ON b.v = h.b WHERE v_r IN (SELECT g.v FROM g)", "`v_r`" },
+        .{ "SELECT a.a FROM a, b FULL JOIN h ON b.v = h.b WHERE EXISTS (SELECT 1 FROM g WHERE g.v = v_r)", "`v_r`" },
+        .{ "SELECT a.a FROM a, b JOIN g ON (v_r = g.v) FULL JOIN h ON b.v = h.b", "`v_r`" },
+        .{ "SELECT a, IDENTIFIER('v_r') AS q FROM a, b FULL JOIN h ON b.v = h.b", "`v_r`" },
+        .{ "SELECT a, v_r AS q FROM a, b FULL JOIN h ON b.v = h.b", "`v_r`" },
+        .{ "SELECT a.a FROM a, b FULL JOIN h ON b.v = h.b ORDER BY v_r", "`v_r`" },
+        .{ "SELECT a.a, count(*) AS n FROM a, b FULL JOIN h ON b.v = h.b GROUP BY a.a, v_r", "`v_r`" },
+        .{ "SELECT a.a FROM b, a JOIN g ON a.a = g.x AND g.v = v", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM b, a JOIN g ON a.a = g.x AND v IS NOT NULL", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE v IS NULL", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE NOT (a.a = 1 OR w IS NULL)", "unknown field `w`" },
+        .{ "SELECT a.b IS NULL AS q FROM a", "`b`" },
+        .{ "SELECT * FROM a, b FULL JOIN h ON b.v = h.b ORDER BY v + 0", "`v` is ambiguous" },
+        .{ "SELECT DISTINCT ON (a.a) b.* FROM a JOIN b ON a.k1 = b.v ORDER BY a.a, 4", "position 4 is out of range: the query has 3 columns" },
+        .{ "SELECT b.* FROM a JOIN b ON a.k1 = b.v ORDER BY a.a + 1, a.v, 4", "position 4 is out of range: the query has 3 columns" },
+        .{ "SELECT * FROM a, h RIGHT JOIN c ON h.b = c.ck ORDER BY v + 0", "`v` is ambiguous" },
+        .{ "SELECT * FROM a, b JOIN (SELECT v, 2 AS w FROM b) u USING (v) ORDER BY v + 0", "`v` is ambiguous" },
+        .{ "SELECT *, v AS q FROM a JOIN b ON a.k1 = b.v, h, (SELECT ck, cb FROM c) c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a JOIN g ON a.a = g.x AND k1 = bk, h RIGHT JOIN b ON h.b = b.v", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND q.bk = bk", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a LEFT JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND bk = x", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND x = bk", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND q.bk = bk + 0", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND bk + k1 = 7 + a.k1", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM b, a ASOF JOIN (SELECT x, d AS bk FROM g) q ON a.a = q.x AND bk >= q.bk", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM a JOIN g ON a.a = g.x AND g.d = bk, h RIGHT JOIN b ON h.b = b.v", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM a LEFT JOIN g ON a.a = g.x AND bk > 7, h RIGHT JOIN b ON h.b = b.v", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT a.a FROM a JOIN g ON a.a = g.x AND bk > 7, h RIGHT JOIN b ON h.b = b.v", "`bk` is a column of a table on the other side of a comma" },
+        .{ "SELECT *, v AS q FROM a, h, c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b JOIN a ON h.b = a.k1 AND b.bk = b", "`b` is ambiguous" },
+        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b LEFT JOIN a ON h.b = a.k1 AND b = b.bk", "`b` is ambiguous" },
+        .{ "SELECT a.a AS v, count(*) AS n FROM a JOIN b ON a.k1 = b.v GROUP BY ROLLUP (a.a, v)", "`v` is ambiguous" },
+        .{ "SELECT x AS s, count(*) AS n FROM g r GROUP BY GROUPING SETS ((s, d), (r.x))", "`s`" },
+    }) |c| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, c[0] });
+        defer alloc.free(script);
+        try harness.expectRefusedAlike(alloc, &tmp, script, c[1]);
+    }
+    for ([_][]const u8{
+        "SELECT x AS d, count(*) AS n FROM g r GROUP BY d, r.d",
+        "SELECT x AS d, count(*) AS n FROM g r GROUP BY r.d, d",
+        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY r.v",
+        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY -r.v",
+    }) |q| {
+        errdefer std.debug.print("{s}\n", .{q});
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, q });
+        defer alloc.free(script);
+        try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
+    }
+}
+
+test "a comma list whose tables join out of order gives a column the name of the order written, to the output, a query over it and an ASOF join" {
+    try expectAnswers(&.{
+        .{ "SELECT a.v, b.v, c.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "v,v_r,v_r2\n10,1,100\n20,2,200\n" },
+        .{ "SELECT v_r2 FROM (SELECT a.v, c.v, b.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk) q ORDER BY 1", "v_r2\n100\n200\n" },
+        .{ "SELECT a.a, g.d FROM a, b, c ASOF JOIN g ON a.a = g.x AND v_r2 >= g.v WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "a,d\n1,5\n2,6\n" },
+    });
+}
+
+test "a star over a comma list with a RIGHT or FULL JOIN names its columns as the order written does, for ORDER BY and a query over it" {
+    try expectAnswers(&.{
+        .{ "SELECT * EXCEPT (k1, b, s) FROM (SELECT * FROM a, b FULL JOIN h ON b.v = h.b WHERE b.v = 1) q ORDER BY a", "a,v,bk,v_r,b_r\n1,10,7,1,1\n2,20,7,1,1\n" },
+        .{ "SELECT q.v_r2, a FROM (SELECT * FROM a, b FULL JOIN c ON b.bk = c.cb) q WHERE v_r = 2 ORDER BY 2", "v_r2,a\n200,1\n200,2\n" },
+        .{ "SELECT * FROM a, b FULL JOIN h ON b.v = h.b WHERE a = 1 AND bk > 6 ORDER BY v_r DESC", "a,k1,v,bk,b,v_r,b_r,s\n1,1,10,8,80,2,2,q\n1,1,10,7,70,1,1,p\n" },
+        .{ "SELECT a.*, b.*, c.* FROM a, b FULL JOIN c ON b.bk = c.cb WHERE a = 1 AND ck = 1", "a,k1,v,bk,b,v_r,ck,cb,v_r2\n1,1,10,7,70,1,1,7,100\n" },
+        .{ "SELECT b.v, a.v FROM a, b FULL JOIN h ON b.v = h.b WHERE bk = 8 ORDER BY 2", "v,v_r\n2,10\n2,20\n" },
+        .{ "SELECT * FROM c, (SELECT * EXCEPT (v) FROM a JOIN b ON a.k1 = b.v) q RIGHT JOIN h ON q.a = h.b WHERE ck = 1 AND h.b > 1 ORDER BY h.b", "ck,cb,v,a,k1,bk,b,v_r,b_r,s\n1,7,100,2,2,8,80,2,2,q\n1,7,100,,,,,,5,r\n" },
+        .{ "SELECT * FROM h, (SELECT * FROM a JOIN b ON a.k1 = b.v) q RIGHT JOIN g ON q.a = g.x WHERE h.b = 1 AND g.d = 5 ORDER BY v_r - 5", "b,s,a,k1,v,bk,b_r,v_r,x,d,v_r2\n1,p,1,1,10,7,70,1,1,5,1\n1,p,2,2,20,8,80,2,2,5,2\n" },
+        .{ "SELECT * FROM (SELECT a AS n, k1 AS n FROM a) q, b RIGHT JOIN h ON b.v = h.b WHERE h.b = 1", "n,n_r,bk,b,v,b_r,s\n1,1,7,70,1,1,p\n2,2,7,70,1,1,p\n" },
+    });
+}
+
+test "a USING after a comma whose left column is an UNNEST's, or whose rows a PIVOT takes" {
+    try expectAnswers(&.{
+        .{ "SELECT a.a, s, b FROM a, UNNEST(split('p,r', ',')) AS s JOIN h USING (s) ORDER BY 1, 2", "a,s,b\n1,p,1\n1,r,5\n2,p,1\n2,r,5\n" },
+        .{ "SELECT k.n, b, s FROM (SELECT 1 AS n, array_agg(b) AS l FROM h) k, UNNEST(k.l) AS b JOIN h USING (b) ORDER BY 2", "n,b,s\n1,1,p\n1,2,q\n1,5,r\n" },
+        .{ "SELECT a.a, b, s FROM a, c CROSS JOIN UNNEST(split('1,5', ',')) AS s JOIN (SELECT CAST(b AS string) AS s, b FROM h) k USING (s) WHERE c.ck = 1 ORDER BY 1, 2", "a,b,s\n1,1,1\n1,5,5\n2,1,1\n2,5,5\n" },
+        .{ "SELECT * FROM b, c JOIN h ON c.ck = h.b JOIN (SELECT 'p' AS s, 'x' AS w) u USING (s) PIVOT (sum(bk) FOR w IN ('x')) ORDER BY 2", "s,b,v,ck,cb,v_r,b_r,x\np,70,1,1,7,100,1,7\np,80,2,1,7,100,1,8\n" },
+    });
+}
+
+test "GROUP BY ALL over a star: a column written with its table in another item, HAVING and ORDER BY" {
+    try expectAnswers(&.{
+        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL HAVING r.d > 5 ORDER BY r.x", "x,d,s\n2,6,3\n3,6,4\n" },
+        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY -(r.x * 10 + r.d)", "x,d,s\n3,6,4\n2,6,3\n2,5,2\n1,5,1\n" },
+        .{ "SELECT r.*, r.x + sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY r.v", "x,d,v,s\n1,5,1,2\n2,5,2,4\n2,6,3,5\n3,6,4,7\n" },
+    });
+}
+
+test "a table of a derived table's own and one around it of the same alias stay two: in a search over it, and in the columns of an ON" {
+    try expectAnswers(&.{
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search((y.s), 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search(y.*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a, b WHERE search(*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT a.a, q.y FROM a JOIN b ON a.k1 = b.v LEFT JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d > 5 ORDER BY 1", "a,y\n1,\n2,2\n" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d + 1 = q.d + 1 ORDER BY 1", "a\n1\n2\n2\n" },
+    });
+}
+
+test "a column of another table of a comma list than the one it is written with is refused, in whatever order they join" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script = tables ++ " SELECT a.cb FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk;";
+    try harness.expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ script, "unknown column `a.cb`");
+}
+
 test "a table's star names a column as the table does, though a CTE's column list, a RENAME or an EXCEPT made that name out of a joined table's" {
     try expectAnswers(&.{
         .{ "SELECT w.* FROM (SELECT a.a, b.bk FROM a JOIN b ON a.k1 = b.v) w(c0, c1) JOIN c ON w.c0 = c.ck ORDER BY 1", "c0,c1\n1,7\n2,8\n" },
@@ -310,6 +418,7 @@ test "past a star, a sort key may read a table's column beside an item's alias, 
         .{ "SELECT * EXCEPT (v, k1), b.v FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v", "a,bk,b,v_r,v\n1,8,80,2,2\n2,7,70,1,1\n" },
         .{ "SELECT * EXCEPT (v, k1), b.v, rank() OVER (ORDER BY a.a) AS r FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v DESC", "a,bk,b,v_r,v,r\n2,7,70,1,1,2\n1,8,80,2,2,1\n" },
         .{ "SELECT * EXCEPT (v, k1) REPLACE (0 AS bk), b.v FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v DESC", "a,bk,b,v_r,v\n2,0,70,1,1\n1,0,80,2,2\n" },
+        .{ "SELECT * EXCEPT (v, k1) REPLACE (0 AS bk), b.v, rank() OVER (ORDER BY a.a) AS r FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v DESC", "a,bk,b,v_r,v,r\n2,0,70,1,1,2\n1,0,80,2,2,1\n" },
         .{ "SELECT * EXCEPT (v, k1), b.v, sum(b.bk) OVER (ORDER BY a.a) AS r, rank() OVER (ORDER BY b.b DESC) AS q FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY 10 / a.v", "a,bk,b,v_r,v,r,q\n2,7,70,1,1,15,2\n1,8,80,2,2,8,1\n" },
         .{ "SELECT * EXCEPT (v), 0 - a.v AS v, rank() OVER (ORDER BY a.a) AS r FROM a ORDER BY a.v", "a,k1,v,r\n1,1,-10,1\n2,2,-20,2\n" },
         .{ "SELECT * EXCEPT (v), 0 - a.v AS v FROM a ORDER BY v + 1, a.v + 1", "a,k1,v\n2,2,-20\n1,1,-10\n" },

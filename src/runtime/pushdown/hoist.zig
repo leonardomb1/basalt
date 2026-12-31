@@ -166,20 +166,7 @@ fn sourcesKnownAt(arena: std.mem.Allocator, bindings: *const std.StringHashMap(a
 }
 
 fn isRightName(name: []const u8, right: []const []const u8) bool {
-    for (right) |r| {
-        if (std.mem.eql(u8, name, r)) return true;
-        if (!std.mem.startsWith(u8, name, r)) continue;
-        const tail = name[r.len..];
-        if (std.mem.eql(u8, tail, "_r")) return true;
-        if (tail.len > 2 and std.mem.startsWith(u8, tail, "_r")) {
-            var all_digits = true;
-            for (tail[2..]) |c| if (!std.ascii.isDigit(c)) {
-                all_digits = false;
-            };
-            if (all_digits) return true;
-        }
-    }
-    return false;
+    return ast.nameIn(right, name) or if (ast.clashBase(name)) |b| ast.nameIn(right, b) else false;
 }
 
 /// Whether evaluating `e` on some row could fail: a CAST of a column, arithmetic

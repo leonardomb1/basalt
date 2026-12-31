@@ -88,6 +88,7 @@ pub fn joinWhy(j: ast.Join, hints: []const ast.Hint) ?[]const u8 {
         .asof, .asof_left => return "an ASOF join stays in the engine",
     }
     if (j.null_aware) return "a NOT IN stays in the engine for now";
+    if (j.turned) return "a comma list with a RIGHT or FULL join past its first comma stays in the engine";
     if (j.deferred.len > 0) return "a key computed from an expression, or written in the WHERE, stays in the engine for now";
     if (j.keyless()) return "a join without an `=` key stays in the engine";
     for (j.left_keys, j.right_keys) |l, r| if (l.dollar or r.dollar) return "a key that is no column stays in the engine";

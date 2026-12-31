@@ -22,8 +22,14 @@ knows them. One that both sides or neither may have, or a `RIGHT` or `FULL` join
 it, leaves the equality in the `WHERE`. `FROM a, b` is `FROM a CROSS JOIN b`, so `FROM a, b
 WHERE a.k = b.k` is that keyed join too, and the tables of such a list are joined in the
 order its equalities tie them, `SELECT *` still listing them as written. A comma binds
-looser than `JOIN`, so a `RIGHT` or `FULL` join after one, which would join only the
-tables since the comma, is refused: list the others after it, or write `CROSS JOIN`.
+looser than `JOIN`, as in SQL: in `FROM a, b RIGHT JOIN c ON b.k = c.k` the join is of `b`
+and `c` alone, and `a` is paired with each of its rows, `c`'s unmatched ones among them. One
+part of a list may have a `RIGHT` or `FULL` join; with two, put one in a subquery. Over such
+a list `* EXCEPT`, `* RENAME`, `* REPLACE`, `GROUP BY ALL` with a `*`, and `search` take a
+subquery too, `SELECT * EXCEPT (x) FROM (SELECT * FROM a, b RIGHT JOIN c ...) q`. A
+`USING` after a comma is of the tables since the comma, whichever before it has a column of
+the name; after more than two such tables a name shared across the comma is refused, and so
+is one written bare in the `ON`: write it with its table.
 `USING (k, d)` joins on the columns of those names on both sides,
 and `SELECT *` lists each once, first, as SQL does; under a right or full join
 that column is the first non-null of the two. Each side keeps its own copy too:

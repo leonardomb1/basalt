@@ -461,8 +461,19 @@ pub const SelectItem = union(enum) {
     /// the FROM table's by their own.
     /// A USING side's own key copy (`copies`) is listed in its place under its key's name.
     /// `marks`: a column not under its table's name is so for a clash, which a bare
-    /// reference to that name after it still is.
-    pub const StarOf = struct { rel: []const u8 = "", rights: []const []const u8 = &.{}, drop: []const []const u8 = &.{}, copies: []const Rename = &.{}, marks: bool = false };
+    /// reference to that name after it still is. `as` is what the FROM table's columns are
+    /// then known by. `only` and `less` pick among `rel`'s by the names they have in their
+    /// table, those alone and all but those.
+    pub const StarOf = struct {
+        rel: []const u8 = "",
+        rights: []const []const u8 = &.{},
+        drop: []const []const u8 = &.{},
+        copies: []const Rename = &.{},
+        marks: bool = false,
+        as: []const u8 = "",
+        only: []const []const u8 = &.{},
+        less: []const []const u8 = &.{},
+    };
 };
 
 /// `UNNEST(col)`: `field` is the column's name, `rel` the table it was qualified
@@ -766,12 +777,13 @@ pub const DeferredKey = struct {
 /// its names resolve.
 pub const KeyPin = struct { left: bool = false, right: bool = false };
 
-/// `x` for a right column a join called `x_r` or `x_r2` as a left one has its name.
+/// `x` for a right column a join called `x_r` or `x_r2` as a left one has its name
+/// (`Join.clashMark`).
 pub fn clashBase(n: []const u8) ?[]const u8 {
     const at = std.mem.lastIndexOf(u8, n, "_r") orelse return null;
-    if (at == 0) return null;
     for (n[at + 2 ..]) |c| if (!std.ascii.isDigit(c)) return null;
-    return n[0..at];
+    const base = std.mem.trimRight(u8, n[0..at], "\x00");
+    return if (base.len > 0) base else null;
 }
 
 pub const Join = struct {
@@ -791,9 +803,22 @@ pub const Join = struct {
     /// Columns written with the FROM table's alias (`l.x`), which that table, this
     /// join's left input, must have.
     own_cols: []const QualName = &.{},
+    /// The join is of a comma list read out of order (`parse/comma.zig`), so what a clash
+    /// calls a column is not what the list as written has it called, and is no name a
+    /// query can read (`clashMark`).
+    turned: bool = false,
+    /// In a part of a comma list past the first: the tables ahead of this one since the
+    /// comma, the only ones its ON sees, and an empty name for an UNNEST's columns.
+    near: []const []const u8 = &.{},
     /// An ASOF join's inequality, set exactly for the `asof` kinds; its `=` keys are
     /// `left_keys` and `right_keys`, none at all for one over the whole right side.
     asof: ?Asof = null,
+
+    /// What a right side's column whose name is taken gets after it, `2`, `3`, ... past it
+    /// where that is taken too.
+    pub fn clashMark(self: Join) []const u8 {
+        return if (self.turned) "\x00_r" else "_r";
+    }
 
     /// An ON with no `=` key, run as a nested-loop join.
     pub fn keyless(self: Join) bool {

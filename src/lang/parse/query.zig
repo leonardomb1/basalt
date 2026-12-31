@@ -16,6 +16,8 @@ const Reuse = @import("reuse.zig").Reuse;
 const Window = @import("window.zig");
 const Correlate = @import("correlate.zig");
 const StarKey = @import("starkey.zig");
+const Comma = @import("comma.zig");
+const join_words = Comma.join_words;
 const aggregates = @import("../aggregates.zig");
 const aggOrderDiffers = @import("../sql_parser.zig").aggOrderDiffers;
 const ast = @import("../ast.zig");
@@ -1647,16 +1649,13 @@ fn parseValuesCore(self: *Parser) Error!Core {
 /// `* [EXCEPT (..)] REPLACE (e AS c)` computes each `e` as a hidden column of the
 /// select, which a `star_replace` select right after it, ahead of a DISTINCT, puts
 /// in `c`'s place.
-/// The words that open a join after a read, `JOIN` alone an inner one.
-const join_words = std.StaticStringMapWithEql(ast.JoinKind, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
-    .{ "inner", .inner }, .{ "left", .left },   .{ "right", .right }, .{ "full", .full },  .{ "semi", .semi },
-    .{ "anti", .anti },   .{ "cross", .cross }, .{ "asof", .asof },   .{ "join", .inner },
-});
+const comma_outer = "a {s} JOIN after a comma joins only the tables since the comma, which this list has no order for — put them in a subquery with the columns the query reads: `FROM a, (SELECT ... FROM b {s} JOIN c ON ...) q`";
 
 pub fn parseSelectCore(self: *Parser) Error!Core {
     if (self.isKw("values") and self.peekTag() == .lparen) return parseValuesCore(self);
     if (self.parenQueryAhead()) return parseParenCore(self);
     const pos = self.curPos();
+    const select_at = self.i;
     try self.expectKw("select");
     const out_names = self.top_names;
     self.top_names = .nested;
@@ -1819,7 +1818,10 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
 
     var aliases = AliasSet{};
     var read_hints = std.array_list.Managed(ast.Hint).init(self.arena);
-    const src: ast.Stage.Node = if (self.eatKw("from"))
+    const sourced = self.eatKw("from");
+    const from_pos = self.curPos();
+    var turn = if (sourced) Comma.turn(self, quals.items.len) else null;
+    const src: ast.Stage.Node = if (sourced)
         try self.parseFromSource(&aliases, &read_hints)
     else
         .{ .read = .{ .connector = "unit", .form = .unit } };
@@ -1842,17 +1844,25 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     var key_cols = std.array_list.Managed([]const u8).init(self.arena);
 
     var listed = false;
+    var part_at: usize = 0;
+    var part_stages: usize = 0;
+    var merged = std.array_list.Managed(Comma.Merged).init(self.arena);
     while (true) {
-        const comma = self.at(.comma);
+        const turned = if (turn) |*t| t.step(self, stages.items.len, quals.items.len, &aliases) else false;
+        const comma = turned or self.at(.comma);
         listed = listed or comma;
+        if (comma) {
+            part_at = aliases.n;
+            part_stages = stages.items.len;
+        }
         const jk: ?ast.JoinKind = if (comma) .cross else if (self.cur().tag == .ident) join_words.get(self.cur().text) else null;
-        if (self.isKw("natural"))
+        if (!comma and self.isKw("natural"))
             return self.fail(self.curPos(), "NATURAL JOIN is not supported — name the shared columns: `JOIN t USING (a, b)`", .{});
         var kind = jk orelse break;
         if (listed and (kind == .right or kind == .full))
-            return self.fail(self.curPos(), "a {s} JOIN after a comma joins only the tables since the comma, not those before it — list those last (`FROM b {s} JOIN c ON ... CROSS JOIN a`), or write the comma as CROSS JOIN to join them too", .{ if (kind == .right) "RIGHT" else "FULL", if (kind == .right) "RIGHT" else "FULL" });
+            return self.fail(self.curPos(), comma_outer, .{ if (kind == .right) "RIGHT" else "FULL", if (kind == .right) "RIGHT" else "FULL" });
         if (comma) {
-            _ = self.advance();
+            if (!turned) _ = self.advance();
         } else if (kind == .asof) {
             _ = self.advance();
             if (self.isKw("right") or self.isKw("full"))
@@ -1985,6 +1995,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var deferred = std.array_list.Managed(ast.DeferredKey).init(self.arena);
         var residual = std.array_list.Managed(*ast.Expr).init(self.arena);
         var using_sel: ?[]const ast.SelectItem = null;
+        const part: ?Comma.Part = if (listed and kind != .cross) .{ .aliases = &aliases, .merged = &merged, .at = part_at, .stages = stages.items[part_stages..] } else null;
+        const early = if (turn) |t| t.at == .before else false;
         const is_asof = kind == .asof or kind == .asof_left;
         var asof: ?ast.Asof = null;
         for (lateral_keys) |lk| {
@@ -2000,7 +2012,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (self.isKw("on") or self.isKw("using"))
                 return self.fail(self.curPos(), "CROSS JOIN takes no ON or USING clause — it pairs every row with every row", .{});
         } else if (self.eatKw("using")) {
-            const u = try self.parseUsing(kind, binding, jpos, &left_keys, &right_keys);
+            const u = try self.parseUsing(kind, binding, jpos, part, &left_keys, &right_keys);
             using_sel = u.select;
             if (jalias == null) jalias = binding;
             aliases.setUsing(jalias.?, u.keys);
@@ -2017,6 +2029,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             var narrow_l = std.array_list.Managed(*ast.Expr).init(self.arena);
             for (conj.items) |c| {
                 if (ast.hasSearch(c)) {
+                    if (turn != null) return self.fail(from_pos, Comma.no_order, .{ "`search`", "RIGHT or FULL JOIN" });
                     if (kind == .inner) {
                         try post_filters.append(c);
                     } else {
@@ -2112,7 +2125,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 if (right_only and (kind == .inner or kind == .left or is_asof)) {
                     const e = try self.stripRightExpr(c, rname);
                     try narrow_l.append(e);
-                } else if (kind == .inner or (kind == .asof and !sidesOf(c, rname).right and !hasFieldOf(c, false))) {
+                } else if ((kind == .inner and !early) or (kind == .asof and !sidesOf(c, rname).right and !hasFieldOf(c, false))) {
                     try post_filters.append(c);
                 } else {
                     const e = try self.stripExpr(c, &aliases);
@@ -2164,6 +2177,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 .deferred = try deferred.toOwnedSlice(),
                 .residual = try self.andAll(residual.items),
                 .asof = asof,
+                .turned = turn != null,
+                .near = if (part) |p| try p.near(self) else &.{},
             } },
             .hints = try jhints.toOwnedSlice(),
             .pos = jpos,
@@ -2176,8 +2191,31 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         if (using_sel) |items| try stages.append(.{ .node = .{ .select = items }, .pos = jpos });
     }
 
+    const pivots = self.isKw("pivot") or self.isKw("unpivot");
     while (self.isKw("pivot") or self.isKw("unpivot")) {
         if (self.isKw("pivot")) try parsePivot(self, &stages, &aliases) else try parseUnpivot(self, &stages, &aliases);
+    }
+
+    const from_end = stages.items.len;
+    const turned_list = if (turn) |t| t.at == .after else false;
+    if (turned_list) {
+        const t = turn.?;
+        if (t.stranger(quals.items, &aliases)) |r|
+            return self.fail(r.pos, "`{s}.{s}` is of a table on the other side of a comma, which a JOIN's ON does not see — test it in the WHERE", .{ r.q.parts[0], r.q.last() });
+        const form: ?[]const u8 = for (raw_items.items) |ri| {
+            if (ri == .item) switch (ri.item) {
+                .star_except => break "`* EXCEPT`",
+                .star_rename => break "`* RENAME`",
+                else => {},
+            };
+        } else if (replaces.items.len > 0)
+            "`* REPLACE`"
+        else if (Comma.searches(self.toks, select_at, t.list) or Comma.searches(self.toks, self.i, self.toks.len))
+            "`search`"
+        else
+            null;
+        if (form) |f| return self.fail(from_pos, Comma.no_order, .{ f, "RIGHT or FULL JOIN" });
+        aliases.sides = try std.mem.concat(self.arena, []const u8, &.{ try aliases.rights(self.arena), &.{aliases.head()} });
     }
 
     var corr_hidden = std.array_list.Managed([]const u8).init(self.arena);
@@ -2724,7 +2762,16 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 }
             },
             .item => |it| switch (it) {
-                .star => {
+                .star => if (if (turned_list or (merged.items.len > 0 and !pivots))
+                    try Comma.star(self, if (turned_list) turn else null, merged.items, stages.items[0..from_end], &aliases, copy_names)
+                else
+                    null) |own|
+                {
+                    if (win_calls.items.len == 0) try items.appendSlice(own) else try starOnce(&items);
+                    try post.appendSlice(own);
+                } else if (turned_list) {
+                    return self.fail(from_pos, "an UNNEST or a lookup in a comma list with a RIGHT or FULL JOIN leaves no order for the columns of `*` — name the columns the query reads", .{});
+                } else {
                     const all: ast.SelectItem = if (copy_names.len > 0) .{ .star_except = copy_names } else .star;
                     try items.append(all);
                     try post.append(all);
@@ -2827,6 +2874,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     }
     for (aggs.items) |a| if (a.arg) |arg| if (Window.refsWindow(arg, win_calls.items))
         return self.fail(pos, "an aggregate cannot take a window function's result — compute the window in a derived table or CTE first", .{});
+    if (star_groups and turned_list) return self.fail(from_pos, Comma.no_order, .{ "`GROUP BY ALL` over `*`", "RIGHT or FULL JOIN" });
     if (star_groups and win_calls.items.len > 0)
         return self.fail(group_pos, "GROUP BY ALL over `*` takes no window function beside it — compute the window over a derived table of the groups", .{});
     var agg_mode = aggs.items.len > 0 or group.len > 0 or star_groups;
@@ -4157,28 +4205,48 @@ fn liftSchemaFrom(self: *Parser, cores: []const Core, out: *?ast.Hint) Error![]c
 /// as SQL does — the left value, or under a right or full join the first non-null
 /// of the two. Each side's own copy stays, the left one renamed apart too, for
 /// `t.k` and `t.*` to name.
+///
+/// In a part of a comma list past the first (`part`) a table before the comma may have the
+/// name as well. Where one table of the part is known to have it (`Comma.Part.owner`), that
+/// table's column is the left value and is left as it stands, written with its table and
+/// put first only for a `*` (`Comma.asWritten`); else the join refuses a name that a table
+/// before the comma has.
 pub fn parseUsing(
     self: *Parser,
     kind: ast.JoinKind,
     binding: []const u8,
     jpos: Pos,
+    part: ?Comma.Part,
     left_keys: *std.array_list.Managed(ast.QualName),
     right_keys: *std.array_list.Managed(ast.QualName),
-) Error!struct { binding: []const u8, select: []const ast.SelectItem, keys: []const AliasSet.UsingKey } {
+) Error!struct { binding: []const u8, select: ?[]const ast.SelectItem, keys: []const AliasSet.UsingKey } {
     _ = try self.expect(.lparen);
+    var names = std.array_list.Managed([]const u8).init(self.arena);
+    while (true) {
+        try names.append(try self.expectIdent());
+        if (!self.eat(.comma)) break;
+    }
+    _ = try self.expect(.rparen);
     var renames = std.array_list.Managed(ast.SelectItem.Rename).init(self.arena);
     var left_renames = std.array_list.Managed(ast.SelectItem.Rename).init(self.arena);
     var items = std.array_list.Managed(ast.SelectItem).init(self.arena);
     var keys = std.array_list.Managed(AliasSet.UsingKey).init(self.arena);
-    while (true) {
-        const k = try self.expectIdent();
+    const owners = try self.arena.alloc([]const u8, names.items.len);
+    for (names.items, owners) |k, *owner| {
+        owner.* = if (part) |p| p.owner(k) else "";
+        const own = owner.len > 0;
         const rk = try self.freshName("__uk{d}");
         const lk = try msgfmt.allocPrint(self.arena, "__ul{d}", .{self.derived_n});
         try renames.append(.{ .from = k, .to = rk });
-        try left_renames.append(.{ .from = k, .to = lk });
-        try left_keys.append(try self.singleName(k));
+        var lq = try self.singleName(k);
+        if (own) {
+            lq.parts = try self.arena.dupe([]const u8, &.{ owner.*, k });
+        } else if (part) |p| lq.sides = try p.sides(self, k);
+        try left_keys.append(lq);
         try right_keys.append(try self.singleName(rk));
-        try keys.append(.{ .key = k, .left = (try self.singleName(lk)).parts, .right = (try self.singleName(rk)).parts });
+        try keys.append(.{ .key = k, .left = (try self.singleName(lk)).parts, .right = (try self.singleName(rk)).parts, .later = part != null, .own = own });
+        if (own) continue;
+        try left_renames.append(.{ .from = k, .to = lk });
         const left = try self.mk(.{ .field = try self.singleName(k) });
         const value = if (kind == .right or kind == .full) blk: {
             const args = try self.arena.alloc(*ast.Expr, 2);
@@ -4187,9 +4255,9 @@ pub fn parseUsing(
             break :blk try self.mk(.{ .call = .{ .name = "coalesce", .args = args } });
         } else left;
         try items.append(.{ .computed = .{ .name = k, .expr = value } });
-        if (!self.eat(.comma)) break;
     }
-    _ = try self.expect(.rparen);
+    if (part) |p| try p.merge(names.items, owners);
+    const apart = items.items.len > 0;
     try items.append(.{ .star_rename = try left_renames.toOwnedSlice() });
 
     const name = try self.freshName("__derived{d}_using");
@@ -4197,5 +4265,5 @@ pub fn parseUsing(
     st[0] = .{ .node = .{ .ref = binding }, .pos = jpos };
     st[1] = .{ .node = .{ .select = try self.arena.dupe(ast.SelectItem, &.{.{ .star_rename = try renames.toOwnedSlice() }}) }, .pos = jpos };
     try self.bindHidden(name, st, jpos);
-    return .{ .binding = name, .select = try items.toOwnedSlice(), .keys = try keys.toOwnedSlice() };
+    return .{ .binding = name, .select = if (apart) try items.toOwnedSlice() else null, .keys = try keys.toOwnedSlice() };
 }

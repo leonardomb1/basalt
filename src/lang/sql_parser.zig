@@ -266,8 +266,10 @@ pub const AliasSet = struct {
     pub const Kind = enum { left, right, reserved };
 
     /// A `JOIN ... USING` key `key`: the left side's own column kept as `left`, the
-    /// joined side's as `right`, each a one-part name, beside the merged `key`.
-    pub const UsingKey = struct { key: []const u8, left: []const []const u8, right: []const []const u8 };
+    /// joined side's as `right`, each a one-part name, beside the merged `key`. `later`, of
+    /// a part of a comma list past the first, which the FROM table is not in; `own`, of one
+    /// whose merged column is the left side's own, kept as it stands (`parseUsing`).
+    pub const UsingKey = struct { key: []const u8, left: []const []const u8, right: []const []const u8, later: bool = false, own: bool = false };
 
     names: [MAX_ALIASES][]const u8 = undefined,
     kinds: [MAX_ALIASES]Kind = undefined,
@@ -316,7 +318,7 @@ pub const AliasSet = struct {
             for (keys) |k| if (std.mem.eql(u8, k.key, col)) return k.right;
         }
         if (!self.strips(t)) return null;
-        for (self.usings[0..self.n]) |keys| for (keys) |k| if (std.mem.eql(u8, k.key, col)) return k.left;
+        for (self.usings[0..self.n]) |keys| for (keys) |k| if (!k.later and std.mem.eql(u8, k.key, col)) return k.left;
         return null;
     }
     /// Every USING key, for the SELECT list: `hidden` gets each side's kept copy, which
@@ -324,6 +326,11 @@ pub const AliasSet = struct {
     /// `drop` what no `t.*` lists, the merged keys and a later USING's copy of one.
     pub fn usingCols(self: *const AliasSet, drop: *std.array_list.Managed([]const u8), copies: *std.array_list.Managed(ast.SelectItem.Rename), hidden: *std.array_list.Managed([]const u8)) !void {
         for (self.usings[0..self.n]) |ks| for (ks) |k| {
+            if (k.own) {
+                try hidden.append(k.right[0]);
+                try copies.append(.{ .from = k.right[0], .to = k.key });
+                continue;
+            }
             try drop.append(k.key);
             try hidden.append(k.left[0]);
             try hidden.append(k.right[0]);
@@ -341,6 +348,11 @@ pub const AliasSet = struct {
             if (std.mem.eql(u8, a, name)) return k == .left;
         }
         return self.implicit.len > 0 and std.mem.eql(u8, self.implicit, name);
+    }
+    /// What the FROM table is called, a name no query writes when nothing calls it.
+    pub fn head(self: *const AliasSet) []const u8 {
+        for (self.names[0..self.n], self.kinds[0..self.n]) |a, k| if (k == .left) return a;
+        return if (self.strips(self.implicit)) self.implicit else @import("parse/comma.zig").nameless;
     }
     /// Whether `name` is any table of this FROM: a join side without an alias too,
     /// and the FROM table's own name when it has none (`implicit`: `FROM c`, `FROM
@@ -1516,6 +1528,7 @@ pub fn stripQual(q: ast.QualName, aliases: *const AliasSet) ast.QualName {
 }
 
 test {
+    _ = @import("parse/comma.zig");
     _ = @import("parse/control.zig");
     _ = @import("parse/correlate.zig");
     _ = @import("parse/decl.zig");

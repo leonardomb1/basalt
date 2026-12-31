@@ -1257,21 +1257,79 @@ test "sql: grouping sets over aggregates that combine from partials aggregate by
     }
 }
 
-test "sql: a RIGHT or FULL JOIN after a comma, which joins only what follows the comma, is refused; a LEFT one, a CROSS JOIN before it and a comma after it are not" {
+test "sql: a part of a comma list with a RIGHT or FULL JOIN is read first, the tables before the comma joined to it after, and a star lists each table's columns in the order written" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
     var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
-    for ([_][]const u8{ "RIGHT", "FULL" }) |kind| {
-        const q = try std.fmt.allocPrint(a, "SELECT * FROM 'a.csv' a, 'b.csv' b {s} JOIN 'c.csv' c ON b.y = c.z;", .{kind});
-        try testing.expectError(error.ParseFailed, parseSource(a, q, &diag));
-        try testing.expect(std.mem.indexOf(u8, diag.msg, "after a comma joins only the tables since the comma") != null);
+    for ([_]struct { sel: []const u8 = "*", from: []const u8, joins: []const u8, stars: []const u8 = "" }{
+        .{ .sel = "a.x, c.z", .from = "'a.csv' a, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z", .joins = "right c, cross a" },
+        .{ .sel = "a.x", .from = "'a.csv' a JOIN 'd.csv' d ON a.x = d.x, 'b.csv' b LEFT JOIN 'e.csv' e ON b.y = e.y FULL OUTER JOIN 'c.csv' c ON b.y = c.z, 'f.csv' f", .joins = "left e, full c, cross a, inner d, cross f" },
+        .{ .from = "'a.csv' a, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z, 'd.csv' d", .joins = "right c, cross a, cross d", .stars = "a b= c d " },
+        .{ .from = "'a.csv' a, 'b.csv' RIGHT JOIN 'c.csv' c ON b.y = c.z", .joins = "right c, cross a", .stars = "a b= c " },
+        .{ .from = "'a.csv' a, (VALUES (1), (2)) RIGHT JOIN ((SELECT 1 AS z, 2 AS v) UNION (SELECT 3, 4)) c ON column1 = c.z", .joins = "right c, cross a", .stars = "a \x00from= c " },
+        .{ .from = "'a.csv' a, 'b.csv' b JOIN 'c.csv' c USING (k), 'd.csv' d", .joins = "cross b, inner c, cross d", .stars = "a= b+k b-k c d " },
+        .{ .from = "'a.csv' a, 'b.csv' b JOIN 'c.csv' c ON b.y = c.z JOIN 'd.csv' d USING (k)", .joins = "cross b, inner c, inner d", .stars = "a= .k b c d " },
+        .{ .from = "'a.csv' a, 'b.csv' b LEFT JOIN 'c.csv' c ON b.y = c.z", .joins = "cross b, left c" },
+        .{ .from = "'a.csv' a CROSS JOIN 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z", .joins = "cross b, full c" },
+        .{ .from = "'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z, 'a.csv' a", .joins = "full c, cross a" },
+        .{ .from = "'a.csv' a RIGHT JOIN 'b.csv' b ON a.x = b.y, right JOIN 'c.csv' c ON right.y = c.z", .joins = "right b, cross right, inner c" },
+        .{ .sel = "RIGHT(a.s, 2) AS t", .from = "'a.csv' a, 'b.csv' b JOIN 'c.csv' c ON RIGHT(b.s, 1) = c.z", .joins = "cross b, inner c" },
+    }) |c| {
+        errdefer std.debug.print("SELECT {s} FROM {s}\n{s}\n", .{ c.sel, c.from, diag.msg });
+        const prog = try parseSource(a, try std.fmt.allocPrint(a, "WITH right AS (SELECT 1 AS y) SELECT {s} FROM {s} WHERE 1 = 1;", .{ c.sel, c.from }), &diag);
+        const stages = prog.stmts[prog.stmts.len - 1].output.stages;
+        var joins = std.array_list.Managed(u8).init(a);
+        var stars = std.array_list.Managed(u8).init(a);
+        for (stages) |st| switch (st.node) {
+            .join => |j| try joins.writer().print("{s}{s} {s}", .{ if (joins.items.len > 0) ", " else "", @tagName(j.kind), j.alias }),
+            .select => |items| for (items) |it| switch (it) {
+                .star_of => |so| if (so.as.len > 0) {
+                    try stars.writer().print("{s}= ", .{so.as});
+                } else {
+                    const pick: []const u8 = if (so.only.len > 0) "+" else if (so.less.len > 0) "-" else "";
+                    try stars.writer().print("{s}{s}{s} ", .{ so.rel, pick, if (so.only.len > 0) so.only[0] else if (so.less.len > 0) so.less[0] else "" });
+                },
+                .field => |q| if (std.mem.eql(u8, c.sel, "*")) try stars.writer().print(".{s} ", .{q.last()}),
+                else => {},
+            },
+            else => {},
+        };
+        try testing.expectEqualStrings(c.joins, joins.items);
+        try testing.expectEqualStrings(c.stars, stars.items);
+    }
+    const list = "'a.csv' a, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z";
+    for ([_][2][]const u8{
+        .{ "SELECT 1 FROM 'a.csv' a RIGHT JOIN 'd.csv' d ON a.x = d.x, 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z;", "which this list has no order for" },
+        .{ "SELECT 1 FROM 'a.csv' a, UNNEST(a.t) AS u RIGHT JOIN 'c.csv' c ON u = c.z;", "which this list has no order for" },
+        .{ "SELECT 1 FROM range(3) a, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;", "which this list has no order for" },
+        .{ "SELECT 1 FROM 'a.csv' a RETRY 3, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;", "which this list has no order for" },
+        .{ "SELECT * FROM 'a.csv' a, UNNEST(a.t) AS u, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;", "leaves no order for the columns of `*`" },
+        .{ "SELECT 1 FROM 'a.csv' a, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = a.x;", "`a.x` is of a table on the other side of a comma" },
+        .{ "SELECT 1 FROM 'a.csv' a LEFT JOIN 'd.csv' d ON a.x = d.x AND c.z = 2, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;", "`c.z` is of a table on the other side of a comma" },
+        .{ "SELECT 1 FROM 'a.csv' a LEFT JOIN 'd.csv' d ON a.x = d.x AND b.z = 2, 'b.csv' RIGHT JOIN 'c.csv' c ON b.y = c.z;", "`b.z` is of a table on the other side of a comma" },
+        .{ "SELECT * EXCEPT (x) FROM " ++ list ++ ";", "`* EXCEPT` goes by the order and names of the joined columns" },
+        .{ "SELECT * RENAME (x AS y) FROM " ++ list ++ ";", "`* RENAME` goes by the order" },
+        .{ "SELECT * REPLACE (1 AS x) FROM " ++ list ++ ";", "`* REPLACE` goes by the order" },
+        .{ "SELECT *, count(*) AS n FROM " ++ list ++ " GROUP BY ALL;", "`GROUP BY ALL` over `*` goes by the order" },
+        .{ "SELECT a.x FROM " ++ list ++ " WHERE search(*, 'k');", "`search` goes by the order" },
+        .{ "SELECT search(a.x, 'k') AS s FROM " ++ list ++ ";", "`search` goes by the order" },
+        .{ "SELECT a.x FROM 'a.csv' a JOIN 'd.csv' d ON a.x = d.x AND search(*, 'k'), 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;", "`search` goes by the order" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ c[0], diag.msg });
+        try testing.expectError(error.ParseFailed, parseSource(a, c[0], &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.msg, c[1]) != null);
     }
     for ([_][]const u8{
-        "SELECT * FROM 'a.csv' a, 'b.csv' b LEFT JOIN 'c.csv' c ON b.y = c.z;",
-        "SELECT * FROM 'a.csv' a CROSS JOIN 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z;",
-        "SELECT * FROM 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z, 'a.csv' a;",
-    }) |q| _ = try parseSource(a, q, &diag);
+        "SELECT q.x FROM (SELECT * FROM 'a.csv' WHERE search(*, 'k')) q, 'b.csv' b RIGHT JOIN 'c.csv' c ON b.y = c.z;",
+        "SELECT a.x FROM " ++ list ++ " UNION ALL SELECT x FROM 'a.csv' WHERE search(*, 'k');",
+        "SELECT a.x FROM " ++ list ++ " WHERE EXISTS (SELECT 1 FROM 'a.csv' WHERE search(*, 'k'));",
+        "SELECT a.x FROM 'd.csv' d RIGHT JOIN 'e.csv' e ON d.x = e.x, 'a.csv' a JOIN 'b.csv' b ON full JOIN 'c.csv' c ON b.x = c.x;",
+        "SELECT * EXCEPT (y) FROM 'a.csv' a, 'b.csv' b JOIN 'c.csv' c ON c.x = right JOIN 'd.csv' d ON d.x = c.x;",
+    }) |q| {
+        errdefer std.debug.print("{s}\n{s}\n", .{ q, diag.msg });
+        _ = try parseSource(a, q, &diag);
+    }
 }
 
 test "sql: a sort key written with its table past a star reads the output where the star gives it first, else a hidden column beside the list; under DISTINCT the list must have it" {
@@ -1319,4 +1377,6 @@ test "sql: a sort key written with its table past a star reads the output where 
         try testing.expectError(error.ParseFailed, parseSource(a, try std.fmt.allocPrint(a, "SELECT DISTINCT {s} {s} ORDER BY {s};", .{ c[0], from, c[1] }), &diag));
         try testing.expect(std.mem.indexOf(u8, diag.msg, "must appear in the select list") != null);
     }
+    try testing.expectError(error.ParseFailed, parseSource(a, "SELECT DISTINCT * FROM 'a.csv' a, 'b.csv' b LEFT JOIN 'c.csv' c USING (k) ORDER BY c.k;", &diag));
+    try testing.expectEqualStrings("for SELECT DISTINCT, ORDER BY `c.k` must appear in the select list", diag.msg);
 }

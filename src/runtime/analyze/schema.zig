@@ -43,16 +43,17 @@ fn colNamed(cols: []const Col, name: []const u8) bool {
 }
 
 /// `want` unless an earlier column took it; then `joined`, the name the column has
-/// in its input, suffixed `_r` (`_r2`, …) until free.
+/// in its input when a query can write it, suffixed `_r` (`_r2`, …) until free.
 fn freeName(arena: std.mem.Allocator, cols: []const Col, want: []const u8, joined: []const u8) Error![]const u8 {
     if (!colNamed(cols, want)) return want;
-    var nm = joined;
+    const from = if (std.mem.indexOfScalar(u8, joined, 0) != null) want else joined;
+    var nm = from;
     var n: usize = 0;
     while (colNamed(cols, nm)) : (n += 1) {
         nm = if (n == 0)
-            try msgfmt.allocPrint(arena, "{s}_r", .{joined})
+            try msgfmt.allocPrint(arena, "{s}_r", .{from})
         else
-            try msgfmt.allocPrint(arena, "{s}_r{d}", .{ joined, n + 1 });
+            try msgfmt.allocPrint(arena, "{s}_r{d}", .{ from, n + 1 });
     }
     return nm;
 }
@@ -101,13 +102,15 @@ pub fn selectCols(arena: std.mem.Allocator, in: types.Schema, items: []const ast
             if (so.rel.len > 0) {
                 if (!std.mem.eql(u8, f.rel, so.rel)) continue;
             } else if (ast.nameIn(so.rights, f.rel)) continue;
+            if ((so.only.len > 0 and !ast.nameIn(so.only, base)) or ast.nameIn(so.less, base)) continue;
             if (renameTo(so.copies, f.name)) |key| {
                 try cols.append(.{ .name = try freeName(arena, cols.items, key, key), .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and !std.mem.eql(u8, key, base) });
                 continue;
             }
             if (ast.nameIn(so.drop, f.name)) continue;
             const nm = try freeName(arena, cols.items, base, f.name);
-            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = f.rel, .base = f.base, .clash = so.marks and ((head and f.clash) or !std.mem.eql(u8, nm, base)) });
+            const own = so.as.len > 0;
+            try cols.append(.{ .name = nm, .ty = f.ty, .source = .{ .passthrough = idx }, .rel = if (own) so.as else f.rel, .base = if (own) f.name else f.base, .clash = so.marks and ((head and !own and f.clash) or !std.mem.eql(u8, nm, base)) });
         },
         .field => |q| {
             try single(in, q, diag);
@@ -592,9 +595,10 @@ pub fn asofOrders(a: types.Type, b: types.Type) bool {
 
 /// An ASOF join's inequality placed as written, its left value a column of `left`
 /// and its right one of `right`, of types it orders.
-fn asofPair(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, a: ast.Asof, diag: *Diag) Error!AsofPlan {
+fn asofPair(arena: std.mem.Allocator, j: ast.Join, left: types.Schema, right: types.Schema, a: ast.Asof, diag: *Diag) Error!AsofPlan {
     const ln = lastPart(a.left);
     const rn = lastPart(a.right);
+    try if (std.mem.startsWith(u8, rn, "__uk")) usingLeft(left, a.left, diag) else onlyNear(j, left, right, a.left, diag);
     try single(left, a.left, diag);
     if (a.right.parts.len == 1 and right.ambiguous(rn)) return failAt(diag, a.right.span, "column reference `{s}` is ambiguous", .{rn});
     const li = left.resolve(a.left.parts) orelse
@@ -608,13 +612,47 @@ fn asofPair(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, a
     return .{ .l = li, .r = ri, .op = a.op };
 }
 
+/// Refuses the left key `lq` of a USING (its right one is a side's own copy, `__uk…`)
+/// that stands in a part of a comma list and may be a column of a table before the comma:
+/// `QualName.sides` are the names its table may have.
+fn usingLeft(left: types.Schema, lq: ast.QualName, diag: *Diag) Error!void {
+    if (lq.sides.len == 0) return;
+    const ln = lastPart(lq);
+    if (left.clashes(ln, lq.sides))
+        return fail(diag, "USING ({s}) is ambiguous — a table before the comma has a column `{s}` too; write it as `ON a.{s} = b.{s}`", .{ ln, ln, ln, ln });
+    const at = left.resolve(lq.parts) orelse return;
+    if (!ast.nameIn(lq.sides, left.fields[at].rel))
+        return fail(diag, "USING ({s}) joins the tables since the comma, and none of them has a column `{s}`", .{ ln, ln });
+}
+
+/// Refuses `q`, a name an ON reads without its table and takes for a column of the left
+/// side, when that column is of no table the ON sees (`Join.near`) and the joined side has
+/// one of the name, which is the one SQL reads; in a list read out of order, whether it
+/// has or not, as the order written has the other table come later.
+fn onlyNear(j: ast.Join, left: types.Schema, right: types.Schema, q: ast.QualName, diag: *Diag) Error!void {
+    if (j.near.len == 0 or q.dollar or q.parts.len != 1 or q.sides.len == 0) return;
+    const at = left.indexOf(q.parts[0]) orelse return;
+    if (ast.nameIn(j.near, left.fields[at].rel) or (!j.turned and right.indexOf(q.parts[0]) == null)) return;
+    return failAt(diag, q.span, "`{s}` is a column of a table on the other side of a comma, which a JOIN's ON does not see — write the one it means with its table", .{q.parts[0]});
+}
+
+fn onlyNearIn(arena: std.mem.Allocator, j: ast.Join, left: types.Schema, right: types.Schema, e: *const ast.Expr, diag: *Diag) Error!void {
+    if (j.near.len == 0) return;
+    var refs = std.array_list.Managed(ast.QualName).init(arena);
+    try ast.fieldsOf(e, &refs);
+    try ast.searchFields(arena, e, &refs);
+    for (refs.items) |q| try onlyNear(j, left, right, q, diag);
+}
+
 /// A pair the parser pinned by a qualifier binds as written. A loose one, its columns
 /// written without a table, is placed by where each name resolves; both readings
 /// resolving is ambiguous, even for one name on both sides (`ON code = code`). A
 /// left key may carry an earlier join's alias.
-fn joinPair(left: types.Schema, right: types.Schema, lq: ast.QualName, rq: ast.QualName, pin: ast.KeyPin, diag: *Diag) Error![2]usize {
+fn joinPair(j: ast.Join, left: types.Schema, right: types.Schema, lq: ast.QualName, rq: ast.QualName, pin: ast.KeyPin, diag: *Diag) Error![2]usize {
     const ln = lastPart(lq);
     const rn = lastPart(rq);
+    const using = std.mem.startsWith(u8, rn, "__uk");
+    if (using) try usingLeft(left, lq, diag);
     try single(left, lq, diag);
     if (rq.parts.len == 1 and right.ambiguous(rn)) return failAt(diag, rq.span, "column reference `{s}` is ambiguous", .{rn});
     const l_in_l = left.resolve(lq.parts);
@@ -625,6 +663,7 @@ fn joinPair(left: types.Schema, right: types.Schema, lq: ast.QualName, rq: ast.Q
     if (pin.left or pin.right) {
         const li = l_in_l orelse return fail(diag, "unknown left join key `{s}`", .{ln});
         const ri = r_in_r orelse return fail(diag, "join key `{s}` is not a column of the joined side", .{rn});
+        if (!using) try onlyNear(j, left, right, lq, diag);
         return .{ li, ri };
     }
     const as_written = l_in_l != null and r_in_r != null;
@@ -634,8 +673,15 @@ fn joinPair(left: types.Schema, right: types.Schema, lq: ast.QualName, rq: ast.Q
             return fail(diag, "join key `{s}` is ambiguous — both sides have `{s}`; qualify it (`a.{s} = b.{s}`) or join USING ({s})", .{ ln, ln, ln, ln, ln });
         return fail(diag, "join key `{s}` is ambiguous — `{s}` and `{s}` both exist on both sides; qualify them", .{ ln, ln, rn });
     }
-    if (as_written) return .{ l_in_l.?, r_in_r.? };
-    if (flipped) return .{ r_in_l.?, l_in_r.? };
+    if (as_written) {
+        if (!using) try onlyNear(j, left, right, lq, diag);
+        return .{ l_in_l.?, r_in_r.? };
+    }
+    if (flipped) {
+        try single(left, rq, diag);
+        try onlyNear(j, left, right, rq, diag);
+        return .{ r_in_l.?, l_in_r.? };
+    }
     if (l_in_l == null and l_in_r == null) return fail(diag, "unknown left join key `{s}`", .{ln});
     if (r_in_r == null and r_in_l == null) return fail(diag, "unknown right join key `{s}`", .{rn});
     if (l_in_l != null and r_in_l != null) return fail(diag, "join key `{s}` is not a column of the joined side", .{rn});
@@ -785,7 +831,10 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
         const r = try ast.mk(arena, .{ .field = rq });
         const pos: ast.Pos = if (lq.span orelse rq.span) |sp| sp.start else .{ .line = 0, .col = 0 };
         switch (side) {
-            .left => try to.onLeft(l, r, pos),
+            .left => {
+                for ([_]ast.QualName{ lq, rq }) |q| try onlyNear(j, left, right, q, diag);
+                try to.onLeft(l, r, pos);
+            },
             .right => try to.onRight(l, r, pos),
         }
     }
@@ -807,6 +856,7 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
         if (as_written or flipped) {
             const le = if (as_written) d.a else d.b;
             const re = if (as_written) d.b else d.a;
+            if (d.where == null) try onlyNearIn(arena, j, left, right, le, diag);
             if (d.where) |w| {
                 if (!hashable(arena, left, right, le, re)) {
                     try to.pair(w);
@@ -825,6 +875,7 @@ pub fn orientKeys(arena: std.mem.Allocator, left: types.Schema, right: types.Sch
             try rk.append(try qualOne(arena, d.right_name));
             try pins.append(.{});
         } else if (fa.left and fb.left) {
+            for ([_]*const ast.Expr{ d.a, d.b }) |e| try onlyNearIn(arena, j, left, right, e, diag);
             try to.onLeft(d.a, d.b, d.pos);
         } else if (fa.right and fb.right) {
             try to.onRight(d.a, d.b, d.pos);
@@ -892,7 +943,7 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
     const lks = try arena.alloc(usize, j.left_keys.len);
     const rks = try arena.alloc(usize, j.right_keys.len);
     for (j.left_keys, j.right_keys, lks, rks, 0..) |lq, rq, *lo, *ro, i| {
-        const pair = try joinPair(left, right, lq, rq, j.pin(i), diag);
+        const pair = try joinPair(j, left, right, lq, rq, j.pin(i), diag);
         lo.* = pair[0];
         ro.* = pair[1];
         const lt = left.fields[pair[0]].ty;
@@ -903,7 +954,7 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
             return fail(diag, "join keys {s} ({s}) and {s} ({s}) are not comparable — make them one type in the ON: `CAST(x AS string) = y`", .{ try keyLabel(arena, left.fields[pair[0]].name, lq.last()), @tagName(lt.kind), try keyLabel(arena, right.fields[pair[1]].name, lq.last()), @tagName(rt.kind) });
     }
 
-    const asof: ?AsofPlan = if (j.asof) |a| try asofPair(arena, left, right, a, diag) else null;
+    const asof: ?AsofPlan = if (j.asof) |a| try asofPair(arena, j, left, right, a, diag) else null;
     const emit_right = (j.kind != .semi and j.kind != .anti);
     const right_nullable = (j.kind == .left or j.kind == .full or j.kind == .asof_left);
     const left_nullable = (j.kind == .right or j.kind == .full);
@@ -919,9 +970,9 @@ pub fn joinPlan(arena: std.mem.Allocator, left: types.Schema, right: types.Schem
         var n: usize = 0;
         while ((types.Schema{ .fields = fields.items }).indexOf(name) != null) : (n += 1) {
             name = if (n == 0)
-                try msgfmt.allocPrint(arena, "{s}_r", .{f.name})
+                try msgfmt.allocPrint(arena, "{s}{s}", .{ f.name, j.clashMark() })
             else
-                try msgfmt.allocPrint(arena, "{s}_r{d}", .{ f.name, n + 1 });
+                try msgfmt.allocPrint(arena, "{s}{s}{d}", .{ f.name, j.clashMark(), n + 1 });
         }
         try fields.append(.{
             .name = name,
@@ -1147,6 +1198,7 @@ pub const JoinResolved = struct {
 
 pub fn resolveJoin(arena: std.mem.Allocator, left: types.Schema, right: types.Schema, j: ast.Join, params: *const ParamMap, diag: *Diag) Error!JoinResolved {
     const keys = try narrowRight(arena, left, right, try orientKeys(arena, left, right, j, diag));
+    if (keys.join.residual) |e| try onlyNearIn(arena, j, left, right, e, diag);
     const l = try resolveChain(arena, left, keys.left, params, diag);
     const r = try resolveChain(arena, right, keys.right, params, diag);
     const plan = try joinPlan(arena, l.out.*, r.out.*, keys.join, diag);
