@@ -322,7 +322,7 @@ const Needs = struct {
     fn name(self: *Needs, n: []const u8) !void {
         if (self.made.contains(n)) return;
         try self.set.put(n, {});
-        if (self.joined) if (clashBase(n)) |b| try self.set.put(b, {});
+        if (self.joined) if (ast.clashBase(n)) |b| try self.set.put(b, {});
     }
 
     fn field(self: *Needs, q: ast.QualName) !void {
@@ -475,7 +475,7 @@ fn namedSorts(env: *Env, stages: []const ast.Stage) ![]const ast.Stage {
                 k.position = 0;
             }
             if (out == null) out = try env.arena.dupe(ast.Stage, stages);
-            out.?[i].node = .{ .sort = .{ .keys = keys } };
+            out.?[i].node = .{ .sort = .{ .keys = keys, .hidden = so.hidden } };
         },
         else => break,
     };
@@ -708,7 +708,7 @@ fn refsOf(arena: std.mem.Allocator, e: *const ast.Expr, out: *std.array_list.Man
 fn qualNames(q: ast.QualName, set: *std.StringHashMap(void)) !void {
     if (q.dollar) return;
     for (q.parts) |p| try set.put(p, {});
-    if (clashBase(q.last())) |b| try set.put(b, {});
+    if (ast.clashBase(q.last())) |b| try set.put(b, {});
 }
 
 /// `stages` with the select columns `after`, the stages reading their output, leave
@@ -756,14 +756,6 @@ fn needsTail(arena: std.mem.Allocator, needs: []const []const u8) ![]const ast.S
     const tail = try arena.alloc(ast.Stage, 1);
     tail[0] = .{ .node = .{ .select = items }, .pos = .{ .line = 0, .col = 0 } };
     return tail;
-}
-
-/// `x` for a right column renamed `x_r` or `x_r2` on clashing with a left one.
-fn clashBase(n: []const u8) ?[]const u8 {
-    const at = std.mem.lastIndexOf(u8, n, "_r") orelse return null;
-    if (at == 0) return null;
-    for (n[at + 2 ..]) |c| if (!std.ascii.isDigit(c)) return null;
-    return n[0..at];
 }
 
 /// `column <op> value` conjuncts of a filter, AND-joined only, and the OR of

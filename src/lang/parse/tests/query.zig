@@ -1271,3 +1271,50 @@ test "sql: a RIGHT or FULL JOIN after a comma, which joins only what follows the
         "SELECT * FROM 'b.csv' b FULL JOIN 'c.csv' c ON b.y = c.z, 'a.csv' a;",
     }) |q| _ = try parseSource(a, q, &diag);
 }
+
+test "sql: a sort key written with its table past a star reads the output where the star gives it first, else a hidden column beside the list; under DISTINCT the list must have it" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var diag: Diagnostic = .{ .msg = "", .line = 0, .col = 0 };
+    const from = "FROM 'o.csv' o JOIN 'c.csv' c ON o.cid = c.id";
+    for ([_]struct { list: []const u8, key: []const u8, own: bool }{
+        .{ .list = "*, c.id + 1 AS n", .key = "o.id", .own = true },
+        .{ .list = "o.*, c.*", .key = "o.id", .own = true },
+        .{ .list = "o.*, c.*", .key = "c.id", .own = true },
+        .{ .list = "c.name, o.*", .key = "o.id", .own = true },
+        .{ .list = "* EXCEPT (id)", .key = "o.cid", .own = true },
+        .{ .list = "* EXCEPT (id)", .key = "o.id", .own = false },
+        .{ .list = "* REPLACE (1 AS id_r)", .key = "c.id", .own = false },
+        .{ .list = "* REPLACE (1 AS id_r)", .key = "o.id", .own = false },
+        .{ .list = "* REPLACE (1 AS n)", .key = "c.id", .own = true },
+        .{ .list = "*", .key = "o.s.id", .own = false },
+        .{ .list = "o.id, c.*", .key = "o.id", .own = true },
+        .{ .list = "c.*, o.*", .key = "o.id", .own = false },
+        .{ .list = "c.id, o.*", .key = "o.id", .own = false },
+        .{ .list = "o.*", .key = "c.id", .own = false },
+        .{ .list = "* EXCEPT (name)", .key = "c.name", .own = false },
+        .{ .list = "* EXCEPT (id_r)", .key = "c.id", .own = false },
+        .{ .list = "* EXCEPT (id_r)", .key = "o.id", .own = true },
+        .{ .list = "o.cid AS id, o.*", .key = "o.id", .own = false },
+        .{ .list = "o.*, c.id AS id", .key = "o.id", .own = false },
+        .{ .list = "o.*", .key = "o.id + 1", .own = false },
+    }) |c| {
+        errdefer std.debug.print("SELECT {s} ... ORDER BY {s}\n{s}\n", .{ c.list, c.key, diag.msg });
+        const prog = try parseSource(a, try std.fmt.allocPrint(a, "SELECT {s} {s} ORDER BY {s};", .{ c.list, from, c.key }), &diag);
+        const stages = prog.stmts[prog.stmts.len - 1].output.stages;
+        const at = for (stages, 0..) |st, i| {
+            if (st.node == .sort) break i;
+        } else return error.TestUnexpectedResult;
+        const key = stages[at].node.sort.keys[0].field;
+        try testing.expectEqual(c.own, !std.mem.startsWith(u8, key.last(), "__"));
+        const dropped = at + 1 < stages.len and stages[at + 1].node == .select;
+        try testing.expectEqual(c.own, !dropped);
+        if (dropped) try testing.expectEqualStrings(key.last(), stages[at + 1].node.select[0].star_except[0]);
+    }
+    for ([_][2][]const u8{ .{ "* EXCEPT (id), 0 AS id, count(*) OVER () AS n", "o.id" }, .{ "* EXCEPT (id) REPLACE (0 AS cid)", "o.id" }, .{ "c.*", "o.id" }, .{ "o.*", "lower(c.name)" }, .{ "* EXCEPT (id)", "o.id" }, .{ "* EXCEPT (id_r)", "c.id" }, .{ "* REPLACE (o.id + 1 AS id)", "o.id" }, .{ "o.*, c.*", "o.id + cid" } }) |c| {
+        errdefer std.debug.print("SELECT DISTINCT {s} ... ORDER BY {s}\n{s}\n", .{ c[0], c[1], diag.msg });
+        try testing.expectError(error.ParseFailed, parseSource(a, try std.fmt.allocPrint(a, "SELECT DISTINCT {s} {s} ORDER BY {s};", .{ c[0], from, c[1] }), &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.msg, "must appear in the select list") != null);
+    }
+}

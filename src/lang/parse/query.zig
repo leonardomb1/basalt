@@ -15,6 +15,7 @@ const SetOpTok = Parser.SetOpTok;
 const Reuse = @import("reuse.zig").Reuse;
 const Window = @import("window.zig");
 const Correlate = @import("correlate.zig");
+const StarKey = @import("starkey.zig");
 const aggregates = @import("../aggregates.zig");
 const aggOrderDiffers = @import("../sql_parser.zig").aggOrderDiffers;
 const ast = @import("../ast.zig");
@@ -799,6 +800,8 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
         var sort_aggs = std.array_list.Managed([]const u8).init(self.arena);
         const ended = stages.items[stages.items.len - 1].node;
         const past_list = set_op or (ended == .distinct and ended.distinct.on == null);
+        const starred = if (set_op or first.group != null) null else StarKey.listAt(stages.items);
+        var star_hidden = std.array_list.Managed([]const u8).init(self.arena);
         while (true) {
             var q: ast.QualName = undefined;
             var was_qual = false;
@@ -826,6 +829,11 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                         q = try self.singleName(name);
                     } else if (grouped == null)
                         return self.fail(kpos, "for SELECT DISTINCT, ORDER BY `{s}` must appear in the select list", .{try std.mem.join(self.arena, ".", e.field.parts)});
+                } else if (starred != null and !containsAgg(e) and StarKey.tabled(e, &first.aliases)) {
+                    const at = StarKey.At{ .p = self, .stages = stages.items, .from = first.where_end, .list = starred.?, .aliases = &first.aliases, .hidden = &star_hidden };
+                    if (past_list and !try at.listed(e))
+                        return self.fail(kpos, "for SELECT DISTINCT, ORDER BY `{s}` must appear in the select list", .{if (e.* == .field) try std.mem.join(self.arena, ".", e.field.parts) else try self.synthName(start)});
+                    q = try at.place(e);
                 } else if (e.* == .field and !structish(e.field, &first.aliases)) {
                     const f = e.field;
                     if (f.parts.len == 1) try unambiguous(self, first.dups, f.parts[0], "ORDER BY", kpos);
@@ -945,9 +953,11 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
         }
         const kept: []const []const u8 = if (!extend_proj and visible == null) try self.keepSortedCopies(stages.items, sort_keys) else &.{};
         if (kept.len > 0) hidden_drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = kept }});
-        if (!extend_proj and (computed.items.len > 0 or sort_aggs.items.len > 0)) {
+        if (!extend_proj and (computed.items.len > 0 or sort_aggs.items.len > 0 or star_hidden.items.len > 0)) {
             var names = std.array_list.Managed([]const u8).init(self.arena);
             try names.appendSlice(kept);
+            try names.appendSlice(star_hidden.items);
+            if (visible) |v| if (v.len == 1 and v[0] == .star_except) try names.appendSlice(v[0].star_except);
             try names.appendSlice(sort_aggs.items);
             if (computed.items.len > 0) {
                 const tail = stages.items[stages.items.len - 1].node;
@@ -964,7 +974,10 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
             hidden_drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = try names.toOwnedSlice() }});
         }
         if (hidden_drop == null) hidden_drop = visible;
-        const sort_stage: ast.Stage = .{ .node = .{ .sort = .{ .keys = sort_keys } }, .pos = self.curPos() };
+        if (starred != null and visible != null) for (visible.?[0].star_except) |n| {
+            if (!ast.nameIn(star_hidden.items, n)) try star_hidden.append(n);
+        };
+        const sort_stage: ast.Stage = .{ .node = .{ .sort = .{ .keys = sort_keys, .hidden = star_hidden.items.len } }, .pos = self.curPos() };
         const last = stages.items.len - 1;
         if (stages.items[last].node == .distinct and stages.items[last].node.distinct.on != null)
             try stages.insert(last, sort_stage)
@@ -1142,6 +1155,24 @@ fn distinctOnOutputs(self: *Parser, items: *std.array_list.Managed(ast.SelectIte
     nameApart(self.arena, items.items[0..visible]) catch return error.OutOfMemory;
     for (on) |*k| try followRename(self, items.items[0..visible], k);
     return keepOutputs(self.arena, items.items[0..visible]) catch return error.OutOfMemory;
+}
+
+/// `distinctOnOutputs` past a list with a `*`: a key written with its table goes by
+/// `StarKey.At.place`, a bare one a `* EXCEPT` leaves out is kept through the DISTINCT. `on` as
+/// the DISTINCT reads them, `written` as the query has them.
+fn distinctOnStar(self: *Parser, stages: []ast.Stage, from: usize, aliases: *const AliasSet, on: []ast.QualName, written: []const ast.QualName) Error!?[]const ast.SelectItem {
+    const list = StarKey.listAt(stages) orelse return null;
+    var hidden = std.array_list.Managed([]const u8).init(self.arena);
+    const at = StarKey.At{ .p = self, .stages = stages, .from = from, .list = list, .aliases = aliases, .hidden = &hidden };
+    for (on, written) |*k, w| {
+        const e = try self.mk(.{ .field = w });
+        if (StarKey.tabled(e, aliases)) k.* = try at.place(e);
+    }
+    const keys = try self.arena.alloc(ast.SortKey, on.len);
+    for (on, keys) |k, *sk| sk.* = .{ .field = k, .desc = false, .nulls_first = false };
+    try hidden.appendSlice(try self.keepSortedCopies(stages, keys));
+    if (hidden.items.len == 0) return null;
+    return try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = try hidden.toOwnedSlice() }});
 }
 
 /// A sort or `DISTINCT ON` key written with the FROM table (`a.s`, stripped to `s`)
@@ -2634,6 +2665,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     var star_count: usize = 0;
     var post = std.array_list.Managed(ast.SelectItem).init(self.arena);
     var on_stripped: []bool = &.{};
+    const on_written = try self.arena.dupe(ast.QualName, distinct_on orelse &.{});
     if (distinct_on) |on| {
         on_stripped = try self.arena.alloc(bool, on.len);
         for (on, on_stripped) |*k, *st| {
@@ -2667,7 +2699,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             .qstar => |alias| {
                 if (!aliases.knows(alias)) {
                     const parts = try self.arena.dupe([]const u8, &.{ alias, "*" });
-                    try items.append(if (win_calls.items.len > 0) .star else .{ .field = .{ .parts = parts } });
+                    if (win_calls.items.len == 0) try items.append(.{ .field = .{ .parts = parts } }) else try starOnce(&items);
                     try post.append(.{ .field = .{ .parts = parts } });
                     continue;
                 }
@@ -2678,7 +2710,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     star_count += 1;
                 } else {
                     const so: ast.SelectItem = .{ .star_of = .{ .rel = if (aliases.strips(alias)) "" else alias, .rights = rights, .drop = using_drop.items, .copies = using_copies.items } };
-                    try items.append(if (win_calls.items.len > 0) .star else so);
+                    if (win_calls.items.len == 0) try items.append(so) else try starOnce(&items);
                     try post.append(so);
                 }
             },
@@ -2957,12 +2989,6 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         if (!lone_star) {
             if (distinct_on) |on| distinct_drop = try distinctOnOutputs(self, &items, on, on_stripped);
             try stages.append(.{ .node = .{ .select = try items.toOwnedSlice() }, .pos = pos });
-            if (distinct_on) |on| if (distinct_drop == null) {
-                const ks = try self.arena.alloc(ast.SortKey, on.len);
-                for (on, ks) |k, *sk| sk.* = .{ .field = k, .desc = false, .nulls_first = false };
-                const kept = try self.keepSortedCopies(stages.items, ks);
-                if (kept.len > 0) distinct_drop = try self.arena.dupe(ast.SelectItem, &.{.{ .star_except = kept }});
-            };
         }
     }
     const put_back: ?ast.Stage = if (replaces.items.len > 0)
@@ -2972,6 +2998,9 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     if (put_back) |st| if (!agg_mode and win_calls.items.len == 0) try stages.append(st);
 
     if (distinct and win_calls.items.len == 0) {
+        if (distinct_on) |on| if (!agg_mode and distinct_drop == null) {
+            distinct_drop = try distinctOnStar(self, stages.items, where_end, &aliases, on, on_written);
+        };
         try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .pos = pos });
         if (distinct_drop) |outs| try stages.append(.{ .node = .{ .select = outs }, .pos = pos });
     }
@@ -3013,21 +3042,31 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var out_items = std.array_list.Managed(ast.SelectItem).init(self.arena);
         for (post.items) |it| try out_items.append(switch (it) {
             .star => .{ .star_except = drop.items },
-            .star_of => |so| .{ .star_of = .{ .rel = so.rel, .rights = so.rights, .drop = try std.mem.concat(self.arena, []const u8, &.{ so.drop, drop.items }), .copies = so.copies } },
+            .star_of => |so| blk: {
+                var out = so;
+                out.drop = try std.mem.concat(self.arena, []const u8, &.{ so.drop, drop.items });
+                break :blk .{ .star_of = out };
+            },
             .star_except => |ex| .{ .star_except = try std.mem.concat(self.arena, []const u8, &.{ ex, drop.items }) },
             else => it,
         });
         if (distinct_on) |on| {
-            for (on, on_stripped) |*k, *sq| {
+            const star = for (out_items.items) |it| {
+                if (isStar(it)) break true;
+            } else false;
+            if (!star) for (on, on_stripped) |*k, *sq| {
                 if (!sq.* and k.parts.len == 1 and providesName(out_items.items, k.last())) continue;
                 const through = try carryColumn(self, stages.items, k.*);
                 if (!qualEql(through, k.*)) sq.* = false;
                 k.* = through;
-            }
+            };
             distinct_drop = try distinctOnOutputs(self, &out_items, on, on_stripped);
         }
         try stages.append(.{ .node = .{ .select = try out_items.toOwnedSlice() }, .pos = pos });
         if (put_back) |st| if (!agg_mode) try stages.append(st);
+        if (distinct_on) |on| if (!agg_mode and distinct_drop == null) {
+            distinct_drop = try distinctOnStar(self, stages.items, where_end, &aliases, on, on_written);
+        };
         if (distinct) try stages.append(.{ .node = .{ .distinct = .{ .on = distinct_on } }, .pos = pos });
         if (distinct_drop) |outs| try stages.append(.{ .node = .{ .select = outs }, .pos = pos });
     }
@@ -3908,6 +3947,13 @@ fn asofIneq(
 fn keySide(q: ast.QualName, rname: []const u8) KeySide {
     if (q.parts.len == 1) return .loose;
     return if (qualHasPrefix(q, rname)) .right else .left;
+}
+
+/// A `*` in the select ahead of a window's stages, for the list's table stars after them:
+/// one passes every column, and two would pass each twice.
+fn starOnce(items: *std.array_list.Managed(ast.SelectItem)) !void {
+    for (items.items) |it| if (it == .star) return;
+    try items.append(.star);
 }
 
 /// Whether a projection already yields a column called `name`, so a window's

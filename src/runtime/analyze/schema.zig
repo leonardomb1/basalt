@@ -1087,8 +1087,8 @@ pub fn resolve(arena: std.mem.Allocator, in: types.Schema, st_in: ast.Stage, par
                 if (sk.position == 0) {
                     idx.* = named[ni];
                     ni += 1;
-                } else if (sk.position > in.fields.len) {
-                    return fail(diag, "ORDER BY position {d} is out of range: the query has {d} columns", .{ sk.position, in.fields.len });
+                } else if (sk.position > in.fields.len -| s.hidden) {
+                    return fail(diag, "ORDER BY position {d} is out of range: the query has {d} columns", .{ sk.position, in.fields.len -| s.hidden });
                 } else idx.* = sk.position - 1;
             }
             const ks = try arena.alloc(op.Sort.Key, s.keys.len);

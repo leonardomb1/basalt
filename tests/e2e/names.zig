@@ -254,6 +254,67 @@ test "a column of another table of a comma list than the one it is written with 
     try harness.expectRefusedAlike(alloc, &tmp, "LOAD INTO '$B/out.csv' AS " ++ script, "unknown column `a.cb`");
 }
 
+test "a sort or DISTINCT ON key written with its table past a table's star is that table's column, whatever column the list gives the name" {
+    try expectAnswers(&.{
+        .{ "SELECT a.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v\n1,1,10\n2,2,20\n1,1,10\n2,2,20\n" },
+        .{ "SELECT a.*, b.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v,bk,b,v_r\n1,1,10,8,80,2\n2,2,20,8,80,2\n1,1,10,7,70,1\n2,2,20,7,70,1\n" },
+        .{ "SELECT a.*, b.bk FROM b CROSS JOIN a ORDER BY b.v DESC, a.a LIMIT 3", "a,k1,v,bk\n1,1,10,8\n2,2,20,8\n1,1,10,7\n" },
+        .{ "SELECT b.* FROM b JOIN c ON b.bk = c.cb ORDER BY c.v DESC", "bk,b,v\n8,80,2\n7,70,1\n" },
+        .{ "SELECT b.* FROM b JOIN c ON b.bk = c.cb ORDER BY c.ck DESC, b.v", "bk,b,v\n8,80,2\n7,70,1\n" },
+        .{ "SELECT a.v, b.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "v,bk,b,v_r\n10,8,80,2\n20,8,80,2\n10,7,70,1\n20,7,70,1\n" },
+        .{ "SELECT q.bk FROM (SELECT a.v, * FROM b CROSS JOIN a ORDER BY b.v DESC, a.a LIMIT 1) q", "bk\n8\n" },
+        .{ "SELECT q.a FROM (SELECT 9 - k1 AS v, * FROM a ORDER BY a.v DESC LIMIT 1) q", "a\n2\n" },
+        .{ "SELECT a.*, b.bk + 1 AS q FROM b CROSS JOIN a ORDER BY -b.v, a.v", "a,k1,v,q\n1,1,10,9\n2,2,20,9\n1,1,10,8\n2,2,20,8\n" },
+        .{ "SELECT a.* FROM b CROSS JOIN a ORDER BY CASE WHEN b.v = 2 THEN 0 ELSE 1 END, a.v DESC", "a,k1,v\n2,2,20\n1,1,10\n2,2,20\n1,1,10\n" },
+        .{ "SELECT DISTINCT a.*, b.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v,bk,b,v_r\n1,1,10,8,80,2\n2,2,20,8,80,2\n1,1,10,7,70,1\n2,2,20,7,70,1\n" },
+        .{ "SELECT DISTINCT a.*, b.v AS q FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v,q\n1,1,10,2\n2,2,20,2\n1,1,10,1\n2,2,20,1\n" },
+        .{ "SELECT DISTINCT ON (b.v) a.*, b.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v DESC", "a,k1,v,bk,b,v_r\n2,2,20,8,80,2\n2,2,20,7,70,1\n" },
+        .{ "SELECT DISTINCT ON (g.d) a.* FROM g JOIN a ON g.x = a.a ORDER BY g.d DESC, g.v DESC", "a,k1,v\n2,2,20\n2,2,20\n" },
+        .{ "SELECT DISTINCT ON (g.d) a.*, g.d AS q FROM g JOIN a ON g.x = a.a ORDER BY q DESC, g.v DESC", "a,k1,v,q\n2,2,20,6\n2,2,20,5\n" },
+        .{ "SELECT a.*, b.*, rank() OVER (ORDER BY b.v DESC, a.v) AS r FROM b CROSS JOIN a ORDER BY b.v, a.v", "a,k1,v,bk,b,v_r,r\n1,1,10,7,70,1,3\n2,2,20,7,70,1,4\n1,1,10,8,80,2,1\n2,2,20,8,80,2,2\n" },
+        .{ "SELECT a.*, row_number() OVER (ORDER BY b.v DESC, a.v) AS r FROM b CROSS JOIN a ORDER BY b.v + a.v DESC", "a,k1,v,r\n2,2,20,2\n2,2,20,4\n1,1,10,1\n1,1,10,3\n" },
+        .{ "SELECT b.*, rank() OVER (ORDER BY c.v) AS r FROM b JOIN c ON b.bk = c.cb ORDER BY c.v DESC", "bk,b,v,r\n8,80,2,2\n7,70,1,1\n" },
+        .{ "SELECT u.*, b.* FROM b JOIN (SELECT v, 9 - v AS w FROM b) u USING (v) ORDER BY b.v DESC", "v,w,bk,b,v_r\n2,7,8,80,2\n1,8,7,70,1\n" },
+        .{ "SELECT b.* FROM b LEFT JOIN (SELECT 2 AS v, 5 AS w) u USING (v) ORDER BY u.v NULLS FIRST", "bk,b,v\n7,70,1\n8,80,2\n" },
+        .{ "SELECT q.v FROM (SELECT a.* FROM b CROSS JOIN a ORDER BY b.v DESC, a.v LIMIT 1) q", "v\n10\n" },
+        .{ "SELECT a.*, c.cb FROM a, c WHERE a.k1 = c.ck ORDER BY c.v / 1000, 4 DESC", "a,k1,v,cb\n2,2,20,8\n1,1,10,7\n" },
+        .{ "SELECT a.*, a.* FROM a, b WHERE a.k1 = b.v ORDER BY b.bk DESC", "a,k1,v,a_r,k1_r,v_r\n2,2,20,2,2,20\n1,1,10,1,1,10\n" },
+        .{ "SELECT *, a.* FROM a, b WHERE a.k1 = b.v ORDER BY b.b + 1 DESC", "a,k1,v,bk,b,v_r,a_r,k1_r,v_r2\n2,2,20,8,80,2,2,2,20\n1,1,10,7,70,1,1,1,10\n" },
+        .{ "SELECT b.*, a.*, rank() OVER (ORDER BY a.v) AS r FROM a JOIN b ON a.k1 = b.v ORDER BY a.v DESC", "bk,b,v,a,k1,v_r,r\n8,80,2,2,2,20,2\n7,70,1,1,1,10,1\n" },
+        .{ "SELECT a.*, c.cb, rank() OVER (ORDER BY a.a) AS r, sum(c.ck) OVER (ORDER BY c.v DESC) AS s FROM a, c WHERE a.k1 = c.ck ORDER BY c.v / 1000, 4 DESC", "a,k1,v,cb,r,s\n2,2,20,8,2,2\n1,1,10,7,1,3\n" },
+        .{ "SELECT a.*, (SELECT max(g.d) FROM g WHERE g.x = a.a) AS m FROM b CROSS JOIN a ORDER BY b.v DESC, a.v", "a,k1,v,m\n1,1,10,5\n2,2,20,6\n1,1,10,5\n2,2,20,6\n" },
+    });
+}
+
+test "past a star, a sort key may read a table's column beside an item's alias, and takes the column as the table has it, not what a REPLACE put in" {
+    try expectAnswers(&.{
+        .{ "SELECT a.*, b.bk + 1 AS q FROM b CROSS JOIN a ORDER BY b.v * 100 - q DESC, a.v", "a,k1,v,q\n1,1,10,9\n2,2,20,9\n1,1,10,8\n2,2,20,8\n" },
+        .{ "SELECT * REPLACE (9 - v AS v) FROM b ORDER BY b.v", "bk,b,v\n7,70,8\n8,80,7\n" },
+        .{ "SELECT * REPLACE (9 - v AS v) FROM b ORDER BY v", "bk,b,v\n8,80,7\n7,70,8\n" },
+        .{ "SELECT * REPLACE (9 - bk AS bk) FROM b ORDER BY b.v DESC", "bk,b,v\n1,80,2\n2,70,1\n" },
+        .{ "SELECT * RENAME (v AS w) FROM b ORDER BY b.v DESC", "bk,b,w\n8,80,2\n7,70,1\n" },
+        .{ "SELECT * REPLACE (0 AS v_r) FROM a JOIN b ON a.k1 = b.v ORDER BY b.v DESC", "a,k1,v,bk,b,v_r\n2,2,20,8,80,0\n1,1,10,7,70,0\n" },
+        .{ "SELECT * EXCEPT (v, k1), b.v FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v", "a,bk,b,v_r,v\n1,8,80,2,2\n2,7,70,1,1\n" },
+        .{ "SELECT * EXCEPT (v, k1), b.v, rank() OVER (ORDER BY a.a) AS r FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v DESC", "a,bk,b,v_r,v,r\n2,7,70,1,1,2\n1,8,80,2,2,1\n" },
+        .{ "SELECT * EXCEPT (v, k1) REPLACE (0 AS bk), b.v FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY a.v DESC", "a,bk,b,v_r,v\n2,0,70,1,1\n1,0,80,2,2\n" },
+        .{ "SELECT * EXCEPT (v, k1), b.v, sum(b.bk) OVER (ORDER BY a.a) AS r, rank() OVER (ORDER BY b.b DESC) AS q FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY 10 / a.v", "a,bk,b,v_r,v,r,q\n2,7,70,1,1,15,2\n1,8,80,2,2,8,1\n" },
+        .{ "SELECT * EXCEPT (v), 0 - a.v AS v, rank() OVER (ORDER BY a.a) AS r FROM a ORDER BY a.v", "a,k1,v,r\n1,1,-10,1\n2,2,-20,2\n" },
+        .{ "SELECT * EXCEPT (v), 0 - a.v AS v FROM a ORDER BY v + 1, a.v + 1", "a,k1,v\n2,2,-20\n1,1,-10\n" },
+        .{ "SELECT * REPLACE (0 - v AS v) FROM a ORDER BY a.a * 0 + v", "a,k1,v\n2,2,-20\n1,1,-10\n" },
+        .{ "SELECT * RENAME (v AS w) FROM a ORDER BY a.a * 0 - w", "a,k1,w\n2,2,20\n1,1,10\n" },
+        .{ "SELECT * EXCEPT (v) REPLACE (0 AS k1) FROM a ORDER BY 1 - a.v", "a,k1\n2,0\n1,0\n" },
+        .{ "SELECT * EXCEPT (v_r) REPLACE (0 AS a) FROM a JOIN b ON a.k1 = 3 - b.v ORDER BY b.v", "a,k1,v,bk,b\n0,2,20,7,70\n0,1,10,8,80\n" },
+        .{ "SELECT DISTINCT ON (g.d) * EXCEPT (d), 0 AS d, rank() OVER (ORDER BY g.v) AS r FROM g ORDER BY g.d DESC, g.v", "x,v,d,r\n2,3,0,3\n1,1,0,1\n" },
+        .{ "SELECT DISTINCT ON (b.b) * EXCEPT (b), rank() OVER (ORDER BY a.a) AS r FROM a JOIN b ON a.k1 = b.v ORDER BY b.b DESC", "a,k1,v,bk,v_r,r\n2,2,20,8,2,2\n1,1,10,7,1,1\n" },
+        .{ "SELECT DISTINCT ON (g.x) * EXCEPT (v) FROM g ORDER BY g.x, g.v DESC", "x,d\n1,5\n2,6\n3,6\n" },
+        .{ "SELECT DISTINCT ON (g.d, x) * EXCEPT (x, v) FROM g ORDER BY g.d DESC, x", "d\n6\n6\n5\n5\n" },
+        .{ "SELECT DISTINCT ON (b.v) * REPLACE (0 AS v) FROM b ORDER BY b.v DESC", "bk,b,v\n8,80,0\n7,70,0\n" },
+        .{ "SELECT *, row_number() OVER (ORDER BY g.v) AS r FROM g QUALIFY r > 1 ORDER BY 6 / (g.v - 1), g.x", "x,d,v,r\n3,6,4,4\n2,6,3,3\n2,5,2,2\n" },
+        .{ "SELECT *, row_number() OVER (ORDER BY g.v DESC) AS r FROM g ORDER BY g.x + r * 10", "x,d,v,r\n3,6,4,1\n2,6,3,2\n2,5,2,3\n1,5,1,4\n" },
+        .{ "SELECT 1 AS z, s.* FROM (SELECT a, CAST('{\"x\": ' || (9 - a) || '}' AS STRUCT(x INT)) AS s FROM a) s ORDER BY s.s.x", "z,a,s\n1,2,\"{\"\"x\"\":7}\"\n1,1,\"{\"\"x\"\":8}\"\n" },
+    });
+}
+
 test "functions the parser rewrites, and a script's own, work in an outer join's ON, a comma list's equality and a window's default; a loop's variable too" {
     try expectAnswers(&.{
         .{ "SELECT a, bk FROM a LEFT JOIN b ON year(DATE '2024-02-01' + INTERVAL (a.k1) MONTH) = 2022 + b.v AND a.k1 = b.v ORDER BY 1", "a,bk\n1,\n2,8\n" },

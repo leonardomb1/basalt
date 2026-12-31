@@ -1523,6 +1523,7 @@ test {
     _ = @import("parse/from.zig");
     _ = @import("parse/query.zig");
     _ = @import("parse/rewrite.zig");
+    _ = @import("parse/starkey.zig");
     _ = @import("parse/stmt.zig");
     _ = @import("parse/tablefn.zig");
     _ = @import("parse/window.zig");

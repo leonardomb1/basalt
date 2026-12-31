@@ -490,7 +490,9 @@ pub const SortKey = struct {
         return if (self.nulls_first) " NULLS FIRST" else " NULLS LAST";
     }
 };
-pub const Sort = struct { keys: []const SortKey };
+/// `hidden`: how many columns of the input, its last, no position counts, being keys carried
+/// beside a list with a `*`.
+pub const Sort = struct { keys: []const SortKey, hidden: usize = 0 };
 
 pub const AggFunc = enum {
     count,
@@ -761,6 +763,14 @@ pub const DeferredKey = struct {
 /// m.id`); a loose one, or a pair past the end of `Join.pins`, is placed by where
 /// its names resolve.
 pub const KeyPin = struct { left: bool = false, right: bool = false };
+
+/// `x` for a right column a join called `x_r` or `x_r2` as a left one has its name.
+pub fn clashBase(n: []const u8) ?[]const u8 {
+    const at = std.mem.lastIndexOf(u8, n, "_r") orelse return null;
+    if (at == 0) return null;
+    for (n[at + 2 ..]) |c| if (!std.ascii.isDigit(c)) return null;
+    return n[0..at];
+}
 
 pub const Join = struct {
     kind: JoinKind,

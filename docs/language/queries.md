@@ -232,7 +232,10 @@ GROUP BY DATE_TRUNC('minute', EventTime);          -- binds to m
 - `ORDER BY` may name a column the `SELECT` list does not project, or an
   expression over the columns (`ORDER BY price - discount`). It is carried
   through the projection as a hidden column and dropped after the `LIMIT`, so
-  sorting by it costs nothing in the output. In a grouped query `ORDER BY` may
+  sorting by it costs nothing in the output. One written with its table is that
+  table's column, whatever column the list gives the name: `SELECT c.* FROM orders o
+  JOIN customers c ON o.customer = c.id ORDER BY o.id` sorts by the order's `id`,
+  not the customer's, and so do the keys of a `DISTINCT ON`. In a grouped query `ORDER BY` may
   also name an aggregate the `SELECT` list leaves out (`ORDER BY MAX(x)`,
   `ORDER BY SUM(x) / COUNT(*) DESC`), computed beside the others and dropped
   the same way; under `SELECT DISTINCT` or after a set operation it must repeat
