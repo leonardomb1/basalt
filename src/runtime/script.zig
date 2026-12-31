@@ -381,6 +381,7 @@ fn renderStage(arena: std.mem.Allocator, src: ast.Stage, lr: LoopRow) anyerror!a
                     o.* = k;
                     o.a = try renderExpr(arena, k.a, lr);
                     o.b = try renderExpr(arena, k.b, lr);
+                    if (k.where) |w| o.where = try renderExpr(arena, w, lr);
                 }
                 r.deferred = keys;
             }
@@ -396,6 +397,8 @@ fn renderStage(arena: std.mem.Allocator, src: ast.Stage, lr: LoopRow) anyerror!a
             for (w.funcs, funcs) |f, *o| {
                 o.* = f;
                 if (f.arg) |q| o.arg = try renderQual(arena, q, lr);
+                if (f.default) |e| o.default = try renderExpr(arena, e, lr);
+                if (f.offset_expr) |e| o.offset_expr = try renderExpr(arena, e, lr);
             }
             r.funcs = funcs;
             dst.node = .{ .window = r };

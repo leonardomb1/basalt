@@ -249,6 +249,36 @@ fn expandNode(cx: *Ctx, n: ast.Stage.Node) Error!ast.Stage.Node {
             for (ag.aggs, 0..) |a, i| aggs[i] = .{ .name = a.name, .func = a.func, .arg = if (a.arg) |e| try expandExpr(cx, e, null, 0) else null, .distinct = a.distinct };
             break :blk .{ .aggregate = .{ .aggs = aggs, .by = ag.by, .by_rest = ag.by_rest, .on_empty = ag.on_empty, .rolls = ag.rolls } };
         },
+        .join => |j| blk: {
+            var jj = j;
+            if (j.right_filter) |e| jj.right_filter = try expandExpr(cx, e, null, 0);
+            if (j.residual) |e| jj.residual = try expandExpr(cx, e, null, 0);
+            const keys = try cx.arena.dupe(ast.DeferredKey, j.deferred);
+            for (keys) |*k| {
+                k.a = try expandExpr(cx, k.a, null, 0);
+                k.b = try expandExpr(cx, k.b, null, 0);
+                if (k.where) |w| k.where = try expandExpr(cx, w, null, 0);
+            }
+            jj.deferred = keys;
+            break :blk .{ .join = jj };
+        },
+        .window => |w| blk: {
+            var ww = w;
+            const funcs = try cx.arena.dupe(ast.WindowFunc, w.funcs);
+            for (funcs) |*f| {
+                if (f.default) |e| f.default = try expandExpr(cx, e, null, 0);
+                if (f.offset_expr) |e| f.offset_expr = try expandExpr(cx, e, null, 0);
+            }
+            ww.funcs = funcs;
+            break :blk .{ .window = ww };
+        },
+        .lookup => |lk| blk: {
+            var ll = lk;
+            const args = try cx.arena.alloc(*ast.Expr, lk.args.len);
+            for (lk.args, args) |a, *o| o.* = try expandExpr(cx, a, null, 0);
+            ll.args = args;
+            break :blk .{ .lookup = ll };
+        },
         .union_ => |u| blk: {
             var uu = u;
             if (try renderDiscoverJson(cx, u.discover_json)) |rendered| uu.discover_json = rendered;
