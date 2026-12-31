@@ -3766,3 +3766,23 @@ test "an ON equality whose bare column is one side's own is read from that side'
         try expectFile(&tmp, "out.csv", c[1]);
     }
 }
+
+test "a grouped side joined to few rows on a key both tables call the same, named otherwise by the side, answers as it does over many" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = "b,c\n1,2\n3,4\n" });
+    var big = std.array_list.Managed(u8).init(alloc);
+    defer big.deinit();
+    try big.appendSlice("b,w\n");
+    for (0..400) |i| try big.writer().print("{d},{d}\n", .{ i % 10, i });
+    try tmp.dir.writeFile(.{ .sub_path = "h.csv", .data = big.items });
+    for ([_]usize{ 1, 4 }) |threads| {
+        try checkAndRun(alloc, &tmp,
+            \\LOAD INTO '$B/out.csv' REPLACE AS
+            \\SELECT s.b, q.n FROM '$B/s.csv' s LEFT JOIN (SELECT h.b AS k, count(*) AS n FROM '$B/h.csv' h GROUP BY h.b) q ON q.k = s.b
+            \\WHERE s.c > 2;
+        , threads, &.{});
+        try expectFile(&tmp, "out.csv", "b,n\n3,40\n");
+    }
+}

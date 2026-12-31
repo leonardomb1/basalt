@@ -348,6 +348,7 @@ fn reduceJoinSides(env: *Env, stages: []const ast.Stage, added: *std.array_list.
                 .alias = if (side.alias.len > 0) side.alias else side.binding,
                 .left_keys = try env.arena.dupe(ast.QualName, &.{point.key}),
                 .right_keys = rks,
+                .pins = &.{.{ .left = true, .right = true }},
                 .right_filter = side.right_filter,
             } }, .pos = st.pos };
             const name = try msgfmt.allocPrint(env.arena, "{s}" ++ keys_tag ++ "{x}", .{ j.binding, tag });
