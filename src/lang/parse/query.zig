@@ -829,8 +829,8 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                 } else if (e.* == .field and !structish(e.field, &first.aliases)) {
                     const f = e.field;
                     if (f.parts.len == 1) try unambiguous(self, first.dups, f.parts[0], "ORDER BY", kpos);
-                    if (grouped) |g| if (f.parts.len == 2) {
-                        _ = try self.groupedRefs(e, g, first.expr_aliases, &first.aliases, kpos);
+                    if (!set_op and f.parts.len == 2) if (first.group) |g| {
+                        _ = try overKeys(self, e, first.star_groups, g, first.expr_aliases, &first.aliases, kpos);
                     };
                     if (past_list and f.parts.len > 1) if (first.out_keys) |outs| for (outs, 0..) |o, i| if (qualEql(o, f)) {
                         position = sharedPlace(outs, i);
@@ -862,6 +862,9 @@ pub fn parseQuery(self: *Parser, out: *std.array_list.Managed(ast.Stmt), stages:
                     else => {
                         const b = try self.bindName(e, first.expr_aliases);
                         q = try self.singleName(b.name);
+                        if (!set_op and !b.item and grouped == null and !containsAgg(e)) if (first.group) |g| {
+                            _ = try overKeys(self, e, first.star_groups, g, first.expr_aliases, &first.aliases, kpos);
+                        };
                         if (!b.item) {
                             if (grouped) |g| {
                                 const r = try groupedSortKey(self, try groupingOrder(self, e, first.grouping, first.expr_aliases, kpos), g, first, stages.items, &sort_aggs, kpos);
@@ -1091,7 +1094,7 @@ fn sharedPlace(outs: []const ast.QualName, at: usize) u32 {
 /// a SELECT item's alias only when no input column has the name: one the list reads
 /// (`SELECT g`, `upper(g) AS g`, or `g AS k` before the alias) surely exists, so the
 /// input wins; otherwise the alias is taken, as the parser cannot see the input's
-/// columns.
+/// columns, but for one of a constant (`Keys.consts`).
 fn groupNameHome(self: *Parser, raw: anytype, n: []const u8, aliases: *const AliasSet) Error!enum { input, input_under_alias, alias } {
     for (raw) |ri| if (ri == .item and ri.item == .field) {
         const f = stripQual(ri.item.field, aliases);
@@ -1359,15 +1362,15 @@ fn structish(q: ast.QualName, aliases: *const AliasSet) bool {
 }
 
 fn groupedSortKey(self: *Parser, e: *ast.Expr, group: []const ast.QualName, first: Core, stages: []ast.Stage, added: *std.array_list.Managed([]const u8), pos: Pos) Error!*ast.Expr {
-    const keyed = try self.groupedRefs(e, group, first.expr_aliases, &first.aliases, pos);
+    const keyed = try overKeys(self, e, first.star_groups, group, first.expr_aliases, &first.aliases, pos);
     var ai = stages.len;
     while (ai > 0 and stages[ai - 1].node != .aggregate) ai -= 1;
     if (ai == 0) return keyed;
     const ag = &stages[ai - 1].node.aggregate;
     var aggs = std.array_list.Managed(ast.AggItem).init(self.arena);
     try aggs.appendSlice(ag.aggs);
-    const r = try self.liftAggs(keyed, &aggs, first.expr_aliases, pos);
-    try self.groupedOnly(r, group, aggs.items, &.{}, pos);
+    const r = try self.liftAggs(keyed, &aggs, first.agg_aliases, pos);
+    if (!first.star_groups) try self.groupedOnly(r, group, aggs.items, &.{}, pos);
     if (aggs.items.len == ag.aggs.len) return r;
     for (aggs.items[ag.aggs.len..]) |*a| {
         if (a.distinct and a.func != .count)
@@ -1413,6 +1416,7 @@ fn carryInput(self: *Parser, kept: *std.array_list.Managed(ast.SelectItem), arg:
         kept: *std.array_list.Managed(ast.SelectItem),
 
         fn recur(cx: @This(), n: *const ast.Expr) Error!*ast.Expr {
+            if (ast.isReused(n)) return cx.hidden(n.call.args[0], @constCast(n));
             if (n.* != .field or n.field.dollar) return ast.rebuildExpr(cx.p.arena, n, cx, recur);
             const own = @constCast(n);
             const q = n.field;
@@ -1424,7 +1428,11 @@ fn carryInput(self: *Parser, kept: *std.array_list.Managed(ast.SelectItem), arg:
             } else false;
             if (holder == null or (q.parts.len > 1 and !mine)) try cx.kept.append(.{ .field = q });
             if (holder == null or q.parts.len > 1 or (holder.? == .field and qualEql(holder.?.field, q))) return own;
-            const e = if (holder.? == .computed) try cx.p.mk(.{ .call = .{ .name = ast.reused_call, .args = try cx.p.arena.dupe(*ast.Expr, &.{ own, holder.?.computed.expr }) } }) else own;
+            return cx.hidden(own, if (holder.? == .computed) try cx.p.mk(.{ .call = .{ .name = ast.reused_call, .args = try cx.p.arena.dupe(*ast.Expr, &.{ own, holder.?.computed.expr }) } }) else own);
+        }
+
+        /// The column `own`, carried as `e` under the hidden name `own` goes by.
+        fn hidden(cx: @This(), own: *const ast.Expr, e: *ast.Expr) Error!*ast.Expr {
             const b = try cx.p.bindName(own, &.{});
             if (!providesName(cx.kept.items, b.name)) try cx.kept.append(.{ .computed = .{ .name = b.name, .expr = e } });
             return cx.p.mk(.{ .field = try cx.p.singleName(b.name) });
@@ -2224,6 +2232,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     var group_hidden = std.array_list.Managed(ast.SelectItem).init(self.arena);
     var input_named = std.array_list.Managed([]const u8).init(self.arena);
     var made_keys = std.array_list.Managed([]const u8).init(self.arena);
+    var own_keys = std.array_list.Managed(ast.SelectItem.Rename).init(self.arena);
     var grouping_sets: ?KeySets = null;
     var star_groups = false;
     const group_pos = self.curPos();
@@ -2231,6 +2240,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         try self.expectKw("by");
         var keys = std.array_list.Managed(ast.QualName).init(self.arena);
         const Shown = struct { at: usize, item: usize };
+        const Const = struct { name: []const u8, expr: *ast.Expr };
         const Keys = struct {
             p: *Parser,
             raw: @TypeOf(&raw_items),
@@ -2246,6 +2256,10 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             made: *std.array_list.Managed(?*ast.Expr),
             /// Keys written as a bare name an item has for its alias, which may be a column's.
             loose: *std.array_list.Managed([]const u8),
+            /// Those whose item is a constant (`fixedValue`), which the plan can tell from a column of the
+            /// name: the item shows the constant whichever of the two the groups are by, but
+            /// where a grouping set may leave the key out.
+            consts: *std.array_list.Managed(Const),
             /// Those of them whose item only shows a column.
             shown: *std.array_list.Managed(Shown),
             /// The SELECT item each key that is a column stands for, the first that shows it
@@ -2267,14 +2281,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                             .input_under_alias => try k.input_named.append(n),
                             .alias => {
                                 try unambiguous(self_, k.dups, n, "GROUP BY", gpos);
-                                const at = try k.placeColumn(ge.field);
                                 for (k.raw.items, 0..) |ri, i| if (ri == .item and ri.item == .computed and std.mem.eql(u8, ri.item.computed.name, n)) {
-                                    if (shownColumn(ri.item.computed.expr, k.aliases) == null) continue;
-                                    try k.shown.append(.{ .at = at, .item = i });
-                                    return at;
+                                    if (shownColumn(ri.item.computed.expr, k.aliases) != null) return k.placeShown(stripQual(ge.field, k.aliases), i);
+                                    if (fixedValue(ri.item.computed.expr)) try k.consts.append(.{ .name = n, .expr = ri.item.computed.expr });
                                 };
                                 try k.loose.append(n);
-                                return at;
+                                return k.placeColumn(ge.field);
                             },
                         }
                     } else if (try qualKeyShadowed(self_, k.raw.items, ge.field, k.aliases)) {
@@ -2327,9 +2339,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             /// as a grouping set may hold one without the other (`SELECT d AS s, d AS t ...
             /// GROUP BY ROLLUP (1, 2)`), and one goes by its item's alias.
             fn placeItem(k: @This(), n: usize, f: ast.QualName) Error!usize {
-                const at = for (k.keys.items, k.made.items, 0..) |have, m, i| {
-                    if (m == null and qualEql(have, stripQual(f, k.aliases))) break i;
-                } else {
+                const at = k.columnAt(f) orelse {
                     const new = try k.placeColumn(f);
                     k.from.items[new] = n;
                     return new;
@@ -2357,8 +2367,32 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 return k.keys.items.len - 1;
             }
 
-            fn place(k: @This(), q: ast.QualName) Error!usize {
-                for (k.keys.items, k.made.items, 0..) |have, m, i| if (m == null and qualEql(have, q)) return i;
+            /// The key written as `q`, the alias of item `item`, which shows a column under
+            /// it: a key of its own beside the item that shows a column `q`.
+            fn placeShown(k: @This(), q: ast.QualName, item: usize) Error!usize {
+                for (k.shown.items) |sh| if (sh.item == item) return sh.at;
+                const at = for (k.keys.items, k.made.items, k.from.items, 0..) |have, m, f, i| {
+                    if (m == null and (f == null or k.written.items[i] != null) and qualEql(have, q)) break i;
+                } else try k.add(q);
+                try k.shown.append(.{ .at = at, .item = item });
+                return at;
+            }
+
+            /// The key that is the column `f`, `f` as written, which SELECT item `n` shows
+            /// when one does. A bare name an item has for its alias is not one yet, but for
+            /// `f` written with its table.
+            fn columnAt(k: @This(), f: ast.QualName) ?usize {
+                const q = stripQual(f, k.aliases);
+                for (k.keys.items, k.made.items, 0..) |have, m, i| if (m == null and qualEql(have, q)) {
+                    const named = f.parts.len < 2 and for (k.shown.items) |sh| {
+                        if (sh.at == i) break k.written.items[i] == null;
+                    } else false;
+                    if (!named) return i;
+                };
+                return null;
+            }
+
+            fn add(k: @This(), q: ast.QualName) Error!usize {
                 try k.keys.append(q);
                 try k.written.append(null);
                 try k.made.append(null);
@@ -2366,8 +2400,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 return k.keys.items.len - 1;
             }
 
+            fn place(k: @This(), q: ast.QualName) Error!usize {
+                return k.columnAt(q) orelse k.add(q);
+            }
+
             fn placeColumn(k: @This(), f: ast.QualName) Error!usize {
-                const at = try k.place(stripQual(f, k.aliases));
+                const at = k.columnAt(f) orelse try k.add(stripQual(f, k.aliases));
                 if (f.parts.len > 1) k.written.items[at] = f;
                 return at;
             }
@@ -2377,7 +2415,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         var loose = std.array_list.Managed([]const u8).init(self.arena);
         var shown = std.array_list.Managed(Shown).init(self.arena);
         var from = std.array_list.Managed(?usize).init(self.arena);
-        const key_parser = Keys{ .written = &written, .made = &made, .loose = &loose, .shown = &shown, .from = &from, .p = self, .raw = &raw_items, .aliases = &aliases, .dups = dups.items, .hidden = &group_hidden, .input_named = &input_named, .expr_aliases = &expr_aliases, .keys = &keys };
+        var consts = std.array_list.Managed(Const).init(self.arena);
+        const key_parser = Keys{ .written = &written, .made = &made, .loose = &loose, .consts = &consts, .shown = &shown, .from = &from, .p = self, .raw = &raw_items, .aliases = &aliases, .dups = dups.items, .hidden = &group_hidden, .input_named = &input_named, .expr_aliases = &expr_aliases, .keys = &keys };
         var plain = std.array_list.Managed(usize).init(self.arena);
         var factors = std.array_list.Managed(KeySets).init(self.arena);
         if (self.eatKw("all")) {
@@ -2402,28 +2441,26 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
             if (!self.eat(.comma)) break;
         }
         var either = std.array_list.Managed(ExprAlias).init(self.arena);
+        var own_named = std.array_list.Managed([]const u8).init(self.arena);
         for (shown.items, 1..) |sh, n| {
             const name = keys.items[sh.at].last();
             const item = raw_items.items[sh.item].item.computed.expr;
             const col = stripQual(item.field, &aliases);
+            const known = for (written.items) |w| {
+                if (w) |q| if (std.mem.eql(u8, q.last(), name)) break true;
+            } else false;
+            if (known) {
+                try input_named.append(name);
+                continue;
+            }
             const twice = for (keys.items, made.items, 0..) |k, m, i| {
                 const open = for (shown.items[n..]) |later| {
                     if (later.at == i) break true;
                 } else i == sh.at;
                 if (!open and m == null and qualEql(k, col)) break i;
             } else null;
-            if (twice != null and factors.items.len > 0 and from.items[twice.?] != sh.item) {
-                made.items[sh.at] = item;
-                continue;
-            }
             if (twice != null and factors.items.len > 0) {
-                for (factors.items) |*f| f.* = try sameKey(self, f.*, sh.at, twice.?);
-                plain.items = @constCast((try sameKey(self, &.{plain.items}, sh.at, twice.?))[0]);
-                for (shown.items[n..]) |*later| later.at -= @intFromBool(later.at > sh.at);
-                _ = keys.orderedRemove(sh.at);
-                _ = made.orderedRemove(sh.at);
-                _ = written.orderedRemove(sh.at);
-                _ = from.orderedRemove(sh.at);
+                try input_named.append(name);
                 continue;
             }
             if (twice == null) {
@@ -2438,12 +2475,17 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         for (keys.items, made.items) |*k, m| if (m == null and k.parts.len == 1) {
             const item = for (keys.items, made.items) |o, e| {
                 if (e != null and std.mem.eql(u8, o.last(), k.last())) break e.?;
+            } else for (consts.items) |c| {
+                if (factors.items.len == 0 and std.mem.eql(u8, c.name, k.last())) break c.expr;
             } else continue;
             if (!ast.nameIn(loose.items, k.last())) {
                 try input_named.append(k.last());
                 continue;
             }
+            const name = k.last();
             k.* = try looseKey(self, raw_items.items, k.*, item, &group_hidden, &aliases);
+            try either.append(.{ .synth = name, .out = name, .key = k.* });
+            try own_named.append(name);
         };
         for (keys.items, made.items) |k, m| if (m == null and !ast.nameIn(loose.items, k.last()) and !ast.nameIn(input_named.items, k.last())) {
             for (raw_items.items) |ri| if (ri == .item and ri.item == .computed and std.mem.eql(u8, ri.item.computed.name, k.last())) {
@@ -2452,10 +2494,12 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                 break;
             };
         };
-        for (keys.items, made.items) |*k, m| if (m) |e| if (ast.nameIn(input_named.items, k.last())) {
-            const b = try self.bindName(e, &.{});
-            if (!providesName(group_hidden.items, b.name)) try group_hidden.append(.{ .computed = .{ .name = b.name, .expr = try self.stripExpr(e, &aliases) } });
-            k.* = try self.singleName(b.name);
+        for (keys.items, made.items) |*k, m| if (m) |e| if (ast.nameIn(input_named.items, k.last()) or ast.nameIn(own_named.items, k.last())) {
+            var hidden = (try self.bindName(e, &.{})).name;
+            if (isGroupKey(keys.items, try self.singleName(hidden))) hidden = try self.freshName("__a{d}");
+            try own_keys.append(.{ .from = k.last(), .to = hidden });
+            if (!providesName(group_hidden.items, hidden)) try group_hidden.append(.{ .computed = .{ .name = hidden, .expr = try self.stripExpr(e, &aliases) } });
+            k.* = try self.singleName(hidden);
         };
         if (factors.items.len > 0) grouping_sets = try crossSets(self, plain.items, factors.items, group_pos);
         for (keys.items, made.items) |k, m| if (m != null) try made_keys.append(k.last());
@@ -2593,6 +2637,11 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     if (distinct_on) |on| {
         on_stripped = try self.arena.alloc(bool, on.len);
         for (on, on_stripped) |*k, *st| {
+            if (try apartKey(self, group, k.*)) |key| {
+                k.* = key;
+                st.* = false;
+                continue;
+            }
             const sq = stripQual(k.*, &aliases);
             st.* = sq.parts.len < k.parts.len;
             k.* = sq;
@@ -2686,7 +2735,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                         }
                     }
                     if (containsAgg(stripped)) {
-                        const keyed = try self.groupedRefs(c.expr, group, expr_aliases.items, &aliases, pos);
+                        const keyed = try overKeys(self, c.expr, star_groups, group, expr_aliases.items, &aliases, pos);
                         const outer = try self.liftAggs(keyed, &aggs, expr_aliases.items, pos);
                         if (!star_groups) try self.groupedOnly(outer, group, aggs.items, &.{}, pos);
                         try post.append(.{ .computed = .{ .name = c.name, .expr = outer } });
@@ -2695,6 +2744,13 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
                     }
                     if (stripped.* == .field and !ast.nameIn(made_keys.items, c.name) and isGroupKey(group, stripped.field) and !aliasTakes(raw_items.items, input_named.items, stripped.field, &aliases)) {
                         try post.append(.{ .computed = .{ .name = c.name, .expr = stripped } });
+                        lifted = true;
+                        continue;
+                    }
+                    if (for (own_keys.items) |k| {
+                        if (std.mem.eql(u8, k.from, c.name)) break k.to;
+                    } else null) |own| {
+                        try post.append(.{ .computed = .{ .name = c.name, .expr = try self.mk(.{ .field = try self.singleName(own) }) } });
                         lifted = true;
                         continue;
                     }
@@ -2792,7 +2848,7 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
     if (agg_mode) planned: {
         if (having) |h| {
             const before = aggs.items.len;
-            having_filter = try self.liftAggs(try self.groupedRefs(h, group, expr_aliases.items, &aliases, pos), &aggs, expr_aliases.items, pos);
+            having_filter = try self.liftAggs(try overKeys(self, h, star_groups, group, expr_aliases.items, &aliases, pos), &aggs, expr_aliases.items, pos);
             if (aggs.items.len > before) lifted = true;
         }
         if (aggs.items.len == 0 and win_calls.items.len == 0)
@@ -2996,6 +3052,8 @@ pub fn parseSelectCore(self: *Parser) Error!Core {
         .aliases = aliases,
         .union_branch = union_branch,
         .expr_aliases = out_aliases.items,
+        .agg_aliases = expr_aliases.items,
+        .star_groups = star_groups,
         .out_keys = out_keys,
         .group = if (agg_mode) group else null,
         .grouping = if (agg_mode) group else &.{},
@@ -3386,21 +3444,6 @@ fn unionOf(self: *Parser, lists: []const []const usize) Error![]const usize {
     return out.toOwnedSlice();
 }
 
-/// `sets` with the key at `at` taken off the list, as it is the one at `is`.
-fn sameKey(self: *Parser, sets: KeySets, at: usize, is: usize) Error!KeySets {
-    const out = try self.arena.alloc([]const usize, sets.len);
-    for (sets, out) |set, *o| {
-        var own = std.array_list.Managed(usize).init(self.arena);
-        for (set) |k| {
-            const now = if (k == at) is else k;
-            const to = now - @intFromBool(now > at);
-            if (std.mem.indexOfScalar(usize, own.items, to) == null) try own.append(to);
-        }
-        o.* = try own.toOwnedSlice();
-    }
-    return out;
-}
-
 /// Every combination of one set from each of `factors`, the plain keys in all of them.
 fn crossSets(self: *Parser, plain: []const usize, factors: []const KeySets, pos: Pos) Error!KeySets {
     var acc = std.array_list.Managed([]const usize).init(self.arena);
@@ -3596,6 +3639,21 @@ fn keysApart(self: *Parser, keys: []ast.QualName, written: []const ?ast.QualName
     }
 }
 
+/// Whether an item's expression is of literals and `$name`s alone, no call, which might
+/// give another value each time.
+fn fixedValue(e: *const ast.Expr) bool {
+    const S = struct {
+        fn varies(_: void, n: *const ast.Expr) ?bool {
+            return switch (n.*) {
+                .field => |q| !q.dollar,
+                .call => true,
+                else => null,
+            };
+        }
+    };
+    return !ast.anyExpr(e, {}, S.varies);
+}
+
 /// The key `q`, a bare name beside a key that is the expression `e` of the SELECT item of
 /// that alias (`SELECT nullif(x, 2) AS d ... GROUP BY nullif(x, 2), d`): the rows' column
 /// `d` when they have one, else that item, which the plan settles (`ast.reused_call`), as
@@ -3664,6 +3722,12 @@ fn apartKey(self: *Parser, group: []const ast.QualName, q: ast.QualName) Error!?
 /// own columns without the FROM table's alias.
 fn overGroups(self: *Parser, e: *ast.Expr, groups: bool, group: []const ast.QualName, map: []const ExprAlias, aliases: *const AliasSet, pos: Pos) Error!*ast.Expr {
     return if (groups) self.groupedRefs(e, group, map, aliases, pos) else self.stripExpr(if (group.len == 0) e else try self.groupKeyRefs(e, group, map), aliases);
+}
+
+/// `e` over the groups (`groupedRefs`), whose keys, those of a `GROUP BY ALL` over a `*`
+/// (`open`), may be known only to the plan, which then judges its columns.
+fn overKeys(self: *Parser, e: *ast.Expr, open: bool, group: []const ast.QualName, map: []const ExprAlias, aliases: *const AliasSet, pos: Pos) Error!*ast.Expr {
+    return if (open) self.stripExpr(e, aliases) else self.groupedRefs(e, group, map, aliases, pos);
 }
 
 /// What the last select of `stages` calls the column `key`, when it shows it.

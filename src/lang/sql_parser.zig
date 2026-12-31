@@ -1353,8 +1353,13 @@ pub const Parser = struct {
         aliases: AliasSet,
         union_branch: ?BranchInfo,
         expr_aliases: []const ExprAlias = &.{},
+        /// `expr_aliases` by the names the aggregate gives, a hidden one for an output
+        /// called as a key is.
+        agg_aliases: []const ExprAlias = &.{},
         out_keys: ?[]const ast.QualName = null,
         group: ?[]const ast.QualName = null,
+        /// The keys of a `GROUP BY ALL` over a `*` are the plan's to know.
+        star_groups: bool = false,
         /// The GROUP BY keys, a grouping set's hidden `__gb_` columns included, for
         /// an ORDER BY's `GROUPING(...)`; none without a GROUP BY.
         grouping: []const ast.QualName = &.{},

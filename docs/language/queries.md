@@ -167,7 +167,10 @@ as the output column first (`SELECT -v AS v ... ORDER BY v` sorts by `-v`). The
 parser does not see a file's or table's columns, so an alias whose expression does
 not read a column of its own name (`SELECT g AS v ... GROUP BY v`) is taken as the
 alias even when the input has a column `v`, where SQL would group by that column —
-give such an alias another name.
+give such an alias another name. Two cases follow SQL: the alias of a constant
+(`SELECT 'all' AS region, SUM(v) ... GROUP BY region`), and one beside the column it
+shows (`SELECT g AS v ... GROUP BY g, v`); in a `GROUPING SETS`, `ROLLUP` or `CUBE`
+the second is the column alone, and refused when there is none.
 
 A `SELECT` item may read the alias of an item before it, and `WHERE` that of any item
 that is no aggregate or window, so an expression is written once:

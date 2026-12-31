@@ -38,7 +38,7 @@ test "a grouping key an item shows under another name is that column, by positio
         .{ "SELECT * FROM (SELECT d AS s, d AS t, count(*) AS n FROM g GROUP BY ROLLUP (1, 2)) q ORDER BY s NULLS FIRST, t NULLS FIRST", "s,t,n\n,,4\n5,,2\n5,5,2\n6,,2\n6,6,2\n" },
         .{ "SELECT r.x, x AS q, count(*) AS n FROM g r GROUP BY r.x, q ORDER BY 1", "x,q,n\n1,1,1\n2,2,2\n3,3,1\n" },
         .{ "SELECT r.x, x AS d, count(*) AS n FROM g r GROUP BY r.x, d ORDER BY 1", "x,d,n\n1,1,1\n2,2,1\n2,2,1\n3,3,1\n" },
-        .{ "SELECT d AS s, x AS y, count(*) AS n FROM g r GROUP BY GROUPING SETS ((s, y), (r.d), ()) ORDER BY 1, 2", "s,y,n\n5,1,1\n5,2,1\n5,,2\n6,2,1\n6,3,1\n6,,2\n,,4\n" },
+        .{ "SELECT d AS s, x AS y, count(*) AS n FROM g r GROUP BY GROUPING SETS ((s, y), (s), ()) ORDER BY 1, 2", "s,y,n\n5,1,1\n5,2,1\n5,,2\n6,2,1\n6,3,1\n6,,2\n,,4\n" },
         .{ "SELECT d AS s, r.x AS d, count(*) AS n FROM g r GROUP BY 1, 2 ORDER BY 1, 2", "s,d,n\n5,1,1\n5,2,1\n6,2,1\n6,3,1\n" },
         .{ "SELECT d AS k, count(*) AS d FROM g r GROUP BY r.d ORDER BY 1", "k,d\n5,2\n6,2\n" },
         .{ "SELECT abs(x) AS d, d AS s, count(*) AS n FROM g GROUP BY 2, x ORDER BY 1, 2", "d,s,n\n1,5,1\n2,5,1\n2,6,1\n3,6,1\n" },
@@ -115,6 +115,55 @@ test "a comma list whose equalities tie its tables out of order gives the column
     });
 }
 
+test "a GROUP BY name that is a column and an item's alias is the column beside the item's own key, however often it is written, and in the aggregates and items after the alias too" {
+    try expectAnswers(&.{
+        .{ "SELECT x AS d, count(*) AS n FROM g GROUP BY GROUPING SETS ((x, d)) ORDER BY 1, 2", "d,n\n1,1\n2,1\n2,1\n3,1\n" },
+        .{ "SELECT x AS d, count(*) AS n FROM g GROUP BY ROLLUP (x, d) ORDER BY 1, 2", "d,n\n1,1\n1,1\n2,1\n2,1\n2,2\n3,1\n3,1\n,4\n" },
+        .{ "SELECT x AS q, count(*) AS n FROM g GROUP BY x, q, q ORDER BY 1", "q,n\n1,1\n2,2\n3,1\n" },
+        .{ "SELECT x AS q, count(*) AS n FROM g GROUP BY q, x, q ORDER BY 1", "q,n\n1,1\n2,2\n3,1\n" },
+        .{ "SELECT x AS k, 10 AS x, count(*) AS n FROM g GROUP BY ROLLUP (2, 1) ORDER BY 1, 2", "k,x,n\n1,10,1\n2,10,2\n3,10,1\n,10,4\n,,4\n" },
+        .{ "SELECT 99 AS d, sum(d) AS s FROM g GROUP BY d ORDER BY 2", "d,s\n99,10\n99,12\n" },
+        .{ "SELECT 99 AS d, d AS k, count(*) AS n FROM g GROUP BY d ORDER BY 2", "d,k,n\n99,5,2\n99,6,2\n" },
+        .{ "SELECT nullif(x, 3) AS d, sum(d) AS s FROM g GROUP BY nullif(x, 3), d ORDER BY 2, 1", "d,s\n1,5\n2,5\n2,6\n,6\n" },
+        .{ "SELECT x AS d, sum(d) AS s FROM g GROUP BY x, d ORDER BY 1, 2", "d,s\n1,5\n2,5\n2,6\n3,6\n" },
+        .{ "SELECT sum(v) AS x, count(*) AS n FROM g GROUP BY x ORDER BY sum(v) * -1", "x,n\n5,2\n4,1\n1,1\n" },
+        .{ "SELECT DISTINCT ON (a.v) a.v, b.v AS w, count(*) AS n FROM a JOIN b ON a.k1 = b.v GROUP BY a.v, b.v ORDER BY 1", "v,w,n\n10,1,1\n20,2,1\n" },
+        .{ "SELECT x, x AS d, count(*) AS n FROM g GROUP BY GROUPING SETS ((x, d)) ORDER BY 1, 2, 3", "x,d,n\n1,1,1\n2,2,1\n2,2,1\n3,3,1\n" },
+        .{ "SELECT x, x AS d, count(*) AS n FROM g GROUP BY ROLLUP (x, d) ORDER BY 1, 2, 3", "x,d,n\n1,1,1\n1,1,1\n2,2,1\n2,2,1\n2,2,2\n3,3,1\n3,3,1\n,,4\n" },
+        .{ "SELECT 99 AS d, count(*) AS n FROM g GROUP BY d HAVING sum(d) > 11", "d,n\n99,2\n" },
+        .{ "SELECT 99 AS d, count(*) AS n FROM g GROUP BY d HAVING d > 5", "d,n\n99,2\n" },
+        .{ "SELECT 99 AS q, count(*) AS n FROM g GROUP BY q", "q,n\n99,4\n" },
+        .{ "SELECT 'a' AS q, x, count(*) AS n FROM g GROUP BY ROLLUP (q, x) ORDER BY 1, 2", "q,x,n\na,1,1\na,2,2\na,3,1\na,,4\n,,4\n" },
+        .{ "SELECT x AS k, d AS m, 10 AS x, 10 AS d, count(*) AS n FROM g GROUP BY ROLLUP (3, 4, 1, 2) ORDER BY 1, 2, 3, 4", "k,m,x,d,n\n1,5,10,10,1\n1,,10,10,1\n2,5,10,10,1\n2,6,10,10,1\n2,,10,10,2\n3,6,10,10,1\n3,,10,10,1\n,,10,10,4\n,,10,,4\n,,,,4\n" },
+        .{ "SELECT x AS k, d AS m, v + 1 AS x, v + 1 AS d, count(*) AS n FROM g GROUP BY ROLLUP (3, 4, 1, 2) ORDER BY 3, 4, 1, 2", "k,m,x,d,n\n1,5,2,2,1\n1,,2,2,1\n,,2,2,1\n,,2,,1\n2,5,3,3,1\n2,,3,3,1\n,,3,3,1\n,,3,,1\n2,6,4,4,1\n2,,4,4,1\n,,4,4,1\n,,4,,1\n3,6,5,5,1\n3,,5,5,1\n,,5,5,1\n,,5,,1\n,,,,4\n" },
+        .{ "SELECT 99 AS d, count(*) AS n FROM g GROUP BY 1, d HAVING d = 5", "d,n\n99,2\n" },
+        .{ "SELECT random() < 5 AS q, count(*) AS n FROM g GROUP BY q", "q,n\ntrue,4\n" },
+        .{ "SELECT DISTINCT ON (b.v) a.v, b.v AS w, count(*) AS n FROM a JOIN b ON a.k1 = b.v GROUP BY a.v, b.v ORDER BY b.v", "v,w,n\n10,1,1\n20,2,1\n" },
+    });
+}
+
+test "what a derived table keeps to itself stays out of the joins around it: its WHERE, the columns it drops, a table of its own called as one of theirs" {
+    try expectAnswers(&.{
+        .{ "SELECT q.a, y.d FROM (SELECT * FROM a JOIN g y ON a.a = y.x WHERE y.d = 6) q, g y, c WHERE q.k1 = c.ck AND c.cb - 6 = y.x ORDER BY 1, 2", "a,d\n2,5\n2,6\n" },
+        .{ "SELECT q.a, y.d FROM (SELECT * FROM a, g y WHERE a.a = y.x AND y.d = 6) q, g y, c WHERE q.k1 = c.ck AND c.cb - 6 = y.x ORDER BY 1, 2", "a,d\n2,5\n2,6\n" },
+        .{ "SELECT q.a, y.d FROM (SELECT * FROM a JOIN g y ON a.a = y.x, h WHERE y.d + h.b = 8) q, g y, c WHERE q.k1 = c.ck AND c.cb - 6 = y.x ORDER BY 1, 2", "a,d\n2,5\n2,6\n" },
+        .{ "SELECT o.a, q.d FROM (SELECT a, v AS m FROM a) o JOIN (SELECT x, d, v AS m_r FROM g) q ON o.a = q.x AND m_r = q.x WHERE q.x = 1", "a,d\n1,5\n" },
+        .{ "SELECT q.a, g.d FROM (SELECT a, k1 FROM a) q JOIN g ON q.a = g.x AND v = g.x WHERE g.x = 1", "a,d\n1,5\n" },
+    });
+}
+
+test "a table called by an alias another table has for its name is the one of the alias, in a comma list, an ON and a WHERE" {
+    try expectAnswers(&.{
+        .{ "SELECT g.b, y.d FROM c, h g, g y WHERE g.b = c.ck AND y.x = g.b AND g.s = 'q' ORDER BY 1, 2", "b,d\n2,5\n2,6\n" },
+        .{ "SELECT g.v, y.v AS w FROM c, b g, g y WHERE g.v = c.ck AND y.x = g.v AND g.v = 2 ORDER BY 1, 2", "v,w\n2,2\n2,3\n" },
+        .{ "SELECT g.v, y.v AS w FROM c, g y, b g WHERE g.v = c.ck AND y.x = g.v AND g.v = 2 AND y.v > 2", "v,w\n2,3\n" },
+        .{ "SELECT c.v, g.v AS w FROM h, g c, c g WHERE g.ck = h.b AND c.x = g.ck AND c.v > 2 AND g.v > 100", "v,w\n3,200\n" },
+        .{ "SELECT g.b AS o, c.x AS p, b.b AS q, h.cb AS r FROM b g, g c, h b, c h WHERE g.v = b.b AND b.b = c.v ORDER BY 1, 2, 3, 4", "o,p,q,r\n70,1,1,7\n70,1,1,8\n80,2,2,7\n80,2,2,8\n" },
+        .{ "SELECT g.v, y.v AS w FROM c JOIN b g ON g.v = c.ck LEFT JOIN g y ON y.x = g.v AND g.v = 2 ORDER BY 1, 2", "v,w\n1,\n2,2\n2,3\n" },
+        .{ "SELECT b.a, g.d FROM b a JOIN a b ON a.v = b.a JOIN g ON g.x = b.k1 WHERE b.v = 20 AND a.b = 80 ORDER BY 1, 2", "a,d\n2,5\n2,6\n" },
+    });
+}
+
 test "an alias of a grouping key's item is the key's name too: HAVING, the items after it, GROUPING, an aggregate's neighbour and ORDER BY" {
     try expectAnswers(&.{
         .{ "SELECT d AS s, count(*) AS n FROM g GROUP BY d HAVING s > 5", "s,n\n6,2\n" },
@@ -140,6 +189,61 @@ test "a column written with its table is never the aggregate of its name" {
         defer alloc.free(script);
         try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
     }
+}
+
+test "a name that may be either of two columns is refused: in a comma list whose tables join out of order, in an ON, as a grouping key that is no column beside the one it shows, in ORDER BY over a DISTINCT" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "SELECT a.a, v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk", "`v` is ambiguous" },
+        .{ "SELECT *, v AS q FROM a, h, c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b JOIN a ON h.b = a.k1 AND b.bk = b", "`b` is ambiguous" },
+        .{ "SELECT a.a FROM b JOIN h ON b.v = h.b LEFT JOIN a ON h.b = a.k1 AND b = b.bk", "`b` is ambiguous" },
+        .{ "SELECT a.a AS v, count(*) AS n FROM a JOIN b ON a.k1 = b.v GROUP BY ROLLUP (a.a, v)", "`v` is ambiguous" },
+        .{ "SELECT x AS s, count(*) AS n FROM g r GROUP BY GROUPING SETS ((s, d), (r.x))", "`s`" },
+    }) |c| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, c[0] });
+        defer alloc.free(script);
+        try harness.expectRefusedAlike(alloc, &tmp, script, c[1]);
+    }
+    for ([_][]const u8{
+        "SELECT x AS d, count(*) AS n FROM g r GROUP BY d, r.d",
+        "SELECT x AS d, count(*) AS n FROM g r GROUP BY r.d, d",
+        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY r.v",
+        "SELECT DISTINCT r.x, sum(r.v) AS v FROM g r GROUP BY r.x ORDER BY -r.v",
+    }) |q| {
+        errdefer std.debug.print("{s}\n", .{q});
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' AS {s} {s};", .{ tables, q });
+        defer alloc.free(script);
+        try std.testing.expectError(error.ParseFailed, harness.checkAndRun(alloc, &tmp, script, 1, &.{}));
+    }
+}
+
+test "a comma list whose tables join out of order gives a column the name of the order written, to the output, a query over it and an ASOF join" {
+    try expectAnswers(&.{
+        .{ "SELECT a.v, b.v, c.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "v,v_r,v_r2\n10,1,100\n20,2,200\n" },
+        .{ "SELECT v_r2 FROM (SELECT a.v, c.v, b.v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk) q ORDER BY 1", "v_r2\n100\n200\n" },
+        .{ "SELECT a.a, g.d FROM a, b, c ASOF JOIN g ON a.a = g.x AND v_r2 >= g.v WHERE a.a = c.ck AND c.cb = b.bk ORDER BY 1", "a,d\n1,5\n2,6\n" },
+    });
+}
+
+test "GROUP BY ALL over a star: a column written with its table in another item, HAVING and ORDER BY" {
+    try expectAnswers(&.{
+        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL HAVING r.d > 5 ORDER BY r.x", "x,d,s\n2,6,3\n3,6,4\n" },
+        .{ "SELECT * EXCEPT (v), sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY -(r.x * 10 + r.d)", "x,d,s\n3,6,4\n2,6,3\n2,5,2\n1,5,1\n" },
+        .{ "SELECT r.*, r.x + sum(r.v) AS s FROM g r GROUP BY ALL ORDER BY r.v", "x,d,v,s\n1,5,1,2\n2,5,2,4\n2,6,3,5\n3,6,4,7\n" },
+    });
+}
+
+test "a table of a derived table's own and one around it of the same alias stay two: in a search over it, and in the columns of an ON" {
+    try expectAnswers(&.{
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search((y.s), 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a JOIN h y ON a.a = y.b, b WHERE search(y.*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT q.a, y.s FROM (SELECT * FROM a, b WHERE search(*, 'r')) q, h y, c WHERE q.k1 = c.ck AND c.cb - 2 = y.b", "a,s\n" },
+        .{ "SELECT a.a, q.y FROM a JOIN b ON a.k1 = b.v LEFT JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d > 5 ORDER BY 1", "a,y\n1,\n2,2\n" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v JOIN (SELECT * FROM g JOIN (SELECT x AS y, d FROM g) b ON g.x = b.y AND g.d = b.d) q ON a.a = q.x AND d + 1 = q.d + 1 ORDER BY 1", "a\n1\n2\n2\n" },
+    });
 }
 
 test "a column of another table of a comma list than the one it is written with is refused, in whatever order they join" {

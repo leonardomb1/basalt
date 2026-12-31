@@ -324,7 +324,7 @@ const Clock = struct {
 /// named a column before items could be reused so still means that column.
 pub const reused_call = "\x00reused";
 
-fn isReused(e: *const Expr) bool {
+pub fn isReused(e: *const Expr) bool {
     return e.* == .call and std.mem.eql(u8, e.call.name, reused_call);
 }
 
