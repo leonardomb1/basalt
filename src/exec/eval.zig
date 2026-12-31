@@ -193,11 +193,9 @@ pub const TypeCtx = struct {
                 return c.ty.withNull(s.nullable or c.safe);
             },
             .is_null => |n| {
-                if (n.kind == .is_empty) {
-                    const t = try self.typeOf(n.e);
-                    if (!(t.kind == .string or t.kind == .bytes or t.unknown))
-                        return self.err("`is empty` needs a string operand (got {s}); use `is null`", .{@tagName(t.kind)});
-                }
+                const t = try self.typeOf(n.e);
+                if (n.kind == .is_empty and !(t.kind == .string or t.kind == .bytes or t.unknown))
+                    return self.err("`is empty` needs a string operand (got {s}); use `is null`", .{@tagName(t.kind)});
                 return Type.init(.bool);
             },
             .let_in => return self.err("internal: `let … in` should have been expanded before type-checking", .{}),

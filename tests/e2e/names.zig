@@ -197,6 +197,9 @@ test "a name that may be either of two columns is refused: in a comma list whose
     defer tmp.cleanup();
     for ([_][2][]const u8{
         .{ "SELECT a.a, v FROM a, b, c WHERE a.a = c.ck AND c.cb = b.bk", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE v IS NULL", "`v` is ambiguous" },
+        .{ "SELECT a.a FROM a JOIN b ON a.k1 = b.v WHERE NOT (a.a = 1 OR w IS NULL)", "unknown field `w`" },
+        .{ "SELECT a.b IS NULL AS q FROM a", "`b`" },
         .{ "SELECT *, v AS q FROM a, h, c WHERE c.ck = a.a AND h.b = c.ck", "`v` is ambiguous" },
         .{ "SELECT a.a FROM b JOIN h ON b.v = h.b JOIN a ON h.b = a.k1 AND b.bk = b", "`b` is ambiguous" },
         .{ "SELECT a.a FROM b JOIN h ON b.v = h.b LEFT JOIN a ON h.b = a.k1 AND b = b.bk", "`b` is ambiguous" },
