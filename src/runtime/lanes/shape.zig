@@ -170,6 +170,7 @@ fn limited(m: []const ast.Stage, i: usize) ?LaneShape {
     const last = m.len - 1;
     if (m[last].node != .limit) return null;
     const lim = m[last].node.limit;
+    if (i < last and m[i].node != .join) return null;
     if (i < last) return .{ .limit = .{ .prefix = m[0..i], .join = mapJoin(m[0..last], i) orelse return null, .lim = lim } };
     for (m[0..last]) |st| {
         if (st.node == .filter) return .{ .limit = .{ .prefix = m[0..last], .lim = lim } };

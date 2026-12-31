@@ -1399,7 +1399,8 @@ pub const Encoded = struct {
 /// a time: ints, dates and booleans as their value, floats by `keyhash.floatWord`,
 /// strings by their interned id. A NULL is word 0 with its bit set in the mask. A
 /// dictionary column's ids are kept per column while its dictionary stays the same,
-/// as batches of one chunk share theirs.
+/// as batches of one chunk share theirs. A column no type is known of, every value a
+/// NULL, is a boolean one by its schema and comes as text.
 ///
 /// With `want` (the column kinds another side's words stand for, as a join's probe
 /// has its build's), a column of another kind is read into those words where
@@ -1471,7 +1472,7 @@ pub const Encoder = struct {
                     keys[r * nk + j] = col.data.i32[r];
                 },
                 .boolk => for (0..n) |r| {
-                    keys[r * nk + j] = @intFromBool(col.data.b[r]);
+                    keys[r * nk + j] = if (col.data == .b) @intFromBool(col.data.b[r]) else 0;
                 },
                 .f64k => for (0..n) |r| {
                     keys[r * nk + j] = keyhash.floatWord(col.data.f64[r]);
@@ -1521,7 +1522,7 @@ pub const Encoder = struct {
                     words[r * nk + j] = col.data.i32[r];
                 },
                 .boolk => for (0..n) |r| {
-                    words[r * nk + j] = @intFromBool(col.data.b[r]);
+                    words[r * nk + j] = if (col.data == .b) @intFromBool(col.data.b[r]) else 0;
                 },
                 .f64k => for (0..n) |r| {
                     words[r * nk + j] = keyhash.floatWord(col.data.f64[r]);

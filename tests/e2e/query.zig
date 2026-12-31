@@ -3711,3 +3711,19 @@ test "ORDER BY and DISTINCT ON keys of one name from both sides of a join each s
         try expectFile(&tmp, "out.csv", c[1]);
     }
 }
+
+test "a LIMIT over a LIMIT, written or left by a condition that is never true, over one lane and four" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "t.csv", .data = "x,d\n1,5\n2,6\n3,7\n" });
+    for ([_][2][]const u8{
+        .{ "SELECT * FROM (SELECT x FROM '$B/t.csv' LIMIT 2) q LIMIT 1", "x\n1\n" },
+        .{ "SELECT * FROM (SELECT * FROM '$B/t.csv' WHERE DATE '2024-01-05' IS NULL) q WHERE 1 = 2", "x,d\n" },
+    }) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, threads, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    };
+}

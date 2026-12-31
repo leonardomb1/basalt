@@ -14,6 +14,8 @@ const runCsvThreaded = @import("harness.zig").runCsvThreaded;
 const runScript = @import("harness.zig").runScript;
 const runScriptOpts = @import("harness.zig").runScriptOpts;
 const PeakAlloc = @import("harness.zig").PeakAlloc;
+const checkAndRun = @import("harness.zig").checkAndRun;
+const expectFile = @import("harness.zig").expectFile;
 
 test "SUM/AVG over an outer join's null fill, and integer sums that leave i64" {
     const alloc = std.testing.allocator;
@@ -1051,4 +1053,19 @@ test "a median or percentile of large groups, narrowed down over the lanes' own 
         defer alloc.free(all);
         try std.testing.expectEqualStrings(whole, all);
     }
+}
+
+test "a column of NULLs that no type is known of is a GROUP BY and a DISTINCT key beside another" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "SELECT DISTINCT NULL AS n, x FROM (VALUES (1), (2), (2)) t(x) ORDER BY 2", "n,x\n,1\n,2\n" },
+        .{ "SELECT (SELECT max(y) FROM (VALUES (1)) u(y) WHERE y > 1) AS n, x, count(*) AS c FROM (VALUES (1), (2), (2)) t(x) GROUP BY 1, 2 ORDER BY 2", "n,x,c\n,1,1\n,2,2\n" },
+    }) |c| for ([_]usize{ 1, 4 }) |threads| {
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, threads, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    };
 }
