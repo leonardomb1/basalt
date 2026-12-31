@@ -1069,3 +1069,47 @@ test "a column of NULLs that no type is known of is a GROUP BY and a DISTINCT ke
         try expectFile(&tmp, "out.csv", c[1]);
     };
 }
+
+test "a column of NULLs that no type is known of is a condition that holds for no row, a key beside many others and, spilled, a sort key" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "k.csv", .data = "k,i\n,1\n,2\n" });
+    for ([_][2][]const u8{
+        .{ "SELECT i FROM '$B/k.csv' WHERE k", "i\n" },
+        .{ "SELECT i FROM '$B/k.csv' WHERE coalesce(k, k) OR i = 2", "i\n2\n" },
+        .{ "SELECT x FROM (SELECT NULL AS k, x FROM (VALUES (1), (2)) t(x)) q WHERE k", "x\n" },
+        .{ "SELECT a.i, b.i AS j FROM '$B/k.csv' a LEFT JOIN '$B/k.csv' b ON a.i < b.i AND b.k ORDER BY 1", "i,j\n1,\n2,\n" },
+        .{ "SELECT i, count(*) AS n FROM '$B/k.csv' GROUP BY i HAVING max(k)", "i,n\n" },
+        .{ "SELECT i FROM '$B/k.csv' WHERE i = 2 AND k", "i\n" },
+        .{ "SELECT i, count(*) AS n FROM '$B/k.csv' GROUP BY i HAVING max(k) AND count(*) > 0", "i,n\n" },
+        .{ "SELECT NULL AS k, i FROM (VALUES (1)) t(i) UNION ALL BY NAME SELECT min(NULL) AS k, i FROM (VALUES (2)) t(i) GROUP BY i UNION ALL BY NAME SELECT i FROM (VALUES (3)) t(i) ORDER BY k, i", "k,i\n,1\n,2\n,3\n" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const script = try std.fmt.allocPrint(alloc, "LOAD INTO '$B/out.csv' REPLACE AS {s};", .{c[0]});
+        defer alloc.free(script);
+        try checkAndRun(alloc, &tmp, script, 1, &.{});
+        try expectFile(&tmp, "out.csv", c[1]);
+    }
+
+    var rows = std.array_list.Managed(u8).init(alloc);
+    defer rows.deinit();
+    try rows.appendSlice("s\n");
+    for (0..17_000) |i| try rows.writer().print("k{d}\n", .{i * 7919 % 17_000});
+    try rows.appendSlice("k0\n");
+    try tmp.dir.writeFile(.{ .sub_path = "s.csv", .data = rows.items });
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const grouped = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' REPLACE AS SELECT count(*) AS n, count(s) AS s, count(k) AS k, max(c) AS c, sum(m) AS m FROM (SELECT k, s, length(s) AS m, count(*) AS c FROM (SELECT NULL AS k, s FROM '{s}/s.csv') q GROUP BY k, s, length(s)) q;", .{ base, base });
+    defer alloc.free(grouped);
+    const sorted = try std.fmt.allocPrint(alloc, "LOAD INTO '{s}/out.csv' REPLACE AS SELECT NULL AS k, s FROM '{s}/s.csv' ORDER BY k, s;", .{ base, base });
+    defer alloc.free(sorted);
+    for ([_]usize{ 1, 4 }) |threads| {
+        const got = try runScriptOpts(alloc, &tmp, grouped, .{ .threads = threads });
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("n,s,k,c,m\n17000,17000,0,2,90890\n", got);
+        const spilled = try runScriptOpts(alloc, &tmp, sorted, .{ .threads = threads, .op_memory = 64 << 10, .spill_dir = base });
+        defer alloc.free(spilled);
+        try std.testing.expect(std.mem.startsWith(u8, spilled, "k,s\n,k0\n,k0\n,k1\n,k10\n,k100\n") and std.mem.endsWith(u8, spilled, ",k9998\n,k9999\n"));
+    }
+}

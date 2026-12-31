@@ -50,6 +50,9 @@ pub const Type = struct {
     kind: TypeKind,
     nullable: bool = false,
     unknown: bool = false,
+    /// Of an `unknown` one: a NULL written as such, for which a table made for it is to be
+    /// told the type, where a column its whole input held only NULLs in is taken as text.
+    bare: bool = false,
     precision: u8 = 0,
     scale: u8 = 0,
     elem: ?*const Type = null,
@@ -78,8 +81,10 @@ pub const Type = struct {
         return t;
     }
 
+    /// The type of a NULL no type is known of, by its kind held as text, as such a column
+    /// is shown and written, and by `unknown` unifying with any type.
     pub fn unknownNull() Type {
-        return .{ .kind = .bool, .nullable = true, .unknown = true };
+        return .{ .kind = .string, .nullable = true, .unknown = true, .bare = true };
     }
 
     pub fn decimal(precision: u8, scale: u8) Type {
@@ -93,12 +98,9 @@ pub const Type = struct {
     }
 
     /// The type of a column that held no value: of unknown type when the sample read
-    /// the whole input (`whole`), so it unifies with any type and is text where shown
-    /// or written, else a nullable string, since unread rows may hold text. Unlike
-    /// `unknownNull` (a NULL literal) its kind is `.string`.
+    /// the whole input (`whole`), else a nullable string, since unread rows may hold text.
     pub fn nullColumn(whole: bool) Type {
-        if (whole) return .{ .kind = .string, .nullable = true, .unknown = true };
-        return Type.init(.string).asNullable();
+        return .{ .kind = .string, .nullable = true, .unknown = whole };
     }
 
     /// The type a sink writes a column as: a column of unknown type is a nullable
@@ -446,9 +448,10 @@ test "nullColumn is texttype's untyped column: unknown string when the whole inp
     try expectSameType(.{ .kind = .string, .nullable = true }, Type.nullColumn(false));
 }
 
-test "nullColumn differs from unknownNull only in kind; both unify with any type" {
-    try std.testing.expectEqual(TypeKind.string, Type.nullColumn(true).kind);
-    try std.testing.expectEqual(TypeKind.bool, Type.unknownNull().kind);
+test "a NULL and a column of nothing else are held as one kind and unify with any type" {
+    var bare = Type.nullColumn(true);
+    bare.bare = true;
+    try expectSameType(bare, Type.unknownNull());
     for ([_]Type{ Type.nullColumn(true), Type.unknownNull() }) |n| {
         try expectSameType(Type.init(.int).asNullable(), Type.unify(n, Type.init(.int)).?);
         try expectSameType(Type.decimal(10, 2).asNullable(), Type.unify(Type.decimal(10, 2), n).?);

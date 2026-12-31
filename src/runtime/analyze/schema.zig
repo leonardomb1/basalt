@@ -160,11 +160,28 @@ pub fn schemaOfCols(arena: std.mem.Allocator, cols: []const Col) Error!types.Sch
     return .{ .fields = fields };
 }
 
+/// `e` with each condition of its ANDs that no type is known of cast to the booleans a
+/// filter reads each of them as, as its NULLs may be held as text.
+fn asBools(arena: std.mem.Allocator, in: types.Schema, e: *const ast.Expr, diag: *Diag) Error!*const ast.Expr {
+    var parts = std.array_list.Managed(*const ast.Expr).init(arena);
+    try ast.splitAnd(*const ast.Expr, e, &parts);
+    var any = false;
+    for (parts.items) |*p| if (p.*.* != .null_lit and (try exprType(arena, in, p.*, diag)).unknown) {
+        p.* = try mk(arena, .{ .cast = .{ .e = @constCast(p.*), .ty = types.Type.init(.bool) } });
+        any = true;
+    };
+    if (!any) return e;
+    var out = parts.items[0];
+    for (parts.items[1..]) |p| out = try mk(arena, .{ .binary = .{ .op = .@"and", .l = @constCast(out), .r = @constCast(p) } });
+    return out;
+}
+
+/// `pred0` as a filter over `in` evaluates it.
 pub fn checkFilter(arena: std.mem.Allocator, in: types.Schema, pred0: *const ast.Expr, params: *const ParamMap, diag: *Diag) Error!*const ast.Expr {
     const pred = try substExpr(arena, pred0, params);
     const t = try exprType(arena, in, pred, diag);
     if (!(t.kind == .bool or t.unknown)) return fail(diag, "filter predicate must be bool", .{});
-    return coerceLits(arena, in, pred);
+    return asBools(arena, in, try coerceLits(arena, in, pred), diag);
 }
 
 pub fn fieldIndices(arena: std.mem.Allocator, in: types.Schema, names: []const ast.QualName, diag: *Diag) Error![]usize {

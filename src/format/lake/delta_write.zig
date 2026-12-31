@@ -1050,7 +1050,7 @@ fn planCreate(arena: std.mem.Allocator, name: []const u8, root: []const u8, mode
 /// in (`Type.nullColumn`) is created as its `sinkType`, a nullable string; a bare
 /// NULL has no type to create.
 fn createCol(arena: std.mem.Allocator, name: []const u8, f: types.Schema.Field, src: usize) !Col {
-    const t = if (f.ty.unknown and f.ty.kind == .string) f.ty.sinkType() else f.ty;
+    const t = if (f.ty.unknown and !f.ty.bare) f.ty.sinkType() else f.ty;
     if (t.unknown) return refuse("column `{s}` has no type (a bare NULL); CAST it to the type {s} should hold", .{ f.name, name });
     switch (t.kind) {
         .decimal => {
@@ -1077,7 +1077,7 @@ fn createCol(arena: std.mem.Allocator, name: []const u8, f: types.Schema.Field, 
 /// named as a top-level column of its type would be.
 fn createdJson(w: *std.Io.Writer, col: []const u8, t_in: types.Type, depth: usize) !void {
     if (depth >= types.max_nesting) return refuse("column `{s}` is nested deeper than {d} levels", .{ col, types.max_nesting });
-    const t = if (t_in.unknown and t_in.kind == .string) t_in.sinkType() else t_in;
+    const t = if (t_in.unknown and !t_in.bare) t_in.sinkType() else t_in;
     switch (t.kind) {
         .@"struct" => {
             try w.writeAll("{\"type\":\"struct\",\"fields\":[");
