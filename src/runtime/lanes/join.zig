@@ -395,8 +395,6 @@ pub const LaneJoin = struct {
     /// What each lane's probe rows go through before the join (computing keys whose
     /// side the plan placed).
     probe_prep: []const analyze.Resolved = &.{},
-    /// The probe side's key columns by name, for tracing them to its read.
-    left_key_names: []const ast.QualName = &.{},
     residual: ?*const ast.Expr = null,
     pair_schema: ?*const types.Schema = null,
     left_schema: *const types.Schema,
@@ -666,7 +664,6 @@ fn laneOf(env: *Env, pj: *const PlannedJoin, index: *op.JoinIndex, shared_matche
         .left_keys = jr.plan.lks,
         .right_keys = jr.plan.rks,
         .probe_prep = jr.left.recs,
-        .left_key_names = jr.keys.join.left_keys,
         .residual = if (jr.residual) |r| r.pred else null,
         .pair_schema = if (jr.residual) |r| try schemaPtr(env.arena, r.schema) else null,
         .left_schema = jr.left.out,

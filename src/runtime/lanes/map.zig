@@ -729,7 +729,7 @@ fn narrowingKeyExprs(arena: std.mem.Allocator, js: MapJoinShape, lane: LaneJoin,
     const stages = try arena.alloc(ast.Stage, map_stages.len + lane.probe_prep.len);
     @memcpy(stages[0..map_stages.len], map_stages);
     for (lane.probe_prep, stages[map_stages.len..]) |r, *st| st.* = r.stage;
-    return keyExprs(arena, stages, lane.left_key_names);
+    return keyExprs(arena, stages, lane.left_schema.*, lane.left_keys);
 }
 
 /// Join kinds whose probe is a pure lookup into a shared read-only index. Matched by tag

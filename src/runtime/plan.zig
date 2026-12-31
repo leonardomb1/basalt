@@ -1640,14 +1640,14 @@ pub fn assembleJoin(env: *Env, j: ast.Join, hints: []const ast.Hint, side: JoinS
     }
     const right_takes = if (right_late) |rl| rl == .sql or take == null else false;
     if (right_takes) {
-        if (try keyExprs(arena, try std.mem.concat(arena, ast.Stage, &.{ rstages[1..], prep.right }), prep.join.right_keys)) |ex| {
+        if (try keyExprs(arena, try std.mem.concat(arena, ast.Stage, &.{ rstages[1..], prep.right }), jr.right.out.*, jr.plan.rks)) |ex| {
             o.push_build = try right_late.?.bind(ex);
             o.push_build_yields = right_late.? == .parquet;
         }
     } else if (take) |t| {
-        if (try keyExprs(arena, try std.mem.concat(arena, ast.Stage, &.{ t.prefix, prep.left }), prep.join.left_keys)) |ex| {
-            if (t.later) for (prep.join.left_keys, @constCast(ex)) |q, *e| {
-                if (q.parts.len > 1) e.* = null;
+        if (try keyExprs(arena, try std.mem.concat(arena, ast.Stage, &.{ t.prefix, prep.left }), jr.left.out.*, jr.plan.lks)) |ex| {
+            if (t.later) for (prep.join.left_keys, jr.plan.lks, @constCast(ex)) |q, at, *e| {
+                if (q.parts.len > 1 or jr.left.out.fields[at].rel.len > 0) e.* = null;
             };
             for (ex) |e| if (e != null) {
                 o.push_probe = try t.late.bind(ex);
@@ -1721,12 +1721,14 @@ pub fn keysPreferSerial(env: *Env, stages: []const ast.Stage) !bool {
     return false;
 }
 
-/// Each join key traced to its read's columns, or null when none of them is.
-pub fn keyExprs(arena: std.mem.Allocator, stages: []const ast.Stage, keys: []const ast.QualName) !?[]const ?*ast.Expr {
+/// Each join key, a column of `schema`, traced to its read's columns, or null when none
+/// of them is. By the name the column has there: `b.id` of a join the read itself runs
+/// is its `id_r`, not its `id`.
+pub fn keyExprs(arena: std.mem.Allocator, stages: []const ast.Stage, schema: types.Schema, keys: []const usize) !?[]const ?*ast.Expr {
     const out = try arena.alloc(?*ast.Expr, keys.len);
     var any = false;
     for (keys, out) |k, *e| {
-        e.* = try keypush.traceKey(arena, stages, k.last());
+        e.* = try keypush.traceKey(arena, stages, schema.fields[k].name);
         if (e.* != null) any = true;
     }
     return if (any) out else null;
@@ -2258,4 +2260,14 @@ test "codesOnlyColumns: a column the filters after the read test only per dictio
         for (try codesOnlyColumns(a, stages[1..]), 0..) |c, ci| try got.print("{s}{s}{s}", .{ if (ci > 0) "," else "", c.name, if (c.keep) ":kept" else "" });
         try std.testing.expectEqualStrings(want, got.items);
     }
+}
+
+test "keyExprs: a key goes to the read by the name its column has there, the second table's `id` of a pushed join by `id_r`" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const int = types.Type.init(.int);
+    const read = types.Schema{ .fields = &.{ .{ .name = "id", .ty = int }, .{ .name = "id_r", .ty = int, .rel = "b", .base = "id" } } };
+    const got = (try keyExprs(ar.allocator(), &.{}, read, &.{ 1, 0 })).?;
+    try std.testing.expectEqualStrings("id_r", got[0].?.field.last());
+    try std.testing.expectEqualStrings("id", got[1].?.field.last());
 }

@@ -198,8 +198,11 @@ fn backThrough(arena: std.mem.Allocator, e: *ast.Expr, items: []const ast.Select
 
 fn backRecur(cx: Back, e: *const ast.Expr) error{OutOfMemory}!*ast.Expr {
     if (e.* == .field and !e.field.dollar) {
-        const name = e.field.parts[e.field.parts.len - 1];
-        if (try source(cx.arena, cx.items, name)) |src| return src;
+        if (e.field.parts.len > 1) for (cx.items) |it| switch (it) {
+            .star, .star_except => return @constCast(e),
+            else => {},
+        };
+        if (try source(cx.arena, cx.items, e.field.last())) |src| return src;
         cx.ok.* = false;
         return @constCast(e);
     }
@@ -214,7 +217,29 @@ fn source(arena: std.mem.Allocator, items: []const ast.SelectItem, name: []const
         else => {},
     };
     const q = (try projectedFrom(arena, items, name)) orelse return null;
-    return try fieldOf(arena, q.last());
+    return try ast.mk(arena, .{ .field = q });
+}
+
+/// `e` by the names the columns of `schema`, its read's, have there: `b.id` of a join the
+/// read itself runs is its `id_r`. Null for a column the read has not.
+fn inRead(arena: std.mem.Allocator, schema: types.Schema, e: *const ast.Expr) !?*ast.Expr {
+    const Cx = struct {
+        arena: std.mem.Allocator,
+        schema: types.Schema,
+        ok: *bool,
+
+        fn recur(cx: @This(), n: *const ast.Expr) error{OutOfMemory}!*ast.Expr {
+            if (n.* != .field or n.field.dollar or n.field.parts.len < 2) return ast.rebuildExpr(cx.arena, n, cx, recur);
+            const i = cx.schema.resolve(n.field.parts) orelse {
+                cx.ok.* = false;
+                return @constCast(n);
+            };
+            return fieldOf(cx.arena, cx.schema.fields[i].name);
+        }
+    };
+    var ok = true;
+    const out = try Cx.recur(.{ .arena = arena, .schema = schema, .ok = &ok }, e);
+    return if (ok) out else null;
 }
 
 fn fieldOf(arena: std.mem.Allocator, name: []const u8) !*ast.Expr {
@@ -497,8 +522,10 @@ pub const LateSql = struct {
     /// Where a join sends its keys, `exprs` their expressions over the read's
     /// columns; several joins may each send theirs before the first pull.
     pub fn push(self: *LateSql, exprs: []const ?*ast.Expr) !op.KeyPush {
+        const own = try self.env.arena.alloc(?*ast.Expr, exprs.len);
+        for (exprs, own) |e, *o| o.* = if (e) |x| try inRead(self.env.arena, self.schema_, x) else null;
         const b = try self.env.arena.create(Bound);
-        b.* = .{ .late = self, .exprs = exprs };
+        b.* = .{ .late = self, .exprs = own };
         return .{ .ctx = b, .apply = apply, .ranges = true };
     }
 
@@ -700,4 +727,20 @@ test "render on SQL Server: a datetime key as the ticks the engine reads, a 7th 
     try testing.expectEqualStrings("[sdt] IN (CAST('2024-01-01 00:01:00' AS DATETIME2))", (try render(a, .sqlserver, sch, &facts, &.{try f(a, "sdt")}, &.{.{ .values = &minute }})).?);
     const strs = [_]Value{.{ .string = "a" }};
     try testing.expectEqualStrings("CAST([txt] AS VARCHAR(MAX)) IN ('a')", (try render(a, .sqlserver, sch, &facts, &.{try f(a, "txt")}, &.{.{ .values = &strs }})).?);
+}
+
+test "a key selected from the second table of a join its read runs reaches the read by that table's column, through a star too" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const int = types.Type.init(.int);
+    const read = types.Schema{ .fields = &.{ .{ .name = "id", .ty = int }, .{ .name = "id_r", .ty = int, .rel = "b", .base = "id" } } };
+    const theirs = ast.Stage{ .node = .{ .select = &.{.{ .field = .{ .parts = &.{ "b", "id" } } }} }, .pos = .{ .line = 0, .col = 0 } };
+    const star = ast.Stage{ .node = .{ .select = &.{.star} }, .pos = .{ .line = 0, .col = 0 } };
+    for ([_][]const ast.Stage{ &.{theirs}, &.{ star, theirs } }) |stages| {
+        const e = (try inRead(a, read, (try traceKey(a, stages, "id")).?)).?;
+        try std.testing.expectEqualStrings("id_r", e.field.last());
+    }
+    const none = ast.Stage{ .node = .{ .select = &.{.{ .field = .{ .parts = &.{ "c", "id" } } }} }, .pos = .{ .line = 0, .col = 0 } };
+    try std.testing.expect((try inRead(a, read, (try traceKey(a, &.{none}, "id")).?)) == null);
 }
