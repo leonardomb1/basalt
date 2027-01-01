@@ -25,7 +25,9 @@ Loaded 12 rows into daily.parquet in 41ms
 A script that checks out runs from a scheduler (cron, Airflow, Windmill, a CI
 job) as it ran by hand. `--log-format json` gives a log a machine reads, with a
 `run_complete` event that says what was read and written. See
-[Command line](../tools/cli.md).
+[Shell scripts and schedules](../tools/shell.md) for cron and systemd,
+[Calling basalt from a program](../tools/programs.md) for other languages, and
+[Command line](../tools/cli.md) for every option.
 
 ## Explore interactively
 

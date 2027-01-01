@@ -66,6 +66,19 @@ JOIN sales.public.customers c ON c.id = o.customer_id
 WHERE o.status = 'paid';
 ```
 
+In a pipe, like any other Unix tool
+([more](https://leonardomb1.github.io/basalt/tools/shell.html)):
+
+```console
+$ cat orders.csv | basalt run --quiet --format csv -c "
+    SELECT region, sum(amount) AS total
+    FROM STDIN GROUP BY region ORDER BY total DESC" | column -t -s,
+region  total
+east    310
+north   162.75
+south   80
+```
+
 ## Interactive session
 
 `basalt repl` explores and moves data by hand, with completion asked of the database

@@ -54,6 +54,8 @@
 # Tools
 
 - [Command line](tools/cli.md)
+- [Shell scripts and schedules](tools/shell.md)
+- [Calling basalt from a program](tools/programs.md)
 - [REPL](tools/repl.md)
 - [Kernel protocol](tools/kernel.md)
   - [Sandbox](tools/sandbox.md)
