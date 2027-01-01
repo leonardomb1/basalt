@@ -3434,6 +3434,15 @@ assert (e["line"], e["col"], e["end_line"], e["end_col"]) == (2, 14, 2, 18), e
     report "stdout: a union of queries runs at -j 4" bad
     cat "$out/uq.log" "$out/uq.csv"
   fi
+
+  # The shell scripts and programs the book prints, run as it prints them.
+  if command -v python3 >/dev/null; then
+    python3 tests/integration/doc_programs.py "$B" >"$out/doc_programs.log" 2>&1 || true
+    grep -E '^(PASS|FAIL|  got|  want) ' "$out/doc_programs.log" || tail -20 "$out/doc_programs.log"
+    pass=$((pass + $(grep -c '^PASS ' "$out/doc_programs.log" || true)))
+    fail=$((fail + $(grep -c '^FAIL ' "$out/doc_programs.log" || true)))
+    grep -q '^==> doc programs:' "$out/doc_programs.log" || { report "doc programs (driver crashed)" bad; tail -20 "$out/doc_programs.log"; }
+  fi
 fi
 
 # `basalt kernel`: the session protocol a notebook drives. The driver speaks it
